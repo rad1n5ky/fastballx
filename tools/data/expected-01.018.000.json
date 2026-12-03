@@ -1,0 +1,36 @@
+{
+  "titleId": "PPSA30630",
+  "contentVersion": "01.018.000",
+  "files": {
+    "eboot.bin": {
+      "input": "9ca9427f5f0568c1c2df90b0049ef10e67224f9ae8982ffd06514f4750b47fd4",
+      "input_size": 55152164,
+      "unwrapped": "5a14845c556e202dae12da21ccb675f9670aea1c846d0aa6aca13d6ec4f03ef6",
+      "unwrapped_size": 55086216
+    },
+    "sce_module/libc.prx": {
+      "input": "860855ab3ee7ace1dbbe9d00bf7d8a553f5a98b1315202b2e9b8d70eac6a1cba",
+      "input_size": 1917258,
+      "unwrapped": "a087b2678c9e8d319a83c0b52e118a5f209829bdf1cc43cde5d375a856de30d2",
+      "unwrapped_size": 1964090
+    },
+    "PS5/SCE_MODULE/LIBC.PRX": {
+      "input": "860855ab3ee7ace1dbbe9d00bf7d8a553f5a98b1315202b2e9b8d70eac6a1cba",
+      "input_size": 1917258,
+      "unwrapped": "a087b2678c9e8d319a83c0b52e118a5f209829bdf1cc43cde5d375a856de30d2",
+      "unwrapped_size": 1964090
+    },
+    "PS5/SCE_MODULE/LIBSCEJOBMANAGER.PRX": {
+      "input": "c52278d3ae98ed93df459ee8249c978c2ed8fa33ec7dacba7fd7217c158400bd",
+      "input_size": 72790,
+      "unwrapped": "1d77ac765c5270ae014b15839579dd16a08afc4ece22c31221e5e3e1d4401ad9",
+      "unwrapped_size": 114422
+    },
+    "PS5/SCE_MODULE/LIBSCENPCPPWEBAPI.PRX": {
+      "input": "61f0b47ff41b3e52ea2e7b9e1c329fa7dc6857c2f2d23b01014f4e9b9ec566c6",
+      "input_size": 8349543,
+      "unwrapped": "a4c9f0981c2350d7f6a474f10c1685f586ea52610cfd95104c02bc920060e6aa",
+      "unwrapped_size": 8378455
+    }
+  }
+}

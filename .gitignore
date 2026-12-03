@@ -1,0 +1,38 @@
+# The user's dump and everything made from it. Never commit game files.
+/PPSA30630/
+/work/
+/build/
+/run/
+/run-hybrid/
+/target/
+
+# Reference checkouts and the AnyPS5 checkout (only engine/ANYPS5_COMMIT and engine/anyps5-patches are tracked)
+/refs/
+/engine/anyps5/
+
+# Tooling
+/.venv/
+__pycache__/
+*.pyc
+
+# Game file types, wherever they appear
+*.bin
+*.elf
+*.prx
+*.sprx
+*.self
+*.zar
+*.TEX
+*.MOD
+*.FXBPS5
+*.XVAG
+*.AT9
+*.at9
+*.BK2
+*.WAD
+*.dds
+*.rdc
+*.log
+
+# Downloaded build tools
+/toolchain/

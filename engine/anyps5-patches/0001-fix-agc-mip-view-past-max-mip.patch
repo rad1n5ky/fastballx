@@ -1,0 +1,89 @@
+Subject: fix(agc): read a same-size mip view past MAX_MIP from the surface's last level
+
+A T# whose BASE_LEVEL lies past MAX_MIP, over levels that would move the surface's
+own if the chain were extended, was refused and ended the process. When every level
+the view names has the size of the surface's last level (all levels of a 1x1
+surface are 1x1), the allocation holds nothing else the view could read: the
+hardware reads either that level or outside the surface, which no title can rely
+on. Such a view now reads the surface's last level; any other shape is still
+refused. Texture decode errors also print the 8 descriptor words.
+
+Seen in MLB The Show 26 (PPSA30630 01.018.000): compute shader binding
+T# 1529f21a 04b00000 00000000 d0199fac 00000000 00700000 00000000 00000000
+(R32G32B32A32_UINT, 1x1 2D array, SW_256B_S, levels 9..9 of 1).
+KytyPS5 binds such views as null for the same reason.
+
+---
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestTextureResource.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestTextureResource.cpp
+index 494190a83c..16d5b00a7d 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestTextureResource.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestTextureResource.cpp
+@@ -102,6 +102,16 @@ TextureDimension resolveDimension(std::uint32_t raw) {
+     }
+ }
+ 
++std::string describeWords(std::span<const std::uint32_t> words) {
++    std::string text;
++    char word[12];
++    for (const auto value : words) {
++        std::snprintf(word, sizeof(word), text.empty() ? "%08x" : " %08x", value);
++        text += word;
++    }
++    return text;
++}
++
+ bool ZeroTail(std::span<const std::uint32_t> words) {
+     return words[4] == 0u && words[5] == 0u && words[6] == 0u && words[7] == 0u;
+ }
+@@ -271,7 +281,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
+         for (const auto selector : {dstSelX, dstSelY, dstSelZ, dstSelW}) Require(identity || selector == 0u || selector == 1u || selector == 4u, "FMASK destination channel selector is not implemented");
+     }
+ 
+-    const auto describe = [&] { return " (format " + std::to_string(format) + ", " + std::to_string(width) + "x" + std::to_string(height) + "x" + std::to_string(depth + 1) + ", type " + std::to_string(typeRaw) + (gcn ? ", PS4 tile index " + std::to_string(ShaderRecompiler::GcnImageTilingIndex(gcnTiling)) : ", tile " + std::to_string(tileModeRaw)) + ", mips " + std::to_string(baseLevel) + ".." + std::to_string(lastLevel) + " of " + std::to_string(maxMip + 1) + ")"; };
++    const auto describe = [&] { return " (format " + std::to_string(format) + ", " + std::to_string(width) + "x" + std::to_string(height) + "x" + std::to_string(depth + 1) + ", type " + std::to_string(typeRaw) + (gcn ? ", PS4 tile index " + std::to_string(ShaderRecompiler::GcnImageTilingIndex(gcnTiling)) : ", tile " + std::to_string(tileModeRaw)) + ", mips " + std::to_string(baseLevel) + ".." + std::to_string(lastLevel) + " of " + std::to_string(maxMip + 1) + ", T# " + describeWords(words) + ")"; };
+     TextureTileMode tileMode;
+     TextureDimension dimension;
+     try {
+@@ -372,7 +382,18 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
+         if (!fits && ZeroTail(words)) {
+             if (const auto resident = R128ResidentLevelWords(words)) return DecodeTextureResource(*resident);
+         }
+-        Require(fits, "guest texture descriptor starts past the surface's last mip level at levels that would move the surface's own" + describe());
++        if (!fits) {
++            // A view of levels past MAX_MIP that are all the size of the surface's last level (every level of a
++            // 1x1 surface is 1x1) has nothing else in the allocation to read: the hardware either reads the last
++            // level or outside the surface, which no title can rely on. The view reads the surface's last level.
++            const auto extent = [](std::uint32_t size, std::uint32_t level) { return std::max(size >> level, 1u); };
++            const bool volume = dimension == TextureDimension::k3D;
++            const bool sameExtent = extent(width, lastLevel) == extent(width, maxMip) && extent(height, lastLevel) == extent(height, maxMip) && (!volume || extent(depth + 1u, lastLevel) == extent(depth + 1u, maxMip));
++            Require(sameExtent, "guest texture descriptor starts past the surface's last mip level at levels that would move the surface's own" + describe());
++            result.baseLevel = maxMip;
++            result.lastLevel = maxMip;
++            return result;
++        }
+         result.mipCount = lastLevel + 1u;
+     }
+     return result;
+diff --git a/core/libs/prx/libSceAgcDriver/tests/GuestTextureResource.cpp b/core/libs/prx/libSceAgcDriver/tests/GuestTextureResource.cpp
+index e5a09ee62b..afc335b4d2 100644
+--- a/core/libs/prx/libSceAgcDriver/tests/GuestTextureResource.cpp
++++ b/core/libs/prx/libSceAgcDriver/tests/GuestTextureResource.cpp
+@@ -164,6 +164,18 @@ static void RunR128TextureTests() {
+     tailed[5] = 4u << 20u;
+     reject([&] { DecodeTextureResource(tailed); }, "would move the surface's own");
+ 
++    constexpr std::array<std::uint32_t, 8> pastSingleTexel{0x1529f21au, 0x04b00000u, 0u, 0xd0199facu, 0u, 0x00700000u, 0u, 0u};
++    const auto texel = DecodeTextureResource(pastSingleTexel);
++    Require(texel.width == 1u && texel.height == 1u && texel.dimension == TextureDimension::k2DArray && texel.baseLevel == 0u && texel.lastLevel == 0u && texel.mipCount == 1u && texel.allocatedMipCount == 1u,
++        "a 1x1 single-mip T# viewing level 9 must read the surface's only level");
++    Fields pastWide;
++    pastWide.format = 75;
++    pastWide.tileModeRaw = 0x01;
++    pastWide.baseLevel = 3;
++    pastWide.lastLevel = 3;
++    pastWide.perfMod = 7;
++    reject([&] { DecodeTextureResource(pack(pastWide)); }, "would move the surface's own");
++
+     constexpr std::array<std::uint32_t, 8> tall{0xa0c1de00u, 0xcad00000u, 0x01ffc0ffu, 0x905b4facu, 0u, 0u, 0u, 0u};
+     const auto tallView = DecodeTextureResource(tall);
+     Require(tallView.width == 64u && tallView.height == 128u && tallView.lastLevel == 7u && tallView.mipCount == 8u, "a 128-bit 1024x2048 T# of levels 4..11 must read as its 64x128 chain of 8 levels");

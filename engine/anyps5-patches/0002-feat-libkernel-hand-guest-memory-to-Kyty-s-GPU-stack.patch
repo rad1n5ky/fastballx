@@ -1,0 +1,691 @@
+feat(libkernel): hand guest memory to Kyty's GPU stack behind APS5_GPU_ENGINE=kyty
+
+Lets Kyty's GPU stack (kyty_gpu.dll) replace libSceAgc, libSceAgcDriver and libSceVideoOut while AnyPS5 keeps
+CPU execution and the other system services. Unset (the default), nothing changes. After AstroHybrid's AnyPS5
+patches 0021-0023 (pcportastrobot), ported to this pin.
+
+- libc: GuestArenaDonate / GuestArenaDonateAt split a placeholder range off the guest arena for another owner and
+  never hand it out again; GuestArenaDonated tells whether an address lies in one. With APS5_GPU_ENGINE=kyty the
+  PS5 system-managed area (0x200000000-0x7ffff0000) and the start of the user area (0x1000000000-0xe000000000) stay
+  free placeholders for Kyty, so AnyPS5's own allocations made before Kyty starts go above them.
+- libkernel: with APS5_GPU_ENGINE=kyty the game's direct and flexible memory calls and sceKernelReserveVirtualRange
+  go to kyty_gpu.dll; munmap, mprotect, virtual queries and range names follow for addresses in a donated range.
+  APS5_GPU_ENGINE_TRACE=1 logs each forwarded map.
+- libKytyGpuHost: the host callbacks kyty_gpu.dll binds (ABI 1.3: GPU event registration on the game's event
+  queues and their delivery, guest range donation, pad state into libScePad, process exit when Kyty's window
+  closes), and stand-ins for libSceSystemService's three imports from the replaced driver (HDR status, reported
+  tone-map peak, SDL_ShowMessageBox). The run layout places it next to the executable as kyty_gpu_host.dll.
+
+diff --git a/core/libs/prx/libKytyGpuHost/CMakeLists.txt b/core/libs/prx/libKytyGpuHost/CMakeLists.txt
+new file mode 100644
+index 0000000000..79a9f46604
+--- /dev/null
++++ b/core/libs/prx/libKytyGpuHost/CMakeLists.txt
+@@ -0,0 +1,6 @@
++add_library(libKytyGpuHost SHARED EXCLUDE_FROM_ALL
++    ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp
++)
++target_include_directories(libKytyGpuHost PRIVATE ${LIBS_INCLUDE_DIR})
++target_link_libraries(libKytyGpuHost PRIVATE libScePad)
++configure_windows_unwind(libKytyGpuHost)
+diff --git a/core/libs/prx/libKytyGpuHost/Export.cpp b/core/libs/prx/libKytyGpuHost/Export.cpp
+new file mode 100644
+index 0000000000..cf49d69236
+--- /dev/null
++++ b/core/libs/prx/libKytyGpuHost/Export.cpp
+@@ -0,0 +1,216 @@
++// Host side of APS5_GPU_ENGINE=kyty: the callbacks kyty_gpu.dll (Kyty's GPU stack, which replaces
++// libSceAgc, libSceAgcDriver and libSceVideoOut) binds to reach AnyPS5. Layout and meaning follow
++// KytyGpuHostCallbacks in Kyty's src/hybrid/kytyGpuApi.h, ABI 1.3: GPU event registration on the game's
++// event queues and their delivery, guest range donation from the guest arena, the pad state Kyty's window
++// reads, and the process exit when that window closes. It also stands in for the three functions AnyPS5's
++// libSceSystemService imports from the replaced libSceAgcDriver (HDR status, the reported tone-map peak, and
++// SDL_ShowMessageBox); the run layout forwards those exports here.
++// After AstroHybrid's libAstroHybridHost (pcportastrobot, AnyPS5 patches 0021-0023).
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <mutex>
++#include <vector>
++#include "SceTypes.hpp"
++#include "prx/libc/include/General.hpp"
++#include "prx/libc/include/GuestArena.hpp"
++#include "prx/libc/include/Shutdown.hpp"
++#include "prx/libkernel/Equeue/Equeue.hpp"
++#include "prx/libScePad/include/PadState.hpp"
++#include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
++
++namespace {
++
++constexpr std::uint32_t KytyGpuAbiVersion = (1u << 16u) | 3u;
++constexpr std::uint32_t EventEopInterrupt = 1;
++constexpr std::uint32_t EventFlip = 2;
++constexpr std::int16_t FilterGraphicsCore = -14;
++constexpr std::int16_t FilterVideoOut = -13;
++constexpr std::uintptr_t VideoOutEventFlip = 0;
++constexpr int ErrorBadQueue = static_cast<int>(0x80020009u);
++constexpr std::size_t DonationAlignment = std::size_t{1} << 30u;
++
++struct PadTouch {
++    std::uint16_t x;
++    std::uint16_t y;
++    std::uint8_t id;
++    std::uint8_t active;
++    std::uint8_t reserved[2];
++};
++
++struct PadState {
++    std::uint32_t buttons;
++    std::uint8_t sticks[4];
++    std::uint8_t l2;
++    std::uint8_t r2;
++    std::uint8_t connected;
++    std::uint8_t reserved;
++    PadTouch touch[2];
++};
++
++static_assert(sizeof(PadState) == 28);
++
++struct HostCallbacks {
++    std::uint32_t structSize;
++    std::uint32_t abiVersion;
++    void* user;
++    void (*log)(void* user, int level, const char* message);
++    int (*addGpuEvent)(void* user, std::int64_t equeue, std::uint32_t kind, std::int64_t ident, void* udata);
++    int (*deleteGpuEvent)(void* user, std::int64_t equeue, std::uint32_t kind, std::int64_t ident);
++    void (*deliverEvent)(void* user, std::uint32_t kind, std::int64_t ident, std::uint64_t data);
++    int (*queryMemory)(void* user, std::uint64_t address, std::uint64_t* base, std::uint64_t* size, std::uint32_t* flags, const void** alias);
++    const char* (*app0Path)(void* user);
++    int (*donateGuestRange)(void* user, std::uint64_t size, std::uint64_t* base);
++    void (*publishPad)(void* user, int port, const PadState* state);
++    void (*requestExit)(void* user, int code);
++};
++
++static_assert(sizeof(HostCallbacks) == 88);
++
++struct Registration {
++    KernelEqueue eq;
++    std::uint32_t kind;
++    std::int64_t ident;
++};
++
++std::mutex g_mutex;
++std::vector<Registration> g_registrations;
++
++void Log(void*, int level, const char* message) {
++    std::fprintf(stderr, "[kyty-gpu %d] %s\n", level, message);
++}
++
++std::int16_t FilterOf(std::uint32_t kind) {
++    return kind == EventFlip ? FilterVideoOut : FilterGraphicsCore;
++}
++
++std::uintptr_t IdentOf(std::uint32_t kind, std::int64_t ident) {
++    return kind == EventFlip ? VideoOutEventFlip : static_cast<std::uintptr_t>(ident);
++}
++
++int AddGpuEvent(void*, std::int64_t equeue, std::uint32_t kind, std::int64_t ident, void* udata) {
++    if (equeue == 0 || !EqueuePin_nid_postfix(equeue)) return ErrorBadQueue;
++    if (kind != EventEopInterrupt && kind != EventFlip) return ErrorBadQueue;
++    KernelEqueueEvent event{};
++    event.event.ident = IdentOf(kind, ident);
++    event.event.filter = FilterOf(kind);
++    event.event.flags = kind == EventFlip ? EV_ADD : EV_ADD | EV_CLEAR;
++    event.event.udata = udata;
++    if (kind == EventFlip) {
++        // A flip event counts the flips since the game last read it (fflags, up to 15) and carries the
++        // newest flip argument; one still unread when the next arrives is queued behind it.
++        event.filter.triggerFunc = [](KernelEqueueEvent* e, void* data) {
++            KernelEvent triggered = e->event;
++            triggered.fflags = triggered.fflags < 0xfu ? triggered.fflags + 1u : triggered.fflags;
++            triggered.data = static_cast<intptr_t>(reinterpret_cast<uintptr_t>(data));
++            if (e->triggered) {
++                e->pendingEvents.push_back(triggered);
++            } else {
++                e->event = triggered;
++                e->triggered = true;
++            }
++        };
++        event.filter.resetFunc = [](KernelEqueueEvent* e) {
++            e->triggered = false;
++            e->event.fflags = 0;
++            e->event.data = 0;
++        };
++    } else {
++        event.filter.triggerFunc = [](KernelEqueueEvent* e, void*) {
++            e->event.data = e->triggered ? e->event.data + 1 : 1;
++            e->triggered = true;
++        };
++        event.filter.resetFunc = [](KernelEqueueEvent* e) {
++            e->triggered = false;
++            e->event.data = 0;
++        };
++    }
++    const int result = EqueueAddEvent_nid_postfix(equeue, event);
++    if (result != EQUEUE_OK) return result;
++    std::lock_guard lock(g_mutex);
++    if (std::none_of(g_registrations.begin(), g_registrations.end(), [&](const Registration& r) { return r.eq == equeue && r.kind == kind && r.ident == ident; })) {
++        g_registrations.push_back({equeue, kind, ident});
++    }
++    return 0;
++}
++
++int DeleteGpuEvent(void*, std::int64_t equeue, std::uint32_t kind, std::int64_t ident) {
++    {
++        std::lock_guard lock(g_mutex);
++        std::erase_if(g_registrations, [&](const Registration& r) { return r.eq == equeue && r.kind == kind && r.ident == ident; });
++    }
++    const int result = EqueueDeleteEvent_nid_postfix(equeue, IdentOf(kind, ident), FilterOf(kind));
++    return result == EQUEUE_OK ? 0 : result;
++}
++
++void DeliverEvent(void*, std::uint32_t kind, std::int64_t ident, std::uint64_t data) {
++    std::vector<Registration> registrations;
++    {
++        std::lock_guard lock(g_mutex);
++        registrations = g_registrations;
++    }
++    for (const auto& registration : registrations) {
++        if (registration.kind != kind || (kind == EventEopInterrupt && registration.ident != ident)) continue;
++        EqueueTriggerEvent_nid_postfix(registration.eq, IdentOf(kind, registration.ident), FilterOf(kind), reinterpret_cast<void*>(static_cast<uintptr_t>(data)));
++    }
++}
++
++int DonateGuestRange(void*, std::uint64_t size, std::uint64_t* base) {
++    if (base == nullptr || size == 0) return -1;
++    const auto donated = *base != 0 ? GuestArena::GuestArenaDonateAt_nid_postfix(static_cast<std::uintptr_t>(*base), static_cast<std::size_t>(size)) : GuestArena::GuestArenaDonate_nid_postfix(static_cast<std::size_t>(size), DonationAlignment);
++    if (donated == 0) return -1;
++    *base = donated;
++    return 0;
++}
++
++void PublishPad(void*, int port, const PadState* state) {
++    if (state == nullptr) return;
++    PadInputState input{};
++    input.buttons = state->buttons;
++    for (std::size_t i = 0; i < input.sticks.size(); ++i) input.sticks[i] = state->sticks[i];
++    input.analogButtonsL2 = state->l2;
++    input.analogButtonsR2 = state->r2;
++    for (std::size_t i = 0; i < input.touch.size(); ++i) {
++        input.touch[i].active = state->touch[i].active != 0;
++        input.touch[i].x = state->touch[i].x;
++        input.touch[i].y = state->touch[i].y;
++        input.touch[i].id = state->touch[i].id;
++    }
++    PadPublishInputForPort_nid_postfix(port, input);
++}
++
++void RequestExit(void*, int code) {
++    LibcRequestExit_nid_postfix(code);
++}
++
++const HostCallbacks g_callbacks{sizeof(HostCallbacks), KytyGpuAbiVersion, nullptr, Log, AddGpuEvent, DeleteGpuEvent, DeliverEvent, nullptr, nullptr, DonateGuestRange, PublishPad, RequestExit};
++
++float g_reportedToneMapPeak = 0.0f;
++
++}
++
++extern "C" {
++
++const HostCallbacks* KytyGpuHostCallbacks_nid_no_patch() {
++    return &g_callbacks;
++}
++
++// libSceSystemService's view of the display: Kyty presents SDR, so no HDR output is available.
++void KytyGpuHostHdr_nid_no_patch(AgcDriver::HostHdrStatus& status) {
++    status = AgcDriver::HostHdrStatus{};
++    status.reportedToneMapPeak = g_reportedToneMapPeak;
++}
++
++void KytyGpuHostNoteReportedToneMapPeak_nid_no_patch(float nits) {
++    g_reportedToneMapPeak = nits;
++}
++
++// libSceSystemService asks through SDL2's SDL_ShowMessageBox before it opens a URL the game passes. Kyty's
++// window owns SDL here, so there is no box to show: report failure (nonzero), and the URL is refused.
++int KytyGpuHostShowMessageBox_nid_no_patch(const void*, int*) {
++    std::fprintf(stderr, "[kyty-gpu 1] a confirmation box was requested; none can be shown, the request is refused\n");
++    return -1;
++}
++
++}
+diff --git a/core/libs/prx/libc/include/GuestArena.hpp b/core/libs/prx/libc/include/GuestArena.hpp
+index e203c2ec21..d9c24c0f0c 100644
+--- a/core/libs/prx/libc/include/GuestArena.hpp
++++ b/core/libs/prx/libc/include/GuestArena.hpp
+@@ -40,6 +40,12 @@ std::uintptr_t GuestArenaHighestFree_nid_no_patch(std::size_t bytes, std::size_t
+ bool GuestArenaNextUsed_nid_no_patch(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end);
+ void GuestArenaMarkUsed_nid_postfix(const void* pointer, std::size_t bytes);
+ void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes);
++// Split a placeholder range off the arena for another owner (an external GPU engine); the arena never
++// hands it out again. Donate picks the highest free range of that alignment, DonateAt takes exactly the
++// given one. Both return 0 when the range is not a free reservation. Donated: address lies in such a range.
++std::uintptr_t GuestArenaDonate_nid_postfix(std::size_t bytes, std::size_t alignment);
++std::uintptr_t GuestArenaDonateAt_nid_postfix(std::uintptr_t address, std::size_t bytes);
++bool GuestArenaDonated_nid_postfix(const void* pointer, std::size_t bytes);
+ // The reserved range, and whether it was reserved with page write watching (Windows MEM_WRITE_WATCH).
+ void GuestArenaRange_nid_postfix(std::uintptr_t* base, std::size_t* bytes);
+ bool GuestArenaWriteWatched_nid_postfix();
+diff --git a/core/libs/prx/libc/src/GuestArena.cpp b/core/libs/prx/libc/src/GuestArena.cpp
+index e456544ad7..2d7783a113 100644
+--- a/core/libs/prx/libc/src/GuestArena.cpp
++++ b/core/libs/prx/libc/src/GuestArena.cpp
+@@ -19,6 +19,7 @@
+ #endif
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <iterator>
+ #include <limits>
+ #include <map>
+@@ -59,6 +60,18 @@ constexpr std::uintptr_t ArenaStart = GuestArenaOffset == 0 ? 0x10000ull : Defau
+ constexpr std::uintptr_t SystemReservedStart = 0x00000007FFFFC000ull + GuestArenaOffset;
+ constexpr std::uintptr_t SystemReservedEnd = 0x0000001000000000ull + GuestArenaOffset;
+ constexpr std::uintptr_t ApplicationAreaEnd = 0x000000FC00000000ull + GuestArenaOffset;
++// APS5_GPU_ENGINE=kyty: the PS5 system-managed area and the start of the user area, which Kyty's kernel memory
++// takes when its renderer starts (GuestArenaDonateAt) because titles map direct memory at fixed addresses there.
++// AnyPS5's own allocations go above both, below the range Kyty takes from the top of the arena.
++constexpr std::uintptr_t ExternalEngineAreaStart = 0x0000000200000000ull + GuestArenaOffset;
++constexpr std::uintptr_t ExternalEngineAreaEnd = 0x00000007FFFF0000ull + GuestArenaOffset;
++constexpr std::uintptr_t ExternalEngineUserStart = 0x0000001000000000ull + GuestArenaOffset;
++constexpr std::uintptr_t ExternalEngineUserEnd = 0x000000E000000000ull + GuestArenaOffset;
++
++bool ExternalGpuEngine() {
++    const char* engine = std::getenv("APS5_GPU_ENGINE");
++    return engine != nullptr && std::strcmp(engine, "kyty") == 0;
++}
+ 
+ #ifdef __EMSCRIPTEN__
+ constexpr std::size_t EmscriptenArenaAlignment = std::size_t{1} << 32;
+@@ -166,6 +179,77 @@ public:
+         _used.emplace(start, start + bytes);
+     }
+ 
++    // The donated range becomes a hole: marked used, and Release puts it back as used, so the arena never
++    // hands it out. On Windows it stays a placeholder with its own boundaries, which the new owner adopts.
++    std::uintptr_t Donate(std::size_t bytes, std::size_t alignment) {
++        if (_base == 0) throw std::runtime_error("guest address space arena is unavailable");
++        if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::invalid_argument("invalid guest arena donation");
++        std::lock_guard lock(_lock);
++        auto limit = _end;
++        std::uintptr_t candidate = 0;
++        while (limit >= _base && bytes <= limit - _base) {
++            const auto start = (limit - bytes) & ~(alignment - 1);
++            if (start < _base) break;
++            const auto next = _used.lower_bound(start + bytes);
++            if (next == _used.begin() || std::prev(next)->second <= start) {
++                candidate = start;
++                break;
++            }
++            limit = std::prev(next)->first;
++        }
++        if (candidate == 0) return 0;
++#ifdef _WIN32
++        const auto address = reinterpret_cast<void*>(candidate);
++        MEMORY_BASIC_INFORMATION info{};
++        if (VirtualQuery(address, &info, sizeof(info)) == 0 || info.State != MEM_RESERVE) return 0;
++        const auto placeholderStart = reinterpret_cast<std::uintptr_t>(info.AllocationBase);
++        const auto placeholderEnd = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
++        if (candidate + bytes > placeholderEnd) return 0;
++        if ((placeholderStart != candidate || placeholderEnd != candidate + bytes) && !VirtualFree(address, bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return 0;
++#endif
++        _used.emplace(candidate, candidate + bytes);
++        _holes.emplace_back(candidate, candidate + bytes);
++        _donated.emplace_back(candidate, bytes);
++        return candidate;
++    }
++
++    std::uintptr_t DonateAt(std::uintptr_t address, std::size_t bytes) {
++        if (_base == 0) throw std::runtime_error("guest address space arena is unavailable");
++        if (bytes == 0 || address < _base || bytes > _end - address) throw std::invalid_argument("invalid guest arena donation");
++        std::lock_guard lock(_lock);
++#ifdef _WIN32
++        for (std::uintptr_t cursor = address; cursor < address + bytes;) {
++            MEMORY_BASIC_INFORMATION info{};
++            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_RESERVE) return 0;
++            cursor = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
++        }
++        for (std::uintptr_t cursor = address; cursor < address + bytes;) {
++            MEMORY_BASIC_INFORMATION info{};
++            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0) return 0;
++            const auto regionStart = reinterpret_cast<std::uintptr_t>(info.AllocationBase);
++            const auto regionEnd = std::min(address + bytes, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
++            const auto pieceStart = std::max(cursor, regionStart);
++            const auto pieceBytes = regionEnd - pieceStart;
++            const auto placeholderEnd = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
++            if ((regionStart != pieceStart || placeholderEnd != regionEnd) && !VirtualFree(reinterpret_cast<void*>(pieceStart), pieceBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) return 0;
++            cursor = regionEnd;
++        }
++#endif
++        const auto next = _used.lower_bound(address);
++        if (next == _used.end() || next->first != address) _used.emplace(address, address + bytes);
++        _holes.emplace_back(address, address + bytes);
++        _donated.emplace_back(address, bytes);
++        return address;
++    }
++
++    bool Donated(std::uintptr_t address, std::size_t bytes) {
++        std::lock_guard lock(_lock);
++        for (const auto& [base, size] : _donated) {
++            if (address >= base && bytes <= size && address - base <= size - bytes) return true;
++        }
++        return false;
++    }
++
+     void Release(const void* pointer, std::size_t bytes) {
+         std::lock_guard lock(_lock);
+         const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+@@ -228,6 +312,12 @@ private:
+         _hostRegions = _holes;
+         if (std::getenv("APS5_NO_HOST_REGION_INDEX") == nullptr) _hostIndex.Build(_hostRegions);
+         _holes.emplace_back(SystemReservedStart, SystemReservedEnd);
++        // The external GPU engine's area stays a free placeholder until the engine takes it, which happens on
++        // the game's first graphics or memory call; AnyPS5's own allocations before that go above it.
++        if (ExternalGpuEngine()) {
++            _holes.emplace_back(ExternalEngineAreaStart, ExternalEngineAreaEnd);
++            _holes.emplace_back(ExternalEngineUserStart, ExternalEngineUserEnd);
++        }
+         for (const auto& [holeStart, holeEnd] : _holes) _used.emplace(holeStart, holeEnd);
+         _base = ArenaStart;
+         _end = end;
+@@ -419,6 +509,7 @@ private:
+     std::uintptr_t _end = 0;
+     std::uintptr_t _occupiedPrefixEnd = ArenaStart;
+     std::uintptr_t _occupiedDefaultPrefixEnd = DefaultAllocationStart;
++    std::vector<std::pair<std::uintptr_t, std::size_t>> _donated;
+     bool _writeWatched = false;
+ 
+ public:
+@@ -496,6 +587,18 @@ void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes) {
+     Arena::Get().Release(pointer, bytes);
+ }
+ 
++std::uintptr_t GuestArenaDonate_nid_postfix(std::size_t bytes, std::size_t alignment) {
++    return Arena::Get().Donate(bytes, alignment);
++}
++
++std::uintptr_t GuestArenaDonateAt_nid_postfix(std::uintptr_t address, std::size_t bytes) {
++    return Arena::Get().DonateAt(address, bytes);
++}
++
++bool GuestArenaDonated_nid_postfix(const void* pointer, std::size_t bytes) {
++    return Arena::Get().Donated(reinterpret_cast<std::uintptr_t>(pointer), bytes);
++}
++
+ void GuestArenaRange_nid_postfix(std::uintptr_t* base, std::size_t* bytes) {
+     *base = Arena::Get().Base();
+     *bytes = Arena::Get().Size();
+diff --git a/core/libs/prx/libkernel/DirectMemory/Export.cpp b/core/libs/prx/libkernel/DirectMemory/Export.cpp
+index a308796c26..2344bfe60e 100644
+--- a/core/libs/prx/libkernel/DirectMemory/Export.cpp
++++ b/core/libs/prx/libkernel/DirectMemory/Export.cpp
+@@ -5,6 +5,8 @@
+ #include <cerrno>
+ #include <cstdint>
+ #include <cstddef>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include "SceTypes.hpp"
+ #include "prx/libc/include/General.hpp"
+@@ -309,9 +311,55 @@ size_t DirectMemorySize() {
+     return size;
+ }
+ 
++namespace {
++
++// APS5_GPU_ENGINE=kyty: Kyty's GPU stack (kyty_gpu.dll) replaces the AGC driver and VideoOut, and its kernel
++// memory owns the game's direct and flexible memory, which the GPU reads. The game's map calls go there, and
++// munmap, mprotect, virtual queries and range names follow for addresses in a range the guest arena donated to
++// it. Unset (the default): nothing changes. APS5_GPU_ENGINE_TRACE=1 logs each forwarded map.
++bool KytyGpuEngine() {
++    static const bool enabled = [] {
++        const char* engine = std::getenv("APS5_GPU_ENGINE");
++        return engine != nullptr && std::strcmp(engine, "kyty") == 0;
++    }();
++    return enabled;
++}
++
++template <typename Function>
++Function KytyGpuExport(const char* nid) {
++#ifdef _WIN32
++    HMODULE module = GetModuleHandleA("kyty_gpu.dll");
++    if (module == nullptr) module = LoadLibraryA("kyty_gpu.dll");
++    if (module == nullptr) throw std::runtime_error("APS5_GPU_ENGINE=kyty: kyty_gpu.dll is not loadable");
++    const auto function = GetProcAddress(module, nid);
++    if (function == nullptr) throw std::runtime_error(std::string("APS5_GPU_ENGINE=kyty: kyty_gpu.dll does not export ") + nid);
++    return reinterpret_cast<Function>(reinterpret_cast<void*>(function));
++#else
++    throw std::runtime_error(std::string("APS5_GPU_ENGINE=kyty is Windows only: ") + nid);
++#endif
++}
++
++void KytyGpuTrace(const char* call, const void* requested, const void* result, std::uint64_t length, int flags, int status, std::int64_t physical = -1) {
++    static const bool enabled = std::getenv("APS5_GPU_ENGINE_TRACE") != nullptr;
++    if (!enabled) return;
++    std::fprintf(stderr, "[gpu-engine] %s requested %p len 0x%llx flags 0x%x phys 0x%llx -> %d at %p\n", call, requested, static_cast<unsigned long long>(length), flags, static_cast<long long>(physical), status, result);
++}
++
++bool KytyGpuOwns(const void* address, std::size_t bytes) {
++    return KytyGpuEngine() && GuestArena::GuestArenaDonated_nid_postfix(address, bytes == 0 ? 1 : bytes);
++}
++
++}
++
+ extern "C" {
+ 
+ int APS5_VABI sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t len, size_t alignment, int memory_type, int64_t* phys_addr_out) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(int64_t, int64_t, size_t, size_t, int, int64_t*)>("rTXw65xmLIA");
++  const int status = kyty(search_start, search_end, len, alignment, memory_type, phys_addr_out);
++  KytyGpuTrace("AllocateDirectMemory", reinterpret_cast<const void*>(search_start), phys_addr_out != nullptr ? reinterpret_cast<const void*>(*phys_addr_out) : nullptr, len, memory_type, status);
++  return status;
++ }
+  if (search_end == 0 && search_start > 0 && search_start < static_cast<int64_t>(DirectMemorySize())) search_end = static_cast<int64_t>(DirectMemorySize());
+  if (search_start < 0 || search_end <= search_start || len == 0
+   || (len & (PS5_PAGE_SIZE - 1)) || !phys_addr_out
+@@ -326,6 +374,10 @@ int APS5_VABI sceKernelAllocateDirectMemory(int64_t search_start, int64_t search
+ }
+ 
+ int APS5_VABI sceKernelAllocateMainDirectMemory(size_t len, size_t alignment, int memory_type, int64_t* phys_addr_out) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(size_t, size_t, int, int64_t*)>("B+vc2AO2Zrc");
++  return kyty(len, alignment, memory_type, phys_addr_out);
++ }
+  return sceKernelAllocateDirectMemory(0, static_cast<int64_t>(DirectMemorySize()), len, alignment, memory_type, phys_addr_out);
+ }
+ 
+@@ -344,6 +396,10 @@ int APS5_VABI sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t s
+ }
+ 
+ int APS5_VABI sceKernelDirectMemoryQuery(int64_t offset, int flags, void* info, size_t info_size) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(int64_t, int, void*, size_t)>("BHouLQzh0X0");
++  return kyty(offset, flags, info, info_size);
++ }
+  constexpr unsigned FindNextFlag = 0x1u;
+  constexpr unsigned IgnoredFlags = 0x0ffffffeu;
+  constexpr unsigned InvalidFlag = 0x10000000u;
+@@ -386,6 +442,10 @@ int APS5_VABI sceKernelGetDirectMemoryType(int64_t offset, int* memory_type, int
+ }
+ 
+ size_t APS5_VABI sceKernelGetDirectMemorySize(void) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<size_t (APS5_VABI*)()>("pO96TwzOm5E");
++  return kyty();
++ }
+  return DirectMemorySize();
+ }
+ 
+@@ -394,6 +454,13 @@ int APS5_VABI sceKernelEnableDmemAliasing(void) {
+ }
+ 
+ int APS5_VABI sceKernelMapDirectMemory(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(void**, size_t, int, int, int64_t, size_t)>("L-Q3LEjIbgA");
++  const void* requested = addr != nullptr ? *addr : nullptr;
++  const int status = kyty(addr, len, prot, flags, direct_memory_start, alignment);
++  KytyGpuTrace("MapDirectMemory", requested, addr != nullptr ? *addr : nullptr, len, flags, status, direct_memory_start);
++  return status;
++ }
+  if (UndefinedProtection(prot)) return SCE_KERNEL_ERROR_EINVAL;
+  (void)alignment;
+  void* hint = nullptr;
+@@ -405,6 +472,13 @@ int APS5_VABI sceKernelMapDirectMemory(void** addr, size_t len, int prot, int fl
+ }
+ 
+ int APS5_VABI sceKernelMapDirectMemory2(void** addr, size_t len, int type, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(void**, size_t, int, int, int, int64_t, size_t)>("BQQniolj9tQ");
++  const void* requested = addr != nullptr ? *addr : nullptr;
++  const int status = kyty(addr, len, type, prot, flags, direct_memory_start, alignment);
++  KytyGpuTrace("MapDirectMemory2", requested, addr != nullptr ? *addr : nullptr, len, flags, status, direct_memory_start);
++  return status;
++ }
+  if (UndefinedProtection(prot)) return SCE_KERNEL_ERROR_EINVAL;
+  if (static_cast<unsigned>(flags) >= 0x1000000u || (alignment & ((alignment - 1) | 0x3fff)) != 0 || std::bit_width(std::max<size_t>(alignment, 0x4000)) - 1 > 30) return SCE_KERNEL_ERROR_EINVAL;
+  (void)type;
+@@ -417,6 +491,13 @@ int APS5_VABI sceKernelMapDirectMemory2(void** addr, size_t len, int type, int p
+ }
+ 
+ int APS5_VABI sceKernelMapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(void**, size_t, int, int)>("IWIBBdTHit4");
++  const void* requested = addr_in_out != nullptr ? *addr_in_out : nullptr;
++  const int status = kyty(addr_in_out, len, prot, flags);
++  KytyGpuTrace("MapFlexibleMemory", requested, addr_in_out != nullptr ? *addr_in_out : nullptr, len, flags, status);
++  return status;
++ }
+  if (UndefinedProtection(prot) || RefusedFlexibleFlag(flags)) return SCE_KERNEL_ERROR_EINVAL;
+  constexpr int IgnoredHeapFlag = 0x8000;
+  void* hint = nullptr;
+@@ -426,6 +507,13 @@ int APS5_VABI sceKernelMapFlexibleMemory(void** addr_in_out, size_t len, int pro
+ }
+ 
+ int APS5_VABI sceKernelMapNamedDirectMemory(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment, const char* name) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(void**, size_t, int, int, int64_t, size_t, const char*)>("NcaWUxfMNIQ");
++  const void* requested = addr != nullptr ? *addr : nullptr;
++  const int status = kyty(addr, len, prot, flags, direct_memory_start, alignment, name);
++  KytyGpuTrace("MapNamedDirectMemory", requested, addr != nullptr ? *addr : nullptr, len, flags, status, direct_memory_start);
++  return status;
++ }
+  if (UndefinedProtection(prot)) return SCE_KERNEL_ERROR_EINVAL;
+  const int result = DoMapDirect(addr, len, prot, flags, direct_memory_start, alignment);
+  if (result == 0) _releaseFlexible(reinterpret_cast<uintptr_t>(*addr), len);
+@@ -434,6 +522,13 @@ int APS5_VABI sceKernelMapNamedDirectMemory(void** addr, size_t len, int prot, i
+ }
+ 
+ int32_t APS5_VABI sceKernelMapNamedFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags, const char* name) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int32_t (APS5_VABI*)(void**, size_t, int, int, const char*)>("mL8NDH86iQI");
++  const void* requested = addr_in_out != nullptr ? *addr_in_out : nullptr;
++  const int32_t status = kyty(addr_in_out, len, prot, flags, name);
++  KytyGpuTrace("MapNamedFlexibleMemory", requested, addr_in_out != nullptr ? *addr_in_out : nullptr, len, flags, status);
++  return status;
++ }
+  if (UndefinedProtection(prot) || flags == 0x8000) return SCE_KERNEL_ERROR_EINVAL;
+  void* hint = nullptr;
+  if (const int error = ReadMapSlot(addr_in_out, hint)) return error;
+@@ -449,12 +544,20 @@ int32_t APS5_VABI sceKernelMapNamedFlexibleMemoryInternal(void** addr_in_out, si
+ }
+ 
+ int APS5_VABI sceKernelMprotect(const void* addr, size_t len, int prot) {
++ if (KytyGpuOwns(addr, len)) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(const void*, size_t, int)>("vSMAm3cxYTY");
++  return kyty(addr, len, prot);
++ }
+  constexpr int DefinedProtection = 0x3F7;
+  if (len == 0) return 0;
+  return DoMprotect(addr, len, prot & DefinedProtection, false);
+ }
+ 
+ int APS5_VABI sceKernelMunmap(uint64_t vaddr, size_t len) {
++ if (KytyGpuOwns(reinterpret_cast<const void*>(vaddr), len)) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(uint64_t, size_t)>("cQke9UuBQOk");
++  return kyty(vaddr, len);
++ }
+  constexpr uint64_t mask = PS5_PAGE_SIZE - 1;
+  if (len == 0) return SCE_KERNEL_ERROR_EINVAL;
+  const auto offset = vaddr & mask;
+@@ -492,6 +595,10 @@ int APS5_VABI sceKernelReleaseFlexibleMemory(void* addr, size_t len) {
+ }
+ 
+ int APS5_VABI sceKernelReleaseDirectMemory(int64_t start, size_t len) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(int64_t, size_t)>("MBuItvba6z8");
++  return kyty(start, len);
++ }
+  if (start < 0 || len == 0) return SCE_KERNEL_ERROR_EINVAL;
+  if ((static_cast<std::uint64_t>(start) & (PS5_PAGE_SIZE - 1)) != 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 ||
+      len > DIRECT_MEMORY_SIZE || static_cast<std::uint64_t>(start) > DIRECT_MEMORY_SIZE - len)
+@@ -502,6 +609,13 @@ int APS5_VABI sceKernelReleaseDirectMemory(int64_t start, size_t len) {
+ }
+ 
+ int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, size_t alignment) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(void**, size_t, int, size_t)>("7oxv3PPCumo");
++  const void* requested = addr != nullptr ? *addr : nullptr;
++  const int status = kyty(addr, len, flags, alignment);
++  KytyGpuTrace("ReserveVirtualRange", requested, addr != nullptr ? *addr : nullptr, len, flags, status);
++  return status;
++ }
+  void* hint = nullptr;
+  if (const int error = ReadMapSlot(addr, hint)) return error;
+  const int result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment);
+@@ -604,6 +718,10 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
+ }
+ 
+ int APS5_VABI sceKernelVirtualQuery(const void* addr, int flags, VirtualQueryInfo* info, uint64_t info_size) {
++ if (KytyGpuOwns(addr, 1)) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(const void*, int, VirtualQueryInfo*, uint64_t)>("rVjRvHJ0X6c");
++  return kyty(addr, flags, info, info_size);
++ }
+  constexpr int findNext = 1;
+  constexpr std::uintptr_t firstRejectedAddress = 0x800000004000;
+  if ((flags & ~findNext) != 0) return SCE_KERNEL_ERROR_EINVAL;
+@@ -666,6 +784,10 @@ int APS5_VABI sceKernelIsStack(void* addr, void** start, void** end) {
+ }
+ 
+ int APS5_VABI sceKernelAvailableFlexibleMemorySize(size_t* size) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(size_t*)>("aNz11fnnzi4");
++  return kyty(size);
++ }
+  if (!size) return SCE_KERNEL_ERROR_EINVAL;
+  const size_t configured = _configuredFlexibleSize();
+  const size_t images = GuestImageSegmentBytes_nid_no_patch();
+@@ -676,6 +798,10 @@ int APS5_VABI sceKernelAvailableFlexibleMemorySize(size_t* size) {
+ }
+ 
+ int APS5_VABI sceKernelConfiguredFlexibleMemorySize(size_t* size) {
++ if (KytyGpuEngine()) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(size_t*)>("n1-v6FgU7MQ");
++  return kyty(size);
++ }
+  if (!size) return SCE_KERNEL_ERROR_EINVAL;
+  const size_t configured = _configuredFlexibleSize();
+  if (!GuestCopyOut_nid_no_patch(size, &configured, sizeof(configured))) return SCE_KERNEL_ERROR_EFAULT;
+@@ -702,6 +828,10 @@ int APS5_VABI sceKernelInternalMemoryGetAvailableSize(std::size_t* size) {
+ }
+ 
+ int APS5_VABI sceKernelSetVirtualRangeName(const void* addr, uint64_t len, const char* name) {
++ if (KytyGpuOwns(addr, len)) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(const void*, uint64_t, const char*)>("DGMG3JshrZU");
++  return kyty(addr, len, name);
++ }
+  if (!name) return SCE_KERNEL_ERROR_EFAULT;
+  std::string copy;
+  if (const int error = CopyRangeName(name, 32, copy)) return error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_EFAULT;
+@@ -710,6 +840,10 @@ int APS5_VABI sceKernelSetVirtualRangeName(const void* addr, uint64_t len, const
+ }
+ 
+ int APS5_VABI sceKernelClearVirtualRangeName(const void* addr, uint64_t len) {
++ if (KytyGpuOwns(addr, len)) {
++  static const auto kyty = KytyGpuExport<int (APS5_VABI*)(const void*, uint64_t)>("mkgXxsoxWHg");
++  return kyty(addr, len);
++ }
+  const auto start = reinterpret_cast<uintptr_t>(addr);
+  if (!addr || len == 0 || len > UINTPTR_MAX - start) return SCE_KERNEL_ERROR_EINVAL;
+  std::lock_guard lock(g_rangeNameLock);

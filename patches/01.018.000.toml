@@ -1,0 +1,221 @@
+# Game patches for MLB The Show 26 (PS5, PPSA30630) 01.018.000, applied by AnyPS5's relinker
+# (tools/relink.sh, tools/relink_hybrid.sh). Addresses are virtual addresses of the unwrapped eboot.elf.
+#
+# Render size (settable; 1920x1080 for now, at the user's request).
+#
+# The game renders its 3D scene at one of nine sizes, from a table of nine (width, height) u32 pairs in read-only
+# data at 0x2d34270: 1920x1080, 2240x1260, 2560x1440, 2880x1620, 3200x1800, 3360x1890, 3520x1980, 3680x2070,
+# 3840x2160 (the next table, at 0x2d342b8, counts 1, 2, 3...). Every reader takes a level and indexes the table:
+#   - 0x7719c0, the size of a level: clamp the level to 0..8, `lea rdx,[rip+...] ; mov rax,[rdx+rax*8] ; ret`;
+#   - 0x7670be, 0x7687f5: the renderer's per-mode setup reads the level from the first dword of a 0x620-byte mode
+#     record and copies the pair with `vmovddup xmm0,[table+level*8]` into the renderer's state (0x31befc4);
+#   - 0x770967, 0x770d21, 0x77101d: target creation and the scaled size (pair * a float factor + 0.5);
+#   - 0x771950 maps a height to a level by fixed bounds (1081, 1261, ... 2071), not through the table.
+# Unpatched, the passes of the main scene are 3840x2160 (KYTY_CP_PASS_STATS, profile-b-20261203-145015-312), and the
+# GPU is busy about half of every frame. Every row holds the same size here, so whichever level the game picks
+# (including a dynamic-resolution level) renders at that size. Only the data changes: no code reads a row as anything
+# but a size, and every size is a valid 16:9 one the game already uses (1920x1080 is its own first row).
+#
+# Not final: the in-game settings menu planned for Phase 5 will choose the size. The relinker writes each entry's
+# position in mlb26.exe (output_rva) to mlb26.patches.toml beside it, so a setting can rewrite these values in the
+# converted executable without relinking. To render at the game's own sizes, remove this file and relink.
+
+format = 1
+
+[[patch]]
+name        = "render_size_0_width"
+target      = "eboot.elf"
+va          = 0x2d34270
+type        = "u32"
+expected    = 1920
+value       = 1920
+min         = 640
+max         = 3840
+description = "render size table, level 0 width"
+
+[[patch]]
+name        = "render_size_0_height"
+target      = "eboot.elf"
+va          = 0x2d34274
+type        = "u32"
+expected    = 1080
+value       = 1080
+min         = 360
+max         = 2160
+description = "render size table, level 0 height"
+
+[[patch]]
+name        = "render_size_1_width"
+target      = "eboot.elf"
+va          = 0x2d34278
+type        = "u32"
+expected    = 2240
+value       = 1920
+min         = 640
+max         = 3840
+description = "render size table, level 1 width"
+
+[[patch]]
+name        = "render_size_1_height"
+target      = "eboot.elf"
+va          = 0x2d3427c
+type        = "u32"
+expected    = 1260
+value       = 1080
+min         = 360
+max         = 2160
+description = "render size table, level 1 height"
+
+[[patch]]
+name        = "render_size_2_width"
+target      = "eboot.elf"
+va          = 0x2d34280
+type        = "u32"
+expected    = 2560
+value       = 1920
+min         = 640
+max         = 3840
+description = "render size table, level 2 width"
+
+[[patch]]
+name        = "render_size_2_height"
+target      = "eboot.elf"
+va          = 0x2d34284
+type        = "u32"
+expected    = 1440
+value       = 1080
+min         = 360
+max         = 2160
+description = "render size table, level 2 height"
+
+[[patch]]
+name        = "render_size_3_width"
+target      = "eboot.elf"
+va          = 0x2d34288
+type        = "u32"
+expected    = 2880
+value       = 1920
+min         = 640
+max         = 3840
+description = "render size table, level 3 width"
+
+[[patch]]
+name        = "render_size_3_height"
+target      = "eboot.elf"
+va          = 0x2d3428c
+type        = "u32"
+expected    = 1620
+value       = 1080
+min         = 360
+max         = 2160
+description = "render size table, level 3 height"
+
+[[patch]]
+name        = "render_size_4_width"
+target      = "eboot.elf"
+va          = 0x2d34290
+type        = "u32"
+expected    = 3200
+value       = 1920
+min         = 640
+max         = 3840
+description = "render size table, level 4 width"
+
+[[patch]]
+name        = "render_size_4_height"
+target      = "eboot.elf"
+va          = 0x2d34294
+type        = "u32"
+expected    = 1800
+value       = 1080
+min         = 360
+max         = 2160
+description = "render size table, level 4 height"
+
+[[patch]]
+name        = "render_size_5_width"
+target      = "eboot.elf"
+va          = 0x2d34298
+type        = "u32"
+expected    = 3360
+value       = 1920
+min         = 640
+max         = 3840
+description = "render size table, level 5 width"
+
+[[patch]]
+name        = "render_size_5_height"
+target      = "eboot.elf"
+va          = 0x2d3429c
+type        = "u32"
+expected    = 1890
+value       = 1080
+min         = 360
+max         = 2160
+description = "render size table, level 5 height"
+
+[[patch]]
+name        = "render_size_6_width"
+target      = "eboot.elf"
+va          = 0x2d342a0
+type        = "u32"
+expected    = 3520
+value       = 1920
+min         = 640
+max         = 3840
+description = "render size table, level 6 width"
+
+[[patch]]
+name        = "render_size_6_height"
+target      = "eboot.elf"
+va          = 0x2d342a4
+type        = "u32"
+expected    = 1980
+value       = 1080
+min         = 360
+max         = 2160
+description = "render size table, level 6 height"
+
+[[patch]]
+name        = "render_size_7_width"
+target      = "eboot.elf"
+va          = 0x2d342a8
+type        = "u32"
+expected    = 3680
+value       = 1920
+min         = 640
+max         = 3840
+description = "render size table, level 7 width"
+
+[[patch]]
+name        = "render_size_7_height"
+target      = "eboot.elf"
+va          = 0x2d342ac
+type        = "u32"
+expected    = 2070
+value       = 1080
+min         = 360
+max         = 2160
+description = "render size table, level 7 height"
+
+[[patch]]
+name        = "render_size_8_width"
+target      = "eboot.elf"
+va          = 0x2d342b0
+type        = "u32"
+expected    = 3840
+value       = 1920
+min         = 640
+max         = 3840
+description = "render size table, level 8 width"
+
+[[patch]]
+name        = "render_size_8_height"
+target      = "eboot.elf"
+va          = 0x2d342b4
+type        = "u32"
+expected    = 2160
+value       = 1080
+min         = 360
+max         = 2160
+description = "render size table, level 8 height"

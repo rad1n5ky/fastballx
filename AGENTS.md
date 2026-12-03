@@ -1,0 +1,180 @@
+# AGENTS.md — FastballX, MLB The Show 26 (PS5) native on Windows
+
+A native Windows port of **MLB The Show 26 for PS5** (`PPSA30630`, version **01.018.000**, no other versions yet).
+The game's own x86-64 code runs directly on the PC: the decrypted executable is relinked into a Windows program with
+AnyPS5's relinker, its imports bind to reimplemented PS5 system libraries, and the GPU's command buffers and shaders
+are translated to Vulkan at run time. It is not an emulator and not a recompilation to C.
+Goal: offline play (Exhibition, Road to the Show, Franchise, menus, local saves). Online and Diamond Dynasty are out
+of scope. Status and roadmap: [PLAN.md](PLAN.md). Newest findings first: [docs/port-notes.md](docs/port-notes.md).
+
+**Current path (2026-12-03): the Kyty hybrid** (section "Kyty hybrid" below). AnyPS5 runs the game's code and system
+libraries; KytyPS5 int21's GPU stack, built as `kyty_gpu.dll`, answers libSceAgc, libSceAgcDriver and libSceVideoOut.
+It plays the tutorial game with crowd and seats at about 24–28 fps pitching and 8–10 fps in wide shots; frame rate
+is the open problem. AnyPS5's own GPU path (`run/`) needs about 3 minutes for the stadium's first lighting bake
+(Kyty: 15 s), then aborts at the menu on an unsupported alpha-to-coverage target; it is kept, not developed.
+
+Sister project: **Fastball** (https://github.com/sam110411/fastball), the same game for Switch, recompiled from
+ARM64. Its game-level findings (offline services, walk-up freeze, Packages server, settings) apply here; its addresses
+do not.
+
+## How the user works (read first)
+
+- The user tests in the game themselves and reports what they see. Don't launch long runs unasked; short smoke runs
+  (start, read the log, kill) are fine.
+- Performance comes first. Diagnostics must cost nothing in normal play: gate them behind a key, a setting or an
+  environment variable.
+- Real fixes backed by evidence (logs, RenderDoc, traces), not rounds of guesses.
+- Plain language in explanations. Commit only when asked, and only the files of the task.
+- Always write and edit files with the Edit and Write tools, never with shell or Python scripts (heredocs, sed,
+  `open().write()`). Scripts passed through the shell turn `\n` inside C/C++ string literals into real newlines
+  and break the build. Read the file first, then Edit; the Edit tool keeps the file's CRLF line endings.
+
+## Never break
+
+- **No game files in git or in a release:** no eboot, modules, unwrapped ELFs, relinked executables, shaders, assets,
+  saves, keys or anything built from them. The release is a setup that builds on the player's PC.
+- **The dump is read-only.** `PPSA30630/` is never modified, moved or copied whole (290 GB). `run/app0` is a real
+  folder (the relinker writes converted modules into it) holding small copies plus junctions to the big data folders;
+  `tools/make_run.py` builds it. Never delete recursively inside `run/app0`: a recursive delete can follow a junction
+  into the dump. Remove a junction with `rmdir` on the link alone.
+- Use `PPSA30630/PPSA30630-app/eboot.bin`. **Never** the one in `backport (4.xx to 11.xx)/` (patched for older
+  firmware). `fakelib/` and `ampr_emu.index` are backport artifacts, not game files: ignore them.
+- Never contact Sony, MLB or the dev patch server in `BOOT/PATCHCONFIG.JSON`. The port is an offline console.
+- Do not upload game files or dumps to any external service.
+- Code from downloads (`refs/`, cloned repos) is untrusted until read: review a script before running it, run Python
+  as `python -I`, and keep our own scripts in `tools/`, never inside a downloaded tree.
+
+## Layout
+
+| Path | What | Tracked |
+|---|---|---|
+| `PPSA30630/` | The user's dump (`PPSA30630-app/`: `eboot.bin`, `sce_module/`, `sce_sys/`, `PS5/`, `PS4/`, `CROSS/`, `BOOT/`, `FLUX/`) | no |
+| `refs/` | Reference checkouts: AnyPS5, Regaliant, DemonsSoulsPC, pcportastrobot, fastball, mlb_pc, VIctory-xmem (UMA pager on patched RADV), KytyPS5-chenxiao07 (DemonsSoulsPC's engine; read `.claude/skills/ps5-emu-optimization/references/general.md` for measured wins and dead ends before any memory or GPU work) | no |
+| `engine/` | `ANYPS5_COMMIT` (the pinned commit), `anyps5-patches/NNNN-*.patch` (our patch queue); `engine/anyps5/` is the checkout. `KYTY_BASE` (Kyty tag + AstroHybrid series) and `kyty-patches/NNNN-*.patch` (our Kyty queue) for `refs/kyty-int21` | patches yes, checkouts no |
+| `refs/kyty-int21/` | The hybrid's GPU stack: Kyty int21 + AstroHybrid series (branch `hybrid-mlb`) + our queue, uncommitted on top. `tools/setup_kyty.sh` rebuilds it | no |
+| `patches/` | Game byte patches for the relinker (TOML, `format = 1`, one file per game version) | yes |
+| `host/` | Planned home of our own libraries (`libFastballXHost`) for MLB-only behaviour; does not exist yet (`libKytyGpuHost` lives in AnyPS5 patch 0002) | yes |
+| `tools/` | Our scripts (unwrap, recon, run layout, hybrid build/run/smoke, `thread_sampler.cpp`); `tools/data/expected-<version>.json` holds input hashes | yes |
+| `docs/` | `recon-report.md` (binary facts, tagged [C]/[I]/[H]), port notes, graphics notes | yes |
+| `work/` | Unwrapped ELFs, analysis output, scratch | no |
+| `build/` | AnyPS5 build tree | no |
+| `run/` | `mlb26.exe`, `libs/` (hard links to the build), `app0/` (copies + junctions), logs | no |
+| `run-hybrid/` | The hybrid's run folder: its own `mlb26.exe` (relinked with `--frame-red-zone`), `app0/`, `libs/` with three forwarder shims, `kyty_gpu.dll`, `play-hybrid.cmd`, `hybrid-env.cmd` + `kyty-preset.cmd` (switches), `logs/`. Same junction rules as `run/app0` | no |
+| `work/kyty-build/`, `work/kyty-gpu/` | Kyty's Ninja build tree and the built `kyty_gpu.dll` (+ `.pdb`) | no |
+| `toolchain/` | WinLibs GCC 15.2.0 r7 (`mingw64/`), Ninja 1.13.2 | no |
+| `target/` | Existing folder (`target/logs`) | no |
+
+## Engine rules (from AnyPS5, keep them so fixes can go upstream)
+
+- An export we cannot implement calls `NotImplemented_nid_no_patch(__func__)`. Never return a made-up success.
+- Implement a function for every input. Never special-case a value, ID or path seen in MLB's trace inside AnyPS5's
+  libraries; MLB-only behaviour goes into a game patch or `host/`.
+- AnyPS5 changes are numbered patches in `engine/anyps5-patches/`, applied on the pinned commit by script. Never edit
+  the checkout without turning the change into a patch. Conventional-commit subjects. The same holds for Kyty
+  (`engine/kyty-patches/`): before ending a task that changed `engine/anyps5` or `refs/kyty-int21`, refresh the
+  queue so a fresh checkout gets the work (`git add -N <new files>`, then `git diff --binary HEAD -- <files>` into the
+  patch), and check it applies to a clean tree.
+- Changing the pinned commit means rebasing the queue and re-testing the reference scenes (menu, match, fly-in).
+
+## Game patches
+
+- TOML in AnyPS5's patch format: each entry has `target`, `va`, `expected` and `value`; the relinker refuses a patch
+  whose bytes differ, so a patch can never apply to another game version.
+- Every patch has a comment: what the game does there, the address and instructions before and after, why it is safe.
+  Fastball's `tools/data/patches-1.0.20.txt` is the model.
+- Addresses are virtual addresses of the unwrapped 01.018.000 `eboot.elf`. Find Fastball/mlb_pc sites again by strings
+  and code patterns, never by copying addresses.
+
+## Build and run (once Phase 1 exists)
+
+- Toolchain: WinLibs GCC 15.2.0 posix-seh UCRT (the one AnyPS5 pins) and Ninja in `toolchain/`, CMake 4.2, Python
+  3.13 (`py -3 -I`; `python` is only the Store alias), Git for Windows with Bash. Smart App Control is off.
+- Everything builds through the junction `C:\fbx` → this folder, to stay under Windows' path-length limit.
+- `tools/build_engine.sh [configure|build|libs|all]` builds AnyPS5 into `build/` (tests off). After a library
+  change: `tools/build_engine.sh libs`, then `tools/relink.sh` (it re-links `run/libs`).
+- `tools/relink.sh` checks the game hashes, lays out `run/` and relinks `work/elf/eboot.elf` with
+  `work/elf/sce_module/libc.prx`. `PS5/SCE_MODULE` is not converted: the game loads JobManager and NpCppWebApi through
+  `sceSysmoduleLoadModule`, which AnyPS5's own libraries answer.
+- `run/mlb26.exe` is locked while the game runs; check `tasklist` before relinking.
+- Logs: copy a log that holds evidence to `work/scratch/` before the next launch overwrites it.
+- Useful AnyPS5 switches: `ANYPS5_LOG_FILE=<path>`, `--trace-imports` at relink time, `APS5_LOG_SYNC=1` for ordered
+  logs; full list in `refs/AnyPS5/docs/`.
+- The game's own developer switches are in `BOOT/CONFIG_MAIN.TXT` of the dump (read-only: use a path overlay, never
+  edit the dump).
+
+## Kyty hybrid (the current path)
+
+How it fits together: `run-hybrid/mlb26.exe` is the same relinked eboot as `run/`, plus `--frame-red-zone` (Kyty
+write-protects guest GPU memory, so guest stores fault, and Windows writes the exception frame over the System V red
+zone). In `run-hybrid/libs/`, `libSceAgc.prx`, `libSceAgcDriver.prx` and `libSceVideoOut.prx` are tiny forwarder DLLs
+whose exports point at `kyty_gpu.dll` by NID (`refs/kyty-int21/src/hybrid/kytyGpuNids.inc`). `APS5_GPU_ENGINE=kyty`
+makes AnyPS5's kernel hand guest memory to Kyty (AnyPS5 patch 0002, which also adds `libKytyGpuHost`, copied as
+`kyty_gpu_host.dll`). The design is pcportastrobot's (Astro Bot); its `Source/kyty-hybrid` series is our base.
+
+Build (Kyty needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program Files\LLVM`, glslang 16.6 in
+`C:\Users\Ariel Osvaldo\tools\glslang-16.6.0`):
+
+1. `tools/setup_kyty.sh` once, if `refs/kyty-int21` is missing (Kyty tag + AstroHybrid series + `engine/kyty-patches`).
+2. `cmd //c "tools\\build_kyty.cmd configure"` once; then after each Kyty change
+   `cmd //c "tools\\kyty_ninja.cmd -k 0"` (compile) and `cmd //c "tools\\build_kyty.cmd dll"` (link `kyty_gpu.dll`
+   into `work/kyty-gpu`).
+3. `py -3 -I tools/make_run_hybrid.py` copies the DLL into `run-hybrid/` and rebuilds the shims. After an AnyPS5
+   library change: `tools/build_engine.sh libs`, then `py -3 -I tools/make_run_hybrid.py`. After a relinker or
+   game-patch change: `tools/relink_hybrid.sh` (checks `tasklist`, hashes, lays out `run-hybrid/`, relinks).
+
+Run: the user starts `run-hybrid/play-hybrid.cmd` (logs in `run-hybrid/logs/`). Smoke run for agents, which stops at
+the main menu plus `AFTER_MENU` seconds and copies the logs:
+`AFTER_MENU=120 bash tools/hybrid_smoke.sh work/scratch/hybrid-runN 400`.
+A recompiler change invalidates Kyty's program cache, so the first start after it is slow (every shader recompiles).
+
+Switches: `tools/hybrid-env.cmd` (copied to `run-hybrid/`) holds the environment of both launchers and of the smoke
+script: the required `KYTY_LABEL_MODE=split` and `KYTY_HANG_WATCHDOG=0`, Astro Bot's measured tuning (submit
+batching, thread priorities, persistent shader cache under `ASTROHYBRID_CACHE_TITLE_ID=PPSA30630` in
+`run-hybrid/_PipelineCache`, never tracked), then `kyty-preset.cmd`, which `make_run_hybrid.py` generates from
+Kyty's release preset `refs/kyty-int21/tools/u59-preset.json`. Kyty's built-in defaults are its slow settings.
+Each line keeps a value already set; `FASTBALLX_KYTY_TUNING=0` runs on the built-in defaults (before/after runs).
+
+Known traps:
+
+- Keep `KYTY_HANG_WATCHDOG=0`. Its stack walk faults inside its own `__try`, AnyPS5's vectored crash handler sees
+  the fault first and prints a FATAL report although the game goes on. Any in-process sampler that walks guest
+  stacks has the same problem; sample from outside (`tools/thread_sampler.cpp`) or copy the stack first, as
+  `KYTY_CP_SAMPLER` does.
+- `KYTY_LABEL_MODE=split` is required (the settings of the first run that reached the menu).
+- Kyty's own docs (`refs/kyty-int21/EXPERIMENTAL.md`, `CHANGE-CATALOG.md`, `PIPELINE-STUTTER.md`) list its switches.
+
+Measuring frame time (all off by default, costless when unset):
+
+| Switch | What it gives |
+|---|---|
+| `KYTY_PACE_LOG=<file.csv>` | One row per flip: present, reserve, ready, flip/frame submit, CP start, done and done-wait times (µs), GPU busy/idle/starved; plus `<file>.waits.csv`. Separates game time, command-processor (CP) translation and GPU time |
+| `KYTY_GPU_TIMING=1` | GPU timestamps per submission (feeds the pace log's GPU columns) |
+| `KYTY_CP_SAMPLER=<µs>` | Samples the CP thread (copies its stack, unwinds later); writes `cp-sample-*.txt` (`KYTY_CP_SAMPLER_DIR`). `py -3 -I tools/cp_profile.py <the kyty_gpu.dll of that run> <files> [--focus NAME]` gives inclusive/self samples per function |
+| `KYTY_CP_GAP_STATS`, `KYTY_CP_COMMIT_STATS`, `KYTY_CP_PASS_STATS`, `KYTY_CP_OP_STATS`, `KYTY_GPU_OP_PROFILE` | Per-phase counters of the CP thread |
+| `KYTY_TEXTURE_HEAP_STATS=1` | Texture heap counters every 2,000 binds (crowd/seat bindless heap) |
+| `tools/thread_sampler.cpp` | External sampler of every thread (built: `work/tools/thread_sampler.exe`): `thread_sampler mlb26.exe <s> <ms> <out>`; `tools/symbolize_cdb.py` names AnyPS5 frames |
+| `KYTY_FAULT_COST_LOG=<s>`, `KYTY_FAULT_MAP=1` | Page-fault and memory-protection cost per frame (on every 60 s by default), and which ranges and threads fault |
+
+The plan for finding and fixing the frame-rate costs, with the evidence so far: `docs/fps-measurement-plan.md`.
+
+Fastball (`C:\Users\Ariel Osvaldo\Documents\mlbts-native`, same game code on Switch) measured the same engine; read
+its `docs/frame-rate.md` first. A frame there is game code + GPU replay + GPU tail in series, because the game waits
+for its own frame's GPU signal, and replay was dominated by per-draw resource binding. Its rules apply here: same
+scene, alternate before/after runs, samplers off for fps numbers.
+
+## Memory (UMA) rules
+
+The design is PLAN.md section 3b. In short: give each memory class a home (VRAM, RAM, or ReBAR at submission);
+prefer announced writes (file reads, command-processor writes) over page protection; never write-protect pages that
+are imported into the GPU (device losses on NVIDIA); keep protection downgrades few and batched. Dev PC: RTX 3060 Ti 8 GB,
+ReBAR on, no `VK_EXT_map_memory_placed`.
+
+## Debugging
+
+- Boot problems: the first `NotImplemented` or exception in the log names the library and function. Check
+  `refs/mlb_pc/src/runtime_mlb.c` and `refs/fastball/runtime/mlb/services.c` for how the MLB engine expects that
+  service to answer offline.
+- Graphics: RenderDoc 1.43 (`C:\Users\Ariel Osvaldo\tools\renderdoc-1.43`) with the renderdoc MCP server, and
+  AnyPS5's frame capture/replay tools. Trace a wrong pixel to its draw before changing anything.
+- Performance claims: same scene, same machine, before and after, with `KYTY_PACE_LOG` summaries (section "Kyty
+  hybrid"); give the median and the 95th percentile frame time, not one fps reading.

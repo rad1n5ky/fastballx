@@ -1,0 +1,1236 @@
+diff --git a/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Packets/PacketExecution.cpp b/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Packets/PacketExecution.cpp
+index 8fdcec3888..dbf51a0861 100644
+--- a/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Packets/PacketExecution.cpp
++++ b/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Packets/PacketExecution.cpp
+@@ -339,7 +339,7 @@ void Driver::execute(Submission& submission) {
+         }
+         if (APS5_ENABLE_TIMING_LOG && submission.queue == 0 && pendingFrameTiming == nullptr) includeTimingSubmission(submission, false);
+         PerformanceContext timingContext(submission.queue == 0 ? pendingFrameTiming.get() : FrameTiming::Async());
+-        if (submission.queue != 0 && Graphics::Recorder::DispatchOverlapEnabled()) noteRingPacket(submission.queue, submission.serial, opcode, header);
++        if (Graphics::Recorder::DispatchOverlapEnabled(submission.queue)) noteRingPacket(submission.queue, submission.serial, opcode, header);
+         PerformanceTimer timing("Driver.Packet");
+         if (!predicated) noteLabelIssue(packet, submission.queue);
+         if (pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && (enqueueLabelPacket(packet, opcode, submission.queue, releaseInterrupt(packet, opcode, false)) || enqueueDmaPacket(packet, opcode, submission.queue, queue) || enqueueConstantRamDump(packet, opcode, submission.queue, queue) || enqueueSampleDumpPacket(packet, opcode, submission.queue, queue.sampleDumpBlocks))) {
+@@ -519,7 +519,7 @@ void Driver::execute(Submission& submission) {
+                 gateOpened() = false;
+                 if (!pipelineDispatch() || submission.queue != 0) timed(&WorkerProfile::dispatchMs, [&] { resolveGroupAhead(submission, queue, cursor); });
+             }
+-            const bool ringOverlap = submission.queue != 0 && Graphics::Recorder::DispatchOverlapEnabled();
++            const bool ringOverlap = Graphics::Recorder::DispatchOverlapEnabled(submission.queue);
+             if (ringOverlap) Graphics::Recorder::SetDispatchOrder(submission.queue + 1u, ringOrder.afterDispatch);
+             struct ClearOrder {
+                 bool active;
+diff --git a/core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp b/core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp
+index e6bb2e2387..6ac2e6b15a 100644
+--- a/core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp
++++ b/core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp
+@@ -5632,7 +5632,7 @@ struct DispatchCounters {
+     std::array<double, DispatchRows> phaseTotals{};
+     std::uint64_t profiledDispatches = 0;
+     IndirectHold indirectHold;
+-    std::uint64_t cacheHits = 0, cacheMisses = 0, cacheInvalidated = 0, templateRefreshed = 0, templateSameWords = 0, templateByNumber = 0;
++    std::uint64_t cacheHits = 0, cacheMisses = 0, cacheInvalidated = 0, runRebuilds = 0, templateRefreshed = 0, templateSameWords = 0, templateByNumber = 0;
+     double templateRevalidateMs = 0;
+     std::uint64_t procLookups = 0, preBarriersRecorded = 0, preBarriersSkipped = 0;
+     std::chrono::steady_clock::time_point cacheReport = std::chrono::steady_clock::now();
+@@ -6082,7 +6082,9 @@ std::shared_ptr<PreparedDispatch> VulkanDevice::PrepareDispatch(const ShaderReco
+         phase(PreparedDispatch::PrepareFind);
+     }
+     if (cached == nullptr) {
++        Graphics::GuestBufferMemory::SetBuildingProgram(programAddress);
+         prepared->resources = std::make_shared<Graphics::ShaderResources>(context, compute, snapshots, true, dispatchThreads, htileClear);
++        Graphics::GuestBufferMemory::SetBuildingProgram(0);
+         phase(PreparedDispatch::PrepareStageA);
+     }
+     if (cached != nullptr && CachedPrecollect()) {
+@@ -6369,12 +6371,59 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
+     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
+     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
+     const bool overlapCapable = !split && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
++    if (unordered && !overlapCapable && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled()) {
++        using Refusal = Graphics::Recorder::OverlapRefusal;
++        Refusal reason = Refusal::HostCopies;
++        if (split) reason = Refusal::Split;
++        else if (arguments != 0 || argumentImport != nullptr) reason = Refusal::Indirect;
++        else if (record.threadGroup != std::array<std::uint32_t, 3>{}) reason = Refusal::ThreadGroup;
++        else if (record.shader->program->workgroupMemoryDwords != 0) reason = Refusal::GuestLds;
++        else if (state->checkpointMarker != nullptr || state->bufferMarker != nullptr) reason = Refusal::Markers;
++        else if (record.x > groupLimit[0] || record.y > groupLimit[1] || record.z > groupLimit[2]) reason = Refusal::GroupLimit;
++        Graphics::Recorder::CountOverlapRefusal(reason);
++        static std::atomic<long> traceLeft = [] {
++            const char* text = std::getenv("APS5_TRACE_OVERLAP_REGIONS");
++            return text != nullptr ? std::strtol(text, nullptr, 10) : 0L;
++        }();
++        if (reason == Refusal::HostCopies && traceLeft.load(std::memory_order_relaxed) > 0 && traceLeft.fetch_sub(1, std::memory_order_relaxed) > 0) {
++            std::fprintf(stderr, "[overlap-regions] unordered dispatch of program 0x%llx (%ux%ux%u) refused for host GPU copies, BDA %d:\n%s", static_cast<unsigned long long>(record.programAddress), record.x, record.y, record.z, resources.UsesAddressTable() ? 1 : 0, resources.DescribeRegions().c_str());
++        }
++    }
++    if (!unordered && Graphics::Recorder::DispatchOverlapEnabled()) Graphics::Recorder::CountOrderedDispatch(overlapQueue != 0);
+     std::vector<Graphics::Recorder::RunAccess> runAccesses;
+     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None);
+     VkAccessFlags covered = 0;
+     bool overlapped = false;
+     const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
+-    const auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped) : recorder.Commands(&covered);
++    const bool runOpenBefore = recorder.RunOpen();
++    auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped) : recorder.Commands(&covered);
++    // A joined member's transfers go to the run's prologue, ahead of the run's dispatches, so no
++    // barrier separates them. Taken here, before anything is recorded for this member: opening the
++    // prologue changes the open command buffer.
++    VkCommandBuffer prologue = VK_NULL_HANDLE;
++    if (overlapped) {
++        prologue = recorder.RunPrologue();
++        if (prologue != VK_NULL_HANDLE) commands = recorder.RunMemberCommands();
++    }
++    {
++        // APS5_TRACE_OVERLAP_PROGRAM=<hex program address>[,n]: the order and overlap state of the
++        // first n (default 64) dispatches of that program, and whether each joined a run.
++        static const std::uint64_t traceProgram = [] {
++            const char* text = std::getenv("APS5_TRACE_OVERLAP_PROGRAM");
++            return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
++        }();
++        static std::atomic<long> traceProgramLeft = [] {
++            const char* text = std::getenv("APS5_TRACE_OVERLAP_PROGRAM");
++            const char* comma = text != nullptr ? std::strchr(text, ',') : nullptr;
++            return comma != nullptr ? std::strtol(comma + 1, nullptr, 10) : 64L;
++        }();
++        if (traceProgram != 0 && record.programAddress == traceProgram && traceProgramLeft.fetch_sub(1, std::memory_order_relaxed) > 0) {
++            std::fprintf(stderr, "[overlap-program] 0x%llx (%ux%ux%u) queue key %u unordered %d capable %d run open %d joined %d accesses %zu host copies %d\n", static_cast<unsigned long long>(record.programAddress), record.x, record.y, record.z, overlapQueue, unordered ? 1 : 0, overlapCapable ? 1 : 0, runOpenBefore ? 1 : 0, overlapped ? 1 : 0, runAccesses.size(), resources.HasHostGpuCopies() ? 1 : 0);
++            // Where the program's guest buffers live, for its first dispatches.
++            static std::atomic<int> regionsLeft{24};
++            if (regionsLeft.fetch_sub(1, std::memory_order_relaxed) > 0) std::fprintf(stderr, "[overlap-program] regions (BDA %d):\n%s", resources.UsesAddressTable() ? 1 : 0, resources.DescribeRegions().c_str());
++        }
++    }
+     constexpr VkAccessFlags runLeadingCovered = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+     if (overlapCapable && !overlapped && (covered & runLeadingCovered) != runLeadingCovered) covered = 0;
+     recordStep(PhaseRecordCommands);
+@@ -6396,7 +6445,8 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
+         // recipe compares the two 64-bit hashes first: equal hashes mean the buffers hold the words.
+         const bool differs = record.dataRefresh == RecordedDispatch::DataRefresh::Words || resources.DataWordsHash() != record.dataWordsHash;
+         if (timer.profile && record.shader->program != nullptr && record.shader->program->bindings.size() != resources.BindingCount()) ++d.templateByNumber;
+-        if (differs && (record.resourceKeyMatched ? resources.refreshData(commands, *record.shader, &recorder) : resources.RefreshData(commands, *record.shader, &recorder))) {
++        const auto dataCommands = prologue != VK_NULL_HANDLE ? prologue : commands;
++        if (differs && (record.resourceKeyMatched ? resources.refreshData(dataCommands, *record.shader, &recorder) : resources.RefreshData(dataCommands, *record.shader, &recorder))) {
+             covered = 0;
+             ++d.templateRefreshed;
+             d.templateRevalidateMs += record.revalidateMs;
+@@ -6447,7 +6497,8 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
+     // Results of earlier recorded work are visible to this dispatch, its own to everything after.
+     constexpr VkAccessFlags shaderAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+     if (overlapped) {
+-        if (record.refreshed) {
++        // With a prologue, the run's flush makes the words visible (one barrier for the run).
++        if (record.refreshed && prologue == VK_NULL_HANDLE) {
+             Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT);
+             Graphics::Recorder::CountBarriers(CommandClass::TemplateDataRefresh);
+         }
+@@ -6521,7 +6572,12 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
+     }
+     static const bool reportingDispatch = LibcRunReportEnabled_nid_no_patch();
+     if (reportingDispatch) recorder.NoteGuestWork(commands);
+-    const auto gpuTiming = recorder.BeginGpuTiming(record.programAddress != 0 ? record.programAddress : record.shader->program->variantId);
++    // APS5_GPUTIME_BY_GROUPS=1 (with APS5_PROFILE_GPU): a program's dispatches timed apart by their
++    // workgroup count, carried in bits 44..61 of the key (shown in the [gputime] label).
++    static const bool timeByGroups = std::getenv("APS5_GPUTIME_BY_GROUPS") != nullptr;
++    std::uint64_t timingKey = record.programAddress != 0 ? record.programAddress : record.shader->program->variantId;
++    if (timeByGroups && argumentImport == nullptr) timingKey |= std::min<std::uint64_t>(static_cast<std::uint64_t>(record.x) * record.y * record.z, (std::uint64_t{1} << 18u) - 1u) << 44u;
++    const auto gpuTiming = recorder.BeginGpuTiming(timingKey);
+     AgcDriver::FaultToken faultToken = 0;
+     if (state->checkpointMarker != nullptr || state->bufferMarker != nullptr) {
+         faultToken = AgcDriver::FaultTokenRing::Instance().Claim();
+@@ -6949,6 +7005,15 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
+         const bool exactEntry = prepared != nullptr && prepared->exact;
+         contentKey = prepared != nullptr && !prepared->key.empty() ? std::move(prepared->key) : DispatchContentKey(shaders[0], context.device);
+         auto cached = preparedFind && prepared != nullptr && prepared->cached != nullptr ? std::move(prepared->cached) : state->resourceCache.Find(contentKey);
++        // The cached build is a member of the open dispatch run, and the title left this dispatch
++        // unordered after it: refreshing the build's data and descriptors now would change them
++        // under the member still reading them. Build anew so this dispatch can join the run; the
++        // new build replaces the cache entry, the old one lives on with the batch.
++        if (cached != nullptr && Graphics::Recorder::PeekUnorderedDispatch() != 0 && Graphics::Recorder::TitleOrderedOverlap() && (state->recorder->InRun(cached.get()) || state->recorder->InRun(cached->MemoryOwner()))) {
++            ++d.runRebuilds;
++            state->recorder->Keep(std::move(cached));
++            cached.reset();
++        }
+         if (cached != nullptr) {
+             if (cached->Revalidate(shaders[0])) {
+                 bool usable = true;
+@@ -7014,7 +7079,9 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
+     }
+     if (resources == nullptr) {
+         const auto buildStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++        Graphics::GuestBufferMemory::SetBuildingProgram(programAddress);
+         resources = std::make_shared<Graphics::ShaderResources>(context, shaders[0], snapshots, false, prepared != nullptr ? prepared->dispatchThreads : 0, htileClear);
++        Graphics::GuestBufferMemory::SetBuildingProgram(0);
+         if (profile) timer.add(PhaseResourcesFullBuild, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildStart).count());
+         if (cacheable) {
+             ++d.cacheMisses;
+@@ -7038,7 +7105,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
+     }
+     if (profile && std::chrono::steady_clock::now() - d.cacheReport > std::chrono::seconds(10)) {
+         d.cacheReport = std::chrono::steady_clock::now();
+-        AgcDriver::ProfilePrint_nid_no_patch("[rescache] (cumulative): %llu hits, %llu misses, %llu invalidated, %zu entries (dispatch + draw); template hits: %llu refreshed the data buffers (revalidate %.1f ms), %llu had the same words, %llu paired their data bindings by number (no image table binding of their own); Find calls %llu, Touch calls %llu\n", static_cast<unsigned long long>(d.cacheHits), static_cast<unsigned long long>(d.cacheMisses), static_cast<unsigned long long>(d.cacheInvalidated), state->resourceCache.Size(), static_cast<unsigned long long>(d.templateRefreshed), d.templateRevalidateMs, static_cast<unsigned long long>(d.templateSameWords), static_cast<unsigned long long>(d.templateByNumber), static_cast<unsigned long long>(ResourceCache::Finds()), static_cast<unsigned long long>(ResourceCache::Touches()));
++        AgcDriver::ProfilePrint_nid_no_patch("[rescache] (cumulative): %llu hits, %llu misses, %llu invalidated, %llu rebuilt to join a dispatch run, %zu entries (dispatch + draw); template hits: %llu refreshed the data buffers (revalidate %.1f ms), %llu had the same words, %llu paired their data bindings by number (no image table binding of their own); Find calls %llu, Touch calls %llu\n", static_cast<unsigned long long>(d.cacheHits), static_cast<unsigned long long>(d.cacheMisses), static_cast<unsigned long long>(d.cacheInvalidated), static_cast<unsigned long long>(d.runRebuilds), state->resourceCache.Size(), static_cast<unsigned long long>(d.templateRefreshed), d.templateRevalidateMs, static_cast<unsigned long long>(d.templateSameWords), static_cast<unsigned long long>(d.templateByNumber), static_cast<unsigned long long>(ResourceCache::Finds()), static_cast<unsigned long long>(ResourceCache::Touches()));
+         AgcDriver::ProfilePrint_nid_no_patch("[vk] deviceProc lookups inside the device call (cumulative): %llu (%.2f per dispatch); pre-dispatch barriers recorded %llu, skipped %llu; compute pipelines created %llu (%llu under the GPU mutex)\n", static_cast<unsigned long long>(d.procLookups), d.profiledDispatches != 0 ? static_cast<double>(d.procLookups) / static_cast<double>(d.profiledDispatches) : 0.0, static_cast<unsigned long long>(d.preBarriersRecorded), static_cast<unsigned long long>(d.preBarriersSkipped), static_cast<unsigned long long>(computePipelinesCreated.load(std::memory_order_relaxed)), static_cast<unsigned long long>(computePipelinesCreatedLocked.load(std::memory_order_relaxed)));
+         reportRecipes();
+         reportDispatchMove();
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp b/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
+index 929ae40e99..996282bbd7 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
+@@ -420,8 +420,21 @@ public:
+     // guest memory by that copy alone. Call before Upload.
+     void AllowDeviceStaging() { stagingAllowed = true; }
+     void AllowPassStaging() { passStaging = true; }
++    // Resident read shadows (a dispatch build on a discrete GPU, with AllowDeviceStaging): a
++    // read-only element inside a host import, of APS5_READ_SHADOW_MIN_KIB..APS5_READ_SHADOW_MAX_KIB
++    // (16..16384), is read from one device-local copy of its guest range that every build shares,
++    // instead of across the bus at every load. The copy is recorded again only when the range may
++    // have changed since the last one: CPU writes the write watch collected, recorded GPU work
++    // still pending over it, or no write watch at all. Opt-in (APS5_READ_SHADOWS=1): measured with
++    // no gain on MLB's light bake, whose cost lies elsewhere.
++    void AllowReadShadows() { readShadows = true; }
+     void DisallowAddressStaging() { addressStaging = false; }
+     void AllowAdjustedRegions() { adjustedRegions = true; }
++    // APS5_DIAG_SCRATCH_WRITES=<hex program address> (diagnosis only: the program computes wrong
++    // results): builds made while the calling thread builds that program (SetBuildingProgram) stage
++    // every written region in device memory whatever its size, with no copy-in and no copy-back,
++    // to measure what the program costs when its stores stay in video memory.
++    static void SetBuildingProgram(std::uint64_t programAddress);
+     bool HoldsMirror(const std::shared_ptr<ImageMirror>& mirror) const;
+     bool EvictMirror(const std::shared_ptr<ImageMirror>& mirror);
+     bool WasEvicted(std::uint64_t address) const;
+@@ -507,6 +520,8 @@ public:
+         return false;
+     }
+     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out) const;
++    // One line per region for APS5_TRACE_OVERLAP_REGIONS: range, size, whether written, how it is served.
++    std::string DescribeRegions() const;
+     bool HasHostGpuCopies() const {
+         for (const auto& region : regions) if (region.gpuCopy && !region.deviceLocal) return true;
+         return false;
+@@ -619,6 +634,9 @@ private:
+         bool overlay = false;
+         bool adaptiveInPlace = false;
+         bool sharedShadow = false;
++        // A read-only region staged in a resident read shadow (see AllowReadShadows): one device
++        // buffer per guest range, shared by every build, copied in only when the range changed.
++        bool residentRead = false;
+         std::shared_ptr<void> passShadow;
+     };
+ 
+@@ -687,8 +705,10 @@ private:
+     Context context;
+     bool stagingAllowed = false;
+     bool passStaging = false;
++    bool readShadows = false;
+     bool addressStaging = true;
+     bool adjustedRegions = false;
++    bool scratchWrites = false;
+     bool addressStores = false;
+     std::size_t declaredWrites = 0;
+     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storedPages;
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/include/Recorder.hpp b/core/libs/prx/libSceAgcDriver/Graphics/include/Recorder.hpp
+index 8f4c98bd5a..6e83cf4640 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/include/Recorder.hpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/include/Recorder.hpp
+@@ -7,6 +7,7 @@
+ #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+ #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
+ #include <unordered_map>
++#include <algorithm>
+ #include <exception>
+ #include <atomic>
+ #include <chrono>
+@@ -172,18 +173,53 @@ public:
+     void MarkCovered(VkAccessFlags access);
+     void MarkShaderReadsCovered() { MarkCovered(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT); }
+     static bool DispatchOverlapEnabled();
++    // Whether the unordered dispatches of `queue` (0 = the graphics ring) may run side by side:
++    // APS5_NO_DISPATCH_OVERLAP turns it off for every queue, APS5_NO_GRAPHICS_DISPATCH_OVERLAP for
++    // the graphics ring alone.
++    static bool DispatchOverlapEnabled(std::uint32_t queue);
++    // Why a dispatch the title left unordered was recorded with its own barriers instead of joining
++    // the open run (the [overlap] profile line).
++    enum class OverlapRefusal : std::uint8_t { Split, Indirect, ThreadGroup, GuestLds, Markers, GroupLimit, HostCopies, NoRun, RenderPass, StoreRun, OwnerTaken, ConflictEverything, Conflict, Count };
++    static void CountOverlapRefusal(OverlapRefusal reason);
++    // A dispatch recorded with its own barriers because the title ordered it (a packet other than
++    // a register write sits since the previous dispatch: titleOrdered) or because no ring order
++    // reached the recording thread (untagged).
++    static void CountOrderedDispatch(bool tagged);
++    // Diagnostic, APS5_DIAG_RUN_COMMANDS=1: counts commands of `kind` (B barrier, C copy, U update,
++    // F fill; lower case: through the shared device-function table) recorded into an open dispatch
++    // run by the caller at `caller`, (kind X) the two callers above each run flush and (kind L, the
++    // length in `caller`) the run's dispatch count; prints the busiest as library RVAs every 4000.
++    static void NoteRunCommand(char kind, const void* caller, const void* outer = nullptr);
++    static std::string OverlapReport();
+     static void SetDispatchOrder(std::uint32_t queueKey, bool unordered);
+     static std::uint32_t TakeDispatchOrder(bool& unordered);
+-    static constexpr std::uint64_t RunAccessWritten = 1, RunAccessImage = 2, RunAccessBuffer = 4;
++    // RunAccessInPlace: guest memory bound in place (no copy in or out), so every member of a run
++    // reads and writes the same bytes, as on the hardware.
++    static constexpr std::uint64_t RunAccessWritten = 1, RunAccessImage = 2, RunAccessBuffer = 4, RunAccessInPlace = 8;
++    // Whether two in-place accesses of a run's members may overlap: the title left the dispatches
++    // unordered, so it does not rely on an order between them (APS5_STRICT_DISPATCH_OVERLAP: no).
++    static bool TitleOrderedOverlap();
+     using RunAccess = std::array<std::uint64_t, 3>;
+     static std::uint32_t PeekUnorderedDispatch();
+     VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped);
+     void DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses);
+     VkCommandBuffer RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess);
++    // The open run's prologue: a command buffer submitted between the run's earlier members and
++    // the rest, taking a joined member's transfers (template data, copy-ins) so that no barrier
++    // lands between the members' dispatches; the run's flush closes it with one barrier. The
++    // first call of a run ends the open command buffer and opens the prologue and a new one for
++    // the dispatches (so a command buffer the caller took before is no longer the open one: take
++    // RunMemberCommands again). VK_NULL_HANDLE when there is no run or the batch cannot be split
++    // (an active query); APS5_NO_RUN_PROLOGUE turns prologues off.
++    VkCommandBuffer RunPrologue();
++    VkCommandBuffer RunMemberCommands() const { return open->commands; }
++    static bool RunProloguesEnabled();
+     void OpenBatch() { ensureOpen(); }
+     bool RunOpen() const { return open != nullptr && open->deferredDispatchQueue != 0; }
+     void AfterRun(std::function<void(Recorder&)> work);
+     bool CloseRunOwing(const void* owner);
++    // Whether `owner` is a member of the open dispatch run.
++    bool InRun(const void* owner) const { return RunOpen() && std::find(open->deferredRun.begin(), open->deferredRun.end(), owner) != open->deferredRun.end(); }
+     struct OverlapStatistics {
+         std::uint64_t deferred, overlapped, flushed;
+     };
+@@ -804,6 +840,10 @@ private:
+         std::uint64_t sampleBatch = 0;
+         std::vector<SampleSegment> foldedSamples;
+         VkCommandBuffer commands = VK_NULL_HANDLE;
++        // Command buffers recorded before `commands`, in submission order (see RunPrologue), and
++        // the open run's prologue (one of them, still recording).
++        std::vector<VkCommandBuffer> chain;
++        VkCommandBuffer prologue = VK_NULL_HANDLE;
+         CommandState graphicsState;
+         VkFence fence = VK_NULL_HANDLE;
+         std::vector<std::shared_ptr<void>> kept;
+@@ -1050,6 +1090,7 @@ private:
+     void flushDeferredDispatch();
+     bool runConflict(std::span<const RunAccess> accesses) const;
+     bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const;
++    OverlapRefusal overlapRefusal(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const;
+     void dropStaleHoldKept();
+     // Records the run's pending store (vkCmdUpdateBuffer), if any.
+     void flushPendingStore();
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp b/core/libs/prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp
+index d211720049..48fc41b956 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp
+@@ -309,6 +309,7 @@ public:
+     bool HasCopiedWrites() const { return guestMemory.HasCopiedWrites(); }
+     bool HasGpuCopies() const { return guestMemory.HasGpuCopies(); }
+     bool HasHostGpuCopies() const { return guestMemory.HasHostGpuCopies(); }
++    std::string DescribeRegions() const { return guestMemory.DescribeRegions(); }
+     bool HasStagedCopies() const { return guestMemory.HasStagedCopies(); }
+     const void* MemoryOwner() const { return &guestMemory; }
+     void CopyBacksAfterRun(std::shared_ptr<ShaderResources> self) { afterRunSelf = std::move(self); }
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
+index 97531eb59a..440f697cb1 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
+@@ -5701,7 +5701,35 @@ bool ComparedHostImportCovers(const Context& context, std::uint64_t address, std
+ #endif
+ }
+ 
+-GuestBufferMemory::GuestBufferMemory(const Context& context) : context(context) {}
++namespace {
++
++thread_local std::uint64_t buildingProgram = 0;
++
++bool scratchWritesWanted() {
++    static const std::uint64_t target = [] {
++        const char* text = std::getenv("APS5_DIAG_SCRATCH_WRITES");
++        return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
++    }();
++    if (target == 0 || buildingProgram != target) return false;
++    static std::atomic<bool> told{false};
++    if (!told.exchange(true)) std::fprintf(stderr, "[diag] APS5_DIAG_SCRATCH_WRITES: program 0x%llx stores into device-memory scratch, never copied back (wrong results)\n", static_cast<unsigned long long>(target));
++    return true;
++}
++
++}
++
++// APS5_DIAG_SCRATCH_READS=1 with APS5_DIAG_SCRATCH_WRITES: the program's read-only regions are
++// staged in device memory too (copied in at every use, so their contents stay right).
++static bool scratchReads() {
++    static const bool enabled = std::getenv("APS5_DIAG_SCRATCH_READS") != nullptr;
++    return enabled;
++}
++
++void GuestBufferMemory::SetBuildingProgram(std::uint64_t programAddress) {
++    buildingProgram = programAddress;
++}
++
++GuestBufferMemory::GuestBufferMemory(const Context& context) : context(context), scratchWrites(scratchWritesWanted()) {}
+ 
+ bool GuestBufferMemory::WritesOverlap(std::uint64_t address, std::size_t bytes) const {
+     return std::any_of(writes.begin(), writes.end(), [&](const auto& range) { return address < range.second && range.first < address + bytes; });
+@@ -6813,6 +6841,84 @@ std::uint64_t atomicStageMax() {
+     return bytes;
+ }
+ 
++// Resident read shadows (GuestBufferMemory::AllowReadShadows). On a discrete GPU a load from a
++// host import crosses the bus and the GPU does not cache it: a kernel walking read-only tables in
++// place (a light bake's geometry and probe tables, reread by every wave) is bound by the bus. Its
++// regions take one device-local copy per guest range that every build shares, refilled only when
++// the range may have changed. The bounds keep small elements (one allocation each) in place.
++bool readShadowsEnabled() {
++    static const bool enabled = std::getenv("APS5_READ_SHADOWS") != nullptr;
++    return enabled;
++}
++
++std::uint64_t readShadowMin() {
++    static const std::uint64_t bytes = kibSetting("APS5_READ_SHADOW_MIN_KIB", 16);
++    return bytes;
++}
++
++std::uint64_t readShadowMax() {
++    static const std::uint64_t bytes = kibSetting("APS5_READ_SHADOW_MAX_KIB", 16384);
++    return bytes;
++}
++
++// The write generation a resident read shadow's last copy-in was taken at, per guest range; the
++// shadow is current while it is the same buffer and the range is unchanged since (CollectWrites
++// first: a validation collects its own range). Generation 0 never holds: no write watch, or the copy
++// read bytes that recorded GPU work was still to write.
++struct ResidentReadEntry {
++    std::weak_ptr<Buffer> buffer;
++    std::uint64_t generation = 0;
++    VkDevice device = VK_NULL_HANDLE;
++    VkBufferUsageFlags usage = 0;
++};
++
++struct ResidentReadState {
++    std::mutex mutex;
++    std::map<std::pair<std::uint64_t, std::uint64_t>, ResidentReadEntry> entries;
++    std::atomic<std::uint64_t> current{0};
++    std::atomic<std::uint64_t> copied{0};
++    std::atomic<std::uint64_t> copiedBytes{0};
++};
++
++ResidentReadState& ResidentReads() {
++    static ResidentReadState state;
++    return state;
++}
++
++bool residentReadCurrent(std::uint64_t begin, std::uint64_t end, const std::shared_ptr<Buffer>& buffer, Recorder& recorder) {
++    if (buffer == nullptr) return false;
++    const auto bytes = static_cast<std::size_t>(end - begin);
++    if (recorder.PendingWriteOverlaps(begin, bytes)) return false;
++    GuestMemory::CollectWrites(begin, bytes);
++    auto& state = ResidentReads();
++    std::lock_guard lock(state.mutex);
++    const auto found = state.entries.find({begin, end});
++    if (found == state.entries.end() || found->second.generation == 0 || found->second.buffer.lock() != buffer) return false;
++    return GuestMemory::UnchangedSince(begin, bytes, found->second.generation);
++}
++
++void noteResidentRead(std::uint64_t begin, std::uint64_t end, const std::shared_ptr<Buffer>& buffer, std::uint64_t generation) {
++    auto& state = ResidentReads();
++    state.copied.fetch_add(1, std::memory_order_relaxed);
++    state.copiedBytes.fetch_add(end - begin, std::memory_order_relaxed);
++    std::lock_guard lock(state.mutex);
++    if (state.entries.size() >= 4096) std::erase_if(state.entries, [](const auto& entry) { return entry.second.buffer.expired(); });
++    // Only for the range's live shadow (residentReadBuffer made the entry).
++    const auto found = state.entries.find({begin, end});
++    if (found != state.entries.end() && found->second.buffer.lock() == buffer) found->second.generation = generation;
++}
++
++// APS5_TRACE_READ_SHADOWS=1: a [buffers] line every 4096 resident read uses.
++void reportResidentReads() {
++    static const bool trace = std::getenv("APS5_TRACE_READ_SHADOWS") != nullptr;
++    if (!trace) return;
++    auto& state = ResidentReads();
++    const auto current = state.current.load(std::memory_order_relaxed);
++    const auto copied = state.copied.load(std::memory_order_relaxed);
++    if ((current + copied) % 4096 != 0) return;
++    std::fprintf(stderr, "[buffers] resident read shadows: %llu uses current, %llu copied in (%llu MiB)\n", static_cast<unsigned long long>(current), static_cast<unsigned long long>(copied), static_cast<unsigned long long>(state.copiedBytes.load(std::memory_order_relaxed) >> 20u));
++}
++
+ VkMemoryPropertyFlags copyBufferProperties(bool deviceLocal) {
+     return deviceLocal ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+ }
+@@ -7051,7 +7157,8 @@ bool GuestBufferMemory::StagingDecisionsCurrent() const {
+ bool GuestBufferMemory::stagingWanted(const Region& region, bool addressable) const {
+     if (!stagingAllowed || (addressable && !region.overlay) || region.unstaged || !gpuCopiesEnabled() || region.sparse || region.mirror != nullptr) return false;
+     const auto bytes = region.end - region.begin;
+-    if (!WritesOverlap(region.begin, static_cast<std::size_t>(bytes))) return false;
++    if (scratchWrites && (scratchReads() || WritesOverlap(region.begin, static_cast<std::size_t>(bytes)))) return true;
++    if (!WritesOverlap(region.begin, static_cast<std::size_t>(bytes))) return readShadows && readShadowsEnabled() && context.discreteGpu && bytes >= readShadowMin() && bytes <= readShadowMax();
+     if (region.atomic && atomicStagingEnabled() && bytes <= atomicStageMax()) return true;
+     return writtenShadowEnabled() && bytes >= writtenShadowMin() && bytes <= (region.swept ? std::max(writtenShadowMax(context.discreteGpu), context.discreteGpu ? DiscreteSweptShadowMax : SweptShadowMax) : writtenShadowMax(context.discreteGpu));
+ }
+@@ -7875,6 +7982,26 @@ void clearPassShadows(VkDevice device) {
+     std::erase_if(shadows.shared, [&](const auto& entry) { return entry.second.device == device; });
+ }
+ 
++// The resident read shadow of [begin, end): the live one, or a new one (not current until its
++// first copy-in is noted).
++std::shared_ptr<Buffer> residentReadBuffer(const Context& context, std::uint64_t begin, std::uint64_t end, VkBufferUsageFlags usage) {
++    auto& state = ResidentReads();
++    {
++        std::lock_guard lock(state.mutex);
++        const auto found = state.entries.find({begin, end});
++        if (found != state.entries.end()) {
++            if (auto buffer = found->second.buffer.lock(); buffer != nullptr && found->second.device == context.device && found->second.usage == usage) return buffer;
++        }
++    }
++    auto made = stagingBuffer(context, static_cast<std::size_t>(end - begin), usage);
++    if (made == nullptr) return nullptr;
++    std::lock_guard lock(state.mutex);
++    auto& entry = state.entries[{begin, end}];
++    if (auto buffer = entry.buffer.lock(); buffer != nullptr && entry.device == context.device && entry.usage == usage) return buffer;
++    entry = ResidentReadEntry{made, 0, context.device, usage};
++    return made;
++}
++
+ std::shared_ptr<Buffer> sharedStagingBuffer(const Context& context, std::uint64_t begin, std::uint64_t end, VkBufferUsageFlags usage) {
+     auto& shadows = Passes();
+     const std::pair key{begin, end};
+@@ -8023,8 +8150,14 @@ GuestBufferMemory::PassStagingCounts GuestBufferMemory::PassStagingTotals() {
+ 
+ std::shared_ptr<Buffer> GuestBufferMemory::regionShadow(Region& region, bool addressable) const {
+     const auto usage = gpuCopyUsage(context, addressable);
++    // A read-only region of a build with read shadows (stagingWanted admitted it): the range's
++    // resident shadow.
++    region.residentRead = readShadows && !addressable && !WritesOverlap(region.begin, static_cast<std::size_t>(region.end - region.begin));
++    if (region.residentRead) return residentReadBuffer(context, region.begin, region.end, usage);
+     region.sharedShadow = passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
+     if (region.sharedShadow) return sharedStagingBuffer(context, region.begin, region.end, usage);
++    // The scratch diagnostic's contents never matter: one buffer per range serves every build.
++    if (scratchWrites) return sharedStagingBuffer(context, region.begin, region.end, usage);
+     return stagingBuffer(context, static_cast<std::size_t>(region.end - region.begin), usage);
+ }
+ 
+@@ -8137,12 +8270,36 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
+         recorder->FlushStoresOverlapping(region->begin, static_cast<std::size_t>(region->end - region->begin));
+     }
+     if (!capture && joinPassShadows(*recorder, copies)) return;
++    // A resident read shadow that still holds its range's bytes needs no copy (nor its barriers).
++    // One that does is refilled outside any dispatch run: other builds' dispatches read the same
++    // shadow, and a run member's copy would land ahead of the run's earlier members.
++    std::vector<Region*> needed;
++    bool residentCopies = false;
++    if (std::any_of(copies.begin(), copies.end(), [](const Region* region) { return region->residentRead; })) {
++        needed.reserve(copies.size());
++        for (auto* region : copies) {
++            if (region->residentRead && residentReadCurrent(region->begin, region->end, region->buffer, *recorder)) {
++                recorder->Keep(region->buffer);
++                ResidentReads().current.fetch_add(1, std::memory_order_relaxed);
++                reportResidentReads();
++                continue;
++            }
++            residentCopies = residentCopies || region->residentRead;
++            needed.push_back(region);
++        }
++        if (needed.empty()) return;
++        copies = needed;
++    }
+     VkAccessFlags covered = 0;
+     bool inRun = false;
+     std::vector<Recorder::RunAccess> runAccesses;
+-    const auto runKey = Recorder::DispatchOverlapEnabled() && recorder->RunOpen() ? Recorder::PeekUnorderedDispatch() : 0u;
++    const auto runKey = !residentCopies && Recorder::DispatchOverlapEnabled() && recorder->RunOpen() ? Recorder::PeekUnorderedDispatch() : 0u;
+     if (runKey != 0) RunAccesses(runAccesses);
+-    const auto commands = runKey != 0 ? recorder->RunCommands(runKey, this, runAccesses, inRun, &covered) : recorder->Commands(&covered);
++    auto commands = runKey != 0 ? recorder->RunCommands(runKey, this, runAccesses, inRun, &covered) : recorder->Commands(&covered);
++    // A run member's copies go to the run's prologue, ahead of the run's dispatches; the run's
++    // flush makes them visible with one barrier (see Recorder::RunPrologue).
++    const auto prologue = inRun ? recorder->RunPrologue() : VK_NULL_HANDLE;
++    if (prologue != VK_NULL_HANDLE) commands = prologue;
+     const auto timing = recorder->BeginGpuTiming(StagingCopyInKey);
+     if (Recorder::BarrierValidate()) {
+         std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
+@@ -8174,6 +8331,10 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
+         std::vector<std::byte> expected;
+         const auto address = region->begin;
+         const auto batch = static_cast<unsigned long long>(recorder->Submissions() + 1);
++        // Collected before the bytes are read (snapshot or GPU copy): a CPU write after it stamps a
++        // newer generation, so the shadow is never taken for newer than it is.
++        const bool resident = region->residentRead && region->deviceLocal;
++        const std::uint64_t residentGeneration = resident ? GuestMemory::CollectWrites(address, static_cast<std::size_t>(bytes)) : 0;
+         const bool pendingWriter = recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes));
+         const bool writable = WritesOverlap(address, static_cast<std::size_t>(bytes));
+         std::shared_ptr<Buffer> inputSnapshot;
+@@ -8195,9 +8356,17 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
+             }
+         }
+         recorder->Keep(region->buffer);
++        const bool scratch = scratchWrites && region->deviceLocal && writable;
++        if (scratchWrites && writable) {
++            static std::atomic<std::uint64_t> scratchUses{0}, scratchMissed{0};
++            (scratch ? scratchUses : scratchMissed).fetch_add(1, std::memory_order_relaxed);
++            if ((scratchUses.load(std::memory_order_relaxed) + scratchMissed.load(std::memory_order_relaxed)) % 2000 == 0) std::fprintf(stderr, "[diag] scratch writes: %llu written regions in device scratch, %llu left in host memory\n", static_cast<unsigned long long>(scratchUses.load(std::memory_order_relaxed)), static_cast<unsigned long long>(scratchMissed.load(std::memory_order_relaxed)));
++        }
+         std::shared_ptr<Buffer> carried;
+-        if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
+-        if (carried != nullptr) {
++        if (scratch) {
++        } else if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
++        if (scratch) {
++        } else if (carried != nullptr) {
+             carriedShadowCopies.fetch_add(1, std::memory_order_relaxed);
+             if (carried->Handle() != region->buffer->Handle()) {
+                 CopyBuffer(context, commands, carried->Handle(), 0, region->buffer->Handle(), 0, bytes);
+@@ -8206,6 +8375,11 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
+         } else {
+             CopyBuffer(context, commands, copySource, copyOffset, region->buffer->Handle(), 0, bytes);
+         }
++        // Bytes that recorded GPU work was still to write are not the range's settled contents.
++        if (resident) {
++            noteResidentRead(region->begin, region->end, region->buffer, pendingWriter ? 0 : residentGeneration);
++            reportResidentReads();
++        }
+         if (!expected.empty()) {
+             auto readback = std::make_shared<Buffer>(context, expected.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+             recorder->Keep(readback, readback->Bytes().size());
+@@ -8241,7 +8415,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
+     for (auto* region : copies) {
+         const auto bytes = static_cast<std::size_t>(region->end - region->begin);
+         const bool addressed = addressedChangedCopyBacks(context);
+-        if (!changedCopyBacks(context) || (addressed && region->buffer->DeviceAddress() == 0) || !WritesOverlap(region->begin, bytes)) {
++        if ((scratchWrites && region->deviceLocal) || !changedCopyBacks(context) || (addressed && region->buffer->DeviceAddress() == 0) || !WritesOverlap(region->begin, bytes)) {
+             region->shadowCopy = nullptr;
+             continue;
+         }
+@@ -8262,6 +8436,10 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
+         }
+     }
+     if (stagedAny) reportStaging();
++    if (prologue != VK_NULL_HANDLE) {
++        recorder->EndGpuTiming(timing, copiedBytes);
++        return;
++    }
+     // The copied bytes are visible to the shaders bound to the buffers, which may also store into
+     // them. Every stage: dispatches and draws share this path, and draws run mesh, task and
+     // tessellation shaders too (the batch's own barriers around dispatches are as wide).
+@@ -8334,6 +8512,10 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
+     }
+     for (auto& region : regions) {
+         if (!region.gpuCopy || region.copiedBack) continue;
++        if (scratchWrites && region.deviceLocal) {
++            region.copiedBack = true;
++            continue;
++        }
+         for (const auto& [begin, end] : merged) {
+             const auto from = std::max(begin, region.begin);
+             const auto to = std::min(end, region.end);
+@@ -8656,9 +8838,26 @@ bool GuestBufferMemory::CopiedWritesOverlap(std::uint64_t address, std::size_t b
+ }
+ 
+ void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out) const {
++    // In place: bound straight from the host import, so nothing is copied in before the dispatch
++    // or back after it and the members of a run share the guest bytes.
++    const auto inPlace = [](const Region& region) { return region.direct != nullptr && !region.gpuCopy && region.mirror == nullptr && !region.sparse; };
+     if (HoldsLease()) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten});
+-    for (const auto& region : regions) out.push_back({region.begin, region.end, 0});
+-    for (const auto& [begin, end] : writes) out.push_back({begin, end, Recorder::RunAccessWritten});
++    for (const auto& region : regions) out.push_back({region.begin, region.end, inPlace(region) ? Recorder::RunAccessInPlace : 0u});
++    for (const auto& [begin, end] : writes) {
++        const auto* region = owner(begin, end);
++        out.push_back({begin, end, Recorder::RunAccessWritten | (region != nullptr && inPlace(*region) ? Recorder::RunAccessInPlace : 0u)});
++    }
++}
++
++std::string GuestBufferMemory::DescribeRegions() const {
++    std::string text;
++    for (const auto& region : regions) {
++        char line[320];
++        const bool written = WritesOverlap(region.begin, static_cast<std::size_t>(region.end - region.begin));
++        std::snprintf(line, sizeof(line), "  region 0x%llx..0x%llx (%llu bytes, base %% 16 = %llu)%s%s%s%s%s%s%s%s%s%s%s\n", static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(region.end), static_cast<unsigned long long>(region.end - region.begin), static_cast<unsigned long long>(region.begin % 16u), written ? " written" : " read", region.direct != nullptr ? " in-place" : "", region.gpuCopy ? (region.deviceLocal ? " staged" : " host-copy") : "", region.hostBacked ? " host-backed" : "", region.mirror != nullptr ? " mirror" : "", region.sparse ? " sparse" : "", region.unstaged ? " unstaged" : "", region.adaptiveInPlace ? " adaptive-in-place" : "", region.swept ? " swept" : "", region.atomic ? " atomic" : "", region.sharedShadow ? " shared-shadow" : "");
++        text += line;
++    }
++    return text;
+ }
+ 
+ void GuestBufferMemory::MarkStagedWrites() const {
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp
+index 604d4ab071..2cdea4f80f 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp
+@@ -1956,7 +1956,9 @@ struct DispatchOrder {
+ };
+ 
+ thread_local DispatchOrder nextDispatchOrder;
+-std::atomic<std::uint64_t> overlapDeferred{0}, overlapJoined{0}, overlapFlushed{0};
++std::atomic<std::uint64_t> overlapDeferred{0}, overlapJoined{0}, overlapFlushed{0}, overlapOrdered{0}, overlapUntagged{0}, runPrologues{0};
++std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Recorder::OverlapRefusal::Count)> overlapRefusals{};
++constexpr std::array<const char*, static_cast<std::size_t>(Recorder::OverlapRefusal::Count)> OverlapRefusalNames{"split table call", "indirect", "thread group", "guest LDS", "GPU markers", "group limit", "host GPU copies", "no open run", "render pass open", "store run open", "resources already in the run", "address-based access", "range conflict"};
+ 
+ }
+ 
+@@ -1965,6 +1967,84 @@ bool Recorder::DispatchOverlapEnabled() {
+     return enabled;
+ }
+ 
++bool Recorder::DispatchOverlapEnabled(std::uint32_t queue) {
++    static const bool graphics = std::getenv("APS5_NO_GRAPHICS_DISPATCH_OVERLAP") == nullptr;
++    return DispatchOverlapEnabled() && (queue != 0 || graphics);
++}
++
++void Recorder::CountOverlapRefusal(OverlapRefusal reason) {
++    overlapRefusals[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
++}
++
++void Recorder::CountOrderedDispatch(bool tagged) {
++    (tagged ? overlapOrdered : overlapUntagged).fetch_add(1, std::memory_order_relaxed);
++}
++
++#ifdef _WIN32
++extern "C" __declspec(dllimport) int __stdcall GetModuleHandleExA(unsigned long, const char*, void**);
++extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void*, char*, unsigned long);
++#endif
++
++void Recorder::NoteRunCommand(char kind, const void* caller, const void* outer) {
++    static const bool enabled = std::getenv("APS5_DIAG_RUN_COMMANDS") != nullptr;
++    if (!enabled) return;
++    if (kind != 'X' && kind != 'L') {
++        const auto* active = Active();
++        if (active == nullptr || !active->RunOpen()) return;
++    }
++    // An address as module+offset (kind L carries a run length in `caller`, not an address).
++    const auto describe = [](char of, const void* address) {
++        char text[96] = "-";
++        if (address == nullptr) return std::string(text);
++        if (of == 'L') {
++            std::snprintf(text, sizeof(text), "%llu", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(address)));
++            return std::string(text);
++        }
++        std::snprintf(text, sizeof(text), "%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(address)));
++#ifdef _WIN32
++        void* module = nullptr;
++        // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
++        if (GetModuleHandleExA(0x4 | 0x2, static_cast<const char*>(address), &module) != 0 && module != nullptr) {
++            char path[260] = "";
++            GetModuleFileNameA(module, path, sizeof(path));
++            const char* name = path;
++            for (const char* cursor = path; *cursor != '\0'; ++cursor) {
++                if (*cursor == '\\' || *cursor == '/') name = cursor + 1;
++            }
++            std::snprintf(text, sizeof(text), "%s+%llx", name, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(address) - reinterpret_cast<std::uintptr_t>(module)));
++        }
++#endif
++        return std::string(text);
++    };
++    static std::mutex mutex;
++    static std::map<std::tuple<char, const void*, const void*>, std::uint64_t> counts;
++    static std::uint64_t events = 0;
++    std::lock_guard lock(mutex);
++    ++counts[{kind, caller, outer}];
++    if (++events % 4000 != 0) return;
++    std::vector<std::pair<std::uint64_t, std::tuple<char, const void*, const void*>>> sorted;
++    for (const auto& [key, count] : counts) sorted.emplace_back(count, key);
++    std::sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
++    std::string text = "[diag] run commands after " + std::to_string(events) + " events (kind caller outer count):";
++    for (std::size_t index = 0; index < sorted.size() && index < 40; ++index) {
++        const auto& [count, key] = sorted[index];
++        text += std::string(" ") + std::get<0>(key) + " " + describe(std::get<0>(key), std::get<1>(key)) + " " + describe(std::get<0>(key), std::get<2>(key)) + " " + std::to_string(count) + ";";
++    }
++    text += "\n";
++    std::fputs(text.c_str(), stderr);
++}
++
++std::string Recorder::OverlapReport() {
++    std::string text = "[overlap] dispatches deferred " + std::to_string(overlapDeferred.load(std::memory_order_relaxed)) + ", joined a run " + std::to_string(overlapJoined.load(std::memory_order_relaxed)) + ", runs flushed " + std::to_string(overlapFlushed.load(std::memory_order_relaxed)) + ", title-ordered " + std::to_string(overlapOrdered.load(std::memory_order_relaxed)) + ", untagged " + std::to_string(overlapUntagged.load(std::memory_order_relaxed)) + ", run prologues " + std::to_string(runPrologues.load(std::memory_order_relaxed)) + "; unordered dispatches refused (cumulative):";
++    for (std::size_t index = 0; index < overlapRefusals.size(); ++index) {
++        const auto count = overlapRefusals[index].load(std::memory_order_relaxed);
++        if (count != 0) text += std::string(" ") + OverlapRefusalNames[index] + " " + std::to_string(count) + ",";
++    }
++    if (text.back() == ',') text.back() = '\n';
++    else text += " none\n";
++    return text;
++}
++
+ void Recorder::SetDispatchOrder(std::uint32_t queueKey, bool unordered) {
+     nextDispatchOrder = {queueKey, unordered};
+ }
+@@ -1983,8 +2063,59 @@ Recorder::OverlapStatistics Recorder::OverlapCounts() {
+     return OverlapStatistics{overlapDeferred.load(std::memory_order_relaxed), overlapJoined.load(std::memory_order_relaxed), overlapFlushed.load(std::memory_order_relaxed)};
+ }
+ 
++bool Recorder::RunProloguesEnabled() {
++    static const bool enabled = std::getenv("APS5_NO_RUN_PROLOGUE") == nullptr;
++    return enabled;
++}
++
++VkCommandBuffer Recorder::RunPrologue() {
++    GuestMemory::AssertGpuLockHeld("Recorder::RunPrologue");
++    if (!RunProloguesEnabled() || !RunOpen()) return VK_NULL_HANDLE;
++    if (open->prologue != VK_NULL_HANDLE) return open->prologue;
++    // A query begun in the open command buffer must end in it, and a render pass or store run
++    // cannot be open in a dispatch run.
++    if (open->samples != VK_NULL_HANDLE || open->sampleActive || open->segmentActive || open->renderPass.open || open->run.open) return VK_NULL_HANDLE;
++    std::array<VkCommandBuffer, 2> buffers{};
++    VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++    allocation.commandPool = context.pool;
++    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++    allocation.commandBufferCount = static_cast<std::uint32_t>(buffers.size());
++    Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, buffers.data()), "vkAllocateCommandBuffers run prologue");
++    // Owned by the batch from here (release frees the chain): the open buffer, then the prologue,
++    // then the new open buffer, which is not in the chain.
++    try {
++        open->chain.reserve(open->chain.size() + 2);
++    } catch (...) {
++        context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, static_cast<std::uint32_t>(buffers.size()), buffers.data());
++        throw;
++    }
++    const auto ended = open->commands;
++    open->chain.push_back(ended);
++    open->chain.push_back(buffers[0]);
++    open->commands = buffers[1];
++    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    Check(function(beginCommandBuffer, "vkBeginCommandBuffer")(buffers[0], &begin), "vkBeginCommandBuffer run prologue");
++    Check(function(beginCommandBuffer, "vkBeginCommandBuffer")(buffers[1], &begin), "vkBeginCommandBuffer after run prologue");
++    Check(function(endCommandBuffer, "vkEndCommandBuffer")(ended), "vkEndCommandBuffer before run prologue");
++    static const bool suppress = std::getenv("APS5_NO_STATE_SUPPRESSION") == nullptr;
++    open->graphicsState.Begin(open->commands, suppress);
++    open->prologue = buffers[0];
++    runPrologues.fetch_add(1, std::memory_order_relaxed);
++    return open->prologue;
++}
++
+ void Recorder::flushDeferredDispatch() {
+     if (open == nullptr || open->deferredDispatchQueue == 0) return;
++    NoteRunCommand('X', __builtin_return_address(0));
++    NoteRunCommand('L', reinterpret_cast<const void*>(static_cast<std::uintptr_t>(open->deferredRun.size() / 2u)));
++    if (open->prologue != VK_NULL_HANDLE) {
++        // The members' transfers are visible to their dispatches, which follow in the next buffer.
++        const auto prologue = std::exchange(open->prologue, VK_NULL_HANDLE);
++        recordBarrier(prologue, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
++        CountBarriers(CommandClass::StagingIn);
++        Check(function(endCommandBuffer, "vkEndCommandBuffer")(prologue), "vkEndCommandBuffer run prologue");
++    }
+     open->deferredDispatchQueue = 0;
+     open->deferredRun.clear();
+     open->runAccess.clear();
+@@ -2006,17 +2137,37 @@ void Recorder::flushDeferredDispatch() {
+     if (failure != nullptr) std::rethrow_exception(failure);
+ }
+ 
++bool Recorder::TitleOrderedOverlap() {
++    static const bool enabled = std::getenv("APS5_STRICT_DISPATCH_OVERLAP") == nullptr;
++    return enabled;
++}
++
+ bool Recorder::runConflict(std::span<const RunAccess> accesses) const {
++    const bool titleOrdered = TitleOrderedOverlap();
+     for (const auto& access : accesses) {
+         for (const auto& member : open->runAccess) {
+             if (((access[2] ^ member[2]) & (RunAccessImage | RunAccessBuffer)) != 0) continue;
+             if (!(access[0] < member[1] && member[0] < access[1])) continue;
++            // Both sides use the guest bytes themselves: what one member writes, the other sees
++            // exactly as the hardware would show it without a barrier, which the title asked for.
++            if (titleOrdered && (access[2] & member[2] & RunAccessInPlace) != 0) continue;
+             if (((access[2] | member[2]) & RunAccessWritten) != 0) return true;
+         }
+     }
+     return false;
+ }
+ 
++Recorder::OverlapRefusal Recorder::overlapRefusal(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const {
++    if (open == nullptr || open->deferredDispatchQueue != queueKey) return OverlapRefusal::NoRun;
++    if (open->renderPass.open) return OverlapRefusal::RenderPass;
++    if (open->run.open) return OverlapRefusal::StoreRun;
++    const auto taken = [&](const void* owner) { return std::find(open->deferredRun.begin(), open->deferredRun.end(), owner) != open->deferredRun.end(); };
++    if (std::any_of(owners.begin(), owners.end(), taken)) return OverlapRefusal::OwnerTaken;
++    const auto everything = [](const RunAccess& access) { return access[0] == 0 && access[1] == std::numeric_limits<std::uint64_t>::max(); };
++    if (std::any_of(accesses.begin(), accesses.end(), everything) || std::any_of(open->runAccess.begin(), open->runAccess.end(), everything)) return OverlapRefusal::ConflictEverything;
++    return OverlapRefusal::Conflict;
++}
++
+ bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const {
+     if (queueKey == 0 || open == nullptr || open->deferredDispatchQueue != queueKey || open->renderPass.open || open->run.open) return false;
+     const auto taken = [&](const void* owner) { return std::find(open->deferredRun.begin(), open->deferredRun.end(), owner) != open->deferredRun.end(); };
+@@ -2046,7 +2197,10 @@ bool Recorder::CloseRunOwing(const void* owner) {
+ VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped) {
+     GuestMemory::AssertGpuLockHeld("Recorder::OverlapCommands");
+     overlapped = joinsRun(queueKey, owners, accesses);
+-    if (!overlapped) return Commands(coveredAccess);
++    if (!overlapped) {
++        CountOverlapRefusal(overlapRefusal(queueKey, owners, accesses));
++        return Commands(coveredAccess);
++    }
+     if (coveredAccess != nullptr) *coveredAccess = 0;
+     return open->commands;
+ }
+@@ -2099,6 +2253,7 @@ std::uint64_t Recorder::ReapsWithWork() {
+ 
+ VkCommandBuffer Recorder::Commands(VkAccessFlags* coveredAccess) {
+     ensureOpen();
++    if (RunOpen()) NoteRunCommand('Y', __builtin_return_address(0));
+     flushDeferredDispatch();
+     // Work recorded after a draw's render pass or an inline store run must see their writes: the
+     // pass's end and the run's trailing barrier go in first (a per-batch run waits for Submit, or
+@@ -2409,6 +2564,7 @@ void Recorder::recordBarrier(VkCommandBuffer commands, VkPipelineStageFlags sour
+         RecordMemoryBarrier(context, commands, sourceStage, destinationStage, sourceAccess, destinationAccess);
+         return;
+     }
++    NoteRunCommand('B', __builtin_return_address(0));
+     const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, sourceAccess, destinationAccess};
+     cmdPipelineBarrier(commands, sourceStage, destinationStage, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+ }
+@@ -2416,6 +2572,7 @@ void Recorder::recordBarrier(VkCommandBuffer commands, VkPipelineStageFlags sour
+ void Recorder::flushPendingStore() {
+     auto& run = open->run;
+     if (run.bytes.empty()) return;
++    NoteRunCommand('U', __builtin_return_address(0));
+     function(cmdUpdateBuffer, "vkCmdUpdateBuffer")(open->commands, run.buffer, run.offset, run.bytes.size(), run.bytes.data());
+     run.recorded.emplace_back(run.buffer, run.offset, run.offset + run.bytes.size());
+     run.storedBytes += run.bytes.size();
+@@ -3697,7 +3854,12 @@ void Recorder::readGpuTiming(Batch& batch) {
+     std::sort(hot.begin(), hot.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+     // The first field stays the program sum: the measure scripts match on it.
+     AgcDriver::ProfilePrint_nid_no_patch("[gputime] %.0f ms of GPU time in %llu batches over 10 s (batch %.0f ms first to last command; classes %.0f ms, all ranges %.0f ms, untimed %.0f ms outside every range; %llu presents; %llu ranges dropped at the %u cap); by program:", timingProgramMs, static_cast<unsigned long long>(timingBatches), timingBatchMs, timingClassMs, timingUnionMs, timingBatchMs - timingUnionMs, static_cast<unsigned long long>(presents), static_cast<unsigned long long>(timingDropped.exchange(0, std::memory_order_relaxed)), MaxTimedRanges);
+-    for (std::size_t i = 0; i < hot.size() && i < 12; ++i) AgcDriver::ProfilePrint_nid_no_patch(" %s x%llu %.0fms", Recorder::TimingKeyLabel(hot[i].first).c_str(), static_cast<unsigned long long>(hot[i].second.count), hot[i].second.ms);
++    // APS5_GPUTIME_PROGRAMS=<n>: how many programs the line lists (12).
++    static const std::size_t listed = [] {
++        const char* text = std::getenv("APS5_GPUTIME_PROGRAMS");
++        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{12};
++    }();
++    for (std::size_t i = 0; i < hot.size() && i < listed; ++i) AgcDriver::ProfilePrint_nid_no_patch(" %s x%llu %.0fms", Recorder::TimingKeyLabel(hot[i].first).c_str(), static_cast<unsigned long long>(hot[i].second.count), hot[i].second.ms);
+     AgcDriver::ProfilePrint_nid_no_patch("; by class:%s\n", classes.c_str());
+     timingByKey.clear();
+     timingProgramMs = timingClassMs = timingUnionMs = timingBatchMs = 0;
+@@ -5042,6 +5204,16 @@ void Recorder::Submit() {
+     VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+     submission.commandBufferCount = 1;
+     submission.pCommandBuffers = &batch->commands;
++    // A batch split by run prologues submits its chain, then the open buffer.
++    std::vector<VkCommandBuffer> chained;
++    if (!batch->chain.empty()) {
++        Require(batch->prologue == VK_NULL_HANDLE, "Recorder::Submit: a run prologue is still recording");
++        chained.reserve(batch->chain.size() + 1);
++        chained.assign(batch->chain.begin(), batch->chain.end());
++        chained.push_back(batch->commands);
++        submission.commandBufferCount = static_cast<std::uint32_t>(chained.size());
++        submission.pCommandBuffers = chained.data();
++    }
+     // The timeline reaches this batch's serial when it completes (see WaitSerial).
+     const std::uint64_t serial = submissions + 1;
+     if (CheckpointMarkersEnabled() && batch->queue == 0 && batch->predictedSerial != 0) {
+@@ -5646,6 +5818,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool
+                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] %llu syncs waited %.1f s for the GPU in total (sources, count/wait: idle %llu/%.1fs, pending write %llu/%.1fs, recorded store %llu/%.1fs, address-based %llu/%.1fs, other %llu/%.1fs); hook %llu calls, %llu locked; %llu targeted syncs left %llu batches in flight; snapshot %llu rebuilds %.0f ms, %llu notes covered; %llu unlocked timeline waits %.1f s; %llu submissions, %zu label entries, %llu completion labels pending; fence waits by thread (count/wait):%s; top sync sites (source@caller syncs/batches/wait):%s; under holds (cumulative): %llu completions ran %.0f ms (kept objects released %.0f ms), pending-write syncs from completions: %llu skipped, %llu waited %.0f ms; %llu reaps (%llu with work) retired %llu batches in %.0f ms; hook waits unlocked %llu / %.0f ms GPU (pending write %llu / %.0f ms, recorded store %llu / %.0f ms) + %.0f ms relock (%llu found the recorder torn down), locked %llu; deferred releases: on the release thread %llu batches (%llu objects) in %.0f ms, inline %llu batches (%llu objects) in %.0f ms (%llu batches over the queue bound of %zu), queue max %llu batches, %llu pending\n",static_cast<unsigned long long>(waits), waitedMs / 1000, static_cast<unsigned long long>(syncCounts[0]), syncWaitedMs[0] / 1000, static_cast<unsigned long long>(syncCounts[1]), syncWaitedMs[1] / 1000, static_cast<unsigned long long>(syncCounts[2]), syncWaitedMs[2] / 1000, static_cast<unsigned long long>(syncCounts[3]), syncWaitedMs[3] / 1000, static_cast<unsigned long long>(syncCounts[4]), syncWaitedMs[4] / 1000, static_cast<unsigned long long>(hookCalls.load()), static_cast<unsigned long long>(hookLocks.load()), static_cast<unsigned long long>(targetedSyncs.load()), static_cast<unsigned long long>(batchesLeftInFlight.load()), static_cast<unsigned long long>(snapshotRebuilds), snapshotRebuildMs, static_cast<unsigned long long>(snapshotCovered), static_cast<unsigned long long>(unlockedWaits.load()), unlockedWaitedUs.load() / 1e6, static_cast<unsigned long long>(recorder.submissions), recorder.PendingLabels(), static_cast<unsigned long long>(completionLabels.load()), ThreadSyncReport().c_str(), SyncSiteReport().c_str(), static_cast<unsigned long long>(h.completions), h.completionMs, h.keptReleaseMs, static_cast<unsigned long long>(h.completionSyncsSkipped), static_cast<unsigned long long>(h.completionSyncsWaited), h.completionSyncWaitMs, static_cast<unsigned long long>(h.reaps), static_cast<unsigned long long>(h.reapsWithWork), static_cast<unsigned long long>(h.reapBatches), h.reapMs, static_cast<unsigned long long>(h.hookUnlockedWaits), h.hookUnlockedWaitMs, static_cast<unsigned long long>(h.hookUnlockedWaitsBySource[1]), h.hookUnlockedWaitMsBySource[1], static_cast<unsigned long long>(h.hookUnlockedWaitsBySource[2]), h.hookUnlockedWaitMsBySource[2], h.hookRelockMs, static_cast<unsigned long long>(h.hookUnlockedTornDown), static_cast<unsigned long long>(h.hookLockedWaits), static_cast<unsigned long long>(threadReleases.load()), static_cast<unsigned long long>(threadObjects.load()), threadReleaseUs.load() / 1000.0, static_cast<unsigned long long>(inlineReleases.load()), static_cast<unsigned long long>(inlineObjects.load()), inlineReleaseUs.load() / 1000.0, static_cast<unsigned long long>(inlineOverBound.load()), ReleaseQueueBound(), static_cast<unsigned long long>(releaseQueueMax.load()), static_cast<unsigned long long>(deferredPending.load()));
+                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] completion label stores: %llu run, %llu skipped (no CPU write-back overlapped them); %llu counted pending at a write-back; %llu write-backs over a tracked label; %llu write-back completions pending\n", static_cast<unsigned long long>(completionStoresRun.load()), static_cast<unsigned long long>(completionStoresSkipped.load()), static_cast<unsigned long long>(completionLabelsCountedLate.load()), static_cast<unsigned long long>(writeBacksOverLabels.load()), static_cast<unsigned long long>(writeBackCompletions.load()));
+                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] submits %llu, vkQueueSubmit mean %.1f us, max %.1f us; command buffers freed at batch release %llu, fences kept for reuse %llu\n", static_cast<unsigned long long>(submitCount), submitCount != 0 ? submitUs / static_cast<double>(submitCount) : 0.0, submitMaxUs, static_cast<unsigned long long>(commandBuffersFreed.load()), static_cast<unsigned long long>(fencesKept.load()));
++                    AgcDriver::ProfilePrint_nid_no_patch("%s", Recorder::OverlapReport().c_str());
+                     const auto reads = Recorder::ReadCounts();
+                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] in-place reads: %llu noted, %llu queries, hits by reader: dispatch element %llu, gpu copy %llu, address-based %llu, indirect %llu, storage upload %llu, copy source %llu, draw input %llu, address-based read-only %llu; %llu hits on signaled batches ignored\n", static_cast<unsigned long long>(reads.noted), static_cast<unsigned long long>(reads.queries), static_cast<unsigned long long>(reads.hits[0]), static_cast<unsigned long long>(reads.hits[1]), static_cast<unsigned long long>(reads.hits[2]), static_cast<unsigned long long>(reads.hits[3]), static_cast<unsigned long long>(reads.hits[4]), static_cast<unsigned long long>(reads.hits[5]), static_cast<unsigned long long>(reads.hits[6]), static_cast<unsigned long long>(reads.hits[7]), static_cast<unsigned long long>(reads.staleIgnored));
+                 }
+@@ -5848,6 +6021,9 @@ void Recorder::release(Batch& batch) noexcept {
+         if (profile) commandBuffersFreed.fetch_add(1, std::memory_order_relaxed);
+     }
+     batch.commands = VK_NULL_HANDLE;
++    if (!batch.chain.empty()) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, static_cast<std::uint32_t>(batch.chain.size()), batch.chain.data());
++    batch.chain.clear();
++    batch.prologue = VK_NULL_HANDLE;
+     if (batch.fence != VK_NULL_HANDLE && spare.size() < 64 && function(resetFences, "vkResetFences")(context.device, 1, &batch.fence) == VK_SUCCESS) {
+         try {
+             spare.push_back(batch.fence);
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/Resources.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/Resources.cpp
+index 6c0c9ee117..4833bf7d83 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/Resources.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/Resources.cpp
+@@ -13,6 +13,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cstdio>
++#include <cstdlib>
+ #include <exception>
+ #ifdef __APPLE__
+ #include <cstring>
+@@ -266,20 +267,64 @@ std::size_t DeviceBuffer::Size() const {
+ void CopyBuffer(const Context& context, VkCommandBuffer commands, VkBuffer source, VkDeviceSize sourceOffset, VkBuffer destination, VkDeviceSize destinationOffset, VkDeviceSize bytes) {
+     PerformanceTrace::Amount("Graphics.Copy", 1);
+     PerformanceTrace::Amount("Graphics.Copy.bytes", bytes);
++    Recorder::NoteRunCommand('C', __builtin_return_address(0));
+     const VkBufferCopy region{sourceOffset, destinationOffset, bytes};
+     context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, source, destination, 1, &region);
+ }
+ 
+ void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) {
++    Recorder::NoteRunCommand('B', __builtin_return_address(0));
+     const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, sourceAccess, destinationAccess};
+     context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, sourceStage, destinationStage, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+ }
+ 
++namespace {
++
++// APS5_DIAG_RUN_COMMANDS=1: the shared device-function table calls these, which note each command
++// recorded into an open dispatch run (kinds b, c, u, f) with its call site before recording it.
++PFN_vkCmdPipelineBarrier diagBarrier = nullptr;
++PFN_vkCmdCopyBuffer diagCopy = nullptr;
++PFN_vkCmdUpdateBuffer diagUpdate = nullptr;
++PFN_vkCmdFillBuffer diagFill = nullptr;
++
++VKAPI_ATTR void VKAPI_CALL DiagPipelineBarrier(VkCommandBuffer commands, VkPipelineStageFlags source, VkPipelineStageFlags destination, VkDependencyFlags flags, uint32_t memoryCount, const VkMemoryBarrier* memory, uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, uint32_t imageCount, const VkImageMemoryBarrier* images) {
++    Recorder::NoteRunCommand('b', __builtin_return_address(0));
++    diagBarrier(commands, source, destination, flags, memoryCount, memory, bufferCount, buffers, imageCount, images);
++}
++
++VKAPI_ATTR void VKAPI_CALL DiagCopyBuffer(VkCommandBuffer commands, VkBuffer source, VkBuffer destination, uint32_t count, const VkBufferCopy* regions) {
++    Recorder::NoteRunCommand('c', __builtin_return_address(0));
++    diagCopy(commands, source, destination, count, regions);
++}
++
++VKAPI_ATTR void VKAPI_CALL DiagUpdateBuffer(VkCommandBuffer commands, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, const void* data) {
++    Recorder::NoteRunCommand('u', __builtin_return_address(0));
++    diagUpdate(commands, buffer, offset, size, data);
++}
++
++VKAPI_ATTR void VKAPI_CALL DiagFillBuffer(VkCommandBuffer commands, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, uint32_t value) {
++    Recorder::NoteRunCommand('f', __builtin_return_address(0));
++    diagFill(commands, buffer, offset, size, value);
++}
++
++}
++
+ void FillDeviceFunctions(const Context& context, DeviceFunctions& functions) {
+     functions.cmdPipelineBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+     functions.cmdCopyBuffer = context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+     functions.cmdUpdateBuffer = context.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer");
+     functions.cmdFillBuffer = context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer");
++    static const bool diagRunCommands = std::getenv("APS5_DIAG_RUN_COMMANDS") != nullptr;
++    if (diagRunCommands) {
++        diagBarrier = functions.cmdPipelineBarrier;
++        diagCopy = functions.cmdCopyBuffer;
++        diagUpdate = functions.cmdUpdateBuffer;
++        diagFill = functions.cmdFillBuffer;
++        functions.cmdPipelineBarrier = DiagPipelineBarrier;
++        functions.cmdCopyBuffer = DiagCopyBuffer;
++        functions.cmdUpdateBuffer = DiagUpdateBuffer;
++        functions.cmdFillBuffer = DiagFillBuffer;
++    }
+     functions.cmdBindPipeline = context.lookup<PFN_vkCmdBindPipeline>("vkCmdBindPipeline");
+     functions.cmdExecuteCommands = context.lookup<PFN_vkCmdExecuteCommands>("vkCmdExecuteCommands");
+     functions.cmdBindDescriptorSets = context.Function<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets");
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp
+index d9a2328176..f14a3951e6 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp
+@@ -59,6 +59,14 @@
+ namespace AgcDriver::Graphics {
+ namespace {
+ 
++// Dispatch builds bind a guest buffer off the storage buffer offset alignment in place too, with
++// the offset adjustment delivered like a draw build's (push constant or shader data byte), instead
++// of copying it in and out around every dispatch. APS5_NO_DISPATCH_ADJUSTED_REGIONS: copy as before.
++bool DispatchAdjustedRegions() {
++    static const bool enabled = std::getenv("APS5_NO_DISPATCH_ADJUSTED_REGIONS") == nullptr;
++    return enabled;
++}
++
+ bool overlap(std::uint64_t first, std::size_t firstSize, std::uint64_t second, std::size_t secondSize) {
+     return first < second + secondSize && second < first + firstSize;
+ }
+@@ -2472,6 +2480,7 @@ ShaderResources::ShaderResources(const Context& context, const CompiledShader& c
+     // Every use of a compute build is a recorded dispatch that calls MarkGpuWrites, which staged
+     // buffers need (a synchronous draw's use would not).
+     guestMemory.AllowDeviceStaging();
++    guestMemory.AllowReadShadows();
+     static const std::uint64_t addressStagingMinThreads = [] {
+         const char* value = std::getenv("APS5_BDA_STAGING_MIN_THREADS");
+         return value != nullptr ? std::strtoull(value, nullptr, 10) : 512ull;
+@@ -3051,7 +3060,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
+         // For every build, locked ones included: their stage B then takes the fast path too, and the
+         // collects cost the same wherever they run.
+         if (precollectImages()) phase(BuildPhase::Precollect);
+-        if (drawBuild && !usesBda && std::all_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return !allocation.guest || allocation.pushByte >= 0 || (allocation.dataAllocation >= 0 && allocation.dataByte < allocations[static_cast<std::size_t>(allocation.dataAllocation)].size); })) guestMemory.AllowAdjustedRegions();
++        if ((drawBuild || DispatchAdjustedRegions()) && !usesBda && std::all_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return !allocation.guest || allocation.pushByte >= 0 || (allocation.dataAllocation >= 0 && allocation.dataByte < allocations[static_cast<std::size_t>(allocation.dataAllocation)].size); })) guestMemory.AllowAdjustedRegions();
+         requireGuestBuffers();
+         guestMemory.UploadPrepare(usesBda);
+         timing.uploadMs = phase(BuildPhase::Upload);
+@@ -6290,6 +6299,7 @@ void ShaderResources::forgetShaderDataWords(const CompiledShader& shader) {
+ void ShaderResources::writeDataWords(VkCommandBuffer commands, std::size_t allocation, std::span<const std::uint32_t> words) const {
+     const auto& buffer = *allocations[allocation].buffer;
+     const auto size = words.size() * sizeof(std::uint32_t);
++    Recorder::NoteRunCommand('U', __builtin_return_address(0));
+     if (std::none_of(dataPatches.begin(), dataPatches.end(), [&](const DataPatch& patch) { return patch.allocation == allocation; })) {
+         context.Resolved(&DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, buffer.Handle(), 0, size, words.data());
+         return;
+diff --git a/core/libs/prx/libSceAgcDriver/tools/ShaderReplay.cpp b/core/libs/prx/libSceAgcDriver/tools/ShaderReplay.cpp
+index 9af289fdbc..59b54a0bcc 100644
+--- a/core/libs/prx/libSceAgcDriver/tools/ShaderReplay.cpp
++++ b/core/libs/prx/libSceAgcDriver/tools/ShaderReplay.cpp
+@@ -60,6 +60,7 @@ bool g_deviceAtomicWorkgroupMemoryBarriers = false;
+ bool g_shaderFma = false;
+ bool g_f16HostNans = false;
+ bool g_spannedShuffleThroughMemory = false;
++bool g_spannedUnreachableStays = false;
+ bool g_shaderInt16 = false;
+ bool g_code = false;
+ bool g_float16WidenNans = false;
+@@ -103,6 +104,7 @@ bool Replay(const char* path) {
+     if (g_deviceAtomicWorkgroupMemoryBarriers) request.request.target.deviceAtomicWorkgroupMemoryBarriers = true;
+     if (g_f16HostNans) request.request.target.float16HostNans = true;
+     if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
++    if (g_spannedUnreachableStays) request.request.target.spannedUnreachableStays = request.request.target.spannedUnreachableVerify = true;
+     if (g_shaderFma) {
+         request.supportedCapabilities.push_back(spv::CapabilityFMAKHR);
+         request.supportedExtensions.push_back("SPV_KHR_fma");
+@@ -342,6 +344,10 @@ int main(int argc, char** argv) {
+             g_spannedShuffleThroughMemory = true;
+             continue;
+         }
++        if (std::string(argv[i]) == "--spanned-unreachable-stays") {
++            g_spannedUnreachableStays = true;
++            continue;
++        }
+         if (std::string(argv[i]) == "--mem") {
+             g_memory = true;
+             continue;
+diff --git a/core/shader/recompiler/SpirvBackend/src/SpirvEmitter.cpp b/core/shader/recompiler/SpirvBackend/src/SpirvEmitter.cpp
+index 4b82b413ff..078a2b812b 100644
+--- a/core/shader/recompiler/SpirvBackend/src/SpirvEmitter.cpp
++++ b/core/shader/recompiler/SpirvBackend/src/SpirvEmitter.cpp
+@@ -356,7 +356,16 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
+         static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
+         const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable};
+         const auto snapshots = snapshotLoads && state.flattenedSrtVariable != 0u ? std::span<const std::uint32_t>(snapshotVariables) : std::span<const std::uint32_t>();
+-        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !target.spannedUnreachableStays)) throw SpannedWaveUnsupported(*reason);
++        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !target.spannedUnreachableStays)) {
++            // Debug aid: APS5_DUMP_SPANNED_REJECTED=<path> writes the refused spanned module there.
++            if (const char* dump = std::getenv("APS5_DUMP_SPANNED_REJECTED")) {
++                if (std::FILE* file = std::fopen(dump, "wb")) {
++                    std::fwrite(words.data(), sizeof(std::uint32_t), words.size(), file);
++                    std::fclose(file);
++                }
++            }
++            throw SpannedWaveUnsupported(*reason);
++        }
+         if (target.spannedUnreachableStays) {
+             if (auto exits = SpannedBarrierInDivergentFlow(words, snapshots)) {
+                 if (target.spannedUnreachableVerify) {
+diff --git a/core/shader/recompiler/SpirvBackend/src/SpirvSpannedUniformity.cpp b/core/shader/recompiler/SpirvBackend/src/SpirvSpannedUniformity.cpp
+index d6bd4a79b7..e17b7a3d43 100644
+--- a/core/shader/recompiler/SpirvBackend/src/SpirvSpannedUniformity.cpp
++++ b/core/shader/recompiler/SpirvBackend/src/SpirvSpannedUniformity.cpp
+@@ -1,6 +1,8 @@
+ #include "SpirvInstructionOperands.hpp"
+ #include "SpirvBackend/SpirvSpannedUniformity.hpp"
+ #include <algorithm>
++#include <cstdint>
++#include <cstdlib>
+ #include <stdexcept>
+ #include <string>
+ #include <unordered_map>
+@@ -187,11 +189,29 @@ public:
+                 }
+             }
+         }
++        // Prototype, APS5_SPANNED_ELEMENT_WRITES=1: storage buffer stores through a constant element
++        // of a descriptor variable mark only that element written, so loads from the other elements
++        // are not racy. Distinct descriptors are assumed not to alias.
++        static const bool elementWritesWanted = std::getenv("APS5_SPANNED_ELEMENT_WRITES") != nullptr;
++        elementWrites = elementWritesWanted;
++        for (const auto& function : module.functions) {
++            for (const auto& block : function.blocks) {
++                for (const auto& instruction : block.body) {
++                    const auto op = Opcode(instruction);
++                    if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain) && instruction.size() > 4u) chainBases[instruction[2]] = {instruction[3], instruction[4]};
++                }
++            }
++        }
+         for (const auto& function : module.functions) {
+             for (const auto& block : function.blocks) {
+                 for (const auto& instruction : block.body) {
+                     const auto pointer = WrittenPointer(instruction);
+-                    if (pointer != 0u) written.insert(ClassOf(pointer));
++                    if (pointer != 0u) {
++                        const auto storageClass = ClassOf(pointer);
++                        std::uint64_t element = 0u;
++                        if (elementWrites && storageClass == spv::StorageClassStorageBuffer && ConstantElement(pointer, element)) writtenElements.insert(element);
++                        else written.insert(storageClass);
++                    }
+                     if (Opcode(instruction) == spv::OpImageWrite) written.insert(spv::StorageClassImage);
+                 }
+             }
+@@ -267,10 +287,32 @@ private:
+         return fenced && storageClass != spv::StorageClassWorkgroup && storageClass != UnknownClass;
+     }
+ 
++    // The descriptor variable and constant element index a pointer reaches through access chains.
++    bool ConstantElement(std::uint32_t pointer, std::uint64_t& element) const {
++        for (std::size_t depth = 0u; depth < 64u; ++depth) {
++            const auto chain = chainBases.find(pointer);
++            if (chain == chainBases.end()) return false;
++            const auto [base, index] = chain->second;
++            if (const auto storage = module.storageClasses.find(base); storage != module.storageClasses.end()) {
++                if (MemoryClass(storage->second) != spv::StorageClassStorageBuffer) return false;
++                const auto constant = module.constants.find(index);
++                if (constant == module.constants.end()) return false;
++                element = (static_cast<std::uint64_t>(base) << 32u) | constant->second;
++                return true;
++            }
++            pointer = base;
++        }
++        return false;
++    }
++
+     bool Racy(std::uint32_t pointer, bool fenced) const {
+         const auto storageClass = ClassOf(pointer);
+         if (storageClass != UnknownClass && (PrivateStorage(storageClass) || storageClass == spv::StorageClassInput)) return false;
+-        if (!Written(storageClass)) return false;
++        if (!Written(storageClass)) {
++            if (storageClass != spv::StorageClassStorageBuffer || writtenElements.empty()) return false;
++            std::uint64_t element = 0u;
++            return !ConstantElement(pointer, element) || writtenElements.contains(element);
++        }
+         return !fenced || storageClass != spv::StorageClassWorkgroup;
+     }
+ 
+@@ -443,6 +485,8 @@ private:
+         }
+         std::unordered_set<std::uint32_t> divergent;
+         std::unordered_set<std::uint32_t> divergentMerges;
++        // Why a block outside a divergent construct still counts as divergent (for the report).
++        std::unordered_map<std::uint32_t, std::string> divergentAfter;
+         for (auto position = flow.order.size(); position-- > 0u;) {
+             const auto header = flow.order[position];
+             const auto& body = blocks.at(header)->body;
+@@ -502,10 +546,13 @@ private:
+             if (exits) {
+                 const auto after = Reachable(flow, merge);
+                 divergent.insert(after.begin(), after.end());
++                for (const auto node : after) divergentAfter.try_emplace(node, "an exit inside the divergent construct of block %" + std::to_string(header));
+             } else if (escapes) {
+                 const auto after = Construct(flow, merge, 0u);
+                 divergent.insert(merge);
+                 divergent.insert(after.begin(), after.end());
++                divergentAfter.try_emplace(merge, "a branch out of the divergent construct of block %" + std::to_string(header));
++                for (const auto node : after) divergentAfter.try_emplace(node, "a branch out of the divergent construct of block %" + std::to_string(header));
+             }
+         }
+         for (const auto label : flow.order) {
+@@ -522,7 +569,17 @@ private:
+                         storedNonUniform.insert(variable);
+                         if (NonUniform(instruction[2])) storedWhy.try_emplace(variable, "is stored %" + std::to_string(instruction[2]) + ", which comes from " + RootOf(instruction[2]));
+                         else if (NonUniform(instruction[1])) storedWhy.try_emplace(variable, "is stored through a per-invocation pointer");
+-                        else storedWhy.try_emplace(variable, "is stored in divergent flow in block %" + std::to_string(label));
++                        else {
++                            std::string why = "is stored in divergent flow in block %" + std::to_string(label);
++                            if (const auto found = decidedBy.find(label); found != decidedBy.end()) {
++                                const auto [branch, condition] = found->second;
++                                why += condition != 0u ? " (decided by the branch at the end of block %" + std::to_string(branch) + " on %" + std::to_string(condition) + ", which comes from " + RootOf(condition) + ")"
++                                                       : " (after an exit at the end of block %" + std::to_string(branch) + " leaves from divergent flow)";
++                            } else if (const auto after = divergentAfter.find(label); after != divergentAfter.end()) {
++                                why += " (after " + after->second + ")";
++                            }
++                            storedWhy.try_emplace(variable, why);
++                        }
+                     }
+                     continue;
+                 }
+@@ -606,6 +663,9 @@ private:
+     bool unreachableExits = true;
+     std::unordered_map<std::uint32_t, std::uint32_t> types;
+     std::unordered_set<std::uint32_t> written;
++    bool elementWrites = false;
++    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> chainBases;
++    std::unordered_set<std::uint64_t> writtenElements;
+     std::unordered_set<std::uint32_t> barriers;
+     std::unordered_set<std::uint32_t> nonUniform;
+     std::unordered_set<std::uint32_t> storedNonUniform;

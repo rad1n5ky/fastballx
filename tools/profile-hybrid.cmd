@@ -1,0 +1,78 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+cd /d "%~dp0" || exit /b 1
+if /i "%~1"=="a" goto timeline
+if /i "%~1"=="b" goto attribution
+echo Usage: %~nx0 a^|b
+echo   a   Baseline timeline, no samplers
+echo   b   Bottleneck attribution, not for comparing FPS
+exit /b 2
+
+:timeline
+set "mode=a"
+set "KYTY_FAULT_MAP="
+set "KYTY_CP_PASS_STATS="
+set "KYTY_CP_SAMPLER="
+set "KYTY_CP_SAMPLER_DIR="
+set "KYTY_DISPATCH_PROGRAM_STATS="
+set "KYTY_TEXTURE_UPLOAD_STATS="
+set "KYTY_GPU_OP_PROFILE="
+goto common
+
+:attribution
+set "mode=b"
+set "KYTY_FAULT_MAP=1"
+set "KYTY_CP_PASS_STATS=1"
+set "KYTY_CP_SAMPLER=500"
+rem Compute dispatches by shader every 10 s (stdout "DispatchPrograms"), and one GPU timestamp
+rem capture of a whole frame every 20 s, at most 8 (gpuops\, per-dispatch GPU time and shader).
+set "KYTY_DISPATCH_PROGRAM_STATS=1"
+set "KYTY_TEXTURE_UPLOAD_STATS=1"
+set "KYTY_GPU_OP_PROFILE=20"
+set "KYTY_GPU_OP_PROFILE_MAX=8"
+
+:common
+if not exist "mlb26.exe" (
+    echo Launch this from run-hybrid, next to mlb26.exe. 1>&2
+    exit /b 1
+)
+set "stamp="
+for /f %%T in ('powershell.exe -NoProfile -Command "[DateTime]::Now.ToString('yyyyMMdd-HHmmss-fff', [Globalization.CultureInfo]::InvariantCulture)"') do set "stamp=%%T"
+if not defined stamp exit /b 1
+set "session=profile-%mode%-%stamp%"
+set "profile=%~dp0logs\%session%"
+if exist "%profile%" exit /b 1
+mkdir "%profile%" || exit /b 1
+if "%mode%"=="b" (
+    mkdir "%profile%\cp" || exit /b 1
+    mkdir "%profile%\gpuops" || exit /b 1
+    set "KYTY_CP_SAMPLER_DIR=%profile%\cp"
+    set "KYTY_GPU_OP_PROFILE_DIR=%profile%\gpuops"
+)
+
+rem The player's switches (hybrid-env.cmd: Kyty's preset and tuning; FASTBALLX_KYTY_TUNING=0 for the
+rem built-in defaults). It keeps every value set above, e.g. this mode's diagnostics.
+call "%~dp0hybrid-env.cmd"
+set "ANYPS5_LOG_FILE=%profile%\anyps5.log"
+set "KYTY_PACE_LOG=%profile%\pace.csv"
+set "KYTY_GPU_TIMING=1"
+set "KYTY_CP_GAP_STATS=1"
+set "KYTY_FAULT_COST_LOG=10"
+set "KYTY_TEXTURE_HEAP_STATS=1"
+rem Do not inherit heavier diagnostics from the calling terminal (mode b sets the GPU op profile).
+set "KYTY_CP_COMMIT_STATS="
+set "KYTY_CP_OP_STATS="
+echo Logs: "%profile%"
+if "%mode%"=="b" echo Run the external thread sampler separately for the pitching and wide-shot scenes.
+rem Full path: with NoDefaultCurrentDirectoryInExePath set, cmd does not run programs from the
+rem current folder by bare name.
+start "" /b /wait /%FASTBALLX_PRIORITY% "%~dp0mlb26.exe" >"%profile%\stdout.log" 2>"%profile%\stderr.log"
+set "game_status=%errorlevel%"
+
+rem Keep evidence outside the run layout too. Never copy app0 or any game data.
+robocopy "%profile%" "%~dp0..\work\scratch\%session%" /E /R:1 /W:1 /XJ >nul
+if errorlevel 8 (
+    echo Could not archive the session. Original logs are in "%profile%". 1>&2
+    if "%game_status%"=="0" exit /b 1
+)
+exit /b %game_status%

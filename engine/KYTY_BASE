@@ -1,0 +1,10 @@
+# Kyty GPU stack of the hybrid (refs/kyty-int21, branch hybrid-mlb). tools/setup_kyty.sh rebuilds it.
+# 1. Kyty int21, public tag of https://github.com/Jetsku/KytyPS5
+kyty_tag=u59-windows-20261024-int21
+kyty_commit=744705ee1df4b0acb1af382ff5c32ca4a20aa5f7
+# 2. The AstroHybrid series (97 patches, Source/kyty-hybrid/*.patch) of
+#    https://github.com/imnotsharingmyname/pcportastrobot at this commit, applied with git am.
+#    Result: tree 41636065e05e0b1ec023e4ebcb72f46a15439d4f (commit 7bab14ae3afb7af09f08af8ead5d371dc2a6275b locally).
+astrohybrid_repo_commit=aea611db3bab1c52f15cef29f432860979b4bdd1
+astrohybrid_tree=41636065e05e0b1ec023e4ebcb72f46a15439d4f
+# 3. Our queue: engine/kyty-patches/NNNN-*.patch, applied in order with git apply.
