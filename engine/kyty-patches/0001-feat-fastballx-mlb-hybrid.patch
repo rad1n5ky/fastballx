@@ -74,8 +74,35 @@ index 19fe5ec5..85da4e82 100644
  // Presented flip: writes the line.
  void NotePresent(uint64_t request_id, uint64_t vblank, uint64_t tick_ns, uint64_t present_ns);
  
+diff --git a/src/graphics/guest_gpu/command_processor/commandProcessor.h b/src/graphics/guest_gpu/command_processor/commandProcessor.h
+index 6dab6f50..ac057ba9 100644
+--- a/src/graphics/guest_gpu/command_processor/commandProcessor.h
++++ b/src/graphics/guest_gpu/command_processor/commandProcessor.h
+@@ -531,6 +531,8 @@ private:
+ 	// barrier epoch (bumped after every lockstep wait, CheckCommandBytes); CP writes emitted but
+ 	// maybe not executed yet (range, op sequence).
+ 	bool     m_epoch_pending = false;
++	// And whether one of those packets was not a DISPATCH_DIRECT (CpSeq::FlagEpochDispatchOnly).
++	bool     m_epoch_pending_ordered = false;
+ 	uint64_t m_barrier_epoch = 1;
+ 	struct PendingWrite {
+ 		uint64_t begin = 0;
+diff --git a/src/graphics/guest_gpu/command_processor/cpOps.h b/src/graphics/guest_gpu/command_processor/cpOps.h
+index 4babcd5f..c6db13eb 100644
+--- a/src/graphics/guest_gpu/command_processor/cpOps.h
++++ b/src/graphics/guest_gpu/command_processor/cpOps.h
+@@ -147,6 +147,9 @@ struct Result {
+ inline constexpr uint16_t FlagVerify       = 1u << 0u; // the header's verify_hash is filled
+ inline constexpr uint16_t FlagAdvanceEpoch = 1u << 1u; // thread mode: a sync-epoch fence packet
+                                                        // was parsed since the previous op
++inline constexpr uint16_t FlagEpochDispatchOnly = 1u << 2u; // with FlagAdvanceEpoch: every such
++                                                            // packet was a DISPATCH_DIRECT
++                                                            // (SyncEpoch::AdvanceForDirectDispatch)
+ 
+ // Every record starts with the ring's header; ring.op is always CommandStream::Op::Count ("not a
+ // recorder packet": the op ring reuses the CP recorder's ring and its Wrap records).
 diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
-index 3b0cb99a..8c9fff40 100644
+index 3b0cb99a..675e5207 100644
 --- a/src/graphics/guest_gpu/graphicsRun.cpp
 +++ b/src/graphics/guest_gpu/graphicsRun.cpp
 @@ -1802,6 +1802,7 @@ bool GuestGpu::Process(Submission& submission) {
@@ -94,6 +121,52 @@ index 3b0cb99a..8c9fff40 100644
  		}
  	}
  	cp.BufferInit();
+@@ -2223,13 +2225,18 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
+ 		if (SyncEpoch::Enabled() &&
+ 		    DrawPrep::AdvancesSyncEpoch(packet_header & ~1u, packet + 1, remaining_dw)) {
+ 			m_epoch_pending = true;
++			m_epoch_pending_ordered |= opcode != Pm4::IT_DISPATCH_DIRECT;
+ 		}
+ 	} else if (!reference) {
+ 		// KYTY_SYNC_EPOCH (syncEpoch.h): every fence but a register load from memory is a point
+ 		// where guest CPU writes must become visible to the GPU work that follows it.
+ 		if (SyncEpoch::Enabled() &&
+ 		    DrawPrep::AdvancesSyncEpoch(packet_header & ~1u, packet + 1, remaining_dw)) {
+-			SyncEpoch::Advance();
++			if (opcode == Pm4::IT_DISPATCH_DIRECT) {
++				SyncEpoch::AdvanceForDirectDispatch();
++			} else {
++				SyncEpoch::Advance();
++			}
+ 		}
+ 		if (m_packet_hook) [[unlikely]] {
+ 			// Window fences commit every pending draw before their handler runs.
+@@ -4989,7 +4996,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
+ 	uint16_t   flags     = 0;
+ 	if (m_epoch_pending) {
+ 		flags |= CpSeq::FlagAdvanceEpoch;
+-		m_epoch_pending = false;
++		if (!m_epoch_pending_ordered) {
++			flags |= CpSeq::FlagEpochDispatchOnly;
++		}
++		m_epoch_pending         = false;
++		m_epoch_pending_ordered = false;
+ 	}
+ 	uint64_t begin = 0;
+ 	uint64_t end   = 0;
+@@ -5879,7 +5890,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+ 		}
+ 		// The back's per-packet work of the packets parsed since the previous op.
+ 		if ((header.flags & CpSeq::FlagAdvanceEpoch) != 0) {
+-			SyncEpoch::Advance();
++			if ((header.flags & CpSeq::FlagEpochDispatchOnly) != 0) {
++				SyncEpoch::AdvanceForDirectDispatch();
++			} else {
++				SyncEpoch::Advance();
++			}
+ 		}
+ 		if (packet > m_resolver_packets) {
+ 			if (m_deferred_eop_flushes != 0) {
 diff --git a/src/graphics/host_gpu/faultCost.cpp b/src/graphics/host_gpu/faultCost.cpp
 index 0d95ca1c..70704c27 100644
 --- a/src/graphics/host_gpu/faultCost.cpp
@@ -1966,7 +2039,7 @@ index b8b4737a..a4e7b6bb 100644
  		ForgetKnownFills(start, bytes);
  		HangTrace::NoteGpuWrite(start, bytes);
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
-index c00099be..72d07243 100644
+index c00099be..3bd6a8d0 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
 @@ -3,6 +3,7 @@
@@ -2019,7 +2092,18 @@ index c00099be..72d07243 100644
  	// Publishes (waiting if necessary) every pending side readback overlapping the range. Any
  	// thread; never waits for the current recording. Required before other ownership changes.
  	// Returns how many of them were eager copies.
-@@ -621,9 +657,22 @@ private:
+@@ -254,6 +290,10 @@ public:
+ 	// collector deletes them): a draw or dispatch whose resolved bindings were made before the
+ 	// count moved may hold a retired buffer (KYTY_REBIND_AFTER_JOIN, RenderExecutor).
+ 	[[nodiscard]] uint64_t UnregisterEpoch() const noexcept { return m_unregister_epoch; }
++	// MemoryTracker::RangeSignature of a guest range (0: not available). Any thread.
++	[[nodiscard]] uint64_t RangeSignature(uint64_t vaddr, uint64_t size) const noexcept {
++		return m_memory_tracker.RangeSignature(vaddr, size);
++	}
+ 	// Publications can outlive cache ownership. Registration is on the GPU thread; completion
+ 	// is on the priority worker, and these queries never wait for GPU work or backing writes.
+ 	[[nodiscard]] uint64_t BeginBackingPublication(std::span<const GuestRange> ranges,
+@@ -621,9 +661,22 @@ private:
  	struct EarlyReleasedDownload {
  		std::atomic<bool>       published {false};
  		std::vector<GuestRange> ranges;   // the GPU-owned bytes being published
@@ -2043,7 +2127,7 @@ index c00099be..72d07243 100644
  	// SettleBdaWrites for the written pages [vaddr, vaddr + size): the parts inside cache buffers.
  	void SettleBdaWrittenRange(uint64_t vaddr, uint64_t size, uint64_t shader_hash,
  	                           uint64_t& settled_pages);
-@@ -663,6 +712,10 @@ private:
+@@ -663,6 +716,10 @@ private:
  	// contents at the release: a difference is a CPU write the publication overwrites
  	// (FalseSharingVerifyConflicts; exit stops). Reads cannot be observed.
  	[[nodiscard]] bool TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemoryTrace& trace);
@@ -2054,7 +2138,7 @@ index c00099be..72d07243 100644
  	// Early-released bytes whose publication has not landed (GPU thread).
  	void PruneEarlyReleased();
  	// KYTY_FALSE_SHARING_WRITES_VERIFY, on the priority worker right before a publication.
-@@ -845,8 +898,8 @@ private:
+@@ -845,8 +902,8 @@ private:
  	//    in m_gpu_modified_ranges: every tracker bit the synchronizations read is unchanged, so
  	//    the read synchronization uploads nothing and the written ones are skips;
  	//  - the buffer structure (m_bda_structure_epoch) is unchanged: the same buffer and offset;
@@ -2065,7 +2149,7 @@ index c00099be..72d07243 100644
  	//  - image writeback on GPU writes is off (PreserveImagesForGpuWrite does nothing).
  	// The binding's remaining effects (LRU touch, content version, write ticks, known fills, hang
  	// trace) run as on the full path, in the same order. Anything else misses and takes the full
-@@ -866,7 +919,8 @@ private:
+@@ -866,7 +923,8 @@ private:
  		bool     narrowed = false;
  		bool     valid    = false;
  	};
@@ -2075,7 +2159,7 @@ index c00099be..72d07243 100644
  	struct WrittenEpochTotals {
  		uint64_t lookups           = 0;
  		uint64_t hits              = 0;
-@@ -878,12 +932,54 @@ private:
+@@ -878,12 +936,54 @@ private:
  		uint64_t read_verify_checks     = 0;
  		uint64_t read_verify_mismatches = 0;
  		uint64_t read_verify_races      = 0;
@@ -2130,7 +2214,7 @@ index c00099be..72d07243 100644
  	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainWrittenEpoch(uint64_t vaddr, uint64_t size,
  	                                                              std::span<const GuestRange> written,
  	                                                              bool narrowed, BufferId id);
-@@ -903,6 +999,45 @@ private:
+@@ -903,6 +1003,45 @@ private:
  	// the verify counts are updated by the publications).
  	bool m_false_sharing        = false;
  	int  m_false_sharing_verify = 0;
@@ -2176,7 +2260,7 @@ index c00099be..72d07243 100644
  	std::vector<std::shared_ptr<EarlyReleasedDownload>> m_early_released;
  	struct FalseSharingTotals {
  		uint64_t              writes        = 0;
-@@ -910,6 +1045,7 @@ private:
+@@ -910,6 +1049,7 @@ private:
  		uint64_t              upload_splits = 0;
  		std::atomic<uint64_t> verify_checks {0};
  		std::atomic<uint64_t> verify_conflicts {0};
@@ -2849,7 +2933,7 @@ index 5194b4bf..3ef1d9c4 100644
  	uint64_t         track_addr     = 0;
  	uint64_t         track_addr_end = 0;
 diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
-index 3ec93a4c..f488e116 100644
+index 3ec93a4c..7d7dc261 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
 +++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
 @@ -247,8 +247,11 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
@@ -2866,7 +2950,48 @@ index 3ec93a4c..f488e116 100644
  		                              : resource.formatted ? LookupOutcome::Texel
  		                                                   : outcome,
  		                              BufferLookupStats::Now() - lookup_start);
-@@ -2311,6 +2314,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+@@ -1868,7 +1871,14 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
+ 	    uint64_t {256} * 1024 * 1024,
+ 	    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
+ 	        (graphics.StorageMinAlignment() - 1));
++	// KYTY_DISPATCH_RUN (renderCompute.cpp): bindings the dispatch continuation takes as they are.
++	const auto* reuse = m_dispatch_reuse;
++	EXIT_IF(reuse != nullptr && reuse->size() != program.info.buffers.size());
+ 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
++		if (reuse != nullptr && (*reuse)[i] != 0) {
++			prepared.buffer_sources.push_back(m_dispatch_run.sources[i]);
++			continue;
++		}
+ 		uint64_t address = 0;
+ 		uint64_t size    = 0;
+ 		if (use_plan) {
+@@ -2242,6 +2252,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+ 			const auto& source   = prepared.buffer_sources[i];
+ 			const auto& resource = program.info.buffers[i];
++			if (m_dispatch_reuse != nullptr && (*m_dispatch_reuse)[i] != 0) {
++				continue;
++			}
+ 			if (source.address != 0 && source.size != 0 && !resource.written && !resource.formatted) {
+ 				cache.PrefetchReadBindingHint(source.address, source.size);
+ 			}
+@@ -2251,7 +2264,15 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	CommitStats::StepMark(CommitStats::Step::RbHead);
+ 	const auto* uniform_binding = ShaderRecompiler::IR::FindBinding(
+ 	    program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
++	// KYTY_DISPATCH_RUN (renderCompute.cpp): the previous dispatch's descriptor and offset.
++	const auto* reuse = m_dispatch_reuse;
++	EXIT_IF(reuse != nullptr && reuse->size() != program.info.buffers.size());
+ 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
++		if (reuse != nullptr && (*reuse)[i] != 0) {
++			prepared.buffers.push_back(m_dispatch_run.infos[i]);
++			pack_memory_offset(i, m_dispatch_run.offsets[i]);
++			continue;
++		}
+ 		uint32_t buffer_offset = 0;
+ 		const std::vector<GuestRange>* written = nullptr;
+ 		// Read-only bindings return nullptr without consulting the write proof.
+@@ -2311,6 +2332,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
  	const auto& snapshot = *prepared.runtime->resources;
  	auto&       images   = prepared.images;
  	EXIT_IF(images.size() != program.info.images.size());
@@ -2876,7 +3001,7 @@ index 3ec93a4c..f488e116 100644
  	auto& texture_cache = m_context.GetTextureCache();
  	// KYTY_DRAW_SEQUENCE_FAST (textures): when every binding would get TryAcquireView's hit and
  	// nothing else (TextureBindingMemo::TryRepeatViews, one texture-cache lock for the stage).
-@@ -3144,6 +3150,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+@@ -3144,6 +3168,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
  			pass->descriptor_ticks += CpGaps::Tsc() - descriptor_start;
  		}
  	}
@@ -3829,7 +3954,7 @@ index 00000000..351efed1
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_TEXTUREHEAP_H_
 diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
-index 616078de..cb127453 100644
+index 616078de..3b03fd0e 100644
 --- a/src/graphics/host_gpu/renderer/render.h
 +++ b/src/graphics/host_gpu/renderer/render.h
 @@ -12,6 +12,7 @@
@@ -3840,7 +3965,17 @@ index 616078de..cb127453 100644
  #include "graphics/host_gpu/renderer/pipeline/textureSetCache.h"
  #include "graphics/host_gpu/renderer/renderTarget.h"
  #include "graphics/host_gpu/vulkanCommon.h"
-@@ -383,6 +384,10 @@ public:
+@@ -311,6 +312,9 @@ public:
+ 	// returns true and 	ake is set, the pending request was dropped: the caller skips its
+ 	// ShaderWriteHazard request and keeps its own ShaderAccess request after the dispatch.
+ 	[[nodiscard]] bool TakeDispatchOverlap(bool lds, bool take) const;
++	// Whether the chain NoteGuestDispatch() opened is still open (nothing else happened in this
++	// command buffer since the last direct dispatch). Does not close it (KYTY_DISPATCH_RUN).
++	[[nodiscard]] bool DispatchOverlapOpen() const noexcept { return m_overlap_open; }
+ 	// Whether anything is pending, and whether queued upload copies are (RequestUploadCopy).
+ 	[[nodiscard]] bool HasPendingBarriers() const noexcept { return !m_pending.Empty(); }
+ 	[[nodiscard]] bool HasPendingUploads() const noexcept { return !m_pending.uploads.empty(); }
+@@ -383,6 +387,10 @@ public:
  	// descriptor update of set 0 at that bind point, both of which go through this class.
  	void BindDescriptorSet(vk::PipelineBindPoint point, vk::PipelineLayout layout,
  	                       vk::DescriptorSet set);
@@ -3851,7 +3986,7 @@ index 616078de..cb127453 100644
  	// Records vkCmdPushConstants(layout, stages, 0, size, data) unless the last update recorded
  	// in this command buffer was exactly this one and no other update can have been recorded
  	// since (KYTY_PUSH_CONSTANT_SHADOW). Other recorders reach the native handle only through
-@@ -1212,6 +1217,22 @@ private:
+@@ -1212,6 +1220,22 @@ private:
  	// fresh: the writes refer to an upload made for this command (KYTY_SET_REUSE_FRESH).
  	void CommitDescriptorSet(CommandBuffer& buffer, vk::PipelineBindPoint point,
  	                         const PipelineCache::Pipeline& pipeline, bool fresh);
@@ -3874,8 +4009,47 @@ index 616078de..cb127453 100644
  	// Records the metadata clears a dispatch's buffer writes establish; whether it recorded one
  	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
  	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
+@@ -1522,6 +1546,38 @@ private:
+ 	bool          m_run_prev_valid     = false; // m_run.valid when the committed draw began
+ 	bool          m_run_active         = false; // the draw takes the delta path
+ 	uint64_t      m_rebind_epoch       = 0;     // KYTY_REBIND_AFTER_JOIN: UnregisterEpoch at resolution
++	// KYTY_DISPATCH_RUN (renderCompute.cpp): the resolved buffer bindings of the last direct
++	// dispatch, reused by the next dispatch of the same program in the same open overlap chain.
++	struct DispatchRunRecord {
++		bool                                               valid = false;
++		const CommandBuffer*                               buffer = nullptr;
++		uint64_t                                           tick = 0;
++		const ShaderRecompiler::IR::CompiledShaderInfo*    program = nullptr;
++		uint64_t                                           shader_hash = 0;
++		const void*                                        pipeline = nullptr;
++		std::array<uint32_t, 3>                            groups {};
++		uint64_t                                           sync_epoch = 0;
++		uint64_t                                           unregister_epoch = 0;
++		uint64_t                                           vm_generation = 0;
++		std::vector<ShaderRecompiler::IR::DescriptorValue> words;
++		std::vector<uint32_t>                              user_data;     // write-range proof inputs
++		std::vector<uint32_t>                              flattened_srt; // (snapshot)
++		std::vector<PreparedBindings::BufferSource>        sources;
++		std::vector<vk::DescriptorBufferInfo>              infos;
++		std::vector<uint32_t>                              offsets;
++		std::vector<uint64_t>                              signatures;
++	};
++	DispatchRunRecord m_dispatch_run;
++	// Set by DispatchDirect around FindBuffers/RebindBuffers (null otherwise): per binding, 1 when
++	// it is taken from m_dispatch_run instead of being resolved.
++	const std::vector<uint8_t>* m_dispatch_reuse = nullptr;
++	std::vector<uint8_t>        m_dispatch_reuse_mask;
++	// KYTY_DISPATCH_RUN: the continuation certificate of the dispatch being executed (false: none);
++	// fills m_dispatch_reuse_mask. RecordDispatchRun stores the dispatch for the next one.
++	bool DispatchRunCertificate(const CommandBuffer& buffer, bool chain_open, const void* pipeline,
++	                            const PreparedBindings& bindings);
++	void RecordDispatchRun(const CommandBuffer& buffer, const void* pipeline,
++	                       const PreparedBindings& bindings);
+ 	bool          m_run_verify         = false; // verify mode: the draw would have continued
+ 	uint64_t      m_run_key            = 0;     // the committed draw's structure key (the engine)
+ 	uint64_t      m_run_targets_key    = 0;     // and its registers' part (KYTY_DRAW_RUN_TARGETS)
 diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
-index 94444cce..ea529960 100644
+index 94444cce..b3a21884 100644
 --- a/src/graphics/host_gpu/renderer/renderCompute.cpp
 +++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
 @@ -12,6 +12,7 @@
@@ -3886,7 +4060,24 @@ index 94444cce..ea529960 100644
  #include "graphics/host_gpu/graphicContext.h"
  #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
  #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
-@@ -100,6 +101,146 @@ static void CountDispatchOverlap(bool unordered, bool enabled) {
+@@ -23,6 +24,7 @@
+ #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/host_gpu/syncEpoch.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ #include "graphics/shader/recompiler/CodegenOptions.h"
+ #include "graphics/shader/recompiler/ir/ShaderIR.h"
+@@ -36,6 +38,8 @@
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+ 
+ #include <algorithm>
++#include <format>
++#include <string>
+ #include <tuple>
+ #include <array>
+ #include <atomic>
+@@ -100,6 +104,395 @@ static void CountDispatchOverlap(bool unordered, bool enabled) {
  	PrintDispatchOverlap(enabled);
  }
  
@@ -3904,6 +4095,255 @@ index 94444cce..ea529960 100644
 +		return value != nullptr && std::strcmp(value, "1") == 0;
 +	}();
 +	return enabled;
++}
++
++// KYTY_DISPATCH_TRACE=<shader hash hex> (diagnostic, default off): one stdout line per direct
++// dispatch of that program (first KYTY_DISPATCH_TRACE_COUNT, default 3000): scheduler tick,
++// whether it overlapped the previous dispatch (nothing recorded between them), workgroups, and each
++// buffer binding's resolved guest range and access; "=" marks a binding equal to the previous
++// traced dispatch's. Shows which resources change inside a run of dispatches of one program.
++static uint64_t DispatchTraceHash() {
++	static const uint64_t hash = [] {
++		const auto* value = std::getenv("KYTY_DISPATCH_TRACE");
++		return value != nullptr ? std::strtoull(value, nullptr, 16) : uint64_t {0};
++	}();
++	return hash;
++}
++
++static void TraceDispatch(uint64_t tick, bool overlap, uint32_t gx, uint32_t gy, uint32_t gz,
++                          const PreparedBindings& bindings,
++                          const ShaderRecompiler::IR::ShaderInfo& info) {
++	static const uint64_t limit = [] {
++		const auto* value = std::getenv("KYTY_DISPATCH_TRACE_COUNT");
++		return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {3000};
++	}();
++	static uint64_t                                 count = 0;
++	static std::vector<PreparedBindings::BufferSource> previous;
++	if (count++ >= limit) {
++		return;
++	}
++	std::string line = std::format("DispatchTrace {} tick {} {} groups {}x{}x{} |", count, tick,
++	                               overlap ? "overlap" : "ordered", gx, gy, gz);
++	for (size_t i = 0; i < bindings.buffer_sources.size(); i++) {
++		const auto& source = bindings.buffer_sources[i];
++		const bool  same   = i < previous.size() && previous[i].address == source.address &&
++		                  previous[i].size == source.size;
++		const bool written = i < info.buffers.size() && info.buffers[i].written;
++		line += std::format(" {}{}0x{:x}+0x{:x}", same ? "=" : "", written ? "W:" : "R:",
++		                    source.address, source.size);
++	}
++	std::printf("%s\n", line.c_str());
++	previous = bindings.buffer_sources;
++}
++
++// KYTY_DISPATCH_RUN=1 (default off; =2 or verify: verify mode): the dispatch continuation. A direct
++// dispatch of the same compiled program and pipeline as the direct dispatch just before it, in the
++// same command buffer and scheduler tick, with nothing else executed in between (the overlap chain
++// NoteGuestDispatch opened is still open: every other command-processor operation closes it), takes
++// that dispatch's resolved buffer bindings (guest range, buffer, descriptor, offset) instead of
++// resolving them again, for each binding whose
++//  - V# words are unchanged (so is the guest range while the VM ranges generation is unchanged);
++//  - guest range has the MemoryTracker::RangeSignature it had after the previous dispatch's
++//    bindings were resolved (no tracker transition since: no upload, GPU-dirty mark, readback,
++//    hot-page change or write fault in the range's regions);
++//  - and, for a written binding with a bounded write-range proof, the same user data, flattened
++//    SRT and workgroup count (the proof's inputs; without one it is written in full either way).
++// The sync epoch apart from the dispatch packets' own advances (SyncEpoch::CurrentExceptDispatches:
++// no ordering point since) and the buffer cache's unregister epoch (no buffer retired, so a
++// recorded buffer still holds its range at the same offset) must be unchanged as well. The skipped
++// work would repeat the previous dispatch's: the same buffer and offset, nothing to upload (guest
++// CPU writes that do not fault race the dispatches within a sync epoch, as for the read binding
++// memo), and the same GPU-write marks and image invalidations at the same tick. A small CPU-dirty
++// read the normal path would copy to the stream ring again takes the previous dispatch's copy, made
++// in the same tick (the ring keeps it through its tick). Bindings that differ
++// (in a morph-style run, the small constant buffer that moves every dispatch) are resolved as
++// before. Programs with images, samplers, BDA or GDS never continue. A retirement during the
++// resolution of the other bindings resolves all of them again.
++// Verify: every continuation resolves its bindings normally and compares the bindings it would have
++// taken (a retirement during that resolution makes a difference a race, not a mismatch).
++// Summary every 100,000 eligible dispatches: "Kyty dispatch run: ...".
++static uint32_t DispatchRunMode() {
++	static const uint32_t mode = [] {
++		const auto* value = std::getenv("KYTY_DISPATCH_RUN");
++		if (value == nullptr) {
++			return 0u;
++		}
++		if (std::strcmp(value, "1") == 0) {
++			return 1u;
++		}
++		if (std::strcmp(value, "2") == 0 || std::strcmp(value, "verify") == 0) {
++			return 2u;
++		}
++		return 0u;
++	}();
++	return mode;
++}
++
++namespace {
++
++struct DispatchRunTotals {
++	uint64_t eligible          = 0;
++	uint64_t no_record         = 0;
++	uint64_t no_chain          = 0;
++	uint64_t other_program     = 0;
++	uint64_t epochs            = 0; // the sync epoch
++	uint64_t epoch_unregister  = 0;
++	uint64_t epoch_vm          = 0;
++	uint64_t nothing_equal     = 0;
++	// Bindings resolved by a continuation: other V# words, other user data or workgroups (written),
++	// tracker signature moved (read / written).
++	uint64_t miss_words        = 0;
++	uint64_t miss_user         = 0;
++	uint64_t miss_groups       = 0;
++	uint64_t miss_sig_read     = 0;
++	uint64_t miss_sig_written  = 0;
++	uint64_t continued         = 0;
++	uint64_t taken             = 0;
++	uint64_t resolved          = 0;
++	uint64_t retired           = 0;
++	uint64_t verify_checks     = 0;
++	uint64_t verify_races      = 0;
++	uint64_t verify_stream     = 0; // an earlier stream copy of the same range (not a mismatch)
++	uint64_t verify_mismatches = 0;
++};
++
++DispatchRunTotals g_dispatch_run; // GPU thread only
++
++void PrintDispatchRun() {
++	const auto& t = g_dispatch_run;
++	if (t.eligible % 100000 != 0) {
++		return;
++	}
++	std::printf("Kyty dispatch run: %" PRIu64 " eligible, %" PRIu64 " continued (%" PRIu64
++	            " bindings taken, %" PRIu64 " resolved, %" PRIu64
++	            " resolved again after a retirement); not continued: %" PRIu64 " first, %" PRIu64
++	            " chain closed, %" PRIu64 " other program, %" PRIu64 " sync epoch, %" PRIu64
++	            " retirement, %" PRIu64 " VM ranges, %" PRIu64
++	            " nothing equal; verify %" PRIu64 " checks, %" PRIu64 " earlier stream copies, %" PRIu64
++	            " races, %" PRIu64 " mismatches\n",
++	            t.eligible, t.continued, t.taken, t.resolved, t.retired, t.no_record, t.no_chain,
++	            t.other_program, t.epochs, t.epoch_unregister, t.epoch_vm, t.nothing_equal,
++	            t.verify_checks, t.verify_stream, t.verify_races, t.verify_mismatches);
++	std::printf("Kyty dispatch run: bindings resolved by checked dispatches: %" PRIu64
++	            " other V#, %" PRIu64 " other user data, %" PRIu64 " other workgroups (written), %" PRIu64
++	            " read / %" PRIu64 " written range signature moved\n",
++	            t.miss_words, t.miss_user, t.miss_groups, t.miss_sig_read, t.miss_sig_written);
++	std::fflush(stdout);
++}
++
++uint32_t PackedMemoryOffset(const PreparedBindings& bindings, uint32_t offset_dword, uint32_t index) {
++	return (bindings.shader_data[offset_dword + index / 4u] >> ((index % 4u) * 8u)) & 0xffu;
++}
++
++} // namespace
++
++bool RenderExecutor::DispatchRunCertificate(const CommandBuffer& buffer, bool chain_open,
++                                            const void* pipeline, const PreparedBindings& bindings) {
++	auto&       totals   = g_dispatch_run;
++	const auto& run      = m_dispatch_run;
++	const auto& program  = *bindings.runtime->program;
++	const auto& snapshot = *bindings.runtime->resources;
++	if (!chain_open || run.buffer != &buffer ||
++	    run.tick != m_context.GetCommandScheduler().CurrentTick()) {
++		totals.no_chain++;
++		return false;
++	}
++	const auto count = program.info.buffers.size();
++	if (run.program != &program || run.shader_hash != program.shader_hash ||
++	    run.pipeline != pipeline || run.words.size() != count || snapshot.buffers.size() != count) {
++		totals.other_program++;
++		return false;
++	}
++	auto& cache = m_context.GetBufferCache();
++	if (!SyncEpoch::Enabled() || run.sync_epoch != SyncEpoch::CurrentExceptDispatches()) {
++		totals.epochs++;
++		return false;
++	}
++	if (run.unregister_epoch != cache.UnregisterEpoch()) {
++		totals.epoch_unregister++;
++		return false;
++	}
++	if (run.vm_generation != LibKernel::Memory::VirtualRangesGeneration()) {
++		totals.epoch_vm++;
++		return false;
++	}
++	// The write-range proof's inputs (ResolveWrittenRanges): a written binding without a bounded
++	// proof is written in full whatever they are.
++	const bool same_user   = snapshot.user_data == run.user_data &&
++	                       snapshot.flattened_srt == run.flattened_srt;
++	const bool same_groups = bindings.has_dispatch_groups && bindings.dispatch_groups == run.groups;
++	m_dispatch_reuse_mask.assign(count, 0);
++	uint64_t taken = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		if (!(snapshot.buffers[i] == run.words[i])) {
++			totals.miss_words++;
++			continue;
++		}
++		if (program.info.buffers[i].written && !(same_user && same_groups)) {
++			const auto* proof = program.write_ranges.Find(i);
++			if (proof != nullptr && proof->bounded) {
++				(same_user ? totals.miss_groups : totals.miss_user)++;
++				continue;
++			}
++		}
++		const auto& source = run.sources[i];
++		if (source.address != 0 && source.size != 0) {
++			const auto signature = cache.RangeSignature(source.address, source.size);
++			if (signature == 0 || signature != run.signatures[i]) {
++				(program.info.buffers[i].written ? totals.miss_sig_written : totals.miss_sig_read)++;
++				continue;
++			}
++		}
++		m_dispatch_reuse_mask[i] = 1;
++		taken++;
++	}
++	if (taken == 0) {
++		totals.nothing_equal++;
++		return false;
++	}
++	totals.continued++;
++	totals.taken += taken;
++	totals.resolved += count - taken;
++	return true;
++}
++
++void RenderExecutor::RecordDispatchRun(const CommandBuffer& buffer, const void* pipeline,
++                                       const PreparedBindings& bindings) {
++	auto&       run         = m_dispatch_run;
++	const auto& program     = *bindings.runtime->program;
++	const auto& snapshot    = *bindings.runtime->resources;
++	const auto  count       = static_cast<uint32_t>(program.info.buffers.size());
++	const auto  user_dwords = program.bindings.memory_offset_dword;
++	if (count == 0 || bindings.buffer_sources.size() != count || bindings.buffers.size() != count ||
++	    snapshot.buffers.size() != count ||
++	    bindings.shader_data.size() < user_dwords + (count + 3u) / 4u) {
++		return;
++	}
++	auto& cache          = m_context.GetBufferCache();
++	run.buffer           = &buffer;
++	run.tick             = m_context.GetCommandScheduler().CurrentTick();
++	run.program          = &program;
++	run.shader_hash      = program.shader_hash;
++	run.pipeline         = pipeline;
++	run.groups           = bindings.dispatch_groups;
++	run.sync_epoch       = SyncEpoch::CurrentExceptDispatches();
++	run.unregister_epoch = cache.UnregisterEpoch();
++	run.vm_generation    = LibKernel::Memory::VirtualRangesGeneration();
++	run.words.assign(snapshot.buffers.begin(), snapshot.buffers.end());
++	run.user_data     = snapshot.user_data;
++	run.flattened_srt = snapshot.flattened_srt;
++	run.sources = bindings.buffer_sources;
++	run.infos   = bindings.buffers;
++	run.offsets.resize(count);
++	run.signatures.resize(count);
++	for (uint32_t i = 0; i < count; i++) {
++		const auto& source = bindings.buffer_sources[i];
++		run.offsets[i]     = PackedMemoryOffset(bindings, user_dwords, i);
++		run.signatures[i]  = source.address != 0 && source.size != 0
++		                         ? cache.RangeSignature(source.address, source.size)
++		                         : 0;
++	}
++	run.valid = true;
 +}
 +
 +namespace {
@@ -4033,7 +4473,7 @@ index 94444cce..ea529960 100644
  static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
                                   GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
  	for (uint32_t i = 0; i < sources.size(); ++i) {
-@@ -389,6 +530,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -389,7 +782,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  		return;
  	}
  
@@ -4041,9 +4481,15 @@ index 94444cce..ea529960 100644
 +	    sh_ctx.GetCs().cs_regs.data_addr,
 +	    uint64_t {thread_group_x} * uint64_t {thread_group_y} * uint64_t {thread_group_z});
  	RenderLockGuard lock(m_context.GetMutex());
++	// KYTY_DISPATCH_RUN: whether nothing happened since the previous direct dispatch (read before
++	// anything below can record), and its record, which only this dispatch may continue.
++	const auto run_mode   = DispatchRunMode();
++	const bool chain_open = run_mode != 0 && buffer.DispatchOverlapOpen();
++	const bool had_run    = std::exchange(m_dispatch_run.valid, false);
  	// KYTY_DRAW_RUN: a dispatch ends the run of the draws before it (drawPrep/drawRun.h).
  	BeginDrawRun();
-@@ -466,6 +610,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
+@@ -466,6 +867,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  
  	const auto& program   = *input_info.stage.program;
  	const auto& resources = *input_info.stage.resources;
@@ -4054,7 +4500,123 @@ index 94444cce..ea529960 100644
  	// A recorded metadata clear consumes the dispatch unless KYTY_COMPUTE_META_CLEAR_DISPATCH keeps
  	// its guest writes (upstream 01ce97388).
  	if (UpdateComputeMetaClears(input_info, buffer) && !ComputeMetaClearDispatchEnabled()) {
-@@ -801,6 +949,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -520,6 +925,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	// The native dispatch size bounds workgroup ids for write-range proofs.
+ 	bindings.dispatch_groups     = {thread_group_x, thread_group_y, thread_group_z};
+ 	bindings.has_dispatch_groups = true;
++	// KYTY_DISPATCH_RUN: programs whose only resources are buffers (and user data).
++	const bool run_eligible =
++	    run_mode != 0 && program.info.images.empty() && program.info.samplers.empty() &&
++	    !program.info.uses_dma && !program.info.bda_writes &&
++	    ShaderRecompiler::IR::FindBinding(program.bindings,
++	                                      ShaderRecompiler::IR::DescriptorBindingKind::Gds) == nullptr;
++	bool run_continue = false;
++	if (run_eligible) {
++		g_dispatch_run.eligible++;
++		if (!had_run) {
++			g_dispatch_run.no_record++;
++		} else {
++			run_continue = DispatchRunCertificate(buffer, chain_open, pipeline_or_null, bindings);
++		}
++		if (run_continue && run_mode == 1) {
++			m_dispatch_reuse = &m_dispatch_reuse_mask;
++		}
++		PrintDispatchRun();
++	}
+ 	FindBuffers(bindings);
+ 	CpGaps::Phase(CpGaps::Cat::DispatchBda);
+ 	if (program.info.uses_dma) {
+@@ -543,6 +967,67 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	BindComputeLds(input_info, bindings, input_info.workgroup_counts);
+ 	m_rebind_epoch = m_context.GetBufferCache().UnregisterEpoch();
+ 	RebindBuffers(bindings);
++	if (m_dispatch_reuse != nullptr) {
++		// KYTY_DISPATCH_RUN: a binding resolved above retired a buffer, which a taken binding may
++		// hold: all of them are resolved again.
++		m_dispatch_reuse = nullptr;
++		auto& cache      = m_context.GetBufferCache();
++		if (cache.UnregisterEpoch() != m_dispatch_run.unregister_epoch) {
++			g_dispatch_run.retired++;
++			FindBuffers(bindings);
++			m_rebind_epoch = cache.UnregisterEpoch();
++			RebindBuffers(bindings);
++		}
++	} else if (run_continue && run_mode == 2) {
++		// KYTY_DISPATCH_RUN verify: the bindings resolved normally against the ones taken.
++		const auto& run         = m_dispatch_run;
++		const auto  user_dwords = program.bindings.memory_offset_dword;
++		const bool  raced = m_context.GetBufferCache().UnregisterEpoch() != run.unregister_epoch;
++		for (uint32_t i = 0; i < m_dispatch_reuse_mask.size(); i++) {
++			if (m_dispatch_reuse_mask[i] == 0) {
++				continue;
++			}
++			g_dispatch_run.verify_checks++;
++			const auto& a      = bindings.buffer_sources[i];
++			const auto& b      = run.sources[i];
++			const auto  offset = PackedMemoryOffset(bindings, user_dwords, i);
++			if (a.address == b.address && a.size == b.size && a.id == b.id &&
++			    bindings.buffers[i] == run.infos[i] && offset == run.offsets[i]) {
++				continue;
++			}
++			// A small CPU-dirty read is copied to the stream ring each time: the taken binding is
++			// the previous dispatch's copy of the same range, made in the same tick (the ring
++			// keeps it), and bytes written since without a fault race both dispatches.
++			const auto stream =
++			    m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream).Handle();
++			if (a.address == b.address && a.size == b.size && a.id == b.id &&
++			    bindings.buffers[i].buffer == stream && run.infos[i].buffer == stream &&
++			    bindings.buffers[i].range == run.infos[i].range && offset == run.offsets[i]) {
++				g_dispatch_run.verify_stream++;
++				continue;
++			}
++			if (raced) {
++				g_dispatch_run.verify_races++;
++				continue;
++			}
++			if (g_dispatch_run.verify_mismatches++ < 16) {
++				std::printf("Kyty dispatch run MISMATCH: shader 0x%016" PRIx64
++				            " binding %u (%s): range 0x%" PRIx64 "+0x%" PRIx64
++				            " / 0x%" PRIx64 "+0x%" PRIx64 ", buffer offset 0x%" PRIx64
++				            " / 0x%" PRIx64 ", range 0x%" PRIx64 " / 0x%" PRIx64
++				            ", memory offset %u / %u, same id %d\n",
++				            program.shader_hash, i,
++				            program.info.buffers[i].written ? "written" : "read", a.address,
++				            a.size, b.address, b.size,
++				            static_cast<uint64_t>(bindings.buffers[i].offset),
++				            static_cast<uint64_t>(run.infos[i].offset),
++				            static_cast<uint64_t>(bindings.buffers[i].range),
++				            static_cast<uint64_t>(run.infos[i].range), offset, run.offsets[i],
++				            a.id == b.id ? 1 : 0);
++				std::fflush(stdout);
++			}
++		}
++	}
+ 	// KYTY_REBIND_AFTER_JOIN: a later binding's lookup joined a buffer an earlier one resolved.
+ 	if (RebindAfterJoinEnabled()) {
+ 		auto& cache = m_context.GetBufferCache();
+@@ -579,6 +1064,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	const bool overlap_enabled = DispatchOverlapEnabled();
+ 	const bool overlap         = buffer.TakeDispatchOverlap(no_overlap, overlap_enabled);
+ 	CountDispatchOverlap(overlap, overlap_enabled);
++	if (DispatchTraceHash() != 0 && DispatchTraceHash() == program.shader_hash) [[unlikely]] {
++		TraceDispatch(m_context.GetCommandScheduler().CurrentTick(), overlap, thread_group_x,
++		              thread_group_y, thread_group_z, bindings, program.info);
++	}
+ 	if (has_storage_writes && !(overlap && overlap_enabled)) {
+ 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
+ 		// while allowing the queue to execute asynchronously.
+@@ -679,6 +1168,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	if (program.info.bda_writes) {
+ 		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash);
+ 	}
++	if (run_eligible) {
++		// KYTY_DISPATCH_RUN: the next direct dispatch may continue this one.
++		RecordDispatchRun(buffer, pipeline_or_null, bindings);
++	}
+ 	// A proven uniform buffer fill leaves a known value (e.g. DCC fast-clear codes). Recording
+ 	// it lets consumers skip reading the range back while nothing else writes it.
+ 	{
+@@ -801,6 +1294,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
  	}
  	auto& pipeline = *pipeline_or_null;
  	auto& bindings = m_compute_bindings;
@@ -4369,6 +4931,46 @@ index 58dddcc0..599fe629 100644
  } // namespace Libs::Graphics
  
  #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_THREADSAMPLER_H_
+diff --git a/src/graphics/host_gpu/syncEpoch.h b/src/graphics/host_gpu/syncEpoch.h
+index 61898b37..bc728501 100644
+--- a/src/graphics/host_gpu/syncEpoch.h
++++ b/src/graphics/host_gpu/syncEpoch.h
+@@ -30,6 +30,7 @@ namespace Libs::Graphics::SyncEpoch {
+ namespace Detail {
+ inline std::atomic<uint64_t> g_epoch {1};
+ inline std::atomic<uint64_t> g_submission {1};
++inline std::atomic<uint64_t> g_non_dispatch {1};
+ } // namespace Detail
+ 
+ // KYTY_SYNC_EPOCH=0 disables every consumer of the epoch (they then check on every use).
+@@ -48,10 +49,27 @@ inline std::atomic<uint64_t> g_submission {1};
+ 
+ // Any thread. The RMW orders the new epoch before whatever the caller does next.
+ inline void Advance() noexcept {
++	Detail::g_non_dispatch.fetch_add(1, std::memory_order_acq_rel);
+ 	Detail::g_epoch.fetch_add(1, std::memory_order_acq_rel);
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::SyncEpochAdvances);
+ }
+ 
++// The epoch advance before a DISPATCH_DIRECT packet. The classifier calls direct dispatches fences
++// (packetClass.h), but a dispatch does not order guest CPU writes against the GPU work after it:
++// it neither waits on memory nor writes memory from the command processor (its shader's writes are
++// GPU writes, tracked as such). Advances the epoch as Advance() does, but not the count below.
++inline void AdvanceForDirectDispatch() noexcept {
++	Detail::g_epoch.fetch_add(1, std::memory_order_acq_rel);
++	Profiler::CountFrameEvent(Profiler::FrameEvent::SyncEpochAdvances);
++}
++
++// Every advance but the direct-dispatch ones (KYTY_DISPATCH_RUN, renderCompute.cpp): unchanged
++// between two direct dispatches means no ordering point but the dispatch packets themselves passed
++// in between. Starts at 1; never 0.
++[[nodiscard]] inline uint64_t CurrentExceptDispatches() noexcept {
++	return Detail::g_non_dispatch.load(std::memory_order_acquire);
++}
++
+ // Guest submissions started: the GPU thread advances this at the first slice of every queue
+ // submission (GuestGpu::Process, ProcessSequenced), coarser than the epoch, which also advances
+ // at every fence inside a submission. Only KYTY_BDA_SYNC_PER_SUBMISSION reads it
 diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
 index 4298995a..8665131f 100644
 --- a/src/graphics/presentation/videoOut.cpp

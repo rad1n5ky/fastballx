@@ -2,6 +2,39 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – Dispatch continuation: the morph shader's flood, first cut (-19 % per dispatch)
+
+What a run of `cs:0xe2dac2006a9b042f` dispatches looks like (`KYTY_DISPATCH_TRACE`, menu run101): 98.6 % follow
+the previous one with nothing in between (no barrier), and in 84 % only buffer 0 changes, a 16-byte constant
+whose address steps by 0x10 through a ring the game writes. The other bindings (constants, ~16 KiB target data,
+a 3 MiB static block, the written output) are the same. Kyty still resolved all six every time: about 3.6 us of
+command thread per dispatch, 57 % of it in `RebindBuffers` (`ObtainBuffer` 67 % of that).
+
+Fix (Kyty patch 0001, `KYTY_DISPATCH_RUN`, on in `hybrid-env.cmd`): a direct dispatch of the same program and
+pipeline right after another one, in the same command buffer and tick with the overlap chain still open, takes the
+earlier one's resolved bindings (range, buffer, descriptor, offset) for every binding whose V# is unchanged and
+whose range's tracker signature has not moved. A written binding with a bounded write-range proof also needs the
+same user data, SRT and workgroups. Kyty's sync epoch advanced at every dispatch packet, which made two dispatches
+never comparable, so `SyncEpoch` now also counts advances excluding direct dispatches
+(`CurrentExceptDispatches`). A dispatch packet neither waits on memory nor writes it from the command processor,
+so it orders no CPU write.
+
+Evidence:
+- Verify mode (`KYTY_DISPATCH_RUN=2`, hybrid-run112): 4.0 million taken bindings compared with a normal
+  resolution, 0 mismatches. 2.9 million of them are the previous dispatch's stream copy of a small CPU-written
+  range made in the same tick (allowed: the ring keeps it, and unfaulted writes race both dispatches).
+- Menu A/B, alternating (hybrid-run107/109 off, 108/110 on, last 60 s): e2dac2 3.63/3.57 -> 2.90/2.97 us a
+  dispatch, `fc2b8b` 3.3 -> 2.9 us, `disp.rebind` 2.64/2.57 -> 2.32/2.34 ms a frame. The menu frame period is
+  unchanged (vsync-bound, median 16.9 ms).
+- In the match capture that shader runs 3,000+ times a heavy frame, so this is about 1.5-3 ms of command thread
+  per heavy frame.
+
+Why only 19 %: 59 % of eligible dispatches continue, taking 3.4 bindings and resolving 2.9. What is still resolved
+is real per-dispatch work: the moving constant (a new stream copy), and written outputs whose write-range proof
+depends on per-dispatch user data (each dispatch writes another slice: 1.6 million "other user data" in
+run112). The next step for this shader is merging a run into one dispatch (a per-workgroup table of the moving
+constant and slice), which would also cut GPU time.
+
 ## 2026-12-04 – What actually makes heavy scenes slow (the match capture, ranked)
 
 Source: the user's match `work/scratch/profile-b-20261204-081724-408` (391 s, mode b: CP sampler on, so command-thread

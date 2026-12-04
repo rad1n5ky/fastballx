@@ -69,6 +69,13 @@ rem materialization, permutation) leaves the command thread, under the same cert
 rem Kyty's preset because Astro Bot has ~270 dispatches a frame; MLB has ~1,500-3,500. Menu A/B
 rem (hybrid-run31/32): 4.0 -> 3.1 us of command thread per dispatch, 98 % prepared.
 if not defined KYTY_DRAW_PREP_DISPATCH set "KYTY_DRAW_PREP_DISPATCH=1"
+rem Dispatch continuation (FastballX, Kyty patch 0001): a dispatch of the same shader right after another,
+rem with nothing in between, keeps the earlier one's resolved buffers wherever its V# and the memory state
+rem are unchanged (the morph shader cs:0xe2dac2006a9b042f runs 3,000-10,000 times a heavy frame). Menu A/B
+rem (hybrid-run107-110): 3.6 -> 2.9 us of command thread per dispatch of that shader; verify mode
+rem (KYTY_DISPATCH_RUN=2) compared 4 million taken bindings with no mismatch. Set KYTY_DISPATCH_RUN=0 to turn
+rem it off.
+if not defined KYTY_DISPATCH_RUN set "KYTY_DISPATCH_RUN=1"
 rem Shared buffers (FastballX, Kyty patch 0001): a small buffer the game and the GPU both keep writing (the
 rem 16 KiB one at 0x24d7e8000, behind most play spikes) gets the guest memory itself as its Vulkan memory
 rem (VK_EXT_external_memory_host), as on the console: its pages are never protected, so the game's
