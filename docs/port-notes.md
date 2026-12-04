@@ -2,6 +2,23 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – Ring buffers and hot pages: a dead end
+
+The match's write faults come from per-frame rings the game rewrites every 2-4 frames (fault map, hybrid-run136:
+the `0x1085…` blocks fault in exactly 99 of 398 frames, `0x1386…/0x1387…` every 2nd, `0x213…` about every 2.6th),
+each costing a fault, an unprotect and a re-protect. Kyty's hot pages (never protected, compared against a shadow
+at every upload) only take a page that faults in 3 consecutive frames, so none of these qualify. Making every
+faulting page hot (`KYTY_HOT_PAGE_FRAMES=1`, no fault-ahead, `KYTY_HOT_PAGE_QUIET_FRAMES=1000`,
+`KYTY_HOT_PAGE_CHECK_LIMIT=0`; hybrid-run140 against run136) took faults from 21 to 4 a frame and protection
+calls from 35 to 12, but 39.7 -> 29 fps: hot pages are compared at every binding that covers them, 30,000 page
+visits a frame, 99.8 % unchanged (the game rewrites the same bytes). With the default quiet demotion (run139)
+the pages fall back to tracking within 16 frames for that reason and fault again (135 faults a frame).
+Protection is not worth more work for now: in the user's own heavy match (profile-b, slow state) the fault map
+puts all of it at ~2 ms a frame (CP 0.5, upload worker 0.7, faults 0.8 on game threads).
+
+New diagnostic: a "Kyty hot pages" line with `KYTY_FAULT_COST_LOG` (pages promoted, refused, and why they left
+hot tracking: swept, quiet, settled, GPU upload, unaware read, written, untracked; upload visits and unchanged).
+
 ## 2026-12-04 – Morph dispatches batched into one (A3), and the slow page-protection state
 
 **Dispatch batching (Kyty patch 0001, `KYTY_DISPATCH_BATCH=1` with `KYTY_DISPATCH_BATCH_SHADER=e2dac2006a9b042f`,
