@@ -52,6 +52,42 @@ We rework the hybrid's GPU front end around Regaliant's two structural ideas, as
 2. **B1. `cs:0x17052baf`:** 5.9 ms a frame, ~30 % of steady GPU time. Fix the recompiler's code for it: indexed VGPRs as a real array instead of a switch ladder, and the SPIR-V size that follows from that.
 3. **B2.** Whatever B0 finds. Likely candidates from Regaliant's notes are GPU reads and writes of system memory across PCIe (imported or shared buffers), and large per-frame copies.
 
+## A1 in Kyty's terms (analysis, 2026-12-04, nothing built)
+
+What a binding costs now (smoke scene, port-notes "Where a draw's 10 us go now"): ~20,000 buffer bindings a
+frame, 130-540 ns each in the fast protection state (stream copy of a small CPU-written range 535 ns, cached hit
+139, texel 312, written ~2.4 us), ~0.4-0.6 us per buffer of a dispatch. Removing it is worth ~4-5 ms of a 24 ms
+command-thread frame here and more in the heavy block.
+
+Pieces Kyty already has:
+- A whole-memory upload pass, `BufferCache::SynchronizeBdaBuffers` (programs with address-based access): once
+  per sync epoch or per submission (`KYTY_BDA_SYNC_PER_SUBMISSION`), incremental through the fault dirty log
+  (`KYTY_BDA_DIRTY_LOG`), uploading every CPU-dirty page of the registered buffers. That is Regaliant's upload
+  model, already written and in use.
+- A sparse BDA page table (`KYTY_BDA_PAGETABLE_SPARSE=1`, on).
+
+The catch is not the binding side but how CPU writes are found. Kyty finds them by page protection: a page
+uploaded by the pass is protected again, and the next game write faults. MLB's per-frame rings (3-17 MiB in the
+match) are rewritten every 2-4 frames, so a mirror fed by the pass would fault on every ring page every few
+frames, the cost the hot-page experiment ran into (port-notes, "Ring buffers and hot pages"). Today's stream
+copies avoid it because a small CPU-dirty read leaves its pages dirty and unprotected. Regaliant has no such cost
+because it uses write-watching (`GetWriteWatch`), which Windows offers only for `VirtualAlloc(MEM_WRITE_WATCH)`
+private memory. AnyPS5/Kyty map guest memory as a section with alias views, where write-watch does not work.
+
+So A1 is in two parts, and the first decides whether the second pays:
+1. **A1a, write-watched guest memory (AnyPS5 + Kyty).** Back the GPU-visible guest ranges with write-watch
+   private memory (or keep the section and diff ring pages against a shadow at pass time, as hot pages do,
+   which is what cost CP time in run140). Without this, every page-granular upload scheme re-faults the rings.
+2. **A1b, epoch-synced bindings.** At the first draw or dispatch of a submission, run the whole-memory pass;
+   inside the submission a read binding of a range in a registered buffer is FindBuffer + offset, with no
+   tracker query, memo, or stream copy. Written bindings keep today's path (they are ~10 % of bindings).
+   Semantics: CPU writes made after the submit reach the GPU in the next submission
+   (`KYTY_BDA_SYNC_PER_SUBMISSION`'s rule, already accepted for BDA programs).
+
+Measure before building A1a: the number of distinct CPU-written pages a frame that bindings read (the stream
+copies' pages), and their fault rate if protected. If it is a few hundred pages a frame, protection-based A1b
+alone may be cheaper than the per-binding path.
+
 ## Order of work
 
 The B0 capture (`profile-g-20261204-124624-157`, wide shot at 105-145 s) changed the order. There the command thread spends 4.2 s of every 10 s in direct dispatches:

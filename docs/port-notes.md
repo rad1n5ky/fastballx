@@ -2,6 +2,21 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – Where a draw's 10 us go now (commit steps, smoke scene)
+
+Diagnostics build (`work/scratch/build_kyty_diag.cmd`, swapped in for one run by `work/scratch/diag_steps.sh`,
+release DLL put back after), `KYTY_CP_COMMIT_STATS=steps`, hybrid-run148, ~1,170 draws a frame. By draw-run
+class: continuation 348/f at 5.2 us, new pipeline 401/f at 16.2 us, structure change 266/f at 13.1 us, new
+instance 131/f at 20.4 us (the counters add ~10-30 ns a step). Summed over a frame the largest steps are buffer
+bindings (`rbbindings`) ~2.5 ms, stage preparation (textures, samplers) ~1.7, image views ~1.0, run candidate
+~0.8, vertex buffers ~0.75 ms; every other step is under 0.5 ms. No single step is worth a rework of its own.
+The Vulkan recorder thread (`KYTY_CP_RECORDER=1`) and six draw-prep workers are already on.
+
+Dispatches (`KYTY_DISPATCH_PROGRAM_STATS`, run141): cost grows with the program's buffer count, ~0.4-0.6 us a
+buffer binding (`85a341ea` 15 buffers 7.2 us, `e21b1ab3` 18 buffers 10.3 us, `6aff9a78` 16 buffers + 4 images
+11.9 us, `8e625f40` 6 buffers 4.3 us). So per-binding resolution is the common factor of both draws and
+dispatches: the A1 mirror (docs/big-gains-plan.md) is the lever, not another step-level shortcut.
+
 ## 2026-12-04 – Split waves (KYTY_WAVE64_WARPS=1) for the heavy shader: safe, to be measured in a match
 
 `cs:0x17052baf` is latency-bound: 18 one-wave workgroups, each run by 32 host threads that do two guest lanes
