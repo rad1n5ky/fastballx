@@ -3,10 +3,29 @@ setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0" || exit /b 1
 if /i "%~1"=="a" goto timeline
 if /i "%~1"=="b" goto attribution
-echo Usage: %~nx0 a^|b
+if /i "%~1"=="g" goto gpuframes
+echo Usage: %~nx0 a^|b^|g
 echo   a   Baseline timeline, no samplers
 echo   b   Bottleneck attribution, not for comparing FPS
+echo   g   GPU frames: what the GPU spends a frame on, every 5 s (for GPU-bound scenes)
 exit /b 2
+
+:gpuframes
+rem One GPU timestamp capture of a whole frame every 5 s, at most 60 (gpuops\: per-operation GPU time
+rem and shader), with dispatch counts by shader; no command-thread sampler, so GPU numbers stay close to
+rem normal play. Stay in the slow scene (a wide shot) for 20-30 s so several captures land in it.
+set "mode=g"
+set "KYTY_FAULT_MAP="
+set "KYTY_CP_PASS_STATS="
+set "KYTY_CP_SAMPLER="
+set "KYTY_CP_SAMPLER_DIR="
+set "KYTY_DISPATCH_PROGRAM_STATS=1"
+set "KYTY_TEXTURE_UPLOAD_STATS="
+set "KYTY_GPU_OP_PROFILE=5"
+set "KYTY_GPU_OP_PROFILE_MAX=60"
+set "KYTY_PIPELINE_STATS="
+set "KYTY_PROTECT_SLOW_US="
+goto common
 
 :timeline
 set "mode=a"
@@ -58,6 +77,10 @@ if "%mode%"=="b" (
     mkdir "%profile%\cp" || exit /b 1
     mkdir "%profile%\gpuops" || exit /b 1
     set "KYTY_CP_SAMPLER_DIR=%profile%\cp"
+    set "KYTY_GPU_OP_PROFILE_DIR=%profile%\gpuops"
+)
+if "%mode%"=="g" (
+    mkdir "%profile%\gpuops" || exit /b 1
     set "KYTY_GPU_OP_PROFILE_DIR=%profile%\gpuops"
 )
 

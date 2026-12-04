@@ -2,6 +2,37 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – Morph dispatches batched into one (A3), and the slow page-protection state
+
+**Dispatch batching (Kyty patch 0001, `KYTY_DISPATCH_BATCH=1` with `KYTY_DISPATCH_BATCH_SHADER=e2dac2006a9b042f`,
+on in `hybrid-env.cmd`).** The morph shader reads A (per-mesh constants, a CPU ring), BITS (~3 MiB packed
+deltas), TBL (per-mesh table), C (a 16-byte constant stepping by 0x10) and F (flags), and only does atomic adds
+into OUT (per character). Its dispatches are therefore order-independent. Back-to-back dispatches with the same
+BITS and OUT are collected (A, TBL, C and F as per-job windows into resolved buffers; ~33 per batch) and recorded
+as one dispatch of our own kernel `gpu_morph_batch.comp`, which finds its job by binary search over the
+workgroup prefix and decodes exactly as the guest shader does (bit-field reads across dword boundaries, the 5th
+channel when `F[0] & 1`). Any other op, a starved resolver, a stream end or a different shader flushes the batch
+first. `dispatchBatch.cpp` checks the program's resource layout once (6 buffers, one written atomic, A/BITS/TBL at
+user SGPRs 0/4/8) and every V# per dispatch; anything else takes the normal path.
+
+Evidence:
+- Verify mode (`KYTY_DISPATCH_BATCH=2`, hybrid-run115): the guest shader writes OUT, our kernel writes a copy, a
+  deferred compare: 41,477 batches (~1.4 million dispatches), 0 mismatches.
+- Match A/B, alternating (hybrid-run117/119 off, 118/120 on, last 50 s): e2dac2 3.06/3.20 -> 0.40/0.38 us of
+  command thread per dispatch; all dispatches 4.43/4.37 -> 3.62/3.57 us; the dispatch gap categories
+  (`disp.rebind+emit+bind+other`) 7.9/9.8 -> 6.6/6.3 ms a frame. The frame period of that scene is capped
+  (33 ms), so it does not move there; the gain is for the heavy scenes, where this shader runs 3,000-7,000
+  times a frame.
+
+**Slow page protection is a state of the PC, not of a shader.** `cs:0xe2b0a639` cost ~2-2.9 ms a dispatch in
+hybrid-run107-110 and 28 us in run113-120, with batching on or off. In runs 100-112, and in both of the user's
+heavy captures (profile-b, profile-g), Kyty's write tracking goes to "slow level 2": the ~15-37 tightening
+protection calls a frame take 200-450 us each instead of 3-15 us, and write faults 100-200 us instead of 20 us.
+Kyty's 1 ms startup benchmark is fast in all of them, the hypervisor is absent, so the slowness appears only
+under the running game. In profile-g that is ~8 ms a frame of protection calls on the command thread plus
+3-6 ms a frame of faults on game threads. Being measured next: Kyty's address-space lock versus the host call
+(`KYTY_PROTECT_SLOW_US`, hybrid-run121/122).
+
 ## 2026-12-04 – Dispatch continuation: the morph shader's flood, first cut (-19 % per dispatch)
 
 What a run of `cs:0xe2dac2006a9b042f` dispatches looks like (`KYTY_DISPATCH_TRACE`, menu run101): 98.6 % follow

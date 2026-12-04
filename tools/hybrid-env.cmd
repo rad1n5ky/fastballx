@@ -85,6 +85,14 @@ rem (the 208 KiB half-float arrays too), GPU work per frame unchanged (18.6 vs 1
 rem to turn it off.
 if not defined KYTY_SHARED_BUFFERS set "KYTY_SHARED_BUFFERS=1"
 if not defined KYTY_SHARED_BUFFERS_MAX_KB set "KYTY_SHARED_BUFFERS_MAX_KB=256"
+rem Dispatch batching (FastballX, Kyty patch 0001): back-to-back dispatches of the morph shader
+rem cs:0xe2dac2006a9b042f become one dispatch of our own kernel (gpu_morph_batch.comp) with a per-workgroup job
+rem table; its results are atomic adds, so their order does not matter. Verify mode (KYTY_DISPATCH_BATCH=2,
+rem hybrid-run115) compared 41,477 batches (~1.4 million dispatches) with the guest shader's output: no
+rem mismatch. Match A/B (hybrid-run117-120): 3.1 -> 0.4 us of command thread per dispatch of that shader,
+rem dispatch gaps 7.9-9.8 -> 6.3-6.6 ms a frame. Set KYTY_DISPATCH_BATCH=0 to turn it off.
+if not defined KYTY_DISPATCH_BATCH set "KYTY_DISPATCH_BATCH=1"
+if not defined KYTY_DISPATCH_BATCH_SHADER set "KYTY_DISPATCH_BATCH_SHADER=e2dac2006a9b042f"
 
 if exist "%~dp0kyty-preset.cmd" (
     call "%~dp0kyty-preset.cmd"

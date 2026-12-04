@@ -1,3 +1,31 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab8..e338649d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -502,6 +502,23 @@ add_custom_command(
+ )
+ list(APPEND kyty_emulator_src "${gpu_mesh_indirect_header}")
+ 
++# Dispatch batching (KYTY_DISPATCH_BATCH, renderer/renderCompute.cpp): one dispatch for a run of
++# guest dispatches of a known decoder.
++set(gpu_morph_batch_source "${gpu_tiler_shader_dir}/gpu_morph_batch.comp")
++set(gpu_morph_batch_spv "${gpu_mesh_generated_dir}/gpu_morph_batch.spv")
++set(gpu_morph_batch_header "${gpu_mesh_generated_dir}/gpu_morph_batch_spv.h")
++add_custom_command(
++	OUTPUT "${gpu_morph_batch_header}"
++	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_mesh_generated_dir}"
++	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
++	        -o "${gpu_morph_batch_spv}" "${gpu_morph_batch_source}"
++	COMMAND ${CMAKE_COMMAND} -DINPUT=${gpu_morph_batch_spv} -DOUTPUT=${gpu_morph_batch_header}
++	        -DSYMBOL=GPU_MORPH_BATCH_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
++	DEPENDS "${gpu_morph_batch_source}"
++	VERBATIM
++)
++list(APPEND kyty_emulator_src "${gpu_morph_batch_header}")
++
+ # Persistent program cache (KYTY_PROGRAM_CACHE, pipeline/programDiskCache.h): the codegen version
+ # (recompiler/CodegenFingerprint.h) hashes these files, the code that determines what translating
+ # a program produces. src/codegen_version.cmake fails the build when one of them includes a
 diff --git a/src/common/guestLoad.h b/src/common/guestLoad.h
 index 858cb3fe..b24c6afb 100644
 --- a/src/common/guestLoad.h
@@ -102,7 +130,7 @@ index 4babcd5f..c6db13eb 100644
  // Every record starts with the ring's header; ring.op is always CommandStream::Op::Count ("not a
  // recorder packet": the op ring reuses the CP recorder's ring and its Wrap records).
 diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
-index 3b0cb99a..675e5207 100644
+index 3b0cb99a..42563a37 100644
 --- a/src/graphics/guest_gpu/graphicsRun.cpp
 +++ b/src/graphics/guest_gpu/graphicsRun.cpp
 @@ -1802,6 +1802,7 @@ bool GuestGpu::Process(Submission& submission) {
@@ -141,7 +169,41 @@ index 3b0cb99a..675e5207 100644
  		}
  		if (m_packet_hook) [[unlikely]] {
  			// Window fences commit every pending draw before their handler runs.
-@@ -4989,7 +4996,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
+@@ -3096,9 +3103,13 @@ void CommandProcessor::ExecDispatchDirect(const CpSeq::DispatchDirectOp& op) {
+ 			RepeatTrace::OnDispatch(static_cast<uint32_t>(m_interrupt_event_id), shaders.GetCs(),
+ 			                        thread_group_x, thread_group_y, thread_group_z, mode);
+ 		}
++		// KYTY_DISPATCH_BATCH: a graphics-queue op of the thread front (ResolveSubmission flushes
++		// the batch before its next op and when it leaves the submission).
++		const bool allow_batch = m_front_mode == FrontMode::Thread && !IsAsyncComputeQueue() &&
++		                         (op.flags & CpSeq::DispatchFlagSnapshot) != 0;
+ 		m_renderer.GetRenderExecutor().DispatchDirect(m_submit_id, command, thread_group_x,
+ 		                                              thread_group_y, thread_group_z, mode,
+-		                                              IsAsyncComputeQueue());
++		                                              IsAsyncComputeQueue(), allow_batch);
+ 		MaybeFlushIdleGpu();
+ 	}
+ }
+@@ -4646,8 +4657,16 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
+ 	}
+ 	// KYTY_DISPATCH_OVERLAP (render.h): any operation but a direct dispatch (and the verifier's read
+ 	// checks) may order the dispatches around it: draws, synchronization, labels, waits, flips.
+-	if (kind != OpKind::DispatchDirect && kind != OpKind::ReadCheck && GetScheduler().Active()) {
+-		GetScheduler().Current().BreakDispatchOverlap();
++	if (kind != OpKind::DispatchDirect && kind != OpKind::ReadCheck) {
++		// KYTY_DISPATCH_BATCH: the batched dispatches are recorded before anything that follows
++		// them (and before the overlap chain breaks, as their own recording would have been).
++		auto& executor = m_renderer.GetRenderExecutor();
++		if (executor.HasDispatchBatch()) {
++			executor.FlushDispatchBatch();
++		}
++		if (GetScheduler().Active()) {
++			GetScheduler().Current().BreakDispatchOverlap();
++		}
+ 	}
+ 	CommitStats::StepMark(CommitStats::Step::GapOpHead);
+ 	switch (kind) {
+@@ -4989,7 +5008,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
  	uint16_t   flags     = 0;
  	if (m_epoch_pending) {
  		flags |= CpSeq::FlagAdvanceEpoch;
@@ -154,7 +216,31 @@ index 3b0cb99a..675e5207 100644
  	}
  	uint64_t begin = 0;
  	uint64_t end   = 0;
-@@ -5879,7 +5890,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5804,6 +5827,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+ 				if (elapsed < CpSeq::ResolverSpinNs()) {
+ 					continue;
+ 				}
++				// KYTY_DISPATCH_BATCH: the front is slower than the spin; do not hold the batch
++				// while it parses (or while other queues and services run).
++				if (auto& executor = m_renderer.GetRenderExecutor(); executor.HasDispatchBatch()) {
++					executor.FlushDispatchBatch();
++				}
+ 				if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
+ 					break;
+ 				}
+@@ -5846,6 +5874,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+ 			sequencer.NoteExecuted(sequence + 1u);
+ 			continue;
+ 		}
++		if ((kind == CpSeq::OpKind::StreamEnd || kind == CpSeq::OpKind::Handoff) &&
++		    m_renderer.GetRenderExecutor().HasDispatchBatch()) {
++			// KYTY_DISPATCH_BATCH: nothing pending once the resolver leaves the submission.
++			m_renderer.GetRenderExecutor().FlushDispatchBatch();
++		}
+ 		if (kind == CpSeq::OpKind::StreamEnd) {
+ 			EXIT_IF(view.As<CpSeq::StreamEndOp>().submission != submission);
+ 			if (m_verifier != nullptr && m_verifier->Follows(submission)) {
+@@ -5879,7 +5912,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  		}
  		// The back's per-packet work of the packets parsed since the previous op.
  		if ((header.flags & CpSeq::FlagAdvanceEpoch) != 0) {
@@ -2694,6 +2780,696 @@ index cb883de2..61e37f0c 100644
  void CommandBuffer::PushConstants(vk::PipelineLayout layout, vk::ShaderStageFlags stages,
                                    uint32_t size, const void* data) {
  	auto& shadow = m_push_constants;
+diff --git a/src/graphics/host_gpu/renderer/dispatchBatch.cpp b/src/graphics/host_gpu/renderer/dispatchBatch.cpp
+new file mode 100644
+index 00000000..0c86467f
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/dispatchBatch.cpp
+@@ -0,0 +1,614 @@
++#include "graphics/host_gpu/renderer/dispatchBatch.h"
++
++#include "common/alignment.h"
++#include "common/assert.h"
++#include "common/emulatorConfig.h"
++#include "gpu_mesh_shaders/gpu_morph_batch_spv.h"
++#include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/cache/bufferCache.h"
++#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
++#include "graphics/host_gpu/renderer/cache/textureCache.h"
++#include "graphics/host_gpu/renderer/gpuOpProfiler.h"
++#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
++#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
++#include "graphics/host_gpu/renderer/render.h"
++#include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/shader/recompiler/ir/ShaderIR.h"
++#include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
++#include "graphics/shader/shader.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace Libs::Graphics {
++
++namespace DispatchBatch {
++
++uint32_t Mode() {
++	static const uint32_t mode = [] {
++		const auto* value = std::getenv("KYTY_DISPATCH_BATCH");
++		if (value == nullptr) {
++			return 0u;
++		}
++		if (std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0) {
++			return 1u;
++		}
++		if (std::strcmp(value, "2") == 0 || std::strcmp(value, "verify") == 0) {
++			return 2u;
++		}
++		return 0u;
++	}();
++	return mode;
++}
++
++uint64_t ShaderHash() {
++	static const uint64_t hash = [] {
++		const auto* value = std::getenv("KYTY_DISPATCH_BATCH_SHADER");
++		return value != nullptr ? std::strtoull(value, nullptr, 16) : uint64_t {0};
++	}();
++	return hash;
++}
++
++namespace {
++
++// Bindings of gpu_morph_batch.comp.
++enum Binding : uint32_t { BindA, BindBits, BindTbl, BindOut, BindC, BindF, BindJobs, BindCount };
++// Roles of the guest program's buffer bindings (RenderExecutor::DispatchBatchState::roles).
++enum Role : uint32_t { RoleA, RoleBits, RoleTbl, RoleOut, RoleC, RoleF, RoleCount };
++
++// Push constants of gpu_morph_batch.comp, in declaration order.
++struct PushData {
++	uint32_t bits_dword  = 0;
++	uint32_t bits_stride = 0;
++	uint32_t bits_count  = 0;
++	uint32_t out_dword   = 0;
++	uint32_t out_stride  = 0;
++	uint32_t out_count   = 0;
++	uint32_t job_count   = 0;
++	uint32_t unused      = 0;
++};
++static_assert(sizeof(PushData) == 32);
++
++// The per-job V#s, each read through one binding spanning a window of guest memory
++// (RenderExecutor::DispatchBatchJob order), and their limits: the largest V# and window.
++enum Window : uint32_t { WinA, WinTbl, WinC, WinF, WinCount };
++constexpr std::array<Role, WinCount>     WindowRole {RoleA, RoleTbl, RoleC, RoleF};
++constexpr std::array<Binding, WinCount>  WindowBinding {BindA, BindTbl, BindC, BindF};
++constexpr std::array<uint64_t, WinCount> WindowMaxVsharp {uint64_t {1} << 20u, uint64_t {4} << 20u,
++                                                          uint64_t {64} << 10u, uint64_t {64} << 10u};
++constexpr std::array<uint64_t, WinCount> WindowBytes {uint64_t {4} << 20u, uint64_t {16} << 20u,
++                                                      uint64_t {1} << 20u, uint64_t {1} << 20u};
++
++constexpr uint32_t MaxGroups     = 65535; // one dimension of a host dispatch
++constexpr uint32_t MaxJobs       = 16384;
++constexpr uint64_t MaxRange      = 0x7ffffffcull;        // KYTY_STORAGE_RANGE_CAP's limit
++constexpr uint64_t VerifyRing    = uint64_t {256} << 20u;
++constexpr uint64_t VerifyMaxOut  = uint64_t {32} << 20u;
++
++struct Totals {
++	uint64_t appended        = 0;
++	uint64_t batches         = 0;
++	uint64_t groups          = 0;
++	uint64_t program_layout  = 0; // not appended: the program's resources are not the expected ones
++	uint64_t shape           = 0; // not appended: workgroup shape, mode bits or LDS
++	uint64_t vsharp          = 0; // not appended: a V# the kernel does not handle
++	uint64_t flush_shared    = 0; // flushed early: other A/BITS/TBL/OUT
++	uint64_t flush_window    = 0; // flushed early: C or F outside the window
++	uint64_t flush_limit     = 0; // flushed early: workgroup or job limit
++	uint64_t flush_program   = 0; // flushed early: another compiled program
++	uint64_t resolved_again  = 0;
++	uint64_t verify_runs     = 0;
++	uint64_t verify_skipped  = 0;
++	uint64_t verify_bytes    = 0;
++	std::atomic<uint64_t> verify_checked {0};
++	std::atomic<uint64_t> verify_mismatches {0};
++	int64_t last_print_ns = 0;
++};
++
++Totals g_totals; // GPU thread, except the verify counters (completion runner)
++
++int64_t NowNs() {
++	return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                std::chrono::steady_clock::now().time_since_epoch())
++	                                .count());
++}
++
++void PrintTotals() {
++	auto&      t   = g_totals;
++	const auto now = NowNs();
++	if (t.last_print_ns == 0) {
++		t.last_print_ns = now;
++		return;
++	}
++	if (now - t.last_print_ns < 10'000'000'000ll) {
++		return;
++	}
++	t.last_print_ns = now;
++	std::printf("Kyty dispatch batch 10s: %" PRIu64 " dispatches in %" PRIu64 " batches (%.1f each, %" PRIu64
++	            " workgroups); not batched: %" PRIu64 " program layout, %" PRIu64 " shape, %" PRIu64
++	            " V#; early flushes: %" PRIu64 " other shared V#, %" PRIu64 " C/F window, %" PRIu64
++	            " limits, %" PRIu64 " other program; %" PRIu64 " resolved again; verify %" PRIu64
++	            " runs (%" PRIu64 " skipped), %" PRIu64 " checked, %" PRIu64 " mismatches\n",
++	            t.appended, t.batches,
++	            t.batches != 0 ? static_cast<double>(t.appended) / static_cast<double>(t.batches) : 0.0,
++	            t.groups, t.program_layout, t.shape, t.vsharp, t.flush_shared, t.flush_window,
++	            t.flush_limit, t.flush_program, t.resolved_again, t.verify_runs, t.verify_skipped,
++	            t.verify_checked.load(std::memory_order_relaxed),
++	            t.verify_mismatches.load(std::memory_order_relaxed));
++	std::fflush(stdout);
++	t.appended = t.batches = t.groups = t.program_layout = t.shape = t.vsharp = 0;
++	t.flush_shared = t.flush_window = t.flush_limit = t.flush_program = t.resolved_again = 0;
++	t.verify_runs = t.verify_skipped = 0;
++}
++
++ShaderBufferResource Decode(const ShaderRecompiler::IR::ResourceSnapshot& resources, uint32_t binding) {
++	return DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[binding]);
++}
++
++// A V# the kernel reads with dword loads at byte offsets (no swizzle, no ADD_TID, dword base).
++bool ScalarOk(const ShaderBufferResource& v, uint64_t max_size) {
++	const auto size = v.GetSize();
++	return v.Base48() != 0 && (v.Base48() & 3u) == 0 && !v.SwizzleEnabled() && !v.AddTid() &&
++	       size >= 4 && size <= max_size;
++}
++
++// A V# the kernel indexes (idxen): whole-dword stride of at least `min_stride` bytes.
++bool IndexedOk(const ShaderBufferResource& v, uint32_t min_stride) {
++	const auto size = v.GetSize();
++	return v.Base48() != 0 && (v.Base48() & 3u) == 0 && !v.SwizzleEnabled() && !v.AddTid() &&
++	       v.Stride() >= min_stride && (v.Stride() & 3u) == 0 && size >= v.Stride() &&
++	       size <= MaxRange;
++}
++
++bool Disjoint(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size) {
++	return a + a_size <= b || b + b_size <= a;
++}
++
++// The guest program's six buffer bindings, by their first use in its code: the job constant C (first
++// load), A, TBL, BITS, the flag F, and the one written (atomics) OUT. A, BITS and TBL must be the
++// user data's V#s s[0:3], s[4:7] and s[8:11].
++bool FindRoles(const ShaderRecompiler::IR::CompiledShaderInfo&     program,
++               const ShaderRecompiler::IR::ResourceSnapshot& resources, const uint32_t* user,
++               std::array<uint8_t, 6>& roles) {
++	const auto& info = program.info;
++	bool        ok   = info.buffers.size() == 6 && info.images.empty() && info.samplers.empty() &&
++	          !info.uses_dma && !info.bda_writes && resources.buffers.size() == 6 &&
++	          ShaderRecompiler::IR::FindBinding(program.bindings,
++	                                            ShaderRecompiler::IR::DescriptorBindingKind::Gds) ==
++	              nullptr;
++	int                   out = -1;
++	std::vector<uint32_t> reads;
++	for (uint32_t i = 0; ok && i < info.buffers.size(); i++) {
++		const auto& b = info.buffers[i];
++		if (b.formatted || b.image_alias != ShaderRecompiler::IR::BufferResource::NoImageAlias ||
++		    b.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
++			ok = false;
++		} else if (b.written) {
++			ok  = out < 0 && b.atomic;
++			out = static_cast<int>(i);
++		} else {
++			reads.push_back(i);
++		}
++	}
++	ok = ok && out >= 0 && reads.size() == 5;
++	if (ok) {
++		std::ranges::sort(reads, [&](uint32_t x, uint32_t y) {
++			return info.buffers[x].first_use_pc < info.buffers[y].first_use_pc;
++		});
++		roles[RoleC]    = static_cast<uint8_t>(reads[0]);
++		roles[RoleA]    = static_cast<uint8_t>(reads[1]);
++		roles[RoleTbl]  = static_cast<uint8_t>(reads[2]);
++		roles[RoleBits] = static_cast<uint8_t>(reads[3]);
++		roles[RoleF]    = static_cast<uint8_t>(reads[4]);
++		roles[RoleOut]  = static_cast<uint8_t>(out);
++		const auto user_vsharp = [&](uint32_t role, uint32_t first) {
++			const auto v = Decode(resources, roles[role]);
++			return std::memcmp(v.fields, user + first, sizeof(v.fields)) == 0;
++		};
++		ok = user_vsharp(RoleA, 0) && user_vsharp(RoleBits, 4) && user_vsharp(RoleTbl, 8);
++	}
++	std::printf("Kyty dispatch batch: program 0x%016" PRIx64 " %s\n", program.shader_hash,
++	            ok ? "has the expected layout" : "does NOT have the expected layout; not batched");
++	for (uint32_t i = 0; i < info.buffers.size(); i++) {
++		const auto& b = info.buffers[i];
++		const auto  v = i < resources.buffers.size() ? Decode(resources, i) : ShaderBufferResource {};
++		std::printf("  buffer %u: source %u first pc 0x%x read %d written %d atomic %d scalar %d "
++		            "formatted %d V# %08x %08x %08x %08x\n",
++		            i, b.source, b.first_use_pc, b.read ? 1 : 0, b.written ? 1 : 0, b.atomic ? 1 : 0,
++		            b.scalar ? 1 : 0, b.formatted ? 1 : 0, v.fields[0], v.fields[1], v.fields[2],
++		            v.fields[3]);
++	}
++	std::printf("  user data %08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x | %08x "
++	            "%08x\n",
++	            user[0], user[1], user[2], user[3], user[4], user[5], user[6], user[7], user[8],
++	            user[9], user[10], user[11], user[12], user[13]);
++	std::fflush(stdout);
++	return ok;
++}
++
++struct Resolved {
++	vk::DescriptorBufferInfo info {};
++	uint32_t                 dword = 0; // the guest base's dword in the binding
++};
++
++Resolved Resolve(RenderContext& context, uint64_t address, uint64_t size, bool written) {
++	const auto& graphics = context.GetGraphics();
++	auto [buffer, offset] =
++	    context.GetBufferCache().ObtainBuffer(address, size, written, Config::SyncRawImageBuffersEnabled());
++	const auto aligned    = Common::AlignDown(offset, graphics.StorageMinAlignment());
++	const auto adjustment = offset - aligned;
++	EXIT_IF((adjustment & 3u) != 0);
++	const auto range = std::min(Common::AlignDown(size + adjustment, uint64_t {4}), MaxRange);
++	return {{buffer->Handle(), aligned, range}, static_cast<uint32_t>(adjustment / 4u)};
++}
++
++void VerifyCopy(vk::CommandBuffer native, vk::Buffer source, uint64_t source_offset,
++                vk::Buffer destination, uint64_t destination_offset, uint64_t size,
++                vk::PipelineStageFlags after_stage, vk::AccessFlags after_access) {
++	vk::MemoryBarrier before {};
++	before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
++	before.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
++	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
++	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
++	                       nullptr);
++	const vk::BufferCopy region {source_offset, destination_offset, size};
++	native.copyBuffer(source, destination, 1, &region);
++	vk::MemoryBarrier after {};
++	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
++	after.dstAccessMask = after_access;
++	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, after_stage, {}, 1, &after, 0,
++	                       nullptr, 0, nullptr);
++}
++
++} // namespace
++
++Kernel::Kernel(RenderContext& context): m_context(context) {
++	auto&                                              graphics = context.GetGraphics();
++	std::array<vk::DescriptorSetLayoutBinding, BindCount> bindings {};
++	for (uint32_t i = 0; i < BindCount; i++) {
++		bindings[i] = {i, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute};
++	}
++	vk::DescriptorSetLayoutCreateInfo descriptor {};
++	descriptor.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
++	descriptor.bindingCount = static_cast<uint32_t>(bindings.size());
++	descriptor.pBindings    = bindings.data();
++	RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(&descriptor, nullptr, &set_layout),
++	                     "create dispatch-batch descriptors");
++	const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0, sizeof(PushData)};
++	vk::PipelineLayoutCreateInfo layout_info {};
++	layout_info.setLayoutCount         = 1;
++	layout_info.pSetLayouts            = &set_layout;
++	layout_info.pushConstantRangeCount = 1;
++	layout_info.pPushConstantRanges    = &push;
++	RequireVulkanSuccess(graphics.device.createPipelineLayout(&layout_info, nullptr, &layout),
++	                     "create dispatch-batch layout");
++	const auto                    module = CompileSPV(GPU_MORPH_BATCH_SPV, graphics.device);
++	vk::ComputePipelineCreateInfo pipeline_info {};
++	pipeline_info.layout       = layout;
++	pipeline_info.stage.stage  = vk::ShaderStageFlagBits::eCompute;
++	pipeline_info.stage.module = module;
++	pipeline_info.stage.pName  = "main";
++	const auto result = graphics.device.createComputePipelines(nullptr, 1, &pipeline_info, nullptr,
++	                                                           &pipeline);
++	graphics.device.destroyShaderModule(module);
++	RequireVulkanSuccess(result, "create dispatch-batch pipeline");
++	if (Mode() == 2) {
++		verify_ring = std::make_unique<StreamBuffer>(graphics, context.GetCommandScheduler(),
++		                                             MemoryUsage::Download, VerifyRing, false);
++	}
++}
++
++Kernel::~Kernel() {
++	auto device = m_context.GetGraphics().device;
++	if (pipeline) device.destroyPipeline(pipeline);
++	if (layout) device.destroyPipelineLayout(layout);
++	if (set_layout) device.destroyDescriptorSetLayout(set_layout);
++}
++
++} // namespace DispatchBatch
++
++using namespace DispatchBatch;
++
++bool RenderExecutor::AppendDispatchBatch(CommandBuffer& buffer, const ShaderComputeInputInfo& input,
++                                         const uint32_t* user_sgpr, uint32_t groups_x,
++                                         uint32_t groups_y, uint32_t groups_z, uint32_t mode,
++                                         bool use_thread_dimensions) {
++	auto&       t         = g_totals;
++	const auto& program   = *input.stage.program;
++	const auto& resources = *input.stage.resources;
++	auto&       batch     = m_batch;
++	PrintTotals();
++	if (batch.program != &program) {
++		if (HasDispatchBatch()) {
++			t.flush_program++;
++			FlushDispatchBatchLocked(buffer);
++		}
++		batch.program    = &program;
++		batch.program_ok = FindRoles(program, resources, user_sgpr, batch.roles);
++	}
++	if (!batch.program_ok) {
++		t.program_layout++;
++		return false;
++	}
++	constexpr uint32_t OrderedAppendEnable = 1u << 3u;
++	if (groups_y != 1 || groups_z != 1 || groups_x == 0 || groups_x > MaxGroups ||
++	    use_thread_dimensions || (mode & OrderedAppendEnable) != 0 || input.threads_num[0] != 64 ||
++	    input.threads_num[1] != 1 || input.threads_num[2] != 1 || input.lds_size_dwords != 0 ||
++	    input.lds_storage) {
++		t.shape++;
++		return false;
++	}
++	const auto& roles = batch.roles;
++	const auto  bits  = Decode(resources, roles[RoleBits]);
++	const auto  out   = Decode(resources, roles[RoleOut]);
++	std::array<uint32_t, 8> shared {};
++	std::memcpy(shared.data() + 0, bits.fields, 16);
++	std::memcpy(shared.data() + 4, out.fields, 16);
++	DispatchBatchJob job;
++	for (uint32_t w = 0; w < WinCount; w++) {
++		const auto v = Decode(resources, roles[WindowRole[w]]);
++		if (!ScalarOk(v, WindowMaxVsharp[w]) ||
++		    !Disjoint(v.Base48(), v.GetSize(), out.Base48(), out.GetSize())) {
++			t.vsharp++;
++			return false;
++		}
++		job.address[w] = v.Base48();
++		job.size[w]    = static_cast<uint32_t>(v.GetSize());
++	}
++	if (HasDispatchBatch() && shared != batch.shared) {
++		t.flush_shared++;
++		FlushDispatchBatchLocked(buffer);
++	}
++	if (!HasDispatchBatch() &&
++	    (!IndexedOk(bits, 4) || !IndexedOk(out, 16) ||
++	     !Disjoint(out.Base48(), out.GetSize(), bits.Base48(), bits.GetSize()))) {
++		t.vsharp++;
++		return false;
++	}
++	if (HasDispatchBatch()) {
++		bool window_ok = true;
++		for (uint32_t w = 0; w < WinCount; w++) {
++			const auto low  = std::min(batch.low[w], job.address[w]);
++			const auto high = std::max(batch.high[w], job.address[w] + job.size[w]);
++			window_ok       = window_ok && high - low <= WindowBytes[w];
++		}
++		if (!window_ok) {
++			t.flush_window++;
++			FlushDispatchBatchLocked(buffer);
++		} else if (batch.groups + groups_x > MaxGroups || batch.jobs.size() >= MaxJobs) {
++			t.flush_limit++;
++			FlushDispatchBatchLocked(buffer);
++		}
++	}
++	if (!HasDispatchBatch()) {
++		batch.shared = shared;
++		for (uint32_t w = 0; w < WinCount; w++) {
++			batch.low[w]  = job.address[w];
++			batch.high[w] = job.address[w] + job.size[w];
++		}
++		batch.groups = 0;
++		batch.verify_buffer = nullptr;
++		if (Mode() == 2) {
++			// The output before the run's first dispatch, which the caller records next.
++			if (m_batch_kernel == nullptr) {
++				m_batch_kernel = std::make_unique<Kernel>(m_context);
++			}
++			const auto size = out.GetSize();
++			if (size <= VerifyMaxOut) {
++				const auto [ring_mapped, ring_offset] =
++				    m_batch_kernel->verify_ring->Map(size, 256);
++				EXIT_IF(ring_mapped == nullptr);
++				m_batch_kernel->verify_ring->Commit();
++				const auto source = Resolve(m_context, out.Base48(), size, false);
++				buffer.EndRendering();
++				VerifyCopy(buffer.Handle(), source.info.buffer,
++				           source.info.offset + uint64_t {source.dword} * 4u,
++				           m_batch_kernel->verify_ring->Handle(), ring_offset, size,
++				           vk::PipelineStageFlagBits::eComputeShader,
++				           vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
++				batch.verify_buffer = m_batch_kernel->verify_ring->Handle();
++				batch.verify_offset = ring_offset;
++				batch.verify_size   = size;
++			} else {
++				t.verify_skipped++;
++			}
++		}
++	} else {
++		for (uint32_t w = 0; w < WinCount; w++) {
++			batch.low[w]  = std::min(batch.low[w], job.address[w]);
++			batch.high[w] = std::max(batch.high[w], job.address[w] + job.size[w]);
++		}
++	}
++	job.first_group = batch.groups;
++	job.groups      = groups_x;
++	batch.jobs.push_back(job);
++	batch.groups += groups_x;
++	t.appended++;
++	return true;
++}
++
++void RenderExecutor::FlushDispatchBatch() {
++	if (!HasDispatchBatch()) {
++		return;
++	}
++	RenderLockGuard lock(m_context.GetMutex());
++	auto& buffer = m_context.GetCommandScheduler().Current();
++	FlushDispatchBatchLocked(buffer);
++}
++
++void RenderExecutor::FlushDispatchBatchLocked(CommandBuffer& buffer) {
++	auto& batch = m_batch;
++	if (batch.jobs.empty()) {
++		return;
++	}
++	KYTY_GPU_OP_SITE("dispatch.batch");
++	auto& t = g_totals;
++	if (m_batch_kernel == nullptr) {
++		m_batch_kernel = std::make_unique<Kernel>(m_context);
++	}
++	auto&       kernel   = *m_batch_kernel;
++	auto&       cache    = m_context.GetBufferCache();
++	const bool  verify   = Mode() == 2;
++	ShaderBufferResource bits, out;
++	std::memcpy(bits.fields, batch.shared.data() + 0, 16);
++	std::memcpy(out.fields, batch.shared.data() + 4, 16);
++	// In verify mode the normal path recorded every dispatch (and marked OUT written): the kernel
++	// runs on the copy taken before the run, which must exist.
++	if (verify && batch.verify_buffer == nullptr) {
++		batch.jobs.clear();
++		return;
++	}
++
++	std::array<Resolved, BindCount> bound {};
++	uint64_t                        write_tick = 0;
++	{
++		const BufferCache::UploadBatch upload_batch(cache);
++		for (uint32_t pass = 0;; pass++) {
++			const auto epoch = cache.UnregisterEpoch();
++			bound[BindBits]  = Resolve(m_context, bits.Base48(), bits.GetSize(), false);
++			for (uint32_t w = 0; w < WinCount; w++) {
++				bound[WindowBinding[w]] =
++				    Resolve(m_context, batch.low[w], batch.high[w] - batch.low[w], false);
++			}
++			if (!verify) {
++				write_tick    = m_context.GetCommandScheduler().CurrentTick();
++				bound[BindOut] = Resolve(m_context, out.Base48(), out.GetSize(), true);
++			}
++			// A later lookup retired a buffer an earlier one returned: resolve them all again.
++			if (cache.UnregisterEpoch() == epoch || pass == 3) {
++				break;
++			}
++			t.resolved_again++;
++		}
++	}
++	if (verify) {
++		bound[BindOut] = {{batch.verify_buffer, batch.verify_offset, batch.verify_size}, 0};
++	} else {
++		if (BufferCache::ShaderWriteRetickEnabled()) {
++			cache.RetagShaderWrite(out.Base48(), out.GetSize(), write_tick);
++		}
++		m_context.GetTextureCache().InvalidateMemoryFromGPU(out.Base48(), out.GetSize());
++	}
++
++	// The job table (gpu_morph_batch.comp): {first workgroup, C dword, C size, F dword}, {F size,
++	// A dword, A size, TBL dword}, {TBL size, workgroups, 0, 0}.
++	const auto dword_of = [&](const DispatchBatchJob& job, uint32_t w) {
++		return bound[WindowBinding[w]].dword +
++		       static_cast<uint32_t>((job.address[w] - batch.low[w]) / 4u);
++	};
++	std::vector<uint32_t> table;
++	table.reserve(batch.jobs.size() * 12u);
++	for (const auto& job: batch.jobs) {
++		table.insert(table.end(),
++		             {job.first_group, dword_of(job, WinC), job.size[WinC], dword_of(job, WinF),
++		              job.size[WinF], dword_of(job, WinA), job.size[WinA], dword_of(job, WinTbl),
++		              job.size[WinTbl], job.groups, 0u, 0u});
++	}
++	auto&      stream       = cache.GetUtilityBuffer(MemoryUsage::Stream);
++	const auto table_offset = stream.Copy(table.data(), table.size() * sizeof(uint32_t), 256);
++	bound[BindJobs].info    = {stream.Handle(), table_offset, table.size() * sizeof(uint32_t)};
++
++	PushData push;
++	push.bits_dword  = bound[BindBits].dword;
++	push.bits_stride = bits.Stride() / 4u;
++	push.bits_count  = static_cast<uint32_t>(std::min(bits.GetSize(), MaxRange) / bits.Stride());
++	push.out_dword   = bound[BindOut].dword;
++	push.out_stride  = out.Stride() / 4u;
++	push.out_count   = static_cast<uint32_t>(std::min(out.GetSize(), MaxRange) / out.Stride());
++	push.job_count   = static_cast<uint32_t>(batch.jobs.size());
++
++	buffer.EndRendering();
++	buffer.BeginEmission();
++	// As a guest dispatch (DispatchDirect): unordered with a dispatch right before it.
++	const bool overlap_enabled = DispatchOverlapEnabled();
++	const bool overlap         = buffer.TakeDispatchOverlap(false, overlap_enabled);
++	if (!(overlap && overlap_enabled)) {
++		ShaderWriteHazardBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
++	}
++	std::array<vk::WriteDescriptorSet, BindCount> writes {};
++	for (uint32_t i = 0; i < BindCount; i++) {
++		writes[i].dstBinding      = i;
++		writes[i].descriptorCount = 1;
++		writes[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
++		writes[i].pBufferInfo     = &bound[i].info;
++	}
++	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, kernel.pipeline);
++	(void)buffer.PushDescriptors(vk::PipelineBindPoint::eCompute, kernel.layout, 0,
++	                             static_cast<uint32_t>(writes.size()), writes.data());
++	{
++		auto sink = buffer.Sink();
++		sink.pushConstants(kernel.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
++		sink.dispatch(batch.groups, 1, 1);
++	}
++	ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
++	buffer.NoteGuestDispatch(false);
++	t.batches++;
++	t.groups += batch.groups;
++
++	if (verify) {
++		// The normal path's output against the kernel's, once this recording completes.
++		const auto size              = batch.verify_size;
++		const auto [mapped, offset]  = kernel.verify_ring->Map(size, 256);
++		EXIT_IF(mapped == nullptr);
++		kernel.verify_ring->Commit();
++		const auto source = Resolve(m_context, out.Base48(), size, false);
++		buffer.EndRendering();
++		const auto native = buffer.Handle();
++		vk::MemoryBarrier kernel_done {};
++		kernel_done.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
++		kernel_done.dstAccessMask = vk::AccessFlagBits::eHostRead;
++		native.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
++		                       vk::PipelineStageFlagBits::eHost, {}, 1, &kernel_done, 0, nullptr, 0,
++		                       nullptr);
++		VerifyCopy(native, source.info.buffer, source.info.offset + uint64_t {source.dword} * 4u,
++		           kernel.verify_ring->Handle(), offset, size, vk::PipelineStageFlagBits::eHost,
++		           vk::AccessFlagBits::eHostRead);
++		t.verify_runs++;
++		t.verify_bytes += size;
++		auto*      ring        = kernel.verify_ring.get();
++		const auto kernel_slot = batch.verify_offset;
++		const auto jobs        = batch.jobs.size();
++		const auto out_address = out.Base48();
++		m_context.GetCommandScheduler().DeferPriorityOperation(
++		    [ring, kernel_slot, offset, size, jobs, out_address] {
++			    ring->Invalidate(kernel_slot, size);
++			    ring->Invalidate(offset, size);
++			    const auto* expected = ring->Mapped().data() + offset;
++			    const auto* actual   = ring->Mapped().data() + kernel_slot;
++			    g_totals.verify_checked.fetch_add(1, std::memory_order_relaxed);
++			    if (std::memcmp(expected, actual, size) == 0) {
++				    return;
++			    }
++			    uint64_t first = 0;
++			    uint64_t words = 0;
++			    for (uint64_t i = 0; i + 4 <= size; i += 4) {
++				    if (std::memcmp(expected + i, actual + i, 4) != 0) {
++					    if (words++ == 0) first = i;
++				    }
++			    }
++			    if (g_totals.verify_mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
++				    uint32_t e = 0;
++				    uint32_t k = 0;
++				    std::memcpy(&e, expected + first, 4);
++				    std::memcpy(&k, actual + first, 4);
++				    std::printf("Kyty dispatch batch VERIFY: %zu jobs, output 0x%" PRIx64 "+0x%" PRIx64
++				                ": %" PRIu64 " dwords differ, first at +0x%" PRIx64
++				                " normal 0x%08x batch 0x%08x\n",
++				                jobs, out_address, size, words, first, e, k);
++				    std::fflush(stdout);
++			    }
++		    });
++	}
++	batch.jobs.clear();
++	batch.groups        = 0;
++	batch.verify_buffer = nullptr;
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/dispatchBatch.h b/src/graphics/host_gpu/renderer/dispatchBatch.h
+new file mode 100644
+index 00000000..229939bc
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/dispatchBatch.h
+@@ -0,0 +1,64 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHBATCH_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHBATCH_H_
++
++#include "graphics/host_gpu/vulkanCommon.h"
++
++#include <cstdint>
++#include <memory>
++
++namespace Libs::Graphics {
++
++class RenderContext;
++class StreamBuffer;
++
++// Dispatch batching (KYTY_DISPATCH_BATCH, FastballX; RenderExecutor::AppendDispatchBatch in
++// dispatchBatch.cpp).
++//
++// MLB The Show 26 decodes its bit-packed blend shapes with one small compute program that it
++// dispatches up to ~7,000 times a frame in wide shots (a few workgroups each), back to back, each
++// dispatch with its own 16-byte job constant. Each one cost the command thread ~3 us and the GPU a
++// tiny under-filled dispatch with its own barrier. The program only reads its inputs and adds to its
++// output with atomic adds, so a run of its dispatches gives the same bytes in any order.
++//
++// With batching on, DispatchDirect appends such a dispatch to a job list instead of recording it
++// (after its program lookup: the compiled program identifies the shader, and its resource snapshot
++// holds the V#s). The command processor flushes the list before it executes any other operation or
++// leaves the submission: one host dispatch of gpu_morph_batch.comp, a hand translation of the guest
++// program, runs every job's workgroups. A dispatch joins the list when its program is the one named
++// by KYTY_DISPATCH_BATCH_SHADER (hex shader hash), its resources have the expected layout, and its
++// four shared V#s (A, BITS, TBL, OUT) equal the list's; its job constant (C) and flag (F) V#s may move
++// within a 1 MiB window each. Anything else flushes first and takes the normal path.
++//
++// KYTY_DISPATCH_BATCH:
++//   unset | 0  off;
++//   1          on;
++//   verify     every dispatch also takes the normal path; the batch kernel runs on a copy of the
++//              output taken before the run, and the two outputs are compared once the recording
++//              completes ("Kyty dispatch batch VERIFY" lines, mismatch counts in the summary).
++// Summary every 10 s: "Kyty dispatch batch 10s: ...".
++namespace DispatchBatch {
++
++[[nodiscard]] uint32_t Mode(); // 0 off, 1 on, 2 verify
++[[nodiscard]] uint64_t ShaderHash();
++
++// The batch kernel (pipeline, layouts) and the verify ring. Owned by the RenderExecutor.
++class Kernel {
++public:
++	explicit Kernel(RenderContext& context);
++	~Kernel();
++	Kernel(const Kernel&)            = delete;
++	Kernel& operator=(const Kernel&) = delete;
++
++	vk::DescriptorSetLayout       set_layout = nullptr;
++	vk::PipelineLayout            layout     = nullptr;
++	vk::Pipeline                  pipeline   = nullptr;
++	std::unique_ptr<StreamBuffer> verify_ring;
++
++private:
++	RenderContext& m_context;
++};
++
++} // namespace DispatchBatch
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHBATCH_H_
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
 index 08eae437..7f1ba710 100644
 --- a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
@@ -3954,7 +4730,7 @@ index 00000000..351efed1
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_TEXTUREHEAP_H_
 diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
-index 616078de..3b03fd0e 100644
+index 616078de..c9e7c767 100644
 --- a/src/graphics/host_gpu/renderer/render.h
 +++ b/src/graphics/host_gpu/renderer/render.h
 @@ -12,6 +12,7 @@
@@ -3965,7 +4741,18 @@ index 616078de..3b03fd0e 100644
  #include "graphics/host_gpu/renderer/pipeline/textureSetCache.h"
  #include "graphics/host_gpu/renderer/renderTarget.h"
  #include "graphics/host_gpu/vulkanCommon.h"
-@@ -311,6 +312,9 @@ public:
+@@ -57,6 +58,10 @@ namespace MeshIndirect {
+ class Converter;
+ } // namespace MeshIndirect
+ 
++namespace DispatchBatch {
++class Kernel;
++} // namespace DispatchBatch
++
+ enum class CommandBufferDebugOp : uint32_t {
+ 	DispatchDirect,
+ 	DrawIndex,
+@@ -311,6 +316,9 @@ public:
  	// returns true and 	ake is set, the pending request was dropped: the caller skips its
  	// ShaderWriteHazard request and keeps its own ShaderAccess request after the dispatch.
  	[[nodiscard]] bool TakeDispatchOverlap(bool lds, bool take) const;
@@ -3975,7 +4762,7 @@ index 616078de..3b03fd0e 100644
  	// Whether anything is pending, and whether queued upload copies are (RequestUploadCopy).
  	[[nodiscard]] bool HasPendingBarriers() const noexcept { return !m_pending.Empty(); }
  	[[nodiscard]] bool HasPendingUploads() const noexcept { return !m_pending.uploads.empty(); }
-@@ -383,6 +387,10 @@ public:
+@@ -383,6 +391,10 @@ public:
  	// descriptor update of set 0 at that bind point, both of which go through this class.
  	void BindDescriptorSet(vk::PipelineBindPoint point, vk::PipelineLayout layout,
  	                       vk::DescriptorSet set);
@@ -3986,7 +4773,26 @@ index 616078de..3b03fd0e 100644
  	// Records vkCmdPushConstants(layout, stages, 0, size, data) unless the last update recorded
  	// in this command buffer was exactly this one and no other update can have been recorded
  	// since (KYTY_PUSH_CONSTANT_SHADOW). Other recorders reach the native handle only through
-@@ -1212,6 +1220,22 @@ private:
+@@ -1060,11 +1072,17 @@ public:
+ 	~RenderExecutor();
+ 	KYTY_CLASS_NO_COPY(RenderExecutor);
+ 
++	// allow_batch: the command processor flushes a dispatch batch (KYTY_DISPATCH_BATCH) before
++	// its next operation, so this dispatch may join one.
+ 	void DispatchDirect(uint64_t submit_id, CommandBuffer& buffer, uint32_t thread_group_x,
+ 	                    uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
+-	                    bool async_compute = false);
++	                    bool async_compute = false, bool allow_batch = false);
+ 	void DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer, uint64_t args_addr,
+ 	                      uint32_t mode, bool async_compute = false);
++	// KYTY_DISPATCH_BATCH (dispatchBatch.h): dispatches appended and not recorded yet. The command
++	// processor calls FlushDispatchBatch before any other operation and when it leaves a submission.
++	[[nodiscard]] bool HasDispatchBatch() const noexcept { return !m_batch.jobs.empty(); }
++	void               FlushDispatchBatch();
+ 
+ 	// plan: the committed draw's binding plan for this stage (KYTY_DRAW_PREP_BINDINGS), or null.
+ 	// keep_images (KYTY_DRAW_RUN continuation): the stage's texture and sampler bindings are the
+@@ -1212,6 +1230,22 @@ private:
  	// fresh: the writes refer to an upload made for this command (KYTY_SET_REUSE_FRESH).
  	void CommitDescriptorSet(CommandBuffer& buffer, vk::PipelineBindPoint point,
  	                         const PipelineCache::Pipeline& pipeline, bool fresh);
@@ -4009,7 +4815,46 @@ index 616078de..3b03fd0e 100644
  	// Records the metadata clears a dispatch's buffer writes establish; whether it recorded one
  	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
  	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
-@@ -1522,6 +1546,38 @@ private:
+@@ -1377,6 +1411,38 @@ private:
+ 	// KYTY_NATIVE_INDIRECT_MESH (meshIndirect.h): created by the first native indirect mesh draw.
+ 	std::unique_ptr<MeshIndirect::Converter> m_mesh_indirect;
+ 
++	// KYTY_DISPATCH_BATCH (dispatchBatch.h): the guest dispatches appended since the last flush.
++	// Per-job V# ranges (A, TBL, C, F: base and byte size), in the order of DispatchBatch's
++	// windows.
++	struct DispatchBatchJob {
++		std::array<uint64_t, 4> address {};
++		std::array<uint32_t, 4> size {};
++		uint32_t                first_group = 0; // in the batch dispatch
++		uint32_t                groups      = 0;
++	};
++	struct DispatchBatchState {
++		const void*                   program    = nullptr; // the program `roles` was found for
++		bool                          program_ok = false;
++		std::array<uint8_t, 6>        roles {};             // bindings of A, BITS, TBL, OUT, C, F
++		std::array<uint32_t, 8>       shared {};            // V# words of BITS, OUT
++		std::array<uint64_t, 4>       low {};               // the windows of A, TBL, C, F
++		std::array<uint64_t, 4>       high {};
++		uint32_t                      groups = 0;
++		std::vector<DispatchBatchJob> jobs;
++		// Verify: the copy of OUT taken before the run's first dispatch (in the verify ring).
++		vk::Buffer verify_buffer = nullptr;
++		uint64_t   verify_offset = 0;
++		uint64_t   verify_size   = 0;
++	};
++	DispatchBatchState                     m_batch;
++	std::unique_ptr<DispatchBatch::Kernel> m_batch_kernel;
++	// True when the dispatch was appended to the batch (nothing recorded; in verify mode the caller
++	// records it normally as well). user_sgpr: the dispatch's 16 CS user data dwords.
++	bool AppendDispatchBatch(CommandBuffer& buffer, const ShaderComputeInputInfo& input,
++	                         const uint32_t* user_sgpr, uint32_t groups_x, uint32_t groups_y,
++	                         uint32_t groups_z, uint32_t mode, bool use_thread_dimensions);
++	void FlushDispatchBatchLocked(CommandBuffer& buffer);
++
+ 	// KYTY_DRAW_RUN (drawPrep/drawRun.h): the run the last recorded draw can seed and the committed
+ 	// draw's part in it (GPU thread; draws hold the render mutex).
+ 	struct DrawRunImage {
+@@ -1522,6 +1588,38 @@ private:
  	bool          m_run_prev_valid     = false; // m_run.valid when the committed draw began
  	bool          m_run_active         = false; // the draw takes the delta path
  	uint64_t      m_rebind_epoch       = 0;     // KYTY_REBIND_AFTER_JOIN: UnregisterEpoch at resolution
@@ -4049,10 +4894,10 @@ index 616078de..3b03fd0e 100644
  	uint64_t      m_run_key            = 0;     // the committed draw's structure key (the engine)
  	uint64_t      m_run_targets_key    = 0;     // and its registers' part (KYTY_DRAW_RUN_TARGETS)
 diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
-index 94444cce..b3a21884 100644
+index 94444cce..1f9f1db2 100644
 --- a/src/graphics/host_gpu/renderer/renderCompute.cpp
 +++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
-@@ -12,6 +12,7 @@
+@@ -12,10 +12,12 @@
  #include "graphics/guest_gpu/graphicsRun.h"
  #include "graphics/guest_gpu/hardwareContext.h"
  #include "graphics/guest_gpu/pm4.h"
@@ -4060,7 +4905,12 @@ index 94444cce..b3a21884 100644
  #include "graphics/host_gpu/graphicContext.h"
  #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
  #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
-@@ -23,6 +24,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
++#include "graphics/host_gpu/renderer/dispatchBatch.h"
+ #include "graphics/host_gpu/renderer/image/imageInfo.h"
+ #include "graphics/host_gpu/renderer/passTrace.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+@@ -23,6 +25,7 @@
  #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
  #include "graphics/host_gpu/renderer/render.h"
  #include "graphics/host_gpu/renderer/renderContext.h"
@@ -4068,7 +4918,7 @@ index 94444cce..b3a21884 100644
  #include "graphics/host_gpu/vulkanCommon.h"
  #include "graphics/shader/recompiler/CodegenOptions.h"
  #include "graphics/shader/recompiler/ir/ShaderIR.h"
-@@ -36,6 +38,8 @@
+@@ -36,6 +39,8 @@
  #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
  
  #include <algorithm>
@@ -4077,7 +4927,7 @@ index 94444cce..b3a21884 100644
  #include <tuple>
  #include <array>
  #include <atomic>
-@@ -100,6 +104,395 @@ static void CountDispatchOverlap(bool unordered, bool enabled) {
+@@ -100,6 +105,395 @@ static void CountDispatchOverlap(bool unordered, bool enabled) {
  	PrintDispatchOverlap(enabled);
  }
  
@@ -4473,7 +5323,17 @@ index 94444cce..b3a21884 100644
  static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
                                   GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
  	for (uint32_t i = 0; i < sources.size(); ++i) {
-@@ -389,7 +782,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -365,7 +759,8 @@ bool OrderedAppendSplitEnabled() {
+ 
+ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+                                     uint32_t thread_group_x, uint32_t thread_group_y,
+-                                    uint32_t thread_group_z, uint32_t mode, bool async_compute) {
++                                    uint32_t thread_group_z, uint32_t mode, bool async_compute,
++                                    bool allow_batch) {
+ 	KYTY_GPU_OP_SITE("dispatch");
+ 	// KYTY_CP_GAP_STATS: this scope's phases (drawPrep/cpGaps.h).
+ 	const CpGaps::Scope gap(CpGaps::Cat::DispatchOp);
+@@ -389,7 +784,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  		return;
  	}
  
@@ -4489,18 +5349,34 @@ index 94444cce..b3a21884 100644
  	// KYTY_DRAW_RUN: a dispatch ends the run of the draws before it (drawPrep/drawRun.h).
  	BeginDrawRun();
  	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
-@@ -466,6 +867,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -466,6 +869,26 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  
  	const auto& program   = *input_info.stage.program;
  	const auto& resources = *input_info.stage.resources;
 +	program_stats.Set(program, resources);
++	// KYTY_DISPATCH_BATCH (dispatchBatch.h): a dispatch of the batched decoder joins the pending
++	// batch (nothing recorded now); any other dispatch records the pending batch first.
++	if (allow_batch && DispatchBatch::Mode() != 0 && DispatchBatch::ShaderHash() != 0 &&
++	    program.shader_hash == DispatchBatch::ShaderHash()) {
++		const bool batched = AppendDispatchBatch(buffer, input_info, cs_regs.cs_user_sgpr.value,
++		                                         thread_group_x, thread_group_y, thread_group_z,
++		                                         mode, use_thread_dimensions);
++		if (!batched) {
++			FlushDispatchBatchLocked(buffer);
++		} else if (DispatchBatch::Mode() == 1) {
++			ResetBindings();
++			return;
++		}
++	} else if (HasDispatchBatch()) {
++		FlushDispatchBatchLocked(buffer);
++	}
 +	if (FaultCost::WriteWatchEnabled()) {
 +		FaultCost::WriteWatchSetShader(program.shader_hash);
 +	}
  	// A recorded metadata clear consumes the dispatch unless KYTY_COMPUTE_META_CLEAR_DISPATCH keeps
  	// its guest writes (upstream 01ce97388).
  	if (UpdateComputeMetaClears(input_info, buffer) && !ComputeMetaClearDispatchEnabled()) {
-@@ -520,6 +925,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -520,6 +943,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	// The native dispatch size bounds workgroup ids for write-range proofs.
  	bindings.dispatch_groups     = {thread_group_x, thread_group_y, thread_group_z};
  	bindings.has_dispatch_groups = true;
@@ -4526,7 +5402,7 @@ index 94444cce..b3a21884 100644
  	FindBuffers(bindings);
  	CpGaps::Phase(CpGaps::Cat::DispatchBda);
  	if (program.info.uses_dma) {
-@@ -543,6 +967,67 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -543,6 +985,67 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	BindComputeLds(input_info, bindings, input_info.workgroup_counts);
  	m_rebind_epoch = m_context.GetBufferCache().UnregisterEpoch();
  	RebindBuffers(bindings);
@@ -4594,7 +5470,7 @@ index 94444cce..b3a21884 100644
  	// KYTY_REBIND_AFTER_JOIN: a later binding's lookup joined a buffer an earlier one resolved.
  	if (RebindAfterJoinEnabled()) {
  		auto& cache = m_context.GetBufferCache();
-@@ -579,6 +1064,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -579,6 +1082,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	const bool overlap_enabled = DispatchOverlapEnabled();
  	const bool overlap         = buffer.TakeDispatchOverlap(no_overlap, overlap_enabled);
  	CountDispatchOverlap(overlap, overlap_enabled);
@@ -4605,7 +5481,7 @@ index 94444cce..b3a21884 100644
  	if (has_storage_writes && !(overlap && overlap_enabled)) {
  		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
  		// while allowing the queue to execute asynchronously.
-@@ -679,6 +1168,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -679,6 +1186,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	if (program.info.bda_writes) {
  		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash);
  	}
@@ -4616,7 +5492,7 @@ index 94444cce..b3a21884 100644
  	// A proven uniform buffer fill leaves a known value (e.g. DCC fast-clear codes). Recording
  	// it lets consumers skip reading the range back while nothing else writes it.
  	{
-@@ -801,6 +1294,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -801,6 +1312,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
  	}
  	auto& pipeline = *pipeline_or_null;
  	auto& bindings = m_compute_bindings;
@@ -4665,10 +5541,18 @@ index 0adaebd0..bdb1bdc5 100644
  		m_command_scheduler.Wait(*tick);
  		m_command_scheduler.WaitPriorityOperations(*tick);
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 3000169c..cebf0a62 100644
+index 3000169c..7cda9e8e 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
-@@ -1904,8 +1904,8 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
+@@ -34,6 +34,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+ #include "graphics/host_gpu/renderer/image/textureCommon.h"
+ #include "graphics/host_gpu/renderer/meshIndirect.h"
++#include "graphics/host_gpu/renderer/dispatchBatch.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+ #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+@@ -1904,8 +1905,8 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
  static void SwapStagePrepMembers(PipelineCache::StagePrep& a, PipelineCache::StagePrep& b) noexcept {
  	auto& [a_resources, a_specialization, a_permutation] = a;
  	auto& [b_resources, b_specialization, b_permutation] = b;
@@ -4679,7 +5563,7 @@ index 3000169c..cebf0a62 100644
  	auto& [a_spec_buffers, a_spec_images] = a_specialization;
  	auto& [b_spec_buffers, b_spec_images] = b_specialization;
  	a_buffers.swap(b_buffers);
-@@ -1914,6 +1914,7 @@ static void SwapStagePrepMembers(PipelineCache::StagePrep& a, PipelineCache::Sta
+@@ -1914,6 +1915,7 @@ static void SwapStagePrepMembers(PipelineCache::StagePrep& a, PipelineCache::Sta
  	a_srt.swap(b_srt);
  	a_user_data.swap(b_user_data);
  	std::swap(a_fill, b_fill);
@@ -4687,7 +5571,7 @@ index 3000169c..cebf0a62 100644
  	a_spec_buffers.swap(b_spec_buffers);
  	a_spec_images.swap(b_spec_images);
  	std::swap(a_permutation, b_permutation);
-@@ -1924,7 +1925,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
+@@ -1924,7 +1926,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
  	const auto& y = b.resources;
  	return x.buffers == y.buffers && x.images == y.images && x.samplers == y.samplers &&
  	       x.flattened_srt == y.flattened_srt && x.user_data == y.user_data &&
@@ -4931,6 +5815,147 @@ index 58dddcc0..599fe629 100644
  } // namespace Libs::Graphics
  
  #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_THREADSAMPLER_H_
+diff --git a/src/graphics/host_gpu/shaders/gpu_morph_batch.comp b/src/graphics/host_gpu/shaders/gpu_morph_batch.comp
+new file mode 100644
+index 00000000..8f41bf99
+--- /dev/null
++++ b/src/graphics/host_gpu/shaders/gpu_morph_batch.comp
+@@ -0,0 +1,135 @@
++#version 460
++// Dispatch batching (KYTY_DISPATCH_BATCH, renderer/dispatchBatch.h, FastballX). One host dispatch
++// runs a whole run of back-to-back guest dispatches of one bit-packed blend-shape decoder (the
++// shader named by KYTY_DISPATCH_BATCH_SHADER, 64 threads, user data s0-s13): every workgroup finds
++// its guest dispatch in the job table and does exactly what that dispatch's workgroup does.
++//
++// The guest program, per thread (gid = tgid * 64 + lane), with V#s A = s[0:3], BITS = s[4:7],
++// TBL = s[8:11] and, through the table at P = s[12:13], OUT (P + 0), F (P + 16) and C (P + 32):
++//   k = C[0], weight = C[1], target = C[2]
++//   count = A.u32[k * 16 + 12] & 0x07ffffff; threads with gid >= count do nothing
++//   a1 = A.u32[k * 16 + 4], a2 = A.u32[k * 16 + 8]; tofs = (a2 << 4) & 0x07fffff0
++//   p0 = (a1 << 5) + (a2 >> 23) * gid
++//   for j in 0..3: (b, c) = TBL.u32x2[tofs + 4 + 16 j]; r_j = b + Field(p0 + (c >> 16), c)
++//   idx = r3 + target; OUT[idx] += {r0, r1, r2} * weight (atomic adds at +0, +4, +8)
++//   if F[0] & 1: (b, c) = TBL.u32x2[tofs + 68]; OUT[idx] + 12 += (b + Field(p0 + (c >> 16), c)) * weight
++// where Field reads (c & 0xff)-wide windows of the bit stream BITS (one or two dwords, indexed
++// loads) and keeps its low (c & 31) bits. All arithmetic is 32-bit and wraps, as in the guest.
++// The atomic adds commute, so one dispatch for the run gives the bytes of the sequence.
++//
++// BITS and OUT are the same for every job of a batch; A, TBL, C and F are per job, inside one
++// binding each that spans all the jobs' ranges.
++//
++// Out-of-range accesses read 0 and drop writes, as the recompiled guest program's bounds checks:
++// a scalar load is in range when its whole dword is inside the V#'s byte size; an indexed access
++// when its index is below size / stride (the host checks stride >= 4, offsets < stride).
++layout(local_size_x = 64) in;
++layout(set = 0, binding = 0, std430) readonly buffer BufA { uint words[]; } buf_a;
++layout(set = 0, binding = 1, std430) readonly buffer BufBits { uint words[]; } buf_bits;
++layout(set = 0, binding = 2, std430) readonly buffer BufTbl { uint words[]; } buf_tbl;
++layout(set = 0, binding = 3, std430) buffer BufOut { uint words[]; } buf_out;
++layout(set = 0, binding = 4, std430) readonly buffer BufC { uint words[]; } buf_c;
++layout(set = 0, binding = 5, std430) readonly buffer BufF { uint words[]; } buf_f;
++// Three uvec4 per job: {first workgroup, C dword, C size, F dword}, {F size, A dword, A size,
++// TBL dword}, {TBL size, workgroups, 0, 0}; dwords in their bindings, sizes in bytes. Sorted by
++// first workgroup; job 0 starts at 0.
++layout(set = 0, binding = 6, std430) readonly buffer Jobs { uvec4 words[]; } jobs;
++layout(push_constant) uniform Push {
++	uint bits_dword;  // the V#'s base in BufBits, in dwords
++	uint bits_stride; // dwords per index
++	uint bits_count;  // indices in range
++	uint out_dword;
++	uint out_stride;
++	uint out_count;
++	uint job_count;
++	uint unused;
++} push_data;
++
++bool ScalarInRange(uint offset, uint size) {
++	return offset < size && size - offset >= 4u;
++}
++
++uint LoadA(uint base, uint size, uint offset) {
++	return ScalarInRange(offset, size) ? buf_a.words[base + (offset >> 2u)] : 0u;
++}
++
++uint LoadTbl(uint base, uint size, uint offset) {
++	return ScalarInRange(offset, size) ? buf_tbl.words[base + (offset >> 2u)] : 0u;
++}
++
++uint LoadBits(uint index) {
++	return index < push_data.bits_count
++	           ? buf_bits.words[push_data.bits_dword + index * push_data.bits_stride]
++	           : 0u;
++}
++
++uint Field(uint position, uint control) {
++	const uint shift = position & 31u;
++	const uint word  = position >> 5u;
++	const uint width = control & 0xffu;
++	const uint cross = shift + width > 32u ? 1u : 0u;
++	const uint low   = LoadBits(word);
++	const uint high  = LoadBits(word + cross);
++	const uint high_shift = min(width, 32u - shift);
++	const uint value = (low >> shift) | (high << (high_shift & 31u));
++	return bitfieldExtract(value, 0, int(control & 31u));
++}
++
++void AddOut(uint index, uint word, uint value) {
++	if (index < push_data.out_count) {
++		atomicAdd(buf_out.words[push_data.out_dword + index * push_data.out_stride + word], value);
++	}
++}
++
++void main() {
++	const uint group = gl_WorkGroupID.x;
++	uint low  = 0u;
++	uint high = push_data.job_count;
++	while (high - low > 1u) {
++		const uint middle = (low + high) >> 1u;
++		if (jobs.words[middle * 3u].x <= group) {
++			low = middle;
++		} else {
++			high = middle;
++		}
++	}
++	const uvec4 job0 = jobs.words[low * 3u];
++	const uvec4 job1 = jobs.words[low * 3u + 1u];
++	const uvec4 job2 = jobs.words[low * 3u + 2u];
++	const uint  gid      = (group - job0.x) * 64u + gl_LocalInvocationID.x;
++	const uint  c_dword  = job0.y;
++	const uint  c_size   = job0.z;
++	const uint  f_dword  = job0.w;
++	const uint  f_size   = job1.x;
++	const uint  a_dword  = job1.y;
++	const uint  a_size   = job1.z;
++	const uint  t_dword  = job1.w;
++	const uint  t_size   = job2.x;
++	const uint  k        = ScalarInRange(0u, c_size) ? buf_c.words[c_dword] : 0u;
++	const uint  count    = LoadA(a_dword, a_size, (k << 4u) + 12u) & 0x07ffffffu;
++	if (gid >= count) {
++		return;
++	}
++	const uint a1     = LoadA(a_dword, a_size, (k << 4u) + 4u);
++	const uint a2     = LoadA(a_dword, a_size, (k << 4u) + 8u);
++	const uint tofs   = (a2 << 4u) & 0x07fffff0u;
++	const uint p0     = (a1 << 5u) + (a2 >> 23u) * gid;
++	const uint weight = ScalarInRange(4u, c_size) ? buf_c.words[c_dword + 1u] : 0u;
++	const uint target = ScalarInRange(8u, c_size) ? buf_c.words[c_dword + 2u] : 0u;
++	uint r[4];
++	for (uint j = 0u; j < 4u; j++) {
++		const uint b = LoadTbl(t_dword, t_size, tofs + 4u + 16u * j);
++		const uint c = LoadTbl(t_dword, t_size, tofs + 8u + 16u * j);
++		r[j] = b + Field(p0 + (c >> 16u), c);
++	}
++	const uint index = r[3] + target;
++	AddOut(index, 0u, r[0] * weight);
++	AddOut(index, 1u, r[1] * weight);
++	AddOut(index, 2u, r[2] * weight);
++	const uint flag = ScalarInRange(0u, f_size) ? buf_f.words[f_dword] : 0u;
++	if ((flag & 1u) != 0u) {
++		const uint b = LoadTbl(t_dword, t_size, tofs + 68u);
++		const uint c = LoadTbl(t_dword, t_size, tofs + 72u);
++		AddOut(index, 3u, (b + Field(p0 + (c >> 16u), c)) * weight);
++	}
++}
 diff --git a/src/graphics/host_gpu/syncEpoch.h b/src/graphics/host_gpu/syncEpoch.h
 index 61898b37..bc728501 100644
 --- a/src/graphics/host_gpu/syncEpoch.h
