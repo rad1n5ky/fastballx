@@ -91,8 +91,11 @@ rem table; its results are atomic adds, so their order does not matter. Verify m
 rem hybrid-run115) compared 41,477 batches (~1.4 million dispatches) with the guest shader's output: no
 rem mismatch. Match A/B (hybrid-run117-120): 3.1 -> 0.4 us of command thread per dispatch of that shader,
 rem dispatch gaps 7.9-9.8 -> 6.3-6.6 ms a frame. Set KYTY_DISPATCH_BATCH=0 to turn it off.
+rem cs:0xfc2b8b59a055c172 is the same decoder without its flag buffer (5th channel always): verify
+rem (hybrid-run126) 45,921 batches of both, no mismatch; match A/B (hybrid-run127-130) 3.0 -> 0.33 us a
+rem dispatch of it, dispatch gaps 6.9 -> 6.1 ms a frame, command thread a frame 23.2 -> 21.8 ms (median).
 if not defined KYTY_DISPATCH_BATCH set "KYTY_DISPATCH_BATCH=1"
-if not defined KYTY_DISPATCH_BATCH_SHADER set "KYTY_DISPATCH_BATCH_SHADER=e2dac2006a9b042f"
+if not defined KYTY_DISPATCH_BATCH_SHADER set "KYTY_DISPATCH_BATCH_SHADER=e2dac2006a9b042f,fc2b8b59a055c172"
 
 if exist "%~dp0kyty-preset.cmd" (
     call "%~dp0kyty-preset.cmd"

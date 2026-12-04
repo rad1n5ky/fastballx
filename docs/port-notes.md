@@ -24,14 +24,42 @@ Evidence:
   (33 ms), so it does not move there; the gain is for the heavy scenes, where this shader runs 3,000-7,000
   times a frame.
 
+**The second decoder, `cs:0xfc2b8b59a055c172`**, is the same program without the flag buffer: five buffers,
+the table at s[12:13] holds OUT and C at +0 and +16, and the 5th channel is always decoded. The batcher now
+takes a list of shaders (`KYTY_DISPATCH_BATCH_SHADER=e2dac2006a9b042f,fc2b8b59a055c172`), tells the two
+layouts apart by their buffer count and passes `flag_always` to the kernel. Verify (hybrid-run126): 45,921
+batches of both, 0 mismatches. Match A/B (hybrid-run127/129 morph only, 128/130 both): fc2b8b 3.0 -> 0.33 us
+of command thread a dispatch, dispatch gaps 6.9 -> 6.1 ms a frame, command thread start-to-flip median
+23.2 -> 21.8 ms.
+
+**GPU side (the user's wide shot, profile-g, op profiler):** compute is 20-59 ms of the 33-70 ms op total of
+heavy frames, and the morph shader alone 25.7 ms a frame (4,948 dispatches). The op profiler stamps every
+op, which removes the overlap of these tiny dispatches, so the real share is smaller (the light-scene A/B
+moved GPU busy by only -0.2-0.4 ms), but batching removes it at the root either way.
+
 **Slow page protection is a state of the PC, not of a shader.** `cs:0xe2b0a639` cost ~2-2.9 ms a dispatch in
 hybrid-run107-110 and 28 us in run113-120, with batching on or off. In runs 100-112, and in both of the user's
 heavy captures (profile-b, profile-g), Kyty's write tracking goes to "slow level 2": the ~15-37 tightening
 protection calls a frame take 200-450 us each instead of 3-15 us, and write faults 100-200 us instead of 20 us.
 Kyty's 1 ms startup benchmark is fast in all of them, the hypervisor is absent, so the slowness appears only
 under the running game. In profile-g that is ~8 ms a frame of protection calls on the command thread plus
-3-6 ms a frame of faults on game threads. Being measured next: Kyty's address-space lock versus the host call
-(`KYTY_PROTECT_SLOW_US`, hybrid-run121/122).
+3-6 ms a frame of faults on game threads; the dispatches that write the CPU ring (`747e32` 767 us,
+`e2b0a6` 2.3 ms, `f5783d` 288 us each) add ~6 ms a frame more there. What was ruled out, on this PC with the
+user away (every run in the fast state):
+- Kyty's address-space lock: `KYTY_PROTECT_SLOW_US=100` (hybrid-run121) puts 210 ms in the host call and 15
+  ms in the lock wait; `KYTY_PROTECT_SHARED_LOCK=1` (run122) changes nothing.
+- Memory pressure: 13 GiB taken by `tools/mem_pressure.cpp` (2.3 GiB free, run123): protect 11 -> 19 us, faults
+  22 -> 56 us. Real but far from 300 us.
+- Another process reading the game's working set: `tools/ws_query.cpp` (QueryWorkingSet of 2.38 million
+  pages, 200 ms each, every second) and Task Manager (run124): no change.
+- Kyty's slow-PC simulation (`KYTY_SIM_PROTECT_US=300`, run125) is far harsher than the real state (7 fps,
+  135 no-access calls a frame), so it cannot stand in for it.
+The slow runs (100-112, 14:00-16:21 UTC, and the user's own captures) all happened while the user was at the
+PC; every run after they left (16:51 UTC on) was fast. Something the user's session does (an app, an overlay,
+display or power state) makes every VirtualProtect ~30x slower. To find it: play with
+`KYTY_FAULT_COST_LOG=10` and watch the `Kyty fault cost: last 10 s` lines while closing apps one by one.
+Independently of the cause, the hot ring buffers can stop being protected (shared buffers above 256 KiB,
+being measured).
 
 ## 2026-12-04 – Dispatch continuation: the morph shader's flood, first cut (-19 % per dispatch)
 

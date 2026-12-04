@@ -2782,10 +2782,10 @@ index cb883de2..61e37f0c 100644
  	auto& shadow = m_push_constants;
 diff --git a/src/graphics/host_gpu/renderer/dispatchBatch.cpp b/src/graphics/host_gpu/renderer/dispatchBatch.cpp
 new file mode 100644
-index 00000000..0c86467f
+index 00000000..e4b6ab87
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/dispatchBatch.cpp
-@@ -0,0 +1,614 @@
+@@ -0,0 +1,663 @@
 +#include "graphics/host_gpu/renderer/dispatchBatch.h"
 +
 +#include "common/alignment.h"
@@ -2836,12 +2836,33 @@ index 00000000..0c86467f
 +	return mode;
 +}
 +
-+uint64_t ShaderHash() {
-+	static const uint64_t hash = [] {
++bool IsBatchShader(uint64_t shader_hash) {
++	struct List {
++		std::array<uint64_t, 8> hashes {};
++		uint32_t                count = 0;
++	};
++	static const List list = [] {
++		List        parsed;
 +		const auto* value = std::getenv("KYTY_DISPATCH_BATCH_SHADER");
-+		return value != nullptr ? std::strtoull(value, nullptr, 16) : uint64_t {0};
++		while (value != nullptr && *value != '\0' && parsed.count < parsed.hashes.size()) {
++			char*      end  = nullptr;
++			const auto hash = std::strtoull(value, &end, 16);
++			if (end == value) {
++				break;
++			}
++			if (hash != 0) {
++				parsed.hashes[parsed.count++] = hash;
++			}
++			value = *end == ',' ? end + 1 : end;
++		}
++		return parsed;
 +	}();
-+	return hash;
++	for (uint32_t i = 0; i < list.count; i++) {
++		if (list.hashes[i] == shader_hash) {
++			return true;
++		}
++	}
++	return false;
 +}
 +
 +namespace {
@@ -2860,7 +2881,7 @@ index 00000000..0c86467f
 +	uint32_t out_stride  = 0;
 +	uint32_t out_count   = 0;
 +	uint32_t job_count   = 0;
-+	uint32_t unused      = 0;
++	uint32_t flag_always = 0; // no F binding: the 5th channel is always decoded
 +};
 +static_assert(sizeof(PushData) == 32);
 +
@@ -2959,15 +2980,18 @@ index 00000000..0c86467f
 +	return a + a_size <= b || b + b_size <= a;
 +}
 +
-+// The guest program's six buffer bindings, by their first use in its code: the job constant C (first
-+// load), A, TBL, BITS, the flag F, and the one written (atomics) OUT. A, BITS and TBL must be the
-+// user data's V#s s[0:3], s[4:7] and s[8:11].
++// The guest program's buffer bindings, by their first use in its code: the job constant C (first
++// load), A, TBL, BITS, the flag F (six-buffer layout only), and the one written (atomics) OUT. A, BITS
++// and TBL must be the user data's V#s s[0:3], s[4:7] and s[8:11]. has_flag: false for the five-buffer
++// layout, whose 5th channel is always decoded.
 +bool FindRoles(const ShaderRecompiler::IR::CompiledShaderInfo&     program,
 +               const ShaderRecompiler::IR::ResourceSnapshot& resources, const uint32_t* user,
-+               std::array<uint8_t, 6>& roles) {
-+	const auto& info = program.info;
-+	bool        ok   = info.buffers.size() == 6 && info.images.empty() && info.samplers.empty() &&
-+	          !info.uses_dma && !info.bda_writes && resources.buffers.size() == 6 &&
++               std::array<uint8_t, 6>& roles, bool& has_flag) {
++	const auto& info  = program.info;
++	const auto  count = info.buffers.size();
++	has_flag          = count == 6;
++	bool ok = (count == 6 || count == 5) && info.images.empty() && info.samplers.empty() &&
++	          !info.uses_dma && !info.bda_writes && resources.buffers.size() == count &&
 +	          ShaderRecompiler::IR::FindBinding(program.bindings,
 +	                                            ShaderRecompiler::IR::DescriptorBindingKind::Gds) ==
 +	              nullptr;
@@ -2985,7 +3009,7 @@ index 00000000..0c86467f
 +			reads.push_back(i);
 +		}
 +	}
-+	ok = ok && out >= 0 && reads.size() == 5;
++	ok = ok && out >= 0 && reads.size() == count - 1;
 +	if (ok) {
 +		std::ranges::sort(reads, [&](uint32_t x, uint32_t y) {
 +			return info.buffers[x].first_use_pc < info.buffers[y].first_use_pc;
@@ -2994,7 +3018,8 @@ index 00000000..0c86467f
 +		roles[RoleA]    = static_cast<uint8_t>(reads[1]);
 +		roles[RoleTbl]  = static_cast<uint8_t>(reads[2]);
 +		roles[RoleBits] = static_cast<uint8_t>(reads[3]);
-+		roles[RoleF]    = static_cast<uint8_t>(reads[4]);
++		// Without F the job's F window is unused (size 0); C stands in for its binding.
++		roles[RoleF]    = static_cast<uint8_t>(has_flag ? reads[4] : reads[0]);
 +		roles[RoleOut]  = static_cast<uint8_t>(out);
 +		const auto user_vsharp = [&](uint32_t role, uint32_t first) {
 +			const auto v = Decode(resources, roles[role]);
@@ -3003,7 +3028,9 @@ index 00000000..0c86467f
 +		ok = user_vsharp(RoleA, 0) && user_vsharp(RoleBits, 4) && user_vsharp(RoleTbl, 8);
 +	}
 +	std::printf("Kyty dispatch batch: program 0x%016" PRIx64 " %s\n", program.shader_hash,
-+	            ok ? "has the expected layout" : "does NOT have the expected layout; not batched");
++	            !ok        ? "does NOT have the expected layout; not batched"
++	            : has_flag ? "has the expected layout (six buffers, flag F)"
++	                       : "has the expected layout (five buffers, 5th channel always)");
 +	for (uint32_t i = 0; i < info.buffers.size(); i++) {
 +		const auto& b = info.buffers[i];
 +		const auto  v = i < resources.buffers.size() ? Decode(resources, i) : ShaderBufferResource {};
@@ -3118,8 +3145,29 @@ index 00000000..0c86467f
 +			t.flush_program++;
 +			FlushDispatchBatchLocked(buffer);
 +		}
-+		batch.program    = &program;
-+		batch.program_ok = FindRoles(program, resources, user_sgpr, batch.roles);
++		// Runs of the batched programs alternate: their layouts are found once each (GPU thread).
++		struct Known {
++			const void*            program = nullptr;
++			uint64_t               hash    = 0;
++			bool                   ok      = false;
++			bool                   flag    = true;
++			std::array<uint8_t, 6> roles {};
++		};
++		static std::array<Known, 16> known {};
++		static uint32_t              next = 0;
++		const auto found = std::ranges::find_if(known, [&](const Known& k) {
++			return k.program == &program && k.hash == program.shader_hash;
++		});
++		batch.program = &program;
++		if (found != known.end()) {
++			batch.program_ok = found->ok;
++			batch.has_flag   = found->flag;
++			batch.roles      = found->roles;
++		} else {
++			batch.program_ok = FindRoles(program, resources, user_sgpr, batch.roles, batch.has_flag);
++			known[next++ % known.size()] = {&program, program.shader_hash, batch.program_ok,
++			                                 batch.has_flag, batch.roles};
++		}
 +	}
 +	if (!batch.program_ok) {
 +		t.program_layout++;
@@ -3311,6 +3359,7 @@ index 00000000..0c86467f
 +	push.out_stride  = out.Stride() / 4u;
 +	push.out_count   = static_cast<uint32_t>(std::min(out.GetSize(), MaxRange) / out.Stride());
 +	push.job_count   = static_cast<uint32_t>(batch.jobs.size());
++	push.flag_always = batch.has_flag ? 0u : 1u;
 +
 +	buffer.EndRendering();
 +	buffer.BeginEmission();
@@ -3402,10 +3451,10 @@ index 00000000..0c86467f
 +} // namespace Libs::Graphics
 diff --git a/src/graphics/host_gpu/renderer/dispatchBatch.h b/src/graphics/host_gpu/renderer/dispatchBatch.h
 new file mode 100644
-index 00000000..229939bc
+index 00000000..49feef13
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/dispatchBatch.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,68 @@
 +#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHBATCH_H_
 +#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHBATCH_H_
 +
@@ -3432,10 +3481,14 @@ index 00000000..229939bc
 +// (after its program lookup: the compiled program identifies the shader, and its resource snapshot
 +// holds the V#s). The command processor flushes the list before it executes any other operation or
 +// leaves the submission: one host dispatch of gpu_morph_batch.comp, a hand translation of the guest
-+// program, runs every job's workgroups. A dispatch joins the list when its program is the one named
-+// by KYTY_DISPATCH_BATCH_SHADER (hex shader hash), its resources have the expected layout, and its
-+// four shared V#s (A, BITS, TBL, OUT) equal the list's; its job constant (C) and flag (F) V#s may move
-+// within a 1 MiB window each. Anything else flushes first and takes the normal path.
++// program, runs every job's workgroups. A dispatch joins the list when its program is one named by
++// KYTY_DISPATCH_BATCH_SHADER (hex shader hashes, comma-separated, up to 8), its resources have the
++// expected layout, and its shared V#s (BITS, OUT) equal the list's; its A, TBL, job constant (C) and
++// flag (F) V#s may move within a window each. Anything else flushes first and takes the normal path.
++//
++// Two layouts of the decoder are known: e2dac2006a9b042f (six buffers: the table at s[12:13] holds
++// OUT, F, C at +0, +16, +32; the 5th channel only when F[0] & 1) and fc2b8b59a055c172 (five buffers:
++// OUT, C at +0, +16; the 5th channel always). FindRoles tells them apart by their buffer count.
 +//
 +// KYTY_DISPATCH_BATCH:
 +//   unset | 0  off;
@@ -3447,7 +3500,7 @@ index 00000000..229939bc
 +namespace DispatchBatch {
 +
 +[[nodiscard]] uint32_t Mode(); // 0 off, 1 on, 2 verify
-+[[nodiscard]] uint64_t ShaderHash();
++[[nodiscard]] bool     IsBatchShader(uint64_t shader_hash);
 +
 +// The batch kernel (pipeline, layouts) and the verify ring. Owned by the RenderExecutor.
 +class Kernel {
@@ -4730,7 +4783,7 @@ index 00000000..351efed1
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_TEXTUREHEAP_H_
 diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
-index 616078de..c9e7c767 100644
+index 616078de..aac53021 100644
 --- a/src/graphics/host_gpu/renderer/render.h
 +++ b/src/graphics/host_gpu/renderer/render.h
 @@ -12,6 +12,7 @@
@@ -4815,7 +4868,7 @@ index 616078de..c9e7c767 100644
  	// Records the metadata clears a dispatch's buffer writes establish; whether it recorded one
  	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
  	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
-@@ -1377,6 +1411,38 @@ private:
+@@ -1377,6 +1411,39 @@ private:
  	// KYTY_NATIVE_INDIRECT_MESH (meshIndirect.h): created by the first native indirect mesh draw.
  	std::unique_ptr<MeshIndirect::Converter> m_mesh_indirect;
  
@@ -4832,6 +4885,7 @@ index 616078de..c9e7c767 100644
 +		const void*                   program    = nullptr; // the program `roles` was found for
 +		bool                          program_ok = false;
 +		std::array<uint8_t, 6>        roles {};             // bindings of A, BITS, TBL, OUT, C, F
++		bool                          has_flag   = true;    // false: no F binding, 5th channel always
 +		std::array<uint32_t, 8>       shared {};            // V# words of BITS, OUT
 +		std::array<uint64_t, 4>       low {};               // the windows of A, TBL, C, F
 +		std::array<uint64_t, 4>       high {};
@@ -4854,7 +4908,7 @@ index 616078de..c9e7c767 100644
  	// KYTY_DRAW_RUN (drawPrep/drawRun.h): the run the last recorded draw can seed and the committed
  	// draw's part in it (GPU thread; draws hold the render mutex).
  	struct DrawRunImage {
-@@ -1522,6 +1588,38 @@ private:
+@@ -1522,6 +1589,38 @@ private:
  	bool          m_run_prev_valid     = false; // m_run.valid when the committed draw began
  	bool          m_run_active         = false; // the draw takes the delta path
  	uint64_t      m_rebind_epoch       = 0;     // KYTY_REBIND_AFTER_JOIN: UnregisterEpoch at resolution
@@ -4894,7 +4948,7 @@ index 616078de..c9e7c767 100644
  	uint64_t      m_run_key            = 0;     // the committed draw's structure key (the engine)
  	uint64_t      m_run_targets_key    = 0;     // and its registers' part (KYTY_DRAW_RUN_TARGETS)
 diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
-index 94444cce..1f9f1db2 100644
+index 94444cce..da5838d4 100644
 --- a/src/graphics/host_gpu/renderer/renderCompute.cpp
 +++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
 @@ -12,10 +12,12 @@
@@ -5349,15 +5403,14 @@ index 94444cce..1f9f1db2 100644
  	// KYTY_DRAW_RUN: a dispatch ends the run of the draws before it (drawPrep/drawRun.h).
  	BeginDrawRun();
  	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
-@@ -466,6 +869,26 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -466,6 +869,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  
  	const auto& program   = *input_info.stage.program;
  	const auto& resources = *input_info.stage.resources;
 +	program_stats.Set(program, resources);
 +	// KYTY_DISPATCH_BATCH (dispatchBatch.h): a dispatch of the batched decoder joins the pending
 +	// batch (nothing recorded now); any other dispatch records the pending batch first.
-+	if (allow_batch && DispatchBatch::Mode() != 0 && DispatchBatch::ShaderHash() != 0 &&
-+	    program.shader_hash == DispatchBatch::ShaderHash()) {
++	if (allow_batch && DispatchBatch::Mode() != 0 && DispatchBatch::IsBatchShader(program.shader_hash)) {
 +		const bool batched = AppendDispatchBatch(buffer, input_info, cs_regs.cs_user_sgpr.value,
 +		                                         thread_group_x, thread_group_y, thread_group_z,
 +		                                         mode, use_thread_dimensions);
@@ -5376,7 +5429,7 @@ index 94444cce..1f9f1db2 100644
  	// A recorded metadata clear consumes the dispatch unless KYTY_COMPUTE_META_CLEAR_DISPATCH keeps
  	// its guest writes (upstream 01ce97388).
  	if (UpdateComputeMetaClears(input_info, buffer) && !ComputeMetaClearDispatchEnabled()) {
-@@ -520,6 +943,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -520,6 +942,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	// The native dispatch size bounds workgroup ids for write-range proofs.
  	bindings.dispatch_groups     = {thread_group_x, thread_group_y, thread_group_z};
  	bindings.has_dispatch_groups = true;
@@ -5402,7 +5455,7 @@ index 94444cce..1f9f1db2 100644
  	FindBuffers(bindings);
  	CpGaps::Phase(CpGaps::Cat::DispatchBda);
  	if (program.info.uses_dma) {
-@@ -543,6 +985,67 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -543,6 +984,67 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	BindComputeLds(input_info, bindings, input_info.workgroup_counts);
  	m_rebind_epoch = m_context.GetBufferCache().UnregisterEpoch();
  	RebindBuffers(bindings);
@@ -5470,7 +5523,7 @@ index 94444cce..1f9f1db2 100644
  	// KYTY_REBIND_AFTER_JOIN: a later binding's lookup joined a buffer an earlier one resolved.
  	if (RebindAfterJoinEnabled()) {
  		auto& cache = m_context.GetBufferCache();
-@@ -579,6 +1082,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -579,6 +1081,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	const bool overlap_enabled = DispatchOverlapEnabled();
  	const bool overlap         = buffer.TakeDispatchOverlap(no_overlap, overlap_enabled);
  	CountDispatchOverlap(overlap, overlap_enabled);
@@ -5481,7 +5534,7 @@ index 94444cce..1f9f1db2 100644
  	if (has_storage_writes && !(overlap && overlap_enabled)) {
  		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
  		// while allowing the queue to execute asynchronously.
-@@ -679,6 +1186,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -679,6 +1185,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	if (program.info.bda_writes) {
  		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash);
  	}
@@ -5492,7 +5545,7 @@ index 94444cce..1f9f1db2 100644
  	// A proven uniform buffer fill leaves a known value (e.g. DCC fast-clear codes). Recording
  	// it lets consumers skip reading the range back while nothing else writes it.
  	{
-@@ -801,6 +1312,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -801,6 +1311,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
  	}
  	auto& pipeline = *pipeline_or_null;
  	auto& bindings = m_compute_bindings;
@@ -5817,10 +5870,10 @@ index 58dddcc0..599fe629 100644
  #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_THREADSAMPLER_H_
 diff --git a/src/graphics/host_gpu/shaders/gpu_morph_batch.comp b/src/graphics/host_gpu/shaders/gpu_morph_batch.comp
 new file mode 100644
-index 00000000..8f41bf99
+index 00000000..25537d4e
 --- /dev/null
 +++ b/src/graphics/host_gpu/shaders/gpu_morph_batch.comp
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,139 @@
 +#version 460
 +// Dispatch batching (KYTY_DISPATCH_BATCH, renderer/dispatchBatch.h, FastballX). One host dispatch
 +// runs a whole run of back-to-back guest dispatches of one bit-packed blend-shape decoder (the
@@ -5839,6 +5892,8 @@ index 00000000..8f41bf99
 +// where Field reads (c & 0xff)-wide windows of the bit stream BITS (one or two dwords, indexed
 +// loads) and keeps its low (c & 31) bits. All arithmetic is 32-bit and wraps, as in the guest.
 +// The atomic adds commute, so one dispatch for the run gives the bytes of the sequence.
++// The five-buffer variant (fc2b8b59a055c172) has no F: its table holds OUT and C at +0 and +16, and
++// it always decodes the 5th channel (push_data.flag_always).
 +//
 +// BITS and OUT are the same for every job of a batch; A, TBL, C and F are per job, inside one
 +// binding each that spans all the jobs' ranges.
@@ -5865,7 +5920,7 @@ index 00000000..8f41bf99
 +	uint out_stride;
 +	uint out_count;
 +	uint job_count;
-+	uint unused;
++	uint flag_always; // the five-buffer layout (no F): the 5th channel is always decoded
 +} push_data;
 +
 +bool ScalarInRange(uint offset, uint size) {
@@ -5949,7 +6004,9 @@ index 00000000..8f41bf99
 +	AddOut(index, 0u, r[0] * weight);
 +	AddOut(index, 1u, r[1] * weight);
 +	AddOut(index, 2u, r[2] * weight);
-+	const uint flag = ScalarInRange(0u, f_size) ? buf_f.words[f_dword] : 0u;
++	const uint flag = push_data.flag_always != 0u            ? 1u
++	                  : ScalarInRange(0u, f_size) ? buf_f.words[f_dword]
++	                                              : 0u;
 +	if ((flag & 1u) != 0u) {
 +		const uint b = LoadTbl(t_dword, t_size, tofs + 68u);
 +		const uint c = LoadTbl(t_dword, t_size, tofs + 72u);
