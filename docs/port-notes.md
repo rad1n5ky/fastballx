@@ -2,6 +2,18 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – Stream copies measured: page-granular copies would save only ~1-2 ms
+
+`KYTY_STREAM_COPY_PROBE=1` now also counts with the deferred copy (`KYTY_STREAM_COPY_DEFER`, on) and prints the
+distinct pages per ~33 ms and the page copies a page-granular stream would make. Smoke scene (hybrid-run149/150,
+~38 fps): ~2.9 million small stream copies per 10 s (~7,500 a frame, ~6 MB), from only ~840 distinct pages a
+frame; 17 % of them repeat the same range within 8 ms (half the bytes). One copy per page per sync epoch (the
+memo's present rule) would make 1.40 million copies (48 %) but move ~2.5x the bytes; per guest submission 0.70
+million (24 %), about today's bytes, with the looser `KYTY_BDA_SYNC_PER_SUBMISSION` rule. The stream part of the
+miss path is only ~4 % of busy CP samples (run141: deferral 14 %, relaxed dirty query 10 %, `IsShared` 8.5 %,
+ring map 4 % of `ObtainBufferNow`), so the gain would be ~1-2 ms a frame: not built. Re-protecting those 840
+pages a frame instead (any protection-based mirror) would cost ~17 ms of faults a frame at 20 us each.
+
 ## 2026-12-04 – Where a draw's 10 us go now (commit steps, smoke scene)
 
 Diagnostics build (`work/scratch/build_kyty_diag.cmd`, swapped in for one run by `work/scratch/diag_steps.sh`,
