@@ -2,6 +2,58 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – The "slow page protection state" found: AnyPS5's VirtualQuery checks (AnyPS5 patch 0004)
+
+The user reported heavy stutter in the frame-time graph after split waves. The game enters a gameplay scene by
+itself from the main menu, so the smoke runs reproduce it (`work/scratch/label_ab.sh`, `AFTER_MENU=90`;
+`work/scratch/spikes.py` splits each slow frame into game late / command thread / GPU tail). Two kinds:
+- 50-180 ms hitches, ~20+ a minute: the game itself submitted late (up to 120 ms after the GPU went idle).
+- 20-35 ms frames, 10-25 % of frames: command-thread frames; in the slow ones (`KYTY_CP_SLOW_FRAME_MS=25`)
+  page protection was the largest excess (7.8 s over 949 frames, hybrid-run155).
+
+Kyty's fault-cost log showed the old "slow level 2" state again (protect 225-430 us a call, faults 100-130 us), and
+`KYTY_PROTECT_SLOW_US=2000` 2,222 single 4-8 KiB calls of 2-20 ms (median 7 ms) in 88 s. Ruled out this time:
+thread priorities and spinning (all off, run156: unchanged), RAM and VRAM pressure (12.8 GB free, 5.9 of 8 GB VRAM,
+run157), the standalone protect test (0.7 us median with the user at the PC). The slow calls are not busy:
+`SlowProtect` now prints the thread's own cycles over the call against the TSC, and 977 slow calls were 0-1 %
+on-CPU (run158): they wait for the process's address-space lock. The external sampler (run160) showed who holds it:
+the game's `snd_stream_reader_thread` spent ~25 % of its time in `NtQueryVirtualMemory`, from AnyPS5's
+`GuestWritable`/`GuestReadable` (libc `General.cpp`), the "is this guest pointer usable" check behind mutexes,
+condition variables, file reads, event flags and more.
+
+Why that is so expensive: VirtualQuery reports the whole run of pages with equal attributes after the address, and
+Windows measures it by walking the page table under the address-space lock. `tools/vq_test.cpp`: in a committed and
+touched 6 GiB view a query at its start takes 72 ms (private memory 44 ms), ~10 us per MiB of the run; the guest's
+memory is multi-GiB views. Every page fault and VirtualProtect of the process queues behind each query, which is
+also why the state built up over a run (3 -> 330 us a protect call within ~30 s of gameplay) and depended on the
+scene, not on the PC.
+
+**Fix (AnyPS5 patch 0004):** the Windows branch of `GuestReadable`, `GuestWritable`, `GuestCopyOut` and
+`GuestCopyOutRows` asks `QueryWorkingSetEx` per page (16 pages in ~1.3 us, the page's exact protection) and only a
+page that is not resident still goes to VirtualQuery. Same answers as before for every page. Same scene, before
+(run155) / after (run162):
+
+| | before | after |
+|---|---:|---:|
+| protect call (tightening) | 225-430 us | 9-13 us |
+| protect calls over 2 ms | 2,222 | 8 |
+| frames over 50 ms | ~60 | 4 |
+| game-late time over the median, summed | 2,850 ms | 41 ms |
+| CP slow-frame excess from protection | 7,833 ms | 56 ms |
+| gameplay window fps / p95 frame (100-120 s) | 47.3 / 33.6-49.9 ms | 54.1 / 33.4 ms |
+
+Re-sampled (run163): the sound thread no longer appears in memory calls; ~1 % of `NtQueryVirtualMemory` is left
+across threads, and `NtReadVirtualMemory` from libwinpthread in `NCA::PumpThread` (4.7 % of that thread).
+
+What is left in the slow frames is content: draw commits (`commit` 4.0 s, `disp.rebind` 1.1 s, `drawop` 0.9 s of
+excess over 1,177 frames), the command thread's per-draw cost (A1/A2 in docs/big-gains-plan.md).
+
+Also found on the way: the frame is a strict chain. The game submits frame N+1 0.09 ms after frame N's GPU work
+completes (`work/scratch/frame_chain.py`, every frame, menu and match), so a frame costs command thread + GPU tail
+(~15.5 + ~2 ms in the match). `KYTY_LABEL_MODE=record` alone does not change it (run154): the game waits for the
+end-of-pipe interrupt, which Kyty raises at completion in every mode. Raising it when the command thread records it
+would overlap the tail with the next frame; parked, not built.
+
 ## 2026-12-04 – Split waves on by default: match 36 -> 53 fps
 
 The user played the same match scene once with `KYTY_WAVE64_WARPS=1` (hybrid-run152) and once with it off
@@ -18,8 +70,8 @@ The user played the same match scene once with `KYTY_WAVE64_WARPS=1` (hybrid-run
 
 So the heavy shader was what kept the steady match on the GPU, as its latency-bound shape suggested: one wave
 per workgroup, two guest lanes per host thread. `KYTY_WAVE64_WARPS=1` is now set in `tools/hybrid-env.cmd`.
-Image correctness with it on is not confirmed yet (to check by the player). One pair of runs only: repeat
-when the next change is measured.
+The player checked the image with it on: it looked normal. One pair of runs only: repeat when the next change
+is measured.
 
 ## 2026-12-04 – Stream copies measured: page-granular copies would save only ~1-2 ms
 

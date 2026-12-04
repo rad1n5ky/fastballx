@@ -8278,7 +8278,7 @@ index 6ea7c176..e7a13b47 100644
  #include <cstddef>
  #include <cstdio>
 diff --git a/src/kernel/memoryAddressSpace.inc b/src/kernel/memoryAddressSpace.inc
-index 24f538d2..56c31ac4 100644
+index 24f538d2..e25b54ec 100644
 --- a/src/kernel/memoryAddressSpace.inc
 +++ b/src/kernel/memoryAddressSpace.inc
 @@ -1352,7 +1352,38 @@ public:
@@ -8321,7 +8321,7 @@ index 24f538d2..56c31ac4 100644
  #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
  		// KYTY_UFFD_WP (common/platform/uffdWriteWatch.h): write-watching without mprotect.
  		if (Common::UffdWriteWatch::Enabled()) {
-@@ -1362,6 +1393,40 @@ public:
+@@ -1362,6 +1393,58 @@ public:
  		return ProtectMappedUnlocked(vaddr, size, mode);
  	}
  
@@ -8335,10 +8335,24 @@ index 24f538d2..56c31ac4 100644
 +		const auto start  = now();
 +		uint64_t   locked = 0;
 +		bool       ok     = false;
++		// The thread's own CPU cycles across the host call against the TSC: near 100 % means the
++		// call runs in the kernel the whole time, near 0 % that it waits (a lock, or not scheduled).
++		uint64_t cycles_before = 0;
++		uint64_t cycles_after  = 0;
++		uint64_t tsc_before    = 0;
++		uint64_t tsc_after     = 0;
 +		{
 +			Lock lock(m_mutex);
 +			locked = now();
-+			ok     = ApplyTransientProtection(vaddr, size, mode);
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++			QueryThreadCycleTime(GetCurrentThread(), &cycles_before);
++			tsc_before = __rdtsc();
++#endif
++			ok = ApplyTransientProtection(vaddr, size, mode);
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++			tsc_after = __rdtsc();
++			QueryThreadCycleTime(GetCurrentThread(), &cycles_after);
++#endif
 +		}
 +		const auto end = now();
 +		if (end - start >= slow_ns) {
@@ -8347,11 +8361,15 @@ index 24f538d2..56c31ac4 100644
 +			// Every line up to 5,000, then every 50th.
 +			if (line < 5000 || line % 50 == 0) {
 +				std::printf("SlowProtect %" PRIu64 ": t+%.3f s tid %d addr 0x%" PRIx64 " size 0x%" PRIx64
-+				            " (%" PRIu64 " KiB) mode %u lock %.3f ms call %.3f ms\n",
++				            " (%" PRIu64 " KiB) mode %u lock %.3f ms call %.3f ms on-cpu %.0f %%\n",
 +				            line, static_cast<double>(start) * 1e-9, Common::Thread::GetThreadIdUnique(),
 +				            vaddr, size, size / 1024u, static_cast<uint32_t>(mode),
 +				            static_cast<double>(locked - start) * 1e-6,
-+				            static_cast<double>(end - locked) * 1e-6);
++				            static_cast<double>(end - locked) * 1e-6,
++				            tsc_after > tsc_before
++				                ? 100.0 * static_cast<double>(cycles_after - cycles_before) /
++				                      static_cast<double>(tsc_after - tsc_before)
++				                : 0.0);
 +				std::fflush(stdout);
 +			}
 +		}
@@ -8362,7 +8380,7 @@ index 24f538d2..56c31ac4 100644
  	bool MapBacking(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
  	                VirtualMemory::Mode               mode,
  	                GuestBackingStore::FailureReason* failure_reason = nullptr) {
-@@ -1584,7 +1649,7 @@ private:
+@@ -1584,7 +1667,7 @@ private:
  		return (value & (m_granularity - 1u)) == 0;
  	}
  
