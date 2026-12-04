@@ -2,6 +2,28 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – Split waves (KYTY_WAVE64_WARPS=1) for the heavy shader: safe, to be measured in a match
+
+`cs:0x17052baf` is latency-bound: 18 one-wave workgroups, each run by 32 host threads that do two guest lanes
+apiece, so every instruction is done twice in series. `KYTY_WAVE64_WARPS=1` (EmK530's, already in Kyty, off by
+default, global) runs a one-wave wave64 workgroup as 64 host threads, one lane each; cross-lane operations swap
+halves through workgroup memory. Offline (same dispatch key as above): function instructions 172,742 -> 92,387,
+module 966,364 -> 511,112 words, valid; 31 of 131 branches stay half-local, 107 blocks synchronize the halves.
+
+The shader does not run in the smoke scene (none of 24 GPU op captures of hybrid-run143/144 has it), so its own
+time can only be measured in the user's match. What was checked here:
+- Menu A/B alternating (hybrid-run143/145 on, 144/146 off, last 50 s): GPU busy median 10.75 / 11.03 against
+  10.94 / 10.96 ms, frame median 33.1 ms all four (capped): neutral for the ~20 other programs it converts
+  (`KYTY_WAVE64_WARPS_LOG=1` lists them, e.g. `b90542dc`, `f7c13e41`, `f5783d3c`, `8e625f40`).
+- Full test program with `KYTY_WAVE64_WARPS=1 KYTY_TEST_SKIP_SPIRV_TEXT=1`: the same 87 passes and the same
+  old `TextureMinLodAfterSamplerClamp` failure as without; `--wave-reductions-only`, `--movrel-only`,
+  `--dpp-only`, `--thread-dimensions-only` pass. `--wave32-clusters-only` stops at `LdsWaitcntBarrierScope`,
+  a SPIR-V shape check (no execution barrier for an LDS wait) that split waves break on purpose: the wave spans
+  two host subgroups, so the exchange needs one.
+
+To measure in the match: start `play-hybrid.cmd` (or `profile-hybrid.cmd b`) from a prompt with
+`set KYTY_WAVE64_WARPS=1` and once without, same scene; the first start with it recompiles every shader.
+
 ## 2026-12-04 – Ring buffers and hot pages: a dead end
 
 The match's write faults come from per-frame rings the game rewrites every 2-4 frames (fault map, hybrid-run136:
