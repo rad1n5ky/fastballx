@@ -2,6 +2,40 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – What actually makes heavy scenes slow (the match capture, ranked)
+
+Source: the user's match `work/scratch/profile-b-20261204-081724-408` (391 s, mode b: CP sampler on, so command-thread
+times are a little high). New tools: `tools/heavy_frames.py <run> [window-s]` (per-window fps and the phase split
+of each frame: game submit interval, command-thread translation, GPU tail, GPU busy; and which phase was longest
+in frames over 40 ms) and `tools/cpslow_sum.py <stdout.log>` (what the `CpSlow` frames spent their extra time on).
+The worst 10 s windows of this capture are 22-26 fps (p95 frames 83 ms); the heaviest section is ~210-330 s.
+
+**How a frame is built.** The game's submit interval follows the command thread: in steady sections the frame is
+command-thread translation + GPU tail (e.g. 80-250 s: game 22 ms = CP 15.5 + tail 6.3, GPU busy 19), in the heavy
+section the command thread alone (250-270 s: game 31-36 ms, CP 30-34, tail 0.3-0.9). Game code runs alongside.
+
+1. **Heavy scenes are command-thread bound, and the growth is dispatches.** Per command-thread frame (`CpGaps`),
+   light against heavy section: draws ~1,300 both; compute dispatches ~2,000 -> 3,700-10,700; dispatch work
+   (`disp.*`) 4.5 -> 8-21 ms; draw commit 8 -> 12-17 ms (5.9 -> 9.6-10.3 us a draw, probably because dispatches
+   between draws break the cheap continuation runs; to confirm with `KYTY_CP_COMMIT_STATS=steps` in a heavy scene).
+   `DispatchPrograms`: `cs:0xe2dac2006a9b042f` goes from ~15,000 to 35,000-76,000 dispatches a second (6-7
+   workgroups each, 6 buffers, a full rebind every time: "0 % same resources"), 1.0-2.3 s of command thread per
+   10 s; `cs:0x8e625f40…` ~8,000/s at 3.8 us; `cs:0x747e3213…` ~100/s at 250-420 us; `cs:0xe2b0a639…` ~40/s at
+   500-850 us.
+2. **The GPU is over budget too** (busy 19-21 ms a frame in steady play). GPU op captures (flips 3065-6286; none in
+   the heavy section): compute is 55-63 % of GPU time. `cs:0x17052baf522a6f1b` alone is 5.9 ms a frame (12
+   dispatches x 0.49 ms, 18 workgroups each: latency of one wave, not throughput; its SPIR-V is ~966,000 words from
+   5,824 guest words), then `cs:0xe2dac2…` 1.5-2.7 ms, `cs:0x6aff9a78…` 1.4-2.3 ms.
+3. **Spikes are mostly the game being late.** Of 775 frames over 40 ms, the game interval was the longest phase in
+   506 (median 53 ms), the command thread in 253. `CpSlow` extra time: idle (waiting for the game) is the largest
+   part in 293 slow frames, commit in 203, rebind 139, protection 92. Game threads wait 3-4 ms per fault on
+   GPU-written pages (`0x2496e0000`, `0x2494d0000`, `0x2496d0000`: the half-float blocks of the 2026-12-03 entry).
+
+**Order of attack:** (1) per-dispatch and per-draw command-thread cost in heavy scenes (e2dac2's flood: batch or
+fast-path same-program dispatch runs; why draw commit doubles there), (2) `cs:0x17052baf` on the GPU (indexed VGPRs
+as a real array instead of switch chains), (3) the fault waits behind the spikes. The page-protection misses of
+the entry below are the micro-cost tier.
+
 ## 2026-12-04 – Written bindings: the cost is ~2,700 new-address misses a second, not the shortcut
 
 **Miss reasons** (new, in the always-printed `CommitEpochFast` summary: a second line `CommitEpochFast misses:`
