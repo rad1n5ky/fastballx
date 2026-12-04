@@ -58,8 +58,12 @@ The slow runs (100-112, 14:00-16:21 UTC, and the user's own captures) all happen
 PC; every run after they left (16:51 UTC on) was fast. Something the user's session does (an app, an overlay,
 display or power state) makes every VirtualProtect ~30x slower. To find it: play with
 `KYTY_FAULT_COST_LOG=10` and watch the `Kyty fault cost: last 10 s` lines while closing apps one by one.
-Independently of the cause, the hot ring buffers can stop being protected (shared buffers above 256 KiB,
-being measured).
+Independently of the cause, could the hot ring buffers simply stop being protected? Not by sharing them:
+`KYTY_SHARED_BUFFERS_MAX_KB` now takes up to 65536, and in the match the only big candidate is the 61 MiB
+buffer at 0x13d45bc000. Shared (hybrid-run132 against run131 at 256 KiB, last 50 s): GPU busy median 10.9 ->
+41.7 ms a frame, 38.2 -> 20.8 fps, faults per frame unchanged (18-20), because the GPU then reads it across
+PCIe. The default stays 256 KiB; the 3-17 MiB rings of the user's heavy match need another home (device-local
+memory with announced writes), not host memory.
 
 ## 2026-12-04 – Dispatch continuation: the morph shader's flood, first cut (-19 % per dispatch)
 

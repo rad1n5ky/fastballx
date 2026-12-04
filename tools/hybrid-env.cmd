@@ -82,7 +82,9 @@ rem (VK_EXT_external_memory_host), as on the console: its pages are never protec
 rem accesses stop faulting and waiting for the GPU. Picked at run time after 32 faults in 120 frames.
 rem Measured in matches (docs/port-notes.md, 2026-12-03): fault time per frame 15-20 ms -> 1-4 ms with 256 KiB
 rem (the 208 KiB half-float arrays too), GPU work per frame unchanged (18.6 vs 18.8 ms). Set KYTY_SHARED_BUFFERS=0
-rem to turn it off.
+rem to turn it off. Keep the size limit small: the GPU reads a shared buffer across PCIe, and sharing the
+rem 61 MiB buffer the match faults on (limit 65536, the most it takes) took GPU busy from 10.9 to 41.7 ms a
+rem frame and 38 -> 21 fps (hybrid-run131/132), with no fewer faults.
 if not defined KYTY_SHARED_BUFFERS set "KYTY_SHARED_BUFFERS=1"
 if not defined KYTY_SHARED_BUFFERS_MAX_KB set "KYTY_SHARED_BUFFERS_MAX_KB=256"
 rem Dispatch batching (FastballX, Kyty patch 0001): back-to-back dispatches of the morph shader
