@@ -98,6 +98,13 @@ rem (hybrid-run126) 45,921 batches of both, no mismatch; match A/B (hybrid-run12
 rem dispatch of it, dispatch gaps 6.9 -> 6.1 ms a frame, command thread a frame 23.2 -> 21.8 ms (median).
 if not defined KYTY_DISPATCH_BATCH set "KYTY_DISPATCH_BATCH=1"
 if not defined KYTY_DISPATCH_BATCH_SHADER set "KYTY_DISPATCH_BATCH_SHADER=e2dac2006a9b042f,fc2b8b59a055c172"
+rem Split waves (EmK530's KYTY_WAVE64_WARPS, in Kyty): a wave64 compute workgroup of exactly one wave runs as
+rem 64 host threads, one guest lane each, instead of 32 threads doing two lanes. The heavy compute shader
+rem cs:0x17052baf (18 one-wave workgroups, bound by one wave's latency) went 0.489 -> 0.175 ms a dispatch;
+rem match A/B, same scene, last 60 s (hybrid-run153 off, 152 on): 36.2 -> 53.0 fps, game frame median/p95
+rem 24.4/43.8 -> 17.4/24.8 ms, GPU busy median 21.7 -> 15.3 ms. Changes the shader cache key: the first start
+rem after switching recompiles every shader. Set KYTY_WAVE64_WARPS=0 to turn it off.
+if not defined KYTY_WAVE64_WARPS set "KYTY_WAVE64_WARPS=1"
 
 if exist "%~dp0kyty-preset.cmd" (
     call "%~dp0kyty-preset.cmd"

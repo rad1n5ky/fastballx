@@ -2,6 +2,25 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – Split waves on by default: match 36 -> 53 fps
+
+The user played the same match scene once with `KYTY_WAVE64_WARPS=1` (hybrid-run152) and once with it off
+(run153), launched by `work/scratch/match_ab.sh` (`GAMEPLAY_FOR=70`, pace log, GPU timing, op captures every
+10 s). Last 60 s:
+
+| | off (153) | on (152) |
+|---|---:|---:|
+| fps | 36.2 | 53.0 |
+| game frame median / p95 | 24.4 / 43.8 ms | 17.4 / 24.8 ms |
+| frames over 33.4 ms | 14.0 % | 1.2 % |
+| GPU busy median / p95 | 21.7 / 32.2 ms | 15.3 / 23.9 ms |
+| `cs:0x17052baf` a dispatch, median / p95 | 0.489 / 0.890 ms | 0.175 / 0.208 ms |
+
+So the heavy shader was what kept the steady match on the GPU, as its latency-bound shape suggested: one wave
+per workgroup, two guest lanes per host thread. `KYTY_WAVE64_WARPS=1` is now set in `tools/hybrid-env.cmd`.
+Image correctness with it on is not confirmed yet (to check by the player). One pair of runs only: repeat
+when the next change is measured.
+
 ## 2026-12-04 – Stream copies measured: page-granular copies would save only ~1-2 ms
 
 `KYTY_STREAM_COPY_PROBE=1` now also counts with the deferred copy (`KYTY_STREAM_COPY_DEFER`, on) and prints the
