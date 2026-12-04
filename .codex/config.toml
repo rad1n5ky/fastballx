@@ -1,0 +1,10 @@
+[mcp_servers.nsight]
+command = 'C:\Users\Ariel Osvaldo\tools\nsight-2026.4.1\ProgramFiles64Folder\NVIDIA Corporation\Nsight Graphics 2026.4.1\host\windows-desktop-nomad-x64\ngfx-mcp.exe'
+args = [
+    "--profile",
+    "native",
+    "--transport",
+    "stdio",
+    "--log-level",
+    "warning",
+]

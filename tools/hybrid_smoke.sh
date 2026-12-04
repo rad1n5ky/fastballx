@@ -23,14 +23,22 @@ if [ "${FASTBALLX_KYTY_TUNING:-1}" != 0 ]; then
 fi
 (env APS5_GPU_ENGINE=kyty APS5_GPU_ENGINE_TRACE=1 ANYPS5_LOG_FILE='C:/fbx/run-hybrid/logs/anyps5.log' "$@" \
     ./mlb26.exe > logs/stdout.log 2> logs/stderr.log &)
-start=$(date +%s); lineup=""; menu=""; : > "$D/timeline.txt"
+start=$(date +%s); lineup=""; menu=""; gameplay=""; : > "$D/timeline.txt"
 while :; do
   sleep 1
   now=$(( $(date +%s) - start ))
   if [ -z "$lineup" ] && grep -aq "ATT_SCREEN: Lineup intro" logs/anyps5.log logs/stderr.log 2>/dev/null; then lineup=$now; echo "lineup at ${now}s"; fi
   if [ -z "$menu" ] && grep -aq "PM_Main_Alternate" logs/anyps5.log logs/stderr.log 2>/dev/null; then menu=$now; echo "menu at ${now}s"; fi
-  # AFTER_MENU=<s>: keep running that long past the main menu (default 0).
-  [ -n "$menu" ] && [ "$now" -ge $((menu + ${AFTER_MENU:-0})) ] && break
+  # GAMEPLAY_FOR=<s>: instead of AFTER_MENU, wait at the menu until the player starts the tutorial
+  # pitch from the menu (ATT_SCREEN: Gameplay_ready; the game does not enter gameplay by itself) and
+  # stop that long after it, so before/after runs measure the same scene (tools/run_summary.py --last <s>).
+  if [ -n "$GAMEPLAY_FOR" ]; then
+    if [ -z "$gameplay" ] && grep -aq "ATT_SCREEN: Gameplay_ready" logs/anyps5.log logs/stdout.log 2>/dev/null; then gameplay=$now; echo "gameplay at ${now}s"; fi
+    [ -n "$gameplay" ] && [ "$now" -ge $((gameplay + GAMEPLAY_FOR)) ] && break
+  else
+    # AFTER_MENU=<s>: keep running that long past the main menu (default 0).
+    [ -n "$menu" ] && [ "$now" -ge $((menu + ${AFTER_MENU:-0})) ] && break
+  fi
   pid=$(tasklist //FI "IMAGENAME eq mlb26.exe" //FO CSV //NH 2>/dev/null | grep -i mlb26 | cut -d'"' -f4)
   [ -z "$pid" ] && { echo "game exited at ${now}s"; break; }
   if [ $((now % 5)) -eq 0 ]; then

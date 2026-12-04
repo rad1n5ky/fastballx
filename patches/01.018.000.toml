@@ -219,3 +219,129 @@ value       = 1080
 min         = 360
 max         = 2160
 description = "render size table, level 8 height"
+
+# Walk-up freeze (walkup_light): before every pitch the game froze for 200-500 ms.
+#
+# The same lighting manager and fix as Fastball's (refs/fastball/docs/walkup-freeze.md, its sites in
+# tools/data/patches-1.0.20.txt), found here by its flag values; PS5 offsets are the Switch ones minus 0x1a0 (flags
+# +0xd3c -> +0xb9c, buffer +0xd38 -> +0xb98, dirty byte +0xc2d -> +0xa8d). The game bakes its stadium lighting for
+# the time of day. After every play it bakes the new time into the spare of its two lighting buffers in the
+# background, one step a frame (flags 0xec01). When the next pitch's batter-up state starts,
+# GameStateBatterUp::Enter (0x14f26c0, "ATT_SCREEN: Batter walkup.") asks again with force = 1
+# (`mov esi, 1 ; call 0x17ec030` at 0x14f2d10). Forced, the request 0x17ed160 ignores the finished spare buffer and
+# bakes the same time again with flags 0xef01; bit 9 (0x200, bit 1 of byte +0xb9d) makes the runner 0x17fdf40 loop
+# through all ~50 steps in one frame, each a scene pass followed by a GPU submit and wait. In the hybrid that is
+# 50-53 waits on graphics end-of-pipe interrupts in one 200-500 ms frame at every pitch
+# (work/scratch/hybrid-run77-profile-a, pace.csv.waits.csv filter -14).
+#
+# Manager getter 0x17def30 (singleton at [0x39956f0], created on first use), request wrapper 0x17ec030
+# (manager, force), mark-dirty helper 0x17ec6e0 (`mov byte [rdi+0xa8d], 1 ; ret`). The game's four other requests
+# (0xf120f5, 0x122e4ff, 0x14e6632, 0x14fe1f8) mark the lighting dirty and pass force = 0.
+
+# Site 1. The batter-up request asks without force, as the other callers do: if the spare buffer holds the
+# current time the request switches to it at once (quick switch, 0x17ed2a8), otherwise it starts a bake that site 3
+# moves to the background. The longer instruction sequence does not fit in place, so the call goes to a stub in the
+# 15 bytes of int3 padding at 0x14f2471 (between functions 0x14f2470 and 0x14f2480; 14 bytes used):
+#   0x14f2471  mov byte [rdi+0xa8d], 1 ; xor esi, esi ; jmp 0x17ec030
+# It ends in a tail jump with the stack as at the call, so 0x17ec030 returns straight to 0x14f2d1a and the stub is
+# never on the stack. rdi holds the manager (`mov rdi, rax` at 0x14f2d0d); esi is an argument register the stub
+# overwrites, and `mov esi, 1` before the call stays harmless.
+#   0x14f2d15  call 0x17ec030   ->   call 0x14f2471
+[[patch]]
+name        = "walkup_light_request_call"
+target      = "eboot.elf"
+va          = 0x14f2d15
+expected    = "e816932f00"
+value       = "e857f7ffff"
+description = "walk-up lighting: batter-up request through the no-force stub"
+
+[[patch]]
+name        = "walkup_light_request_stub"
+target      = "eboot.elf"
+va          = 0x14f2471
+expected    = "cccccccccccccccccccccccccccc"
+value       = "c6878d0a00000131f6e9b19b2f00"
+description = "walk-up lighting: stub, mark dirty and request without force"
+
+# Site 3. Right after the request the handler fetches the manager again (`call 0x17def30`) to store 3.0 at
+# +0x101070. That call goes to a stub in the 15 bytes of padding at 0x14f2481 (between 0x14f2480 and 0x14f2490)
+# which returns the manager the same way and clears bit 9 of the bake flags:
+#   0x14f2481  mov rax, [rip+...] (0x39956f0) ; and byte [rax+0xb9d], 0xfd ; ret
+# When the clock moved since the background bake (the first batter after an inning change), the unforced request
+# starts a new bake with flags 0xef01 (or adds 0x300 to a bake still running); without bit 9 it runs one step a
+# frame and bit 8 switches buffers when it ends (0x17fec84 `test byte [r14+0xb9d], 3`). Until then the lighting of
+# the earlier time stays on screen. A scene's first bake still runs at once: the runner sets bit 9 itself while
+# +0x288 is 0 (0x17fe78a). The manager exists here (0x14f2d08 created it if needed); the getter's fast path
+# returns [0x39956f0] the same way. The stub writes only rax and the flags, as the getter's fast path does; it
+# makes no call, so nothing unwinds through it.
+#   0x14f2d1a  call 0x17def30   ->   call 0x14f2481
+[[patch]]
+name        = "walkup_light_clear_blocking_call"
+target      = "eboot.elf"
+va          = 0x14f2d1a
+expected    = "e811c22e00"
+value       = "e862f7ffff"
+description = "walk-up lighting: fetch the manager through the clear-bit-9 stub"
+
+[[patch]]
+name        = "walkup_light_clear_blocking_stub"
+target      = "eboot.elf"
+va          = 0x14f2481
+expected    = "cccccccccccccccccccccccccccccc"
+value       = "488b0568324a0280a09d0b0000fdc3"
+description = "walk-up lighting: stub, manager with bake bit 9 cleared"
+
+# Site 2. The quick switch in the request (0x17ed2a8..0x17ed30a) flips the buffer and bumps the counter at
+# 0x31d0ab0, but not the lighting-version counter at 0x3377598, which the end of a bake bumps too (the runner's
+# switch at 0x17fec92..0x17fed03 is the same code plus `inc dword [0x3377598]` at 0x17fecc8). Without it a reader
+# that refreshes when the counter changes keeps an older bake's lighting (Fastball: indirect-light probes, 10-15 %
+# off in brightness). The switch is re-encoded in place with the same effect plus that increment:
+# `lea rcx, [0x3913bac] ... mov [rcx], eax` becomes `mov [rip+...], eax` and `mov dword [rbx+0xb9c], 0` becomes
+# `and dword [rbx+0xb9c], 0` (same result; the flags it sets are overwritten by the `test` that follows). Nothing
+# jumps into the block; from 0x17ed2df on every instruction keeps its address. rcx was only the store pointer
+# (the code after the switch sets it before any read).
+#   before: lea rcx,[0x3913bac] ; sub eax,[rbx+0xb98] ; mov [rbx+0xb98],eax ; and eax,1 ; inc dword [0x31d0ab0] ;
+#           mov [rcx],eax ; mov dword [rbx+0xb9c],0
+#   after:  sub eax,[rbx+0xb98] ; mov [rbx+0xb98],eax ; and eax,1 ; inc dword [0x31d0ab0] ; mov [0x3913bac],eax ;
+#           inc dword [0x3377598] ; and dword [rbx+0xb9c],0
+[[patch]]
+name        = "walkup_light_quick_switch_version"
+target      = "eboot.elf"
+va          = 0x17ed2b7
+expected    = "488d0dee6812022b83980b00008983980b000083e001ff05dd379e018901c7839c0b000000000000"
+value       = "2b83980b00008983980b000083e001ff05e4379e018905da681202ff05c0a2b80183a39c0b000000"
+description = "walk-up lighting: quick switch bumps the lighting version"
+
+# Sites 4-6. When the request starts a bake it ends at 0x17ed3b0: for a stadium with an entry in the table at
+# 0x2f6a2e0 (stadium id from [0x3bf6b58]/[0x3bf6b60]/[0x3bf6b50] +0xc0, at most 0xd9) it tail-calls 0x21ee1d0,
+# which switches a set of stadium props for the time (Fastball: off or on at 19.5 h). The quick switch returned
+# before that, so with site 1 alone the props would change only at the next fresh bake. Its three exits (no
+# object at +0x8, none at +0xee8, the end) now go through the same check and call. r15 is set on every path into
+# the switch (0x17ed1d4); the check reads only r15, rax, rcx and globals, and its two ends (return, tail call)
+# restore the frame themselves.
+#   0x17ed2e6  je 0x17ed277  ->  je 0x17ed305
+#   0x17ed2f2  je 0x17ed277  ->  je 0x17ed305
+#   0x17ed305  jmp 0x17ed277 ->  jmp 0x17ed3b0
+[[patch]]
+name        = "walkup_light_quick_switch_exit_1"
+target      = "eboot.elf"
+va          = 0x17ed2e6
+expected    = "748f"
+value       = "741d"
+description = "walk-up lighting: quick switch exit (no object) through the props check"
+
+[[patch]]
+name        = "walkup_light_quick_switch_exit_2"
+target      = "eboot.elf"
+va          = 0x17ed2f2
+expected    = "7483"
+value       = "7411"
+description = "walk-up lighting: quick switch exit (no props object) through the props check"
+
+[[patch]]
+name        = "walkup_light_quick_switch_exit_3"
+target      = "eboot.elf"
+va          = 0x17ed305
+expected    = "e96dffffff"
+value       = "e9a6000000"
+description = "walk-up lighting: quick switch end through the props check"

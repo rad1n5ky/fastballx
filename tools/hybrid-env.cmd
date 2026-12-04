@@ -15,6 +15,11 @@ rem menu is enough). A walk through a guest frame faults inside its own __try, b
 rem sees the fault first and prints a FATAL report although the game goes on. Set before the preset, whose
 rem "auto" would turn it on.
 set "KYTY_HANG_WATCHDOG=0"
+rem Ctrl+F2 cycles a frame-rate cap (30, 35, ... 120 FPS, no limit) even when ASTROHYBRID_FPS_LIMIT
+rem is unset. A cap holds the game's flips to an even cadence; MLB steps its simulation by measured
+rem frame time (Fastball docs/frame-rate.md), so 30 FPS keeps normal game speed. Set
+rem ASTROHYBRID_FPS_LIMIT=30 (or 10-240) to start capped. Not final: the planned settings menu owns it.
+if not defined KYTY_FPS_LIMIT_HOTKEY set "KYTY_FPS_LIMIT_HOTKEY=1"
 set "FASTBALLX_PRIORITY=normal"
 if "%FASTBALLX_KYTY_TUNING%"=="0" goto defaults
 
@@ -59,6 +64,20 @@ if not defined KYTY_READBACK_EAGER_PAGES set "KYTY_READBACK_EAGER_PAGES=256"
 rem KYTY_DISPATCH_OVERLAP stays at Kyty's default (on). Astro Bot turned it off after GPU resets, but MLB
 rem runs about 4,000 small back-to-back dispatches of one shader a frame, and off puts a barrier between
 rem each. Set KYTY_DISPATCH_OVERLAP=0 if the GPU ever resets (device lost) in a match.
+rem Compute dispatches are prepared ahead on the draw-prep workers like draws: their program lookup (SRT
+rem materialization, permutation) leaves the command thread, under the same certificate as a draw's. Off in
+rem Kyty's preset because Astro Bot has ~270 dispatches a frame; MLB has ~1,500-3,500. Menu A/B
+rem (hybrid-run31/32): 4.0 -> 3.1 us of command thread per dispatch, 98 % prepared.
+if not defined KYTY_DRAW_PREP_DISPATCH set "KYTY_DRAW_PREP_DISPATCH=1"
+rem Shared buffers (FastballX, Kyty patch 0001): a small buffer the game and the GPU both keep writing (the
+rem 16 KiB one at 0x24d7e8000, behind most play spikes) gets the guest memory itself as its Vulkan memory
+rem (VK_EXT_external_memory_host), as on the console: its pages are never protected, so the game's
+rem accesses stop faulting and waiting for the GPU. Picked at run time after 32 faults in 120 frames.
+rem Measured in matches (docs/port-notes.md, 2026-12-03): fault time per frame 15-20 ms -> 1-4 ms with 256 KiB
+rem (the 208 KiB half-float arrays too), GPU work per frame unchanged (18.6 vs 18.8 ms). Set KYTY_SHARED_BUFFERS=0
+rem to turn it off.
+if not defined KYTY_SHARED_BUFFERS set "KYTY_SHARED_BUFFERS=1"
+if not defined KYTY_SHARED_BUFFERS_MAX_KB set "KYTY_SHARED_BUFFERS_MAX_KB=256"
 
 if exist "%~dp0kyty-preset.cmd" (
     call "%~dp0kyty-preset.cmd"

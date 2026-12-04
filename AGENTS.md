@@ -24,7 +24,12 @@ do not.
 - Performance comes first. Diagnostics must cost nothing in normal play: gate them behind a key, a setting or an
   environment variable.
 - Real fixes backed by evidence (logs, RenderDoc, traces), not rounds of guesses.
-- Plain language in explanations. Commit only when asked, and only the files of the task.
+- Plain language in explanations.
+- Commit on your own once a fix is built and proven (tests or verify mode pass, before/after evidence shows the
+  gain or the bug gone), with the Kyty/AnyPS5 patch queue refreshed. Only the files of the task; never game files.
+  Otherwise commit when asked. Never push unasked.
+- Big gains first: go after what keeps the game from a stable 60 fps and drops heavy scenes to 10-15 fps
+  (multi-millisecond and spike costs) before micro-costs of a few microseconds per call.
 - Always write and edit files with the Edit and Write tools, never with shell or Python scripts (heredocs, sed,
   `open().write()`). Scripts passed through the shell turn `\n` inside C/C++ string literals into real newlines
   and break the build. Read the file first, then Edit; the Edit tool keeps the file's CRLF line endings.
@@ -125,6 +130,12 @@ Build (Kyty needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program F
 Run: the user starts `run-hybrid/play-hybrid.cmd` (logs in `run-hybrid/logs/`). Smoke run for agents, which stops at
 the main menu plus `AFTER_MENU` seconds and copies the logs:
 `AFTER_MENU=120 bash tools/hybrid_smoke.sh work/scratch/hybrid-runN 400`.
+The game does not enter gameplay by itself: the user starts the tutorial pitch from the menu
+(`ATT_SCREEN: Gameplay_ready` in the log), so a gameplay run needs the user at the keyboard. Menu and gameplay costs
+differ a lot, so compare the same scene: `GAMEPLAY_FOR=70` (instead of `AFTER_MENU`) waits for gameplay and stops
+70 s after it starts, and
+`py -3 -I tools/run_summary.py work/scratch/hybrid-runN --last 60` summarizes the pace log, fault map and command
+thread over that final minute (pass `KYTY_PACE_LOG=C:/fbx/run-hybrid/logs/pace.csv` and copy it into the run folder).
 A recompiler change invalidates Kyty's program cache, so the first start after it is slow (every shader recompiles).
 
 Switches: `tools/hybrid-env.cmd` (copied to `run-hybrid/`) holds the environment of both launchers and of the smoke
@@ -154,6 +165,9 @@ Measuring frame time (all off by default, costless when unset):
 | `KYTY_TEXTURE_HEAP_STATS=1` | Texture heap counters every 2,000 binds (crowd/seat bindless heap) |
 | `tools/thread_sampler.cpp` | External sampler of every thread (built: `work/tools/thread_sampler.exe`): `thread_sampler mlb26.exe <s> <ms> <out>`; `tools/symbolize_cdb.py` names AnyPS5 frames |
 | `KYTY_FAULT_COST_LOG=<s>`, `KYTY_FAULT_MAP=1` | Page-fault and memory-protection cost per frame (on every 60 s by default), and which ranges and threads fault |
+| `KYTY_CP_SLOW_FRAME_MS=<ms>` | With `KYTY_CP_GAP_STATS`: a "CpSlow" line per slow frame (categories against the typical frame). With `KYTY_CP_SAMPLER`: also `cp-slow-*.txt`, stacks of slow frames only |
+| `KYTY_PROTECT_SLOW_US=<µs>` | A "SlowProtect" line per page-protection call over the threshold: size, address, thread, lock wait versus the host call |
+| `KYTY_FPS_LIMIT_HOTKEY=1` | Ctrl+F2 turns a frame cap on mid-run (on in `hybrid-env.cmd`); each change is logged as `marker:fps-limit` in the pace log's waits.csv |
 
 The plan for finding and fixing the frame-rate costs, with the evidence so far: `docs/fps-measurement-plan.md`.
 
@@ -171,6 +185,8 @@ ReBAR on, no `VK_EXT_map_memory_placed`.
 
 ## Debugging
 
+- Inspect a cached GPU program offline with `py -3 -I tools/progcache.py extract HASH work/scratch/OUTDIR`.
+  Use `list` to find shader hashes. Keep the extracted guest code and SPIR-V under `work/`.
 - Boot problems: the first `NotImplemented` or exception in the log names the library and function. Check
   `refs/mlb_pc/src/runtime_mlb.c` and `refs/fastball/runtime/mlb/services.c` for how the MLB engine expects that
   service to answer offline.

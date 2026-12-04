@@ -97,6 +97,9 @@ def main():
             first_kyty = next((i for i, f in enumerate(frames) if f.lower().startswith("kyty_gpu.dll")),
                               len(frames))
             leaf = ";".join(frames[:min(first_kyty, 4)]) if first_kyty else chain[0]
+            if first_kyty and first_kyty < len(frames):
+                # Name the kyty functions that made the call (first four).
+                leaf += " <- " + " <- ".join(chain[first_kyty:first_kyty + 4])
             named.append(([leaf] + chain[1:], count))
         else:
             named.append((chain, count))

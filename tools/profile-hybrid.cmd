@@ -17,6 +17,8 @@ set "KYTY_CP_SAMPLER_DIR="
 set "KYTY_DISPATCH_PROGRAM_STATS="
 set "KYTY_TEXTURE_UPLOAD_STATS="
 set "KYTY_GPU_OP_PROFILE="
+set "KYTY_PIPELINE_STATS="
+set "KYTY_PROTECT_SLOW_US="
 goto common
 
 :attribution
@@ -30,8 +32,17 @@ set "KYTY_DISPATCH_PROGRAM_STATS=1"
 set "KYTY_TEXTURE_UPLOAD_STATS=1"
 set "KYTY_GPU_OP_PROFILE=20"
 set "KYTY_GPU_OP_PROFILE_MAX=8"
+rem Pipeline creation every 10 s (stdout "Pipelines"): compiles that a slow frame waited for.
+set "KYTY_PIPELINE_STATS=1"
+rem Every page-protection call of at least 1 ms (stdout "SlowProtect"): size, address, thread, and
+rem the wait for the process-wide protection lock against the host call itself.
+set "KYTY_PROTECT_SLOW_US=1000"
 
 :common
+rem Slow frames: a "CpSlow" stdout line for every guest frame of at least this many ms on the command
+rem thread (its categories against the typical frame's), and in mode b the command thread's stack
+rem samples of those frames alone (cp\cp-slow-*.txt; py -3 -I tools/cp_profile.py <dll> cp-slow-*).
+if not defined KYTY_CP_SLOW_FRAME_MS set "KYTY_CP_SLOW_FRAME_MS=40"
 if not exist "mlb26.exe" (
     echo Launch this from run-hybrid, next to mlb26.exe. 1>&2
     exit /b 1

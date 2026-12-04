@@ -2,6 +2,511 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – Written bindings: the cost is ~2,700 new-address misses a second, not the shortcut
+
+**Miss reasons** (new, in the always-printed `CommitEpochFast` summary: a second line `CommitEpochFast misses:`
+with why a lookup missed and why a record was not kept). At the menu (`hybrid-run92`), 105,000 of 270,000
+written bindings per 10 s missed the written-epoch shortcut: 71,000 because *any* range had left the
+GPU-modified set anywhere (the global `m_gpu_range_removals` count, bumped by every readback), 28,000 another key
+in the slot, 4,000 an empty slot.
+
+**Change (kept): removals counted per 2 MiB granule** (`BufferCache::NoteGpuRangeRemoval` /
+`GpuRemovalStamp`, bufferCache.h). A record is now invalidated only by a removal that may overlap its binding
+(4,096 hashed granule counters; an alias or a binding over 128 MiB falls back to a miss or the global count).
+`KYTY_WRITTEN_REMOVAL_STAMP=global` restores the old rule for before/after runs. Verify mode
+(`ASTROHYBRID_COMMIT_EPOCH_FASTPATH=verify`, `hybrid-run93`): 757,000 accepted bindings checked against the full
+path, 0 mismatches. Removal misses 71,000 -> ~700 per 10 s, shortcut hit rate 63 % -> 88 %.
+
+**But no measurable gain.** Menu A/B alternating old/new (`hybrid-run94`-`97`): command-thread busy 20.6 / 19.7
+against 19.8 / 19.6 ms a frame (noise). A 4x larger slot table changed other-key misses only 28,000 -> 25,000
+(reverted: they are new addresses, not collisions). The diagnostics build
+(`KYTY_BUFFER_LOOKUP_STATS=1`, outcome now split into `written` / `written-hit` / `written-texel`,
+`hybrid-run100`) shows why:
+
+| Written binding | Per second | Each | ms/s |
+|---|---:|---:|---:|
+| shortcut hit (`written-hit`) | 23,500 | 340 ns | 8 |
+| formatted, no shortcut (`written-texel`) | 20,000 | 500 ns | 10 |
+| full path (`written`) | 2,700 | 33-49 us | 89-138 |
+
+The misses that removals caused were cheap (their ranges were already GPU-owned). The whole cost is ~2,700 a
+second written bindings at addresses not seen before, each making pages GPU-owned through page-protection calls:
+this is the ~3 ms `protect` bucket of each ~24.5 ms command-thread frame in `CpGaps` (3-5 calls a frame, ~1 ms
+each: the slow single-page `VirtualProtect` of the entries below). **Next:** log those misses' addresses and sizes
+(and `KYTY_PROTECT_SLOW_US`) to find which game buffers they are, then avoid or batch their protection.
+
+Menu `CpGaps` per command-thread frame (~24.5 ms, `hybrid-run97`): commit 7.5, idle 5.1, protect 3.0-3.3,
+draw ops 2.7, rebind 2.5-2.7 ms. Note the menu frame period is ~17 ms either way, so menu frame times cannot
+show command-thread savings below a few ms; use `CpGaps` busy time or the diagnostics build's per-binding cost.
+
+## 2026-12-04 – Match after the shader fixes: 38.7 fps; the command thread is now the limit
+
+**Match** (`work/scratch/profile-b-20261204-081724-408`, user's play, both MOVREL switches on, last 60 s):
+38.7 fps against 28.9 in `hybrid-run74-profile` (same mode b); game frame median / p95 25.2 / 37.7 ms against
+29.6 / 61.1; frames over 33.4 ms 9.7 % against 36.3 %; GPU busy median / p95 16.2 / 26.9 ms against 19.3 / 44.7.
+The heavy shader is **not** faster per dispatch (median 0.489 ms against 0.444, 72 samples), it ran 12 times a
+frame instead of 24 (probably fewer simulation steps per frame at the higher frame rate), so the per-dispatch
+claim of the select counts does not hold on NVIDIA: its compiler handled the select chains. An A/B with
+`KYTY_MOVREL_READ_CASES=0` and `KYTY_MOVREL_WRITE_SWITCH=0` in the same scene would settle whether the switches
+cost the 10 %. Frame split (`pace.csv`, `work/scratch/pace_phases.py`): command thread from frame start to flip
+21.2 ms median (4.8 ms of it idle waiting for the game), GPU tail after it 1.2 ms. The command thread sets the
+frame rate now.
+
+**Where the command thread goes** (CP samples of the last minute): draws 36 %, dispatches 26 %, idle 19 %.
+`RebindBuffers` 22 % (~5.7 ms a frame), of which `ObtainBuffer` 68 %. `DispatchPrograms`: about 1,700 dispatches
+a frame, `cs:0xe2dac2006a9b042f` alone ~950 a frame at 3.2 us each (~3 ms): small dispatches in runs of 90-160
+with no barrier between them, 6 buffers, decoding packed deltas and `BUFFER_ATOMIC_ADD`ing them into one output
+(looks like morph targets: one dispatch per target and weight). Its GPU time is 1.7-2.7 ms a frame. Also
+`cs:0x747e321321f41ae8` at ~300 us of command thread per dispatch and `cs:0xe2b0a639ae0b6a49` at ~430 us (2-3 a
+frame each): unexplained.
+
+**The menu has the same load** (`hybrid-run86`-`90`, smoke runs): ~1,350 draws and ~1,700 dispatches a frame,
+26 ms command-thread frames, with `cs:0xe2dac2…` running. So binding work can be measured at the menu without a
+player. `KYTY_BINDING_MEMO_STATS=1`: ~16,000 read bindings a frame, hits 56 % (stream 22, cached 34); misses
+other-key 23 %, epoch 9, signature 6, guard 6; 40 % of the slow path ends in a stream copy.
+
+**Tried, reverted: a 4-way set-associative read-binding memo** (64 Ki entries instead of 32 Ki direct-mapped).
+Other-key misses fell 23 -> 15 %, but those lookups then missed on signature or guard (their ranges had changed
+anyway: new CPU-written data each frame). Command-thread busy 20.2 / 20.7 ms (4-way, runs 87/89) against 19.8 /
+19.75 (direct, runs 88/90). No gain; the memo's collisions are not the cost.
+
+**Cost of each buffer binding** (`hybrid-run91`, menu, a diagnostics build made with `KYTY_CP_DIAGNOSTICS=ON`
+in its own tree by `work/scratch/build_kyty_diag.cmd`, DLL `work/kyty-gpu-diag/`, then the release DLL put back;
+`KYTY_BUFFER_LOOKUP_STATS=keys`). Bindings take 286 ms of every second of the command thread (~29 %):
+
+| Outcome | Per second | Each | ms/s |
+|---|---:|---:|---:|
+| read miss, stream copy (small CPU-written range) | 229,000 | 535 ns | 122.6 |
+| written binding | 45,000 | 2,426 ns | 109.6 |
+| stream hit (copied earlier in this tick) | 124,000 | 131 ns | 16.3 |
+| texel | 39,000 | 312 ns | 12.2 |
+| cached hit / cross-epoch hit | 74,000 / 32,000 | 139 / 227 ns | 10.3 / 7.2 |
+
+Other parts: `FindBuffers` 33 ms/s, shader tables 23, written-range proofs 12. Distinct read ranges a frame: 6,900
+of 17,200 lookups, only 24 % seen in the previous frame: most bindings are new addresses every frame (the game's
+CPU-written constant rings), so no memo can catch them; a stream copy costs ~535 ns of mostly cache misses (memo
+slot, tracker signature, dirty snapshot, ring) for a few bytes of data. Written bindings: 63 % take the
+written-epoch shortcut (`CommitEpochFast`), the rest re-synchronize and re-protect pages (~6 us each).
+`CommitStats`: a draw that starts a run costs 13.9 us, a continuation 6.0 us; buffers are the largest part of both
+(3.7 / 2.5 us). `cs:0x17052baf522a6f1b` also runs at the menu (~11 a frame), so its switches can be A/B'd there
+with `KYTY_GPU_OP_PROFILE`.
+
+**Slow `VirtualProtect` probe** (`tools/protect_section_test.cpp`): 4 GiB of private memory, a pagefile-backed
+section view, or a section with a second alias view (AnyPS5/Kyty's layout), 0-10 threads touching other pages and
+reading the protected ones: median 0.5-0.9 us a call, at most a few calls over 1 ms in 10 million. The game's
+1-5 ms calls on single 4 KiB pages (`SlowProtect`, lock wait 0) are not reproduced by mapping type or thread load.
+
+## 2026-12-04 – Indexed VGPR reads too (KYTY_MOVREL_READ_CASES)
+
+With the writes fixed, the reads were the rest of `cs:0x17052baf522a6f1b`: 162 `V_MOVRELS_B32`, each an
+`OpSwitch` on `M0 >> 4` into a chain of up to 16 compare + select. `KYTY_MOVREL_READ_CASES` (default on, `=0` off;
+`spirvEmitterProgram.cpp` `EmitIndexedSelect`) makes each bucket of two or more values a second `OpSwitch` on
+`M0 & 15` whose cases only branch, and a merge phi picks the register: two uniform branches a read. Exact.
+
+Offline (`work/scratch/shader-17052baf/readcases-{0,1}.spvasm`, same dispatch key): `OpSelect` 44,142 -> 4,182,
+integer compares 43,763 -> 4,127, module 1,039,372 -> 966,364 words, spirv-val valid. Together with the write switch
+the shader went from 49,278 selects to 4,182. `--movrel-only` passes on and off, including the GPU readbacks of
+out-of-range indices with known-zeros folding under the switch (`CodegenMoveRelValueSet` now pins read cases off,
+since it counts selects). The full test program stops at `TextureMinLodAfterSamplerClamp` after 104 passing tests
+with both switches on and with both off: an older failure, unrelated.
+
+Only four programs get read cases at all (`KYTY_MOVREL_READ_CASES_LOG=1` prints them): `b90542dcd1436f20`,
+`f7c13e41bbf5bd08`, `a0fbcda2387f356d` and the target. `KYTY_MOVREL_READ_CASES_SKIP=<hash>,...` leaves listed
+programs on select chains. Both diagnostics cost nothing unset.
+
+**Unexplained driver crash, watch for it.** The first two cold starts with this build (`hybrid-run80`, `-81`) died
+5 s in, during shader precompile, inside NVIDIA's driver (`nvoglv64.dll+0x12d1b9`, read of 0x10, same address both
+times). The next four cold starts (`hybrid-run82` to `-85`, 517 of 517 shaders compiled, menu reached) were clean,
+with identical SPIR-V. If it comes back, set `KYTY_MOVREL_READ_CASES=0`, and bisect with the skip list above.
+
+The other hot compute shaders of run 74 (`e2dac2…`, `8e625f…`, `6aff9a…`, `af6fd2…`, `9a088b…`, `2d8458…`) translate
+at about 10x their guest size with no indexed registers (`work/scratch/hot/`): nothing pathological like this one.
+Match timings of both switches are pending (handoff-movreld-switch.md has the commands).
+
+**Next target, the command thread** (evidence only, nothing changed): `hybrid-run74-profile` CP samples
+(`tools/cp_profile.py work/scratch/dll-shared-buffers-fix/kyty_gpu.dll .../cp/cp-sample-cp-0[4-8]*.txt`): draws 39 %
+and dispatches 31 % of the thread, `RenderExecutor::RebindBuffers` 24 % inclusive, of which
+`BufferCache::ObtainBuffer` 19 % (read-binding memo 29 % of it, `SynchronizeBuffer` 22 %, `TryDeferStreamCopy` 10 %,
+written-epoch and dirty snapshots, `IsShared`). Gameplay runs about 1,000 compute dispatches a frame at 3-15 us
+of command thread each (`DispatchPrograms`: `e2dac2…` 3.4 us, `8e625f…` 4.0 us, `6aff9a…` 10.3 us), about 5 ms a
+frame, and every program reports 0 % same resources between consecutive dispatches, so a "same as last dispatch"
+shortcut would not apply. The cost is per buffer binding: the structural fix is a cheaper binding path (resolve
+a binding once per buffer and frame, not per dispatch), checked in gameplay.
+
+## 2026-12-03 – Indexed VGPR writes in the heavy compute shader
+
+Kyty now emits a two-level switch for groups of at least 16 indexed writes with the same
+index, execution mask and value. A lane with EXEC clear takes the default path and retains its
+registers. `KYTY_MOVREL_WRITE_SWITCH=0` restores the previous code generation for comparison.
+
+For `cs:0x17052baf522a6f1b`, offline compilation of the 1080p dispatch key reduced
+`OpSelect` from 49,278 to 44,142 and `OpLogicalAnd` from 5,750 to 572. The extra control
+flow increased the module from 781,292 to 1,039,372 words. Both variants passed SPIR-V
+validation. A wave64 readback on the GPU matched the reference for all 33 destination
+registers and all 64 lanes with the switch on and off.
+
+Smoke run `hybrid-run79` reached the main menu at 44 s and then logged
+`ATT_SCREEN: Gameplay_ready`. The target shader from its cache also has 5,136 fewer
+selects than the previous runtime version.
+
+The previous build took 0.444 ms median and 0.490 ms p95 per dispatch across 84 samples
+in `hybrid-run74-profile/gpuops/`. At 24 dispatches per frame, those captures spent
+10.64–10.81 ms on this shader. The new build's match timings are pending.
+See [the handoff](handoff-movreld-switch.md) for the corpus results and profile commands.
+
+## 2026-12-03 - The big freezes are the walk-up lighting bake; Fastball's fix ported as game patches
+
+**Where the remaining stutter is (`hybrid-run77-profile-a`, `profile-hybrid.cmd a`, shared buffers at 256 KiB).**
+GPU work per frame is the same at 256 KiB as at 64 KiB (median 18.8 vs 18.6 ms, `hybrid-run74-profile`), so
+sharing the half-float buffer costs the GPU nothing; 256 KiB can stay. In 376 of 477 frames over 50 ms the GPU was
+starved (about 35 ms a frame): the CPU side is late. In 459 of them the game's main thread (tid 3) waited most of
+the frame on a graphics end-of-pipe interrupt (`pace.csv.waits.csv`, filter -14). The long waits are spread from
+30 to 850 ms, not at fixed values, so they are real late interrupts, not timeouts.
+
+**The walk-up bake.** The frames of 200-500 ms hold 50-53 such waits each, one per pitch (124, 137, 176, 194,
+208 s ...): Fastball's walk-up freeze (`refs/fastball/docs/walkup-freeze.md`), the forced lighting re-bake at
+batter-up looping through ~50 bake steps with a GPU submit and wait after each. Ported as `walkup_light` in
+`patches/01.018.000.toml` (8 entries, comments there):
+- batter-up handler `GameStateBatterUp::Enter` 0x14f26c0: the request at 0x14f2d15 goes through a stub in int3
+  padding (0x14f2471) that marks the lighting dirty and asks without force; the manager fetch after it
+  (0x14f2d1a) goes through a stub (0x14f2481) that clears bake bit 9, so a new bake runs in the background;
+- request 0x17ed160: its quick buffer switch, re-encoded in place, also bumps the lighting-version counter
+  0x3377598 (as the bake runner's switch at 0x17fecc8 does), and its exits go through the stadium-props check
+  and tail call at 0x17ed3b0.
+PS5 offsets are Switch minus 0x1a0 (flags +0xb9c, buffer +0xb98, dirty +0xa8d); the four "mark dirty, no force"
+callers (0xf120f5, 0x122e4ff, 0x14e6632, 0x14fe1f8) match Fastball's four. `tools/xrefs.py` (new) lists direct
+callers of a function. Relinked; a smoke run with a pitch thrown (`hybrid-run78`) had no errors. Not measured in a
+match yet. `walkup_leaders` (league leaders built twice at inning changes, ~90 ms on Switch) is not ported.
+
+**Also seen, not explained yet:** frames of 200-400 ms with a single long -14 wait, often a second from a walk-up.
+
+## 2026-12-03 - Side writes now reach the hybrid; shared buffers (guest memory as the Vulkan buffer); a crash bug of our own
+
+**Side writes were off in the hybrid.** Kyty's `KYTY_READBACK_SIDE_WRITES` (default on) lets a write fault on a
+GPU-owned page go ahead while the copy-back runs beside it, but only inside a `FaultCost::RetriedFaultScope`. The
+hybrid's fault handler (`BridgeGuestAccessFault`, `src/hybrid/kytyGpuBridge.cpp`) never opened one, so every such
+fault took the full drain. With the scope (`hybrid-run57`-`60`, gameplay): the command thread's drain wait went
+from 4.7 to 0 ms a frame; the game side gained less (frame p99 99.7 -> 89 ms, frames over 50 ms 10% -> 7.2%, one
+run each).
+
+**Who writes the hot buffer.** `0x24d7e8000` is a 16 KiB Kyty buffer (`+0x4000`). A writer diagnostic (gated by
+`ReadFaultDiag`, `NoteBufferContentWrite`) shows shaders writing `+0x770` (0x34 bytes) and `+0x550` (0x30 bytes)
+several times a frame, while the game reads `+0x5f0`, `+0x3b8`, `+0x536`, `+0x37d` and stores at
+`mlb26+0x1802892`: never the GPU's bytes, but the same 4 KiB page, about 4.7 faults a frame at 3-5 ms each.
+
+**Shared buffers (`KYTY_SHARED_BUFFERS=1`, new, off in `hybrid-env.cmd`).** The console has one memory; the fix
+from the core is to give such a buffer the same: its Vulkan memory is the guest memory itself, imported with
+`VK_EXT_external_memory_host` (alignment 4096 on the RTX 3060 Ti). Its pages are never protected (a `shared` bit
+per page in `PageManager`), GPU writes land in guest memory and are never GPU-owned, nothing is uploaded, and a
+command-thread read waits only for the buffer's last GPU writer. Promotion happens at the garbage-collector point
+after `KYTY_SHARED_BUFFERS_FAULTS` (32) faults in 120 frames, for buffers up to `KYTY_SHARED_BUFFERS_MAX_KB` (64)
+that start and end on the import alignment and have no image in the same 1 MiB. Demotion (a bigger buffer over it,
+an image nearby, deletion) waits for the GPU, marks the pages CPU-dirty and tracks them again. Imported pages are
+never write-protected (Regaliant: device losses on NVIDIA).
+
+**Two bugs found on the way.**
+- The page-protection helper `Desired()` called itself instead of reading the page's watchers. Undefined
+  behaviour: protections came out wrong for every page, shared buffers on or off. Runs 62, 63, 64 and 66 each died
+  differently after the menu (shader `AddTid` V# fatal, bad depth state, device lost twice); runs with older DLLs
+  (65, 67) and with the fix (68, 69, 70) survive. The stretched models seen in that period most likely came from
+  this (GPU reading stale vertex data); to confirm with the fixed DLL.
+- NVIDIA's Windows driver refuses to import pages that are not read-write (AnyPS5's host-import notes), and the
+  promotion imported before unprotecting. Now the pages become read-write first and go back to tracking
+  (CPU-dirty) if the import fails; the log names the refusing Vulkan step. `hybrid-run70`: the hot buffer
+  `0x24d7e8000` and two others shared, one demoted again (a bigger buffer covered it), no errors at the menu.
+
+**BootFlowConfig.** Since about 2026-12-04 00:00 UTC the game enters a new screen after the main menu
+(`PM_Main_Alternate->BootFlowConfig`), apparently by date, not save data. With a working DLL it runs on.
+
+**First match with shared buffers (`hybrid-run71-play`, played by the user, no pace log).** The hot buffer
+was shared. Felt better but still stutters, in phases: steady for a while, then constant stutter. Fault cost per
+60 s in play: 16-19 faults a frame at 530-640 us each (about 10 ms a frame), against 16-20 at 900-1,050 us
+(15-20 ms) in runs 57-60. Each fault got cheaper; the count did not drop, so other pages fault now. Protection
+calls still take 200-300 us each in play (1 us in the startup benchmark; the hypervisor is absent, so Kyty's
+VBS hint does not apply). Large hot buffers are now named once ("larger than KYTY_SHARED_BUFFERS_MAX_KB"); at the
+menu that is `0x13d45bc000` +0x3cf0000 (61 MiB, `hybrid-run72`).
+
+**Profiled match with shared buffers (`hybrid-run74-profile`, `profile-hybrid.cmd b`, 8 min; `hybrid-run73-profile`
+is a run cut short by a power failure).** The user felt no constant stutter. Game frame median / p95 / p99
+22.8 / 44.8 / 71.9 ms, 3.7% over 50 ms (profiling on). Faults now cost 5.3 ms a frame across game threads,
+almost all in one buffer: `0x2496a4000` +0x34000 (208 KiB, half-float arrays), read by game code at `+0x186b695`
+and `+0x186b6cb`, about 4.7 ms a read fault on block `0x2496b0000` (a full readback). From 130 to 180 s that was
+26-33 ms a frame on one game thread, yet frame times stayed good (p95 27-32 ms): that thread is usually off the
+frame's critical path. The bad 10 s windows differ: 180-190 s GPU starved 16 ms a frame (the game late, faults
+8 ms a frame), 460-470 s GPU-bound (29 ms of GPU work a frame); calm play has 19 ms of GPU work a frame. Hot
+buffers over the 64 KiB limit: `0x2496a4000` (208 KiB), `0x2494d4000` (176 KiB), `0x13b7b88000` (256 KiB), and
+1.6-61 MiB ones. `KYTY_SHARED_BUFFERS_MAX_KB=256` passed a menu smoke (`hybrid-run75`).
+
+**Match at 256 KiB (`hybrid-run76-play`, no pace log).** `0x2496a4000` (208 KiB), `0x13b7b88000` (256 KiB) and
+`0x2495b0000` (48 KiB) were shared. Fault time in play fell to 1.2-4.1 ms a frame (about 10 ms in
+`hybrid-run71-play` at 64 KiB), but the user found the frame rate worse. The per-minute fps of the fault-cost
+lines (39.7, 32.6, 33.0, 27.9, 27.3 in play) is not lower than run 71's (35.0, 23.8) and depends on the scene,
+so it neither confirms nor rules that out. Suspect: a shared buffer lives in system RAM, so every GPU read of it
+crosses PCIe; for a 16 KiB buffer that is nothing, for arrays many dispatches read it may cost GPU time. To
+check with `profile-hybrid.cmd a` (pace log with GPU timing): calm play had 19 ms of GPU work a frame in
+`hybrid-run74-profile`. The better fix for these arrays may be Kyty's eager readback (`KYTY_READBACK_EAGER`, on),
+which should publish GPU-written pages before the game reads them but missed these (pages read up to 8 times a
+frame, budget 4 copies per page and frame: to check).
+
+**Next.** Gameplay A/B of `KYTY_SHARED_BUFFERS=1` against off (`GAMEPLAY_FOR=70`, `run_summary.py --last 60`):
+faults on `0x24d7e8000` should go to zero; the half-float blocks at `0x2496a0000` are larger and stay tracked.
+DLLs: `work/scratch/dll-shared-buffers-fix/`.
+
+## 2026-12-03 - Play spikes are game threads waiting on one GPU-written page; three fault shortcuts tried, none kept
+
+**Where the spikes come from.** In the play capture `profile-b-20261203-163907-059`, the command thread was idle for
+30-75% of the slow frames in half of the 10 s windows: the game was late, not the translation. The fault map
+(`KYTY_FAULT_MAP=1`) shows why. Game threads take 17-24 write faults a frame on GPU-owned pages, each waiting
+400-700 us ("flush": the command thread submits, waits for the GPU, copies the page back, releases it), 10-16 ms a
+frame across game threads. Over the capture (6,559 frames) 72 s went to faults, mostly in two places:
+
+- Page `0x24d7e8000`: 10,665 faults, 3.7 ms each (40 s). Game code writes it 2-4 times a frame
+  (`mlb26+0x1802892`, `mov dword [rcx+rdx+0x60], 0x3f800000`) and reads it (`+0x22d8531`, `+0x792d10`). The GPU
+  writes the same bytes (true sharing). This is also the page of the menu's `SlowProtect` lines.
+- Blocks `0x2496a0000`-`0x249710000`: half-float arrays the game reads (`+0x186b6xx`, `movzx` + half-to-float
+  at `+0x1d86aa0`), 2-6 ms a fault but only in some frames: the 40+ ms spikes.
+
+The command-thread-bound slow frames (160-180 s, wide shot) are ordinary heavy frames (translation spread over draw
+and dispatch preparation, protection 5%), not stutter. `tools/run_summary.py` gives these numbers for any run.
+
+**Tried, all opt-in and off** (Kyty patch 0001; DLL in `work/scratch/dll-write-fault-unowned/`):
+
+| Switch | What it does | Result |
+|---|---|---|
+| `KYTY_FALSE_SHARING_WRITES=1` (Kyty's) | Releases a GPU-owned page on a write to CPU bytes without waiting | Menu frame p99 34 ms, but 5 verify conflicts (the C runtime's `memcpy` writes 0x430 bytes; the fault reports only the first, CPU-owned one), then a GPU device loss (`hybrid-run49`) |
+| `KYTY_FALSE_SHARING_WRITES=stores` (new) | The same, only for decoded plain stores of the game's code (all bytes checked, new `DecodeGuestStore`), publication keeps bytes the CPU changed | Not exact: the game also reads the hot page, and those reads would see stale bytes. Gameplay (`hybrid-run51`) not better |
+| `KYTY_WRITE_FAULT_UNOWNED=1` (new, exact) | The command thread performs the plain store into guest memory and, ordered after all recorded GPU work, into the buffer; the page stays GPU-owned and protected | Served ~100 stores/s, no errors. But the hot page then faults on every later access: 300 faults/s instead of 130, game-thread stall 18.5 ms/frame against 14-16 (`hybrid-run56`, gameplay). Rejected |
+| `ASTROHYBRID_GUEST_LOAD_FAULTS=1` + `KYTY_READ_FAULT_UNOWNED=1` (Kyty's, exact) | Serves reads of CPU-owned bytes on GPU pages without waiting | Served ~30 reads/s, checked reads all equal (1,936 of 1,936 in runs 55 and 56); too few reads to matter here |
+
+Menu A/B (`hybrid-run52/53/54`, all at the menu): no difference, game frame p99 37-38 ms either way.
+
+**What follows.** This page is touched many times a frame, so one release per frame is the cheapest pattern; the
+cost is that release's 3-5 ms wait. `ReadMemoryDrain` waits for the scheduler's current tick: everything recorded so
+far, not the recording that last wrote the page. The KytyPS5-chenxiao07 notes report readbacks waiting only for the
+last writer's timeline value (sync downloads 1.19 -> 0.29 ms/frame) and readiness checked only over the pages written
+back. Next: find the hot page's GPU writer and wait only for it, or publish its bytes eagerly when that writer's
+submit completes (`KYTY_READBACK_EAGER_WRITES` is on but does not cover this page: check why). For the half-float
+reads, an eager copy-back of those pages after their writer.
+
+**Smoke runs and gameplay.** The tutorial pitch does not start by itself at the menu; someone has to start it.
+`GAMEPLAY_FOR=70 bash tools/hybrid_smoke.sh ...` waits for it and stops 70 s later, and
+`py -3 -I tools/run_summary.py <run> --last 60` measures that minute.
+
+## 2026-12-03 - Resident size alone did not reproduce the stalls. One protection call for backed writes
+
+**Working-set probe.** `tools/protect_stall_test.cpp` commits and touches ordinary private pages, then times
+20 s of `VirtualProtect` between `PAGE_NOACCESS` and `PAGE_READONLY` on a separate 4 KiB page. It reads the
+probe when readable, outside the timed call, and checks the working set before and after. This PC has
+31.93 GiB of RAM. The 12 GiB run started with 20.46 GiB of RAM and 15.78 GiB of commit headroom available,
+and held 12.005 GiB resident. Per-call times and exact timestamps of the outliers are in
+`work/scratch/protect-stall-test/`.
+
+| Resident allocation | p50 (µs) | p99 (µs) | Max (ms) | Calls over 1 ms | Gap between those calls (s) |
+|---|---:|---:|---:|---:|---|
+| 0 GiB control | 0.70 | 1.30 | 0.234 | 0 | — |
+| 1 GiB | 0.70 | 1.40 | 12.251 | 37 | Median 0.011, range 0.001–4.628 |
+| 4 GiB | 0.70 | 1.30 | 1.465 | 1 | — |
+| 8 GiB | 0.70 | 1.30 | 3.655 | 2 | 8.248 |
+| 12 GiB | 0.70 | 1.90 | 16.798 | 13 | Median 0.012, range 0.002–5.380 |
+| 12 GiB `VirtualLock` | 0.70 | 2.00 | 0.186 | 0 | — |
+| 12 GiB `VirtualLock` repeat | 0.70 | 2.10 | 7.890 | 9 | Median 0.034, range 0.003–9.898 |
+| 8 GiB native regular pages | 0.70 | 1.00 | 0.114 | 0 | — |
+| 8 GiB native large pages | 0.70 | 1.00 | 1.165 | 1 | — |
+
+The 1 and 12 GiB regular-page repeats had 8 and 5 outliers. The game-like 1.06–1.08 s pattern did not
+reproduce, and stalls did not grow consistently with resident size. Equal hard working-set limits returned
+87. Raising the lock quota and using `VirtualLock` succeeded, with outliers returning on the repeat. The
+sandbox token lacked `SeLockMemoryPrivilege`, then the non-admin desktop token successfully allocated 8 GiB
+with `MEM_LARGE_PAGES`. Those pages stayed outside its pageable working set, and the matched 8 GiB native
+regular-page control already had zero calls over 1 ms. These results leave the cause of the game stalls open.
+[Microsoft large-page documentation](https://learn.microsoft.com/en-us/windows/win32/memory/large-page-support)
+
+**Play capture `profile-b-20261203-163907-059`.** Protection was the largest added cost in 320 of 741
+`CpSlow` frames. In the 60–175 s section it led 167 of 350, with protection median / p95 of 11.38 / 38.19 ms
+on slow frames and a typical-frame median of 1.65 ms. Slow CP frames with at least 10 ms in protection were
+0.34 s apart at the median there. Grouping `SlowProtect` calls starting within 25 ms of one another gives a
+0.09 s median between groups, with 133 of 851 gaps at 0.22–0.38 s and one at 0.95–1.15 s. The log prints
+every 50th call after the first 5,000, so those spacing counts use the unthrottled section. Play shows dense
+bursts and the roughly third-of-a-second spike cadence seen in the frame times.
+
+`cp_profile.py` with `work/scratch/kyty_gpu.dll` resolved 34,305 samples in 18 slow-frame stack files.
+`ProtectTransientTimed` covered 2,318 samples, with 1,315 on the `VirtualProtect` path and 994 on the address
+space mutex wait. `SynchronizeBuffer` accounted for about 78% of those protection samples, with both
+CPU-dirty upload tracking and the GPU-ownership transition visible. In 16 `Pipelines` reports, CP pipeline
+waits summed to 156.6 ms, the longest was 3.7 ms, and the reports showed no known-key misses or shader
+translations. These were warm caches during the captured stalls.
+
+**Frame cap.** The play capture contains no `marker:fps-limit` row. Over the whole capture, present
+median / p95 / p99 were 17.16 / 50.14 / 83.30 ms, and the 1 / 2 / 3 / 4+ vblank histogram was
+3,370 / 2,639 / 477 / 201. From 60–180 s those figures were 33.15 / 50.24 / 83.53 ms and
+1,477 / 1,894 / 263 / 153. Both are unsplit measurements. A separate 30-fps smoke (`hybrid-run47`) recorded
+the marker at startup. Compared with the uncapped 43/45 smoke windows, the 1 / 2 / 3 vblank shares changed
+from 39.6 / 43.2 / 7.8% to 0.7 / 88.0 / 3.7%. Its 35 s window measured 33.38 / 79.90 / 203.52 ms.
+The cap stays selectable pending a marked play comparison.
+
+**Combined tightening.** `KYTY_WRITTEN_UPLOAD_SINGLE_PROTECT=1` uses one `PAGE_NOACCESS` transition
+before copying eligible small written buffers through the backing alias into reserved staging. The command
+thread takes the access watcher under the existing tracker locks before adding the write watcher, which can
+then be installed without a second host call. Guest writes before `PAGE_NOACCESS` reach the snapshot, and
+later accesses fault and go through the existing command-thread readback path. The backing alias remains
+readable throughout, and GPU mapping retirement runs on the command thread. This path covers the same GPU
+pages the old path protected, with synchronous tightening and the same release paths. The memory-tracker
+regression checks one host call, no-access during the copy, and write tracking after the GPU releases the page.
+
+**Switch A/B.** `hybrid-run43/44/45/46` alternated off/on, uncapped with the sampler off. Each smoke reached
+the menu and automatically entered the tutorial within the bounded smoke window. The 35 s windows therefore
+include menu and tutorial work, with varying pitch timing. Both enabled runs logged the new path. Pooled
+median protection calls per slow frame fell from 21 to 15 and mean protection time from 26.85 to 24.51 ms.
+`CpSlow` fell from 277.7 to 264.0 per minute, and pooled present median / p95 / p99 from
+33.16 / 83.13 / 149.96 to 33.13 / 67.19 / 133.60 ms. The shorter first-pitch slices varied across runs.
+The new switch stays opt-in for play testing. The DLL and PDB are archived separately in
+`work/scratch/dll-written-upload-single-protect/`, and patch 0001 reproduced all 58 modified files in a clean
+worktree at the pinned base.
+
+**Play checks.** Use `profile-hybrid.cmd b` in the same pitching and wide views with the write-protection
+switch set to `0` and `1` on separate launches. Keep the cap setting the same for those runs and check the
+slow-frame protection bill, texture and geometry updates, and readback waits. For pacing, use
+`profile-hybrid.cmd a` with `ASTROHYBRID_FPS_LIMIT=unlimited` and press **Ctrl+F2** once with the game focused
+after collecting time in a stable view. Confirm `marker:fps-limit 30 FPS` and compare the same view on either
+side, including game speed and the 1 / 2 / 3 vblank counts.
+
+## 2026-12-03 - Menu protection stalls recur on 4 KiB pages
+
+**Boot check.** The installed diagnostic build reached `PM_Main_Alternate` at 35 s in `hybrid-run34` and
+ran for another minute. `stdout.log` had 29 `SlowProtect` lines and 118 `CpSlow` lines including boot.
+
+**What stalled.** In `hybrid-run34/35`, 51 of 66 calls over 1 ms covered just 4 KiB, and 31 hit the same page
+at `0x24d7e8000`. That page alternated between read-only and no-access in the block from the earlier GPU
+readback investigation. The host side took up to 10.17 ms for that page. The 1,892 KiB call in run 34 took
+1.38 ms. Lock contention amplified the stalls. In run 34, a 4 KiB call at `0x1492689000` waited 7.37 ms for
+`GuestAddressSpace::m_mutex` and took 0.006 ms after acquiring it. Run 35 still showed the repeating bursts
+with direct child polling in place of `tasklist`. Kyty already groups host calls around pages whose watcher
+permissions changed. Keeping a GPU-written page writable would bypass the readback that makes its bytes
+current for the CPU.
+
+**Kyty experiment.** `KYTY_PROTECT_SHARED_LOCK=1` takes `GuestAddressSpace::m_mutex` in shared mode for
+transient protection on Windows. `PageManager` still serializes overlapping calls with its per-region host
+lock, and map, unmap and guest `mprotect` take the address-space lock exclusively. The experiment adds no
+protected pages and changes no protection modes. `CpSlow` now always includes the measured `protect` time
+when the diagnostic is enabled, even when protection contributed little to the spike.
+
+**Menu A/B.** `hybrid-run37/38/39/40` alternated off/on with the same launch settings, sampler off and cap
+unset. RivaTuner and OBS Vulkan layers were disabled for these processes after run 36 logged a null call with
+both overlays on the stack near shutdown. Each comparison uses the 50 s ending 5 s before the last complete
+`pace.csv` record, with `CpSlow` and `SlowProtect` aligned to the same interval. All four completed the minute
+at the menu.
+
+| Run | Shared lock | `CpSlow` per minute | Protect per slow frame median / p95 (ms) | Present median / p95 / p99 (ms) |
+|---|---|---:|---:|---:|
+| 37 | Off | 12.0 | 16.82 / 18.40 | 33.18 / 33.71 / 49.96 |
+| 38 | On | 13.2 | 9.95 / 16.56 | 33.16 / 33.68 / 49.66 |
+| 39 | Off | 15.6 | 8.53 / 17.69 | 33.13 / 33.68 / 49.76 |
+| 40 | On | 13.2 | 10.48 / 16.64 | 33.16 / 33.67 / 49.74 |
+
+Across the two windows per setting, calls waiting at least 1 ms on `m_mutex` fell from 26 to zero. Mean
+protection time per slow frame moved from 9.95 to 9.62 ms, and the slow-frame rate from 13.8 to 13.2 per
+minute. Present median / p95 / p99 moved from 33.15 / 33.69 / 49.90 to 33.16 / 33.67 / 49.70 ms. Host
+calls still took up to 15.82 ms with the switch on. **The switch stays off by default.**
+
+**Quiet control.** `hybrid-run41/42` slept through the minute after menu detection to remove the runner's
+polling during measurement. With the switch off/on, `CpSlow` was 10.8 / 4.8 per minute, and present p99 was
+33.80 / 33.73 ms. The same page still produced bursts spaced about a second apart with both settings. These
+bursts also occurred with both Vulkan layers disabled. The periodic cost is present inside the host calls,
+and the reason Windows sometimes takes milliseconds on a single page is still open.
+
+The virtual-memory allocation suite passed with the switch off and on. The refreshed Kyty patch reproduced
+all 56 modified files byte for byte when applied to a clean worktree at the pinned AstroHybrid base.
+
+**Play test.** Run `profile-hybrid.cmd b` twice, with `KYTY_PROTECT_SHARED_LOCK=0` and `1` set before launch.
+Use the same pitching view and wide shots. Check `SlowProtect` lock and host times, `CpSlow` protection time,
+and whether textures or geometry flicker on scene changes. In either run, start uncapped and press **Ctrl+F2**
+once for the 30 fps cap. Check whether motion becomes more even at the same game speed and use the
+`marker:fps-limit` in `pace.csv.waits.csv` to split the before and after. The DLL and matching PDB for these
+tests are in `work/scratch/`.
+
+## 2026-12-03 - Stutter: two causes; the spikes are page-protection calls on the command thread (open)
+
+**Session analysed:** `profile-a-20261203-153207-674` (1080p, dispatch prep on, about 3 minutes of play).
+Presented frame time: median 16.9 ms, p95 66, p99 100. Two separate things:
+
+1. **Judder.** A frame takes about 24 ms (game cadence median 24.0 ms). Without a cap, presents snap to Kyty's
+   virtual 60 Hz vblank, so frames are shown for 1 or 2 vblanks in turn (histogram: 1 vblank 3,435 frames, 2 vblanks
+   1,707, 3 vblanks 486, 4 vblanks 175, 5+ about 110). Fix to try: a frame cap. Kyty's limiter
+   (`ASTROHYBRID_FPS_LIMIT`, `videoOut.cpp` ~883-1130, fixed cadence with `ASTROHYBRID_FPS_PACING`) holds flips, the
+   game waits on its flip events (waits.csv filter -13 on the main thread), and MLB steps its simulation by measured
+   frame time (Fastball `docs/frame-rate.md`), so a 30 cap keeps game speed. New: `KYTY_FPS_LIMIT_HOTKEY=1` (now in
+   `hybrid-env.cmd`) makes Ctrl+F2 turn a cap on mid-run (30, 35, ... 120, "No limit"); each change is written to
+   `pace.csv.waits.csv` as `marker:fps-limit <label>`, so one run gives before/after. Not tested in play yet. The game
+   does not call `sceVideoOutSetFlipRate`; its own 30 fps vsync-count variable (Fastball has it on Switch) is not
+   found on PS5.
+2. **Spikes of 50-110 ms** about every 12-13 frames in play. The cadence is the command thread: guest submit to
+   flip reserve (`reserve - flipsub`) is 22-25 ms median, and 594 of 637 frames over 45 ms are that column (GPU tail
+   2, game gap 41). The game submits a frame right after its previous one is done (it waits for its own frame's
+   GPU signal), so command-thread time is the frame time.
+
+**What the slow frames do** (`hybrid-run33`, menu only, new `KYTY_CP_SLOW_FRAME_MS=40`): the extra time is
+`protect`: 28-67 ms in 23-38 calls in the slow frame, against 0.4-0.5 ms in about 31 calls in a typical one;
+`disp.rebind` and `idle` add a little. The slow-frame stacks (`cp-slow-*.txt`, DLL in `work/scratch/dll-stutter`):
+about 70 % of the protect samples sit inside `ZwProtectVirtualMemory` (VirtualProtect itself), about 27 % wait on
+the SRW lock in `ProtectGuestHostMemory`. That lock is `GuestAddressSpace::m_mutex`
+(`src/kernel/memoryAddressSpace.inc`, `ProtectTransient`): every protection change in the process, from the command
+thread and from game threads' fault handlers, is serialized on it, and so are guest map/unmap calls. Callers of
+the slow calls on the command thread: `BufferCache::SynchronizeBuffer` (from `ObtainBufferNow`,
+`ObtainWrittenBufferNow`, `ObtainWrittenEpoch`) re-protecting a buffer after its upload, `TextureCache::RefreshImage`
+from `FindTexture`/`RebindImages`/`ResolveTextureHeap`, and `ReadMemoryDrain` (`UnmarkRegionAsGpuModified`,
+`MarkRegionAsCpuModified`).
+
+What the protection is for: Kyty copies guest memory (buffers, textures) to the GPU and write-protects those pages,
+so the game's next CPU write faults and tells Kyty that the GPU copy is stale. After re-uploading it protects the
+pages again. A call over a large buffer or one that waits behind another thread's call costs milliseconds.
+
+**Next step:** a play run with `profile-hybrid.cmd b` (now also sets `KYTY_CP_SLOW_FRAME_MS=40`,
+`KYTY_PIPELINE_STATS=1` and `KYTY_PROTECT_SLOW_US=1000`). Then:
+- `grep CpSlow stdout.log` gives the per-frame categories;
+- `grep SlowProtect stdout.log` gives each call over 1 ms: size, address, thread, lock wait versus the call itself;
+- `py -3 -I tools/cp_profile.py <the run's kyty_gpu.dll> cp/cp-slow-*.txt --focus Protect --raw-leaves` gives the
+  stacks.
+Mid-run, Ctrl+F2 tries the 30 cap. The likely fixes, chosen by those numbers:
+- big calls: protect only the pages that changed, or skip re-protecting buffers the game rewrites every frame,
+  for example by leaving them unprotected and uploading every frame;
+- lock waits: a finer lock than one `m_mutex` for transient protection.
+See also Kyty's `KYTY_READBACK_EAGER_*` and deferred re-protection in the preset.
+
+New diagnostics, all off by default:
+- `KYTY_CP_SLOW_FRAME_MS` (`cpGaps.cpp`, with `KYTY_CP_GAP_STATS`): "CpSlow" lines; with `KYTY_CP_SAMPLER`, also
+  the `cp-slow-*.txt` files (`threadSampler.cpp`, frame marks from `graphicsRun.cpp`);
+- `KYTY_PROTECT_SLOW_US` (`memoryAddressSpace.inc`);
+- `PaceLog::NoteMarker`;
+- `KYTY_FPS_LIMIT_HOTKEY` (`videoOut.cpp`).
+They are in the Kyty queue (`engine/kyty-patches/0001`, refreshed; it applies cleanly). Built and installed in
+`run-hybrid`; the `SlowProtect` build is not boot-checked yet.
+
+## 2026-12-03 - Compute dispatches prepared ahead (`KYTY_DRAW_PREP_DISPATCH=1`); where the rest of a dispatch goes
+
+**At 1080p** (`profile-a-20261203-152241-362`), the slowest 10 s windows of the command processor are 40-43 ms a
+frame: dispatches about 16 ms (`disp.rebind` 7, program lookup 4.1, `disp.emit` 2.2, bind/other 2.7), commit 9-13,
+draws 3-5, `protect` 4-5 ms in only 14-22 calls a frame. About 3,500 dispatches a frame in wide shots.
+
+**Dispatch preparation.** `KYTY_DRAW_PREP_DISPATCH=1` (Kyty, off in its preset: Astro Bot has ~270 dispatches a
+frame) lets the draw-prep workers do a dispatch's program lookup ahead, under a draw's certificate. Menu A/B with
+CpGaps (`hybrid-run31` off, `hybrid-run32` on; the menu runs 1,500-3,500 dispatches a frame): 4.0 → 3.1 us of
+command thread per dispatch, `prog.materialize` 1.3 → 0.2-0.4 ms a frame, 98 % of dispatches prepared (the rest:
+backing changed), no verify differences. Whole-frame menu numbers are not comparable (the menu's background scene
+changes; run 32 had 50-100 % more dispatches a frame). On in `tools/hybrid-env.cmd`. Play
+(`profile-a-20261203-153207-674` against `profile-a-20261203-152241-362`, both 1080p, different sessions): in the
+wide windows (6,500-7,900 dispatches a frame) 2.33-2.53 → 2.10 us per dispatch, about 1.5-2 ms of command thread a
+frame; 98.9 % prepared, no fallbacks but changed backing. Session averages 33.9 → 35.0 fps (median 17.1 → 16.9 ms;
+the p95 differs with the play, 50 → 66 ms).
+
+**What the rest is** (CP sampler of `profile-b-20261203-145015-312` with that run's DLL, `work/scratch/dll-145015`;
+`tools/cp_profile.py --raw-leaves` now names the kyty callers of system frames): `RebindBuffers` is half a dispatch.
+In it, `ObtainBuffer` 62 % (read-binding memo 31 %, `SynchronizeBuffer` 30 %: a written range becoming GPU-owned
+re-protects its pages through `ChangeState<Gpu, true>`), `ObtainWrittenBuffer` 15 %. About 18 % of a dispatch is
+waiting in the system: `ParkingSpinLock` in `PageManager::ResyncHostProtection` (4.8 %), AnyPS5's guest-memory SRW
+lock in `ProtectGuestHostMemory` (5.2 %), `VirtualProtect` itself (4.3 %), a region `TrackingSpinLock` in
+`MemoryTracker::IsRangeGpuOwned` (2.4 %): the command thread queues behind game threads' fault handling on the same
+locks.
+
 ## 2026-12-03 - The scene rendered at 3840x2160; first game patch renders it at 1920x1080 (settable)
 
 **Found.** `KYTY_CP_PASS_STATS` showed the main scene pass (about 800-1,000 draws a frame) at 3840x2160. The GPU is busy
