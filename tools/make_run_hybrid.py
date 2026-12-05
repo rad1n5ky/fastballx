@@ -10,6 +10,7 @@ run/ stays the working AnyPS5 layout and is only read. run-hybrid/ gets:
                                    AnyPS5-internal imports of libSceSystemService to kyty_gpu_host.dll
   kyty_gpu.dll (+ .pdb)            work/kyty-gpu (exe directory, where forwarders resolve)
   kyty_gpu_host.dll                copy of libKytyGpuHost.prx under the name kyty_gpu.dll loads
+  tools/thread_sampler.exe         work/tools (built from tools/thread_sampler.cpp), for the F12 capture
   play-hybrid.cmd                  copy of tools/play-hybrid.cmd when missing (the player's launcher)
   profile-hybrid.cmd               copy of tools/profile-hybrid.cmd (opt-in profiling launcher)
   hybrid-env.cmd                   copy of tools/hybrid-env.cmd (both launchers' switches and tuning)
@@ -134,6 +135,11 @@ def main():
     for name in ("kyty_gpu.dll", "kyty_gpu.pdb"):
         if (KYTY_GPU / name).exists():
             copy(KYTY_GPU / name, OUT / name)
+    # The F12 performance capture runs it from <exe dir>/tools (Kyty common/perfCapture.h).
+    sampler = ROOT / "work" / "tools" / "thread_sampler.exe"
+    if sampler.exists():
+        (OUT / "tools").mkdir(exist_ok=True)
+        copy(sampler, OUT / "tools" / "thread_sampler.exe")
     if not (OUT / "play-hybrid.cmd").exists():
         copy(ROOT / "tools" / "play-hybrid.cmd", OUT / "play-hybrid.cmd")
     copy(ROOT / "tools" / "profile-hybrid.cmd", OUT / "profile-hybrid.cmd")

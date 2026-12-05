@@ -20,6 +20,14 @@ rem is unset. A cap holds the game's flips to an even cadence; MLB steps its sim
 rem frame time (Fastball docs/frame-rate.md), so 30 FPS keeps normal game speed. Set
 rem ASTROHYBRID_FPS_LIMIT=30 (or 10-240) to start capped. Not final: the planned settings menu owns it.
 if not defined KYTY_FPS_LIMIT_HOTKEY set "KYTY_FPS_LIMIT_HOTKEY=1"
+rem F12 records a 20 s performance capture of the scene on screen (one beep at the start, two at the
+rem end, F12 again ends it early) into run-hybrid\captures\cap-<date>-<time>\: per-frame timings of the
+rem game, the command thread and the GPU, page faults, profiler counters and timestamped call stacks.
+rem py -3 -I tools\capture_report.py <folder> explains the slow frames. Idle until F12 (measured, see
+rem docs/port-notes.md). KYTY_CAPTURE_SECONDS sets the length; KYTY_CAPTURE_GPU_OPS=1 adds the GPU
+rem time per render pass of one frame every 2 s (those frames run slower and are left out of the timings).
+if not defined KYTY_CAPTURE_KEY set "KYTY_CAPTURE_KEY=1"
+if not defined KYTY_CAPTURE_GPU_OPS set "KYTY_CAPTURE_GPU_OPS=1"
 set "FASTBALLX_PRIORITY=normal"
 if "%FASTBALLX_KYTY_TUNING%"=="0" goto defaults
 

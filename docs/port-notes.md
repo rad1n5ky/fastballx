@@ -2,6 +2,46 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – F12 performance capture of the scene on screen (Kyty patch 0001, tools)
+
+The user sees scenes that drop frames with a regular, spiky frame time. Instead of a new switch per
+question and a new run per switch, F12 now records everything we have looked at so far for 20 s of the scene on
+screen (Fastball's idea; spec in Kyty `src/common/perfCapture.h`, usage in AGENTS.md). Press F12, one beep, play on,
+two beeps at the end; `py -3 -I tools/capture_report.py latest` writes `report.txt` next to the files:
+
+- pace.csv / waits.csv (stage times per flip, as `KYTY_PACE_LOG`), GPU timestamps per submission;
+- cp-frames.csv: command-thread categories (`CpGaps`) plus faults and page-protection calls per CP frame;
+- counters.csv: every profiler event and wait per frame;
+- cp-stacks.txt / cp-samples.csv: the command thread every 1 ms (in-process, the stack is copied first), appended
+  every 2 s so a capture cut short keeps them;
+- threads.txt / thread-samples.csv: the busy threads (5 % of a core or more) every 20 ms from outside
+  (`run-hybrid/tools/thread_sampler.exe`), threads named via `SetThreadDescription`;
+- gpuops/: GPU time per pass of one frame every 2 s (`KYTY_CAPTURE_GPU_OPS=1`, on in `hybrid-env.cmd`);
+- info.txt: every KYTY_/APS5_/ASTROHYBRID_/FASTBALLX_ switch and the DLL's build time.
+
+The report says how often slow frames come (spacing, runs, autocorrelation), which stage grows in them, which CP
+categories, counters, functions and threads grow, the GPU per pass, and a verdict (CP, GPU or game over budget).
+
+**Cost.** Unarmed (F12 never pressed) nothing changes: `KYTY_CAPTURE_KEY=1` only reads one atomic per hook
+(hybrid-run185-193, armed 17.83 ms vs off 17.68 ms median, noise). While capturing, the first version cost +2.2 ms
+per frame (19.90 vs 17.68 ms, same runs). Parts (194-197): the external sampler suspending ~100 threads every 4 ms
+(rounds of 9 ms) was nearly all of it. Sampling only threads that used CPU: +1.25 ms (198-203: off 17.83 / 17.37 /
+17.55, capturing 18.81 / 18.64 / 19.05). The default is now 5 % of a core and 20 ms, about 4x fewer suspensions
+(not measured again: a steady ~1 ms does not hide the spikes the capture is for). `KYTY_CAPTURE_THREAD_SAMPLE_MS=0`
+turns that sampler off.
+
+**Trap found on the way:** the first in-process unwinder read a garbage frame pointer and faulted inside its own
+`__try`. AnyPS5's vectored crash handler (priority 1) sees every fault first, prints a FATAL report, and parks every
+later faulting thread in `Sleep(INFINITE)`: in-process code must not fault at all, even under `__try`. The CP
+unwinder now checks the instruction pointer lies in a loaded image and the frame register inside the copied stack,
+with 1 MB of zero slack after the copy (runs 185-204: no FATAL).
+
+**First reading (hybrid-run204, self-play scene, capture overhead included):** 16.6 % slow frames, almost all
+single, every 3-5 frames, no strong cycle. They are two-vblank frames: CP busy median 17.0 ms, p90 20.9 ms against
+16.7 ms, GPU 10.2 ms. The command thread is the long pole, draw commit ~9.4 ms of it. The slow windows grow in
+`DrawIndex` / `RequestMemoryBarrier` (CP samples 42 -> 46 % inclusive) and `ObtainBuffer` (7.9 % self). Names
+come from the LTO + ICF PDB and can be folded, so read them as areas.
+
 ## 2026-12-04 – kyty_gpu.dll built like Kyty's releases: x86-64-v3, LTO and PGO
 
 Our build had Kyty's slow build options (no `KYTY_MARCH`, no `KYTY_EMULATOR_IPO`, no profile). With the command

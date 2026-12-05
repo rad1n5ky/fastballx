@@ -68,31 +68,259 @@ index 858cb3fe..b24c6afb 100644
  
  #endif // EMULATOR_SRC_COMMON_GUESTLOAD_H_
 diff --git a/src/common/paceLog.cpp b/src/common/paceLog.cpp
-index 536d005d..9b350a72 100644
+index 536d005d..49d1d46d 100644
 --- a/src/common/paceLog.cpp
 +++ b/src/common/paceLog.cpp
-@@ -147,6 +147,16 @@ void NoteWait(uint64_t begin_ns, uint64_t end_ns, int tid, int filter, uint64_t
- 	}
- }
+@@ -1,5 +1,7 @@
+ #include "common/paceLog.h"
  
-+void NoteMarker(const char* text) {
-+	if (!Enabled() || g_waits == nullptr) {
-+		return;
++#include "common/perfCapture.h"
++
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+@@ -23,11 +25,28 @@ struct Entry {
+ 	uint64_t done_ns     = 0;
+ };
+ 
+-FILE*                  g_file = nullptr;
+-FILE*                  g_waits = nullptr;
+-std::mutex             g_mutex;
+-std::array<Entry, 64>  g_entries {};
+-uint64_t               g_origin_ns = 0;
++// One output: KYTY_PACE_LOG for the whole run, or a capture's pace.csv.
++struct Sink {
++	FILE*    file      = nullptr;
++	FILE*    waits     = nullptr;
++	uint64_t origin_ns = 0;
++	uint32_t lines     = 0;
++	uint32_t wait_lines = 0;
++
++	[[nodiscard]] uint64_t Rel(uint64_t ns) const { return ns > origin_ns ? (ns - origin_ns) / 1000u : 0; }
++};
++
++constexpr const char* kHeader = "present_us,vblank,reserve_us,ready_us,flipsub_us,framesub_us,cpstart_us,"
++                                "done_us,donewait_us,present_cost_us,gpu_busy_us,gpu_idle_us,"
++                                "gpu_starved_us,gpu_cmdbufs,gpu_last_end_us\n";
++constexpr const char* kWaitsHeader = "begin_us,end_us,tid,filter,ident,events,name\n";
++
++std::mutex            g_mutex;
++Sink                  g_env;     // under g_mutex
++Sink                  g_capture; // under g_mutex
++bool                  g_env_on = false;
++std::atomic<bool>     g_on {false}; // g_env_on || a capture's sink is open
++std::array<Entry, 64> g_entries {};
+ // CP-thread state of the frame being processed.
+ uint64_t g_cur_sub_ns       = 0;
+ uint64_t g_cur_framesub_ns  = 0;
+@@ -36,33 +55,76 @@ uint64_t g_last_done_ns     = 0;
+ uint64_t g_done_wait_ns     = 0;
+ uint64_t g_gpu_busy = 0, g_gpu_idle = 0, g_gpu_starved = 0, g_gpu_cmdbufs = 0, g_gpu_last_end = 0;
+ 
+-uint64_t Rel(uint64_t ns) {
+-	return ns > g_origin_ns ? (ns - g_origin_ns) / 1000u : 0;
++bool Open(Sink& sink, const char* path, uint64_t origin_ns) {
++	sink.file = std::fopen(path, "w");
++	if (sink.file == nullptr) {
++		return false;
 +	}
-+	const auto      now = Rel(NowNs());
-+	std::lock_guard lock(g_mutex);
-+	std::fprintf(g_waits, "%" PRIu64 ",%" PRIu64 ",0,0,0x0,0,marker:%s\n", now, now, text != nullptr ? text : "");
-+	std::fflush(g_waits);
++	std::fputs(kHeader, sink.file);
++	sink.waits = std::fopen((std::string(path) + ".waits.csv").c_str(), "w");
++	if (sink.waits != nullptr) {
++		std::fputs(kWaitsHeader, sink.waits);
++	}
++	sink.origin_ns  = origin_ns;
++	sink.lines      = 0;
++	sink.wait_lines = 0;
++	return true;
 +}
 +
++void Close(Sink& sink) {
++	if (sink.file != nullptr) {
++		std::fclose(sink.file);
++	}
++	if (sink.waits != nullptr) {
++		std::fclose(sink.waits);
++	}
++	sink = {};
++}
++
++// Under g_mutex.
++template <typename Write>
++void ForEachSink(Write&& write) {
++	if (g_env.file != nullptr) {
++		write(g_env);
++	}
++	if (g_capture.file != nullptr) {
++		write(g_capture);
++	}
++}
++
++bool InitEnv() {
++	const auto* path = std::getenv("KYTY_PACE_LOG");
++	if (path != nullptr && path[0] != 0) {
++		std::lock_guard lock(g_mutex);
++		if (Open(g_env, path, NowNs())) {
++			g_env_on = true;
++			g_on.store(true, std::memory_order_relaxed);
++		}
++	}
++	return true;
+ }
+ 
+ } // namespace
+ 
+ bool Enabled() {
+-	static const bool enabled = [] {
+-		const auto* path = std::getenv("KYTY_PACE_LOG");
+-		if (path == nullptr || path[0] == 0) {
+-			return false;
+-		}
+-		g_file = std::fopen(path, "w");
+-		if (g_file == nullptr) {
+-			return false;
+-		}
+-		std::fprintf(g_file, "present_us,vblank,reserve_us,ready_us,flipsub_us,framesub_us,cpstart_us,"
+-		                     "done_us,donewait_us,present_cost_us,gpu_busy_us,gpu_idle_us,"
+-		                     "gpu_starved_us,gpu_cmdbufs,gpu_last_end_us\n");
+-		g_waits = std::fopen((std::string(path) + ".waits.csv").c_str(), "w");
+-		if (g_waits != nullptr) {
+-			std::fprintf(g_waits, "begin_us,end_us,tid,filter,ident,events,name\n");
+-		}
+-		g_origin_ns = NowNs();
+-		return true;
+-	}();
+-	return enabled;
++	static const bool init = InitEnv();
++	(void)init;
++	return g_on.load(std::memory_order_relaxed);
++}
++
++void StartCapture(const char* path, uint64_t origin_ns) {
++	(void)Enabled();
++	std::lock_guard lock(g_mutex);
++	Close(g_capture);
++	if (Open(g_capture, path, origin_ns)) {
++		g_on.store(true, std::memory_order_relaxed);
++	}
++}
++
++void StopCapture() {
++	std::lock_guard lock(g_mutex);
++	Close(g_capture);
++	g_on.store(g_env_on, std::memory_order_relaxed);
+ }
+ 
+ uint64_t NowNs() noexcept {
+@@ -135,39 +197,65 @@ void NoteGpuFrame(uint64_t busy_ns, uint64_t idle_ns, uint64_t starved_ns, uint6
+ 
+ void NoteWait(uint64_t begin_ns, uint64_t end_ns, int tid, int filter, uint64_t ident, int events,
+               const char* name) {
+-	if (!Enabled() || g_waits == nullptr || end_ns < begin_ns + 100'000u) {
++	if (!Enabled() || end_ns < begin_ns + 100'000u) {
+ 		return;
+ 	}
+ 	std::lock_guard lock(g_mutex);
+-	std::fprintf(g_waits, "%" PRIu64 ",%" PRIu64 ",%d,%d,0x%" PRIx64 ",%d,%s\n", Rel(begin_ns),
+-	             Rel(end_ns), tid, filter, ident, events, name != nullptr ? name : "");
+-	static uint32_t lines = 0;
+-	if ((++lines & 255u) == 0) {
+-		std::fflush(g_waits);
++	ForEachSink([&](Sink& sink) {
++		if (sink.waits == nullptr) {
++			return;
++		}
++		std::fprintf(sink.waits, "%" PRIu64 ",%" PRIu64 ",%d,%d,0x%" PRIx64 ",%d,%s\n", sink.Rel(begin_ns),
++		             sink.Rel(end_ns), tid, filter, ident, events, name != nullptr ? name : "");
++		if ((++sink.wait_lines & 255u) == 0) {
++			std::fflush(sink.waits);
++		}
++	});
++}
++
++void NoteMarker(const char* text) {
++	if (!Enabled()) {
++		return;
+ 	}
++	const auto      now_ns = NowNs();
++	std::lock_guard lock(g_mutex);
++	ForEachSink([&](Sink& sink) {
++		if (sink.waits == nullptr) {
++			return;
++		}
++		const auto now = sink.Rel(now_ns);
++		std::fprintf(sink.waits, "%" PRIu64 ",%" PRIu64 ",0,0,0x0,0,marker:%s\n", now, now,
++		             text != nullptr ? text : "");
++		std::fflush(sink.waits);
++	});
+ }
+ 
  void NotePresent(uint64_t request_id, uint64_t vblank, uint64_t tick_ns, uint64_t present_ns) {
  	if (!Enabled()) {
  		return;
+ 	}
+-	std::lock_guard lock(g_mutex);
+-	const auto&     e     = g_entries[request_id % g_entries.size()];
+-	const bool      match = e.id == request_id;
+-	std::fprintf(g_file,
+-	             "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+-	             ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+-	             ",%" PRIu64 "\n",
+-	             Rel(tick_ns), vblank, match ? Rel(e.reserve_ns) : 0, match ? Rel(e.ready_ns) : 0,
+-	             match ? Rel(e.flipsub_ns) : 0, match ? Rel(e.framesub_ns) : 0,
+-	             match ? Rel(e.cpstart_ns) : 0, match ? Rel(e.done_ns) : 0, g_done_wait_ns / 1000u,
+-	             present_ns / 1000u, g_gpu_busy / 1000u, g_gpu_idle / 1000u, g_gpu_starved / 1000u,
+-	             g_gpu_cmdbufs, Rel(g_gpu_last_end));
+-	g_done_wait_ns = 0;
+-	static uint32_t lines = 0;
+-	if ((++lines & 63u) == 0) {
+-		std::fflush(g_file);
++	{
++		std::lock_guard lock(g_mutex);
++		const auto&     e     = g_entries[request_id % g_entries.size()];
++		const bool      match = e.id == request_id;
++		ForEachSink([&](Sink& sink) {
++			std::fprintf(sink.file,
++			             "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
++			             ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
++			             ",%" PRIu64 "\n",
++			             sink.Rel(tick_ns), vblank, match ? sink.Rel(e.reserve_ns) : 0,
++			             match ? sink.Rel(e.ready_ns) : 0, match ? sink.Rel(e.flipsub_ns) : 0,
++			             match ? sink.Rel(e.framesub_ns) : 0, match ? sink.Rel(e.cpstart_ns) : 0,
++			             match ? sink.Rel(e.done_ns) : 0, g_done_wait_ns / 1000u, present_ns / 1000u,
++			             g_gpu_busy / 1000u, g_gpu_idle / 1000u, g_gpu_starved / 1000u, g_gpu_cmdbufs,
++			             sink.Rel(g_gpu_last_end));
++			if ((++sink.lines & 63u) == 0) {
++				std::fflush(sink.file);
++			}
++		});
++		g_done_wait_ns = 0;
+ 	}
++	PerfCapture::NotePresent(tick_ns);
+ }
+ 
+ } // namespace PaceLog
 diff --git a/src/common/paceLog.h b/src/common/paceLog.h
-index 19fe5ec5..85da4e82 100644
+index 19fe5ec5..ac771343 100644
 --- a/src/common/paceLog.h
 +++ b/src/common/paceLog.h
-@@ -38,6 +38,9 @@ void NoteGpuFrame(uint64_t busy_ns, uint64_t idle_ns, uint64_t starved_ns, uint6
+@@ -18,9 +18,15 @@
+ //   gpu_busy_us, gpu_idle_us, gpu_starved_us, gpu_cmdbufs, gpu_last_end_us   (KYTY_GPU_TIMING=1,
+ //                  folded at this flip; covers the command buffers collected since the last one)
+ // All *_us columns except the durations are microseconds since the first logged event.
++// A performance capture (common/perfCapture.h) writes the same rows into its folder while it runs
++// (times since the capture's origin), with or without KYTY_PACE_LOG.
+ namespace PaceLog {
+ 
++// KYTY_PACE_LOG is set or a capture runs. One relaxed load after the first call.
+ [[nodiscard]] bool Enabled();
++// Performance capture: also write the rows to `path` (and <path>.waits.csv), times since origin_ns.
++void StartCapture(const char* path, uint64_t origin_ns);
++void StopCapture();
+ [[nodiscard]] uint64_t NowNs() noexcept; // steady_clock ns (absolute, same as GpuTiming::NowNs)
+ 
+ // Guest sceAgcSuspendPoint: call time and blocked time.
+@@ -38,6 +44,9 @@ void NoteGpuFrame(uint64_t busy_ns, uint64_t idle_ns, uint64_t starved_ns, uint6
  // (begin_us,end_us,tid,filter,ident,events,name).
  void NoteWait(uint64_t begin_ns, uint64_t end_ns, int tid, int filter, uint64_t ident, int events,
                const char* name);
@@ -102,6 +330,687 @@ index 19fe5ec5..85da4e82 100644
  // Presented flip: writes the line.
  void NotePresent(uint64_t request_id, uint64_t vblank, uint64_t tick_ns, uint64_t present_ns);
  
+diff --git a/src/common/perfCapture.cpp b/src/common/perfCapture.cpp
+new file mode 100644
+index 00000000..a9638581
+--- /dev/null
++++ b/src/common/perfCapture.cpp
+@@ -0,0 +1,433 @@
++#include "common/perfCapture.h"
++
++#include "common/paceLog.h"
++#include "common/profiler.h"
++#include "common/threads.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cinttypes>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <filesystem>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++namespace PerfCapture {
++
++namespace Detail {
++std::atomic<uint32_t> g_active {0};
++} // namespace Detail
++
++namespace {
++
++uint64_t NowNs() {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                 std::chrono::steady_clock::now().time_since_epoch())
++	                                 .count());
++}
++
++bool EnvOn(const char* name) {
++	const auto* value = std::getenv(name);
++	return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
++}
++
++// The capture thread owns starting and stopping; other threads only post requests.
++struct State {
++	std::mutex              mutex;
++	std::condition_variable cv;
++	bool                    start_requested = false;
++	bool                    stop_requested  = false;
++	const char*             reason          = "";
++	bool                    thread_started  = false;
++	uint32_t                epoch           = 0; // latest capture (also after it ended)
++	std::string             dir;                 // its folder, with a trailing separator
++	uint64_t                origin_ns = 0;
++	// Counters (NotePresent's thread, under counters_mutex).
++	std::mutex            counters_mutex;
++	FILE*                 counters_file  = nullptr;
++	uint32_t              counters_epoch = 0;
++	std::vector<uint64_t> counters_prev;
++	std::vector<uint64_t> counters_now;
++#ifdef _WIN32
++	HANDLE sampler_process = nullptr;
++	HANDLE sampler_stop    = nullptr;
++#endif
++};
++
++State& GetState() {
++	static State state;
++	return state;
++}
++
++std::string ExeDir() {
++#ifdef _WIN32
++	wchar_t path[MAX_PATH] {};
++	const auto length = GetModuleFileNameW(nullptr, path, MAX_PATH);
++	if (length != 0 && length < MAX_PATH) {
++		return std::filesystem::path(path).parent_path().string();
++	}
++#endif
++	return ".";
++}
++
++std::string LocalStamp() {
++	const auto now  = std::chrono::system_clock::now();
++	const auto secs = std::chrono::system_clock::to_time_t(now);
++	std::tm    tm_v {};
++#ifdef _WIN32
++	localtime_s(&tm_v, &secs);
++#else
++	localtime_r(&secs, &tm_v);
++#endif
++	char stamp[32] {};
++	std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm_v);
++	return stamp;
++}
++
++void Beep(int count) {
++#ifdef _WIN32
++	for (int i = 0; i < count; i++) {
++		::Beep(count == 1 ? 1200 : 800, 90);
++		if (i + 1 < count) {
++			Sleep(60);
++		}
++	}
++#else
++	(void)count;
++#endif
++}
++
++bool CountersOn() {
++	static const bool on = [] {
++		const auto* value = std::getenv("KYTY_CAPTURE_COUNTERS");
++		return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
++	}();
++	return on;
++}
++
++void WriteInfo(const State& s, const char* reason, double seconds) {
++	FILE* file = std::fopen((s.dir + "info.txt").c_str(), "w");
++	if (file == nullptr) {
++		return;
++	}
++#ifdef _WIN32
++	LARGE_INTEGER frequency {};
++	QueryPerformanceFrequency(&frequency);
++	std::fprintf(file, "pid %lu\n", static_cast<unsigned long>(GetCurrentProcessId()));
++	std::fprintf(file, "qpc_frequency %lld\n", static_cast<long long>(frequency.QuadPart));
++#endif
++	std::fprintf(file, "capture %u\nreason %s\norigin_ns %" PRIu64 "\nseconds %.1f\nlocal_time %s\n",
++	             s.epoch, reason, s.origin_ns, seconds, LocalStamp().c_str());
++	std::fprintf(file, "cp_sample_us %.0f\nthread_sample_ms %.0f\ncounters %d\ngpu_ops %d\n",
++	             Option("CP_SAMPLE_US", 1000), Option("THREAD_SAMPLE_MS", 20),
++	             CountersOn() ? 1 : 0,
++	             EnvOn("KYTY_CAPTURE_GPU_OPS") ? 1 : 0);
++#ifdef _WIN32
++	std::fprintf(file, "--- environment\n");
++	if (auto* block = GetEnvironmentStringsA(); block != nullptr) {
++		for (const char* entry = block; *entry != '\0'; entry += std::strlen(entry) + 1) {
++			if (std::strncmp(entry, "KYTY_", 5) == 0 || std::strncmp(entry, "ASTROHYBRID_", 12) == 0 ||
++			    std::strncmp(entry, "APS5_", 5) == 0 || std::strncmp(entry, "FASTBALLX_", 10) == 0) {
++				std::fprintf(file, "%s\n", entry);
++			}
++		}
++		FreeEnvironmentStringsA(block);
++	}
++	// The modules and their load addresses (the samplers write module+offset).
++	if (wchar_t path[MAX_PATH] {}; GetModuleFileNameW(GetModuleHandleW(L"kyty_gpu.dll"), path, MAX_PATH) != 0) {
++		std::error_code error;
++		const auto      time = std::filesystem::last_write_time(path, error);
++		std::fprintf(file, "--- kyty_gpu.dll %s written %lld\n", std::filesystem::path(path).string().c_str(),
++		             error ? 0ll : static_cast<long long>(time.time_since_epoch().count()));
++	}
++#endif
++	std::fclose(file);
++}
++
++// Every thread of the process sampled from outside (in-process samplers cannot walk guest stacks
++// safely, AGENTS.md): <exe dir>/tools/thread_sampler.exe.
++void StartThreadSampler(State& s, double seconds) {
++#ifdef _WIN32
++	const auto interval_ms = Option("THREAD_SAMPLE_MS", 20);
++	if (interval_ms <= 0) {
++		return;
++	}
++	const auto exe = ExeDir() + "\\tools\\thread_sampler.exe";
++	if (GetFileAttributesA(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
++		std::printf("PerfCapture: %s missing, no thread samples\n", exe.c_str());
++		return;
++	}
++	char event_name[64];
++	std::snprintf(event_name, sizeof(event_name), "Local\\kyty-capture-stop-%lu-%u",
++	              static_cast<unsigned long>(GetCurrentProcessId()), s.epoch);
++	s.sampler_stop = CreateEventA(nullptr, TRUE, FALSE, event_name);
++	char command[2048];
++	std::snprintf(command, sizeof(command),
++	              "\"%s\" pid:%lu %.1f %.0f \"%sthreads.txt\" \"%sthread-samples.csv\" %" PRIu64 " %s",
++	              exe.c_str(), static_cast<unsigned long>(GetCurrentProcessId()), seconds + 1.0,
++	              interval_ms, s.dir.c_str(), s.dir.c_str(), s.origin_ns, event_name);
++	STARTUPINFOA        startup {};
++	PROCESS_INFORMATION info {};
++	startup.cb = sizeof(startup);
++	if (CreateProcessA(nullptr, command, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
++	                   &startup, &info) != 0) {
++		CloseHandle(info.hThread);
++		s.sampler_process = info.hProcess;
++	} else {
++		std::printf("PerfCapture: cannot start the thread sampler (error %lu)\n", GetLastError());
++	}
++#else
++	(void)s;
++	(void)seconds;
++#endif
++}
++
++void StopThreadSampler(State& s) {
++#ifdef _WIN32
++	if (s.sampler_stop != nullptr) {
++		SetEvent(s.sampler_stop);
++	}
++	if (s.sampler_process != nullptr) {
++		// It writes its summary after the stop; the game does not wait for more than that.
++		WaitForSingleObject(s.sampler_process, 5000);
++		CloseHandle(s.sampler_process);
++		s.sampler_process = nullptr;
++	}
++	if (s.sampler_stop != nullptr) {
++		CloseHandle(s.sampler_stop);
++		s.sampler_stop = nullptr;
++	}
++#else
++	(void)s;
++#endif
++}
++
++void BeginCapture(State& s, const char* reason) {
++	const double seconds = std::max(1.0, Option("SECONDS", 20));
++	std::string  base;
++	if (const auto* dir = std::getenv("KYTY_CAPTURE_DIR"); dir != nullptr && dir[0] != '\0') {
++		base = dir;
++	} else {
++		base = ExeDir() + "/captures";
++	}
++	auto path = std::filesystem::path(base) / ("cap-" + LocalStamp());
++	std::error_code error;
++	if (std::filesystem::exists(path, error)) {
++		path += "-" + std::to_string(s.epoch + 1);
++	}
++	std::filesystem::create_directories(path, error);
++	if (error) {
++		std::printf("PerfCapture: cannot create %s: %s\n", path.string().c_str(), error.message().c_str());
++		std::fflush(stdout);
++		return;
++	}
++	{
++		std::lock_guard lock(s.mutex);
++		s.epoch++;
++		s.dir       = path.string() + "/";
++		s.origin_ns = NowNs();
++	}
++	WriteInfo(s, reason, seconds);
++	PaceLog::StartCapture((s.dir + "pace.csv").c_str(), s.origin_ns);
++	if (CountersOn()) {
++		Profiler::SetCaptureCounting(true);
++	}
++	StartThreadSampler(s, seconds);
++	Detail::g_active.store(s.epoch, std::memory_order_release);
++	PaceLog::NoteMarker("capture-start");
++	std::printf("PerfCapture: capture %u started (%s), %.0f s into %s\n", s.epoch, reason, seconds,
++	            s.dir.c_str());
++	std::fflush(stdout);
++	Beep(1);
++}
++
++void EndCapture(State& s, const char* reason) {
++	PaceLog::NoteMarker("capture-end");
++	Detail::g_active.store(0, std::memory_order_release);
++	Profiler::SetCaptureCounting(false);
++	PaceLog::StopCapture();
++	{
++		std::lock_guard lock(s.counters_mutex);
++		if (s.counters_file != nullptr) {
++			std::fclose(s.counters_file);
++			s.counters_file = nullptr;
++		}
++	}
++	StopThreadSampler(s);
++	std::printf("PerfCapture: capture %u ended (%s): %s\n", s.epoch, reason, s.dir.c_str());
++	std::fflush(stdout);
++	Beep(2);
++}
++
++void Run() {
++	Common::DescribeCurrentThread("Kyty.Capture");
++	auto& s = GetState();
++	for (;;) {
++		const char* reason = "";
++		{
++			std::unique_lock lock(s.mutex);
++			s.cv.wait(lock, [&] { return s.start_requested; });
++			s.start_requested = false;
++			s.stop_requested  = false;
++			reason            = s.reason;
++		}
++		BeginCapture(s, reason);
++		if (Detail::g_active.load(std::memory_order_relaxed) == 0) {
++			continue; // the folder could not be made
++		}
++		const auto seconds = std::max(1.0, Option("SECONDS", 20));
++		const auto until   = std::chrono::steady_clock::now() +
++		                   std::chrono::milliseconds(static_cast<int64_t>(seconds * 1000.0));
++		{
++			std::unique_lock lock(s.mutex);
++			s.cv.wait_until(lock, until, [&] { return s.stop_requested; });
++			reason            = s.stop_requested ? s.reason : "time";
++			s.stop_requested  = false;
++			s.start_requested = false;
++		}
++		EndCapture(s, reason);
++	}
++}
++
++void EnsureThread(State& s) {
++	// Under s.mutex.
++	if (!s.thread_started) {
++		s.thread_started = true;
++		std::thread(Run).detach();
++	}
++}
++
++} // namespace
++
++bool Configured() {
++	static const bool configured = [] {
++		const bool key = EnvOn("KYTY_CAPTURE_KEY");
++		const auto at  = Option("AT", 0);
++		if (key || at > 0) {
++			std::printf("PerfCapture: %s%s (KYTY_CAPTURE_SECONDS %.0f)\n", key ? "F12 captures" : "",
++			            at > 0 ? ", one capture at launch + KYTY_CAPTURE_AT" : "", Option("SECONDS", 20));
++			std::fflush(stdout);
++		}
++		if (at > 0) {
++			std::thread([at] {
++				std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(at * 1000.0)));
++				RequestStart("KYTY_CAPTURE_AT");
++			}).detach();
++		}
++		return key || at > 0;
++	}();
++	return configured;
++}
++
++std::string Dir(uint32_t epoch) {
++	auto&           s = GetState();
++	std::lock_guard lock(s.mutex);
++	return epoch == s.epoch ? s.dir : std::string();
++}
++
++uint64_t OriginNs() {
++	auto&           s = GetState();
++	std::lock_guard lock(s.mutex);
++	return s.origin_ns;
++}
++
++double Option(const char* name, double fallback) {
++	char variable[96];
++	std::snprintf(variable, sizeof(variable), "KYTY_CAPTURE_%s", name);
++	const auto* value = std::getenv(variable);
++	if (value == nullptr || value[0] == '\0') {
++		return fallback;
++	}
++	return std::strtod(value, nullptr);
++}
++
++void RequestStart(const char* reason) {
++	if (!Configured()) {
++		return;
++	}
++	auto&           s = GetState();
++	std::lock_guard lock(s.mutex);
++	if (Active() != 0) {
++		return;
++	}
++	EnsureThread(s);
++	s.start_requested = true;
++	s.reason          = reason;
++	s.cv.notify_all();
++}
++
++void RequestStop(const char* reason) {
++	auto&           s = GetState();
++	std::lock_guard lock(s.mutex);
++	if (Active() == 0) {
++		return;
++	}
++	s.stop_requested = true;
++	s.reason         = reason;
++	s.cv.notify_all();
++}
++
++void Toggle() {
++	if (Active() != 0) {
++		RequestStop("key");
++	} else {
++		RequestStart("key");
++	}
++}
++
++void NotePresent(uint64_t now_ns) {
++	const auto epoch = Active();
++	if (epoch == 0 || !CountersOn()) {
++		return;
++	}
++	auto&           s = GetState();
++	std::lock_guard lock(s.counters_mutex);
++	const auto      count = Profiler::CaptureCounterCount();
++	if (s.counters_epoch != epoch) {
++		if (s.counters_file != nullptr) {
++			std::fclose(s.counters_file);
++		}
++		s.counters_epoch = epoch;
++		const auto dir   = Dir(epoch);
++		s.counters_file  = dir.empty() ? nullptr : std::fopen((dir + "counters.csv").c_str(), "w");
++		if (s.counters_file != nullptr) {
++			std::fprintf(s.counters_file, "t_us,name,delta\n");
++		}
++		s.counters_prev.assign(count, 0);
++		s.counters_now.assign(count, 0);
++		Profiler::ReadCaptureCounters(s.counters_prev.data());
++		return;
++	}
++	if (s.counters_file == nullptr) {
++		return;
++	}
++	Profiler::ReadCaptureCounters(s.counters_now.data());
++	const auto origin = OriginNs();
++	const auto t_us   = now_ns > origin ? (now_ns - origin) / 1000u : 0;
++	for (size_t i = 0; i < count; i++) {
++		const auto delta = s.counters_now[i] - s.counters_prev[i];
++		if (delta != 0 && s.counters_now[i] >= s.counters_prev[i]) {
++			std::fprintf(s.counters_file, "%" PRIu64 ",%s,%" PRIu64 "\n", t_us,
++			             Profiler::CaptureCounterName(i), delta);
++		}
++	}
++	s.counters_prev.swap(s.counters_now);
++}
++
++} // namespace PerfCapture
+diff --git a/src/common/perfCapture.h b/src/common/perfCapture.h
+new file mode 100644
+index 00000000..7dee8135
+--- /dev/null
++++ b/src/common/perfCapture.h
+@@ -0,0 +1,72 @@
++#ifndef COMMON_INCLUDE_PERFCAPTURE_H_
++#define COMMON_INCLUDE_PERFCAPTURE_H_
++
++#include <atomic>
++#include <cstdint>
++#include <string>
++
++// Performance capture on a key (diagnostic; default off, costless while idle).
++//
++// KYTY_CAPTURE_KEY=1 arms it: F12 in the game window starts a capture of KYTY_CAPTURE_SECONDS
++// (default 20) and F12 again ends it early. One short beep marks the start, two the end. Every
++// capture is a folder <KYTY_CAPTURE_DIR, default <exe dir>/captures>/cap-YYYYMMDD-HHMMSS/ with
++// one file per source, all times in microseconds since the capture's origin (info.txt):
++//   info.txt            origin (steady clock ns), pid, the settings and every KYTY_/ASTROHYBRID_/
++//                       APS5_ variable of the run
++//   pace.csv            one row per presented flip (PaceLog columns: guest, command processor and
++//                       GPU timeline of that frame); pace.csv.waits.csv: guest waits >= 100 us
++//                       and markers
++//   cp-frames.csv       one row per command-processor frame: wall time, exclusive time per CpGaps
++//                       category (commit, waits, faults, uploads, ...), drains, fault and
++//                       protection counters of the whole process during that frame
++//   counters.csv        per presented flip, the change of every profiler event and wait counter
++//                       (Profiler FrameEvent/FrameWait: shader misses, pipeline creations,
++//                       readbacks, GPU busy/idle, ...), only the nonzero ones
++//   cp-stacks.txt, cp-samples.csv
++//                       timestamped call stacks of the command-processor thread
++//                       (KYTY_CAPTURE_CP_SAMPLE_US, default 1000; 0 = off)
++//   threads.txt, thread-samples.csv
++//                       every thread of the process sampled from outside by
++//                       <exe dir>/tools/thread_sampler.exe (KYTY_CAPTURE_THREAD_SAMPLE_MS, default
++//                       20; 0 = off; only threads using 5% of a core or more): per-thread
++//                       summary and timestamped samples
++//   gpuops/             KYTY_CAPTURE_GPU_OPS=1 (set at launch): per-pass GPU time of one frame
++//                       every KYTY_CAPTURE_GPU_OPS_PERIOD seconds (default 2), the GPU op profiler's
++//                       files; those frames are marked "gpuops-frame" in the waits file
++// tools/capture_report.py reads the folder.
++// KYTY_CAPTURE_AT=<s>: also start one capture that many seconds after launch (unattended runs).
++// KYTY_CAPTURE_COUNTERS=0: no counters.csv (the profiler counters then stay off during a capture).
++namespace PerfCapture {
++
++// KYTY_CAPTURE_KEY=1 or KYTY_CAPTURE_AT set (evaluated once).
++[[nodiscard]] bool Configured();
++
++namespace Detail {
++extern std::atomic<uint32_t> g_active;
++} // namespace Detail
++
++// The running capture's number (1, 2, ...), or 0 while no capture runs. One relaxed load.
++[[nodiscard]] inline uint32_t Active() noexcept {
++	return Detail::g_active.load(std::memory_order_relaxed);
++}
++
++// The folder of capture `epoch` with a trailing separator (empty when it is not the latest one).
++[[nodiscard]] std::string Dir(uint32_t epoch);
++// steady_clock nanoseconds of the latest capture's start: the zero of its files' times.
++[[nodiscard]] uint64_t OriginNs();
++// KYTY_CAPTURE_<name> as a number, or `fallback` when unset.
++[[nodiscard]] double Option(const char* name, double fallback);
++
++// Starts a capture unless one runs (any thread; the work happens on the capture thread).
++void RequestStart(const char* reason);
++// Ends the running capture early.
++void RequestStop(const char* reason);
++// The capture key: starts or ends.
++void Toggle();
++
++// Presented flip (PaceLog::NotePresent's thread): writes the counters row while a capture runs.
++void NotePresent(uint64_t now_ns);
++
++} // namespace PerfCapture
++
++#endif
+diff --git a/src/common/profiler.cpp b/src/common/profiler.cpp
+index c0b11823..018446ce 100644
+--- a/src/common/profiler.cpp
++++ b/src/common/profiler.cpp
+@@ -5,6 +5,7 @@
+ #include "common/hangTrace.h"
+ #include "common/hangWatchdog.h"
+ #include "common/stringUtils.h"
++#include "common/threads.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -1164,11 +1165,17 @@ struct ThreadCountersRelease {
+ 	}
+ };
+ 
++// A performance capture runs (SetCaptureCounting).
++std::atomic<bool> g_capture_counting {false};
++
+ // The next guest flip's counting: see CounterSink.
+ CounterSink CurrentEventSink() {
+ 	if (SharedCounters()) {
+ 		return CounterSink::Shared;
+ 	}
++	if (g_capture_counting.load(std::memory_order_relaxed)) {
++		return CounterSink::Thread;
++	}
+ 	return AggregateEnabled() && tracy::ProfilerAvailable() && TracyIsConnected ? CounterSink::Thread
+ 	                                                                          : CounterSink::Off;
+ }
+@@ -1285,6 +1292,7 @@ void EndBlock() {
+ }
+ 
+ void SetThreadName(const char* name) {
++	Common::DescribeCurrentThread(name);
+ 	if (name != nullptr) HangWatchdog::SetThreadName(name);
+ 	if (tracy::ProfilerAvailable() && name != nullptr) {
+ 		tracy::SetThreadName(name);
+@@ -1363,6 +1371,65 @@ uint64_t FrameEventTotal(FrameEvent kind) {
+ 	return total;
+ }
+ 
++size_t CaptureCounterCount() noexcept {
++	return kFrameEventCount + 2 * kFrameWaitCount;
++}
++
++const char* CaptureCounterName(size_t index) noexcept {
++	// "FrameEvent.X.Cumulative" -> "event.X"; "FrameWait.X.Calls.Cumulative" -> "wait.X.calls".
++	static const std::vector<std::string> names = [] {
++		const auto strip = [](std::string name, const char* prefix, const char* suffix) {
++			if (name.rfind(prefix, 0) == 0) {
++				name.erase(0, std::strlen(prefix));
++			}
++			const auto cut = name.rfind(suffix);
++			if (cut != std::string::npos && cut + std::strlen(suffix) == name.size()) {
++				name.erase(cut);
++			}
++			return name;
++		};
++		std::vector<std::string> list;
++		for (const auto* name: kFrameEventNames) {
++			list.push_back("event." + strip(name, "FrameEvent.", ".Cumulative"));
++		}
++		for (const auto* name: kFrameWaitCallNames) {
++			list.push_back("wait." + strip(name, "FrameWait.", ".Calls.Cumulative") + ".calls");
++		}
++		for (const auto* name: kFrameWaitTimeNames) {
++			list.push_back("wait." + strip(name, "FrameWait.", ".Nanoseconds.Cumulative") + ".ns");
++		}
++		return list;
++	}();
++	return index < names.size() ? names[index].c_str() : "?";
++}
++
++void ReadCaptureCounters(uint64_t* values) noexcept {
++	for (size_t i = 0; i < kFrameEventCount; ++i) {
++		values[i] = g_frame_events[i].load(std::memory_order_relaxed);
++	}
++	for (size_t i = 0; i < kFrameWaitCount; ++i) {
++		values[kFrameEventCount + i] = g_frame_waits[i].calls.load(std::memory_order_relaxed);
++		values[kFrameEventCount + kFrameWaitCount + i] =
++		    g_frame_waits[i].nanoseconds.load(std::memory_order_relaxed);
++	}
++	for (auto* block = Detail::g_counter_blocks.load(std::memory_order_acquire); block != nullptr;
++	     block       = block->next) {
++		for (size_t i = 0; i < kFrameEventCount; ++i) {
++			values[i] += block->events[i].load(std::memory_order_relaxed);
++		}
++		for (size_t i = 0; i < kFrameWaitCount; ++i) {
++			values[kFrameEventCount + i] += block->wait_calls[i].load(std::memory_order_relaxed);
++			values[kFrameEventCount + kFrameWaitCount + i] +=
++			    block->wait_ns[i].load(std::memory_order_relaxed);
++		}
++	}
++}
++
++void SetCaptureCounting(bool on) noexcept {
++	Detail::g_capture_counting.store(on, std::memory_order_relaxed);
++	Detail::g_event_sink.store(Detail::CurrentEventSink(), std::memory_order_relaxed);
++}
++
+ void AddFrameWait(FrameWait kind, uint64_t calls, uint64_t nanoseconds) {
+ 	const auto sink  = Detail::g_event_sink.load(std::memory_order_relaxed);
+ 	const auto index = static_cast<size_t>(kind);
+diff --git a/src/common/profiler.h b/src/common/profiler.h
+index 36651b1a..e4079d21 100644
+--- a/src/common/profiler.h
++++ b/src/common/profiler.h
+@@ -1440,6 +1440,15 @@ void CountFrameWorkShared(FrameWork kind) noexcept;
+ // shared atomics). Diagnostics and tests.
+ [[nodiscard]] uint64_t FrameEventTotal(FrameEvent kind);
+ 
++// Performance capture (common/perfCapture.h): every event and wait counter (every thread's block
++// plus the shared atomics) in a fixed order: FrameEvent counts, FrameWait calls, FrameWait
++// nanoseconds; their names ("event.X", "wait.X.calls", "wait.X.ns").
++[[nodiscard]] size_t CaptureCounterCount() noexcept;
++[[nodiscard]] const char* CaptureCounterName(size_t index) noexcept;
++void ReadCaptureCounters(uint64_t* values) noexcept;
++// While on, the counters count on their threads (CounterSink::Thread) whatever the switches say.
++void SetCaptureCounting(bool on) noexcept;
++
+ inline void CountFrameEvent(FrameEvent kind, uint64_t amount) {
+ 	const auto sink = Detail::g_event_sink.load(std::memory_order_relaxed);
+ 	if (sink == Detail::CounterSink::Off) [[likely]] {
+diff --git a/src/common/threads.cpp b/src/common/threads.cpp
+index 1de8ba4f..a68dc24f 100644
+--- a/src/common/threads.cpp
++++ b/src/common/threads.cpp
+@@ -193,6 +193,20 @@ static void SleepHighResolutionNanos(uint64_t nanos) {
+ 
+ namespace Common {
+ 
++void DescribeCurrentThread(const char* name) {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	if (name == nullptr || name[0] == '\0') {
++		return;
++	}
++	wchar_t wide[128] {};
++	if (MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, 127) > 0) {
++		SetThreadDescription(GetCurrentThread(), wide);
++	}
++#else
++	(void)name;
++#endif
++}
++
+ using thread_id_t = std::thread::id;
+ 
+ struct MutexPrivate {
+diff --git a/src/common/threads.h b/src/common/threads.h
+index 4ca62c08..f1a51801 100644
+--- a/src/common/threads.h
++++ b/src/common/threads.h
+@@ -10,6 +10,10 @@ namespace Common {
+ 
+ void InitializeThreads();
+ 
++// Names the calling thread for the OS (Windows thread description: debuggers, external samplers
++// such as tools/thread_sampler.cpp and the F12 capture's thread report). No-op elsewhere.
++void DescribeCurrentThread(const char* name);
++
+ // Raises the calling thread's scheduling priority for latency-critical emulator threads (the
+ // command processor). KYTY_CP_PRIORITY: 0 = leave unchanged, 1 = above normal (default),
+ // 2 = highest. Also opts the thread out of Windows power throttling (EcoQoS). No-op elsewhere.
 diff --git a/src/graphics/guest_gpu/command_processor/commandProcessor.h b/src/graphics/guest_gpu/command_processor/commandProcessor.h
 index 6dab6f50..ac057ba9 100644
 --- a/src/graphics/guest_gpu/command_processor/commandProcessor.h
@@ -456,7 +1365,7 @@ index 3b0cb99a..0b8f6ff1 100644
  		if (packet > m_resolver_packets) {
  			if (m_deferred_eop_flushes != 0) {
 diff --git a/src/graphics/host_gpu/faultCost.cpp b/src/graphics/host_gpu/faultCost.cpp
-index 0d95ca1c..d0134db8 100644
+index 0d95ca1c..6c854f54 100644
 --- a/src/graphics/host_gpu/faultCost.cpp
 +++ b/src/graphics/host_gpu/faultCost.cpp
 @@ -106,12 +106,14 @@ struct LiveCounters {
@@ -484,7 +1393,27 @@ index 0d95ca1c..d0134db8 100644
  	s.faults          = g_live.faults.load(std::memory_order_relaxed);
  	s.fault_ns        = g_live.fault_ns.load(std::memory_order_relaxed);
  	s.protect_calls   = g_live.protect_calls.load(std::memory_order_relaxed);
-@@ -1073,6 +1078,12 @@ void NoteBdaPass(int kind, uint64_t bytes) noexcept {
+@@ -1055,6 +1060,19 @@ int SlowLevelTracker::Update(double tighten_fixed_us) noexcept {
+ 	return m_level;
+ }
+ 
++LiveTotals Totals() noexcept {
++	LiveTotals t;
++	t.faults          = g_live.faults.load(std::memory_order_relaxed);
++	t.fault_ns        = g_live.fault_ns.load(std::memory_order_relaxed);
++	t.protect_calls   = g_live.protect_calls.load(std::memory_order_relaxed);
++	t.protect_pages   = g_live.protect_pages.load(std::memory_order_relaxed);
++	t.protect_ns      = g_live.protect_ns.load(std::memory_order_relaxed);
++	t.unprotect_calls = g_live.unprotect_calls.load(std::memory_order_relaxed);
++	t.unprotect_pages = g_live.unprotect_pages.load(std::memory_order_relaxed);
++	t.unprotect_ns    = g_live.unprotect_ns.load(std::memory_order_relaxed);
++	return t;
++}
++
+ void NoteFault(uint64_t handler_ns) noexcept {
+ 	g_live.faults.fetch_add(1, std::memory_order_relaxed);
+ 	g_live.fault_ns.fetch_add(handler_ns, std::memory_order_relaxed);
+@@ -1073,6 +1091,12 @@ void NoteBdaPass(int kind, uint64_t bytes) noexcept {
  	}
  }
  
@@ -497,7 +1426,7 @@ index 0d95ca1c..d0134db8 100644
  void NoteProtect(bool unprotect, uint64_t pages, uint64_t ns) noexcept {
  	if (unprotect) {
  		g_live.unprotect_calls.fetch_add(1, std::memory_order_relaxed);
-@@ -1167,6 +1178,18 @@ void AdvanceFrame() noexcept {
+@@ -1167,6 +1191,18 @@ void AdvanceFrame() noexcept {
  			            static_cast<double>(c.bda_bytes[2] - p.bda_bytes[2]) / f / 1e6,
  			            static_cast<double>(c.bda_passes[3] - p.bda_passes[3]) / f,
  			            static_cast<double>(c.bda_bytes[3] - p.bda_bytes[3]) / f / 1e6);
@@ -516,7 +1445,7 @@ index 0d95ca1c..d0134db8 100644
  		}
  		std::printf("Kyty fault cost: last %.0f s, %.1f fps: %.0f faults/frame at %.1f us in the handler "
  		            "(%.2f ms/frame); protect %.0f calls/frame at %.1f us (%.0f pages/call); unprotect %.0f "
-@@ -1384,4 +1407,239 @@ void MapProtect(bool unprotect, bool no_access, uint64_t pages, uint64_t ns) noe
+@@ -1384,4 +1420,239 @@ void MapProtect(bool unprotect, bool no_access, uint64_t pages, uint64_t ns) noe
  	stats.ns += ns;
  }
  
@@ -757,10 +1686,23 @@ index 0d95ca1c..d0134db8 100644
 +
  } // namespace Libs::Graphics::FaultCost
 diff --git a/src/graphics/host_gpu/faultCost.h b/src/graphics/host_gpu/faultCost.h
-index 6f339c68..fc8a50d7 100644
+index 6f339c68..9454834a 100644
 --- a/src/graphics/host_gpu/faultCost.h
 +++ b/src/graphics/host_gpu/faultCost.h
-@@ -120,6 +120,24 @@ void NoteProtect(bool unprotect, uint64_t pages, uint64_t ns) noexcept;
+@@ -116,10 +116,37 @@ private:
+ void NoteFault(uint64_t handler_ns) noexcept;
+ void NoteProtect(bool unprotect, uint64_t pages, uint64_t ns) noexcept;
+ 
++// Cumulative live numbers of the whole process (the performance capture's per-frame columns).
++// fault_ns is the time inside the handler; the startup benchmark gives the cost around it.
++struct LiveTotals {
++	uint64_t faults = 0, fault_ns = 0;
++	uint64_t protect_calls = 0, protect_pages = 0, protect_ns = 0;
++	uint64_t unprotect_calls = 0, unprotect_pages = 0, unprotect_ns = 0;
++};
++[[nodiscard]] LiveTotals Totals() noexcept;
++
+ // BDA synchronization passes (BufferCache::SynchronizeBdaBuffersNow) and their upload bytes:
  // 0 nothing to do, 1 hot runs only, 2 dirty-log pass, 3 full scan.
  void NoteBdaPass(int kind, uint64_t bytes) noexcept;
  
@@ -785,7 +1727,7 @@ index 6f339c68..fc8a50d7 100644
  // One more line for the periodic live log (other modules' counters; the loader's VRSQRTPS traps).
  using PeriodicReporter = void (*)(double seconds, uint64_t frames);
  void SetPeriodicReporter(PeriodicReporter reporter) noexcept;
-@@ -189,6 +207,21 @@ void               SplitAdd(Split part, uint64_t ns) noexcept;
+@@ -189,6 +216,21 @@ void               SplitAdd(Split part, uint64_t ns) noexcept;
  // command processor's re-protections waiting behind guest threads' calls and the reverse.
  void NoteHostLockWait(uint64_t ns) noexcept;
  
@@ -3966,10 +4908,18 @@ index 00000000..49feef13
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHBATCH_H_
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
-index 08eae437..7f1ba710 100644
+index 08eae437..fa54b020 100644
 --- a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
 +++ b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
-@@ -194,6 +194,111 @@ void Print(ThreadState& state, Report& report, uint64_t now_ns, uint64_t now_tsc
+@@ -1,5 +1,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ 
++#include "graphics/host_gpu/faultCost.h"
++
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cstdio>
+@@ -194,10 +196,234 @@ void Print(ThreadState& state, Report& report, uint64_t now_ns, uint64_t now_tsc
  	report.frames    = 0;
  }
  
@@ -4078,10 +5028,156 @@ index 08eae437..7f1ba710 100644
 +	slow.primed    = true;
 +}
 +
++} // namespace
++
++namespace {
++
++// Performance capture rows (common/perfCapture.h): one line per command-processor frame in
++// <capture>/cp-frames.csv: the frame's end (us since the capture's origin), its wall time, the time
++// no scope covered (loop), the exclusive time of every category, the commits, the drains, and the
++// fault and protection counters of the whole process (FaultCost::Totals) during the frame.
++struct CaptureFrames {
++	uint32_t                         epoch     = 0;
++	FILE*                            file      = nullptr;
++	uint64_t                         origin_ns = 0;
++	uint64_t                         frame_tsc = 0;
++	std::array<uint64_t, CatCount>   ticks {};
++	uint64_t                         commits = 0;
++	std::array<uint64_t, EventCount> events {};
++	FaultCost::LiveTotals            faults;
++	uint32_t                         lines = 0;
++};
++
++CaptureFrames& GetCaptureFrames() {
++	static CaptureFrames capture; // GPU thread only
++	return capture;
++}
++
++void CaptureBase(const ThreadState& state, CaptureFrames& capture, uint64_t now_tsc) {
++	for (size_t i = 0; i < CatCount; i++) {
++		capture.ticks[i] = state.ledger.Ticks(static_cast<Cat>(i));
++	}
++	capture.commits   = state.ledger.Calls(Cat::Commit);
++	capture.events    = state.events;
++	capture.faults    = FaultCost::Totals();
++	capture.frame_tsc = now_tsc;
++}
++
++void CaptureFrame(ThreadState& state, uint64_t now_tsc) {
++	auto&      capture = GetCaptureFrames();
++	const auto epoch   = PerfCapture::Active();
++	if (epoch == 0 && capture.file == nullptr) {
++		return;
++	}
++	if (epoch != capture.epoch) {
++		if (capture.file != nullptr) {
++			std::fclose(capture.file);
++			capture.file = nullptr;
++		}
++		capture.epoch = epoch;
++		if (epoch == 0) {
++			return;
++		}
++		const auto dir = PerfCapture::Dir(epoch);
++		capture.file   = dir.empty() ? nullptr : std::fopen((dir + "cp-frames.csv").c_str(), "w");
++		if (capture.file == nullptr) {
++			return;
++		}
++		capture.origin_ns = PerfCapture::OriginNs();
++		capture.lines     = 0;
++		std::string header = "t_us,wall_us,loop_us";
++		for (size_t i = 0; i < CatCount; i++) {
++			header += ",";
++			header += CatName(static_cast<Cat>(i));
++		}
++		header += ",commits,drain.write,drain.current,drain.unbounded,drain.other,drain.cp,side.flushes,"
++		          "side.copies,faults,fault_handler_us,protect_calls,protect_pages,protect_us,"
++		          "unprotect_calls,unprotect_pages,unprotect_us\n";
++		std::fputs(header.c_str(), capture.file);
++		state.ledger.Flush(now_tsc);
++		CaptureBase(state, capture, now_tsc);
++		return;
++	}
++	if (capture.file == nullptr) {
++		return;
++	}
++	state.ledger.Flush(now_tsc);
++	const auto   now_ns  = SteadyNs();
++	const double us_tick = 1e-3 / state.ticks_per_ns;
++	const auto   wall    = now_tsc - capture.frame_tsc;
++	uint64_t     covered = 0;
++	std::string  line;
++	char         text[64];
++	std::array<uint64_t, CatCount> ticks {};
++	for (size_t i = 0; i < CatCount; i++) {
++		ticks[i] = state.ledger.Ticks(static_cast<Cat>(i)) - capture.ticks[i];
++		covered += ticks[i];
++	}
++	std::snprintf(text, sizeof(text), "%" PRIu64 ",%.0f,%.0f",
++	              now_ns > capture.origin_ns ? (now_ns - capture.origin_ns) / 1000u : 0,
++	              static_cast<double>(wall) * us_tick,
++	              static_cast<double>(wall > covered ? wall - covered : 0) * us_tick);
++	line += text;
++	for (size_t i = 0; i < CatCount; i++) {
++		std::snprintf(text, sizeof(text), ",%.0f", static_cast<double>(ticks[i]) * us_tick);
++		line += text;
++	}
++	std::snprintf(text, sizeof(text), ",%" PRIu64, state.ledger.Calls(Cat::Commit) - capture.commits);
++	line += text;
++	for (size_t i = 0; i < EventCount; i++) {
++		std::snprintf(text, sizeof(text), ",%" PRIu64, state.events[i] - capture.events[i]);
++		line += text;
++	}
++	const auto f = FaultCost::Totals();
++	const auto& b = capture.faults;
++	std::snprintf(text, sizeof(text), ",%" PRIu64 ",%" PRIu64, f.faults - b.faults, (f.fault_ns - b.fault_ns) / 1000u);
++	line += text;
++	std::snprintf(text, sizeof(text), ",%" PRIu64 ",%" PRIu64 ",%" PRIu64, f.protect_calls - b.protect_calls,
++	              f.protect_pages - b.protect_pages, (f.protect_ns - b.protect_ns) / 1000u);
++	line += text;
++	std::snprintf(text, sizeof(text), ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
++	              f.unprotect_calls - b.unprotect_calls, f.unprotect_pages - b.unprotect_pages,
++	              (f.unprotect_ns - b.unprotect_ns) / 1000u);
++	line += text;
++	std::fputs(line.c_str(), capture.file);
++	if ((++capture.lines & 63u) == 0) {
++		std::fflush(capture.file);
++	}
++	CaptureBase(state, capture, now_tsc);
++}
++
  } // namespace
  
  void AttachThread() {
-@@ -233,8 +338,16 @@ void NoteFrame() {
+-	if (!Enabled() || t_state != nullptr) {
++	// Attached for a later performance capture too; the accounting itself waits for Enabled().
++	if (!(EnvEnabled() || PerfCapture::Configured()) || t_state != nullptr) {
+ 		return;
+ 	}
+ 	static ThreadState state; // the GPU thread's, for the process lifetime
+@@ -214,8 +440,8 @@ void AttachThread() {
+ 	report.start_ns    = ns1;
+ 	report.start_tsc   = tsc1;
+ 	t_state            = &state;
+-	std::printf("CpGaps: command-processor time accounting on (KYTY_CP_GAP_STATS), TSC %.3f GHz\n",
+-	            state.ticks_per_ns);
++	std::printf("CpGaps: command-processor time accounting %s, TSC %.3f GHz\n",
++	            EnvEnabled() ? "on (KYTY_CP_GAP_STATS)" : "during performance captures", state.ticks_per_ns);
+ 	std::fflush(stdout);
+ }
+ 
+@@ -224,6 +450,10 @@ void NoteFrame() {
+ 	if (state == nullptr) {
+ 		return;
+ 	}
++	CaptureFrame(*state, Tsc());
++	if (!EnvEnabled()) {
++		return;
++	}
+ 	auto& report = GetReport();
+ 	report.frames++;
+ 	const auto now_ns = SteadyNs();
+@@ -233,8 +463,20 @@ void NoteFrame() {
  		const auto  ms    = value != nullptr ? std::strtoull(value, nullptr, 10) : 10000ull;
  		return std::clamp<uint64_t>(ms, 250, 600000) * 1'000'000ull;
  	}();
@@ -4093,12 +5189,51 @@ index 08eae437..7f1ba710 100644
  	if (now_ns - report.start_ns >= interval_ns) {
 -		Print(*state, report, now_ns, Tsc());
 +		Print(*state, report, now_ns, now_tsc);
++		// Print reset the totals: the capture's next row starts from the reset ones.
++		if (auto& capture = GetCaptureFrames(); capture.file != nullptr) {
++			CaptureBase(*state, capture, now_tsc);
++		}
 +	}
 +	if (slow.threshold_ms > 0.0) {
 +		SnapshotSlowFrame(*state, slow, now_tsc);
  	}
  }
  
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.h b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.h
+index a761344d..79de96d7 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.h
+@@ -2,6 +2,7 @@
+ #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_CPGAPS_H_
+ 
+ #include "common/onceValue.h"
++#include "common/perfCapture.h"
+ #include <array>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -243,7 +244,8 @@ private:
+ 	std::array<uint64_t, CatCount>   m_calls {};
+ };
+ 
+-[[nodiscard]] inline bool Enabled() noexcept {
++// KYTY_CP_GAP_STATS: the 10 s console lines for the whole run.
++[[nodiscard]] inline bool EnvEnabled() noexcept {
+ 	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
+ 	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
+ 		const auto* value = std::getenv("KYTY_CP_GAP_STATS");
+@@ -252,6 +254,12 @@ private:
+ 	return enabled;
+ }
+ 
++// The accounting runs: KYTY_CP_GAP_STATS, or a performance capture (common/perfCapture.h) that
++// writes one row per frame into its cp-frames.csv while it runs.
++[[nodiscard]] inline bool Enabled() noexcept {
++	return EnvEnabled() || PerfCapture::Active() != 0;
++}
++
+ [[nodiscard]] inline uint64_t Tsc() noexcept {
+ #if defined(_M_X64) || defined(__x86_64__)
+ 	return __rdtsc();
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
 index e207ee4e..63d7536a 100644
 --- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
@@ -4112,6 +5247,255 @@ index e207ee4e..63d7536a 100644
  }
  
  bool SamePrep(const PipelineCache::StagePrep& a, const PipelineCache::StagePrep& b) {
+diff --git a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp b/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
+index 232ec096..c74a6033 100644
+--- a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
++++ b/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include "common/cpuPlacement.h"
+ #include "common/hangTrace.h"
++#include "common/paceLog.h"
++#include "common/perfCapture.h"
+ #include "common/profiler.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ 
+@@ -77,6 +79,7 @@ enum class StampMode : uint8_t { Ops, Passes, Alternate };
+ struct Config {
+ 	bool      counters     = false; // publish per-flip counters
+ 	bool      capture      = false; // sampled timestamp captures
++	bool      armed        = false; // ... only during performance captures (KYTY_CAPTURE_GPU_OPS=1)
+ 	double    period_s     = 0.0;
+ 	uint64_t  max_captures = 0;
+ 	uint32_t  queries      = 262144;
+@@ -115,6 +118,18 @@ const Config& GetConfig() {
+ 				c.stamps = StampMode::Alternate;
+ 			}
+ 		}
++		// KYTY_CAPTURE_GPU_OPS=1 with the capture key (common/perfCapture.h): one frame every
++		// KYTY_CAPTURE_GPU_OPS_PERIOD seconds (default 2) while a capture runs, pass stamps unless
++		// KYTY_GPU_OP_PROFILE_STAMPS says otherwise. The hooks are installed at launch.
++		if (!c.capture && EnvSet("KYTY_CAPTURE_GPU_OPS") &&
++		    std::strcmp(std::getenv("KYTY_CAPTURE_GPU_OPS"), "0") != 0 && PerfCapture::Configured()) {
++			c.capture  = true;
++			c.armed    = true;
++			c.period_s = std::max(0.1, PerfCapture::Option("GPU_OPS_PERIOD", 2.0));
++			if (!EnvSet("KYTY_GPU_OP_PROFILE_STAMPS")) {
++				c.stamps = StampMode::Passes;
++			}
++		}
+ 		if (EnvSet("KYTY_GPU_OP_COUNTERS")) {
+ 			c.counters = std::strcmp(std::getenv("KYTY_GPU_OP_COUNTERS"), "0") != 0;
+ 		} else {
+@@ -381,6 +396,7 @@ struct PassRecord {
+ };
+ 
+ struct CaptureData {
++	std::filesystem::path   dir;              // armed by a performance capture: its gpuops folder
+ 	uint64_t                index      = 0;
+ 	uint64_t                flip       = 0;
+ 	uint64_t                start_ns   = 0;
+@@ -449,6 +465,7 @@ struct State {
+ 	uint64_t                     next_ns    = 0;
+ 	uint64_t                     last_tick  = 0;
+ 	uint64_t                     captures   = 0;
++	uint32_t                     armed_epoch = 0; // the performance capture last seen (armed mode)
+ 	bool                         disabled   = false;
+ 	std::unique_ptr<CaptureData> data;
+ 	uint32_t                     next_query   = 0;
+@@ -771,8 +788,25 @@ void Accumulate(AggregateMap& map, const std::string& key, uint64_t ns, uint64_t
+ }
+ 
+ void Writer::Write(CaptureData& capture) {
+-	if (!EnsureDirectory()) {
+-		return;
++	std::filesystem::path dir;
++	if (!capture.dir.empty()) {
++		std::error_code error;
++		std::filesystem::create_directories(capture.dir, error);
++		if (error) {
++			return;
++		}
++		dir = capture.dir;
++		if (const auto readme = dir / "gpuops-README.txt"; !std::filesystem::exists(readme, error)) {
++			if (auto* file = std::fopen(readme.string().c_str(), "wb"); file != nullptr) {
++				std::fputs(kReadme, file);
++				std::fclose(file);
++			}
++		}
++	} else {
++		if (!EnsureDirectory()) {
++			return;
++		}
++		dir = m_dir;
+ 	}
+ 	const uint64_t mask = capture.valid_bits >= 64 ? std::numeric_limits<uint64_t>::max()
+ 	                                               : (uint64_t {1} << capture.valid_bits) - 1u;
+@@ -842,7 +876,7 @@ void Writer::Write(CaptureData& capture) {
+ 	};
+ 
+ 	// Per-op rows.
+-	const auto op_path = m_dir / fmt::format("gpuops-{}.csv", capture.flip);
++	const auto op_path = dir / fmt::format("gpuops-{}.csv", capture.flip);
+ 	auto*      op_file = std::fopen(op_path.string().c_str(), "wb");
+ 	std::string buffer;
+ 	buffer.reserve(size_t {1} << 20u);
+@@ -1075,7 +1109,7 @@ void Writer::Write(CaptureData& capture) {
+ 	}
+ 
+ 	// Summary rows.
+-	const auto summary_path = m_dir / "gpuops-summary.csv";
++	const auto summary_path = dir / "gpuops-summary.csv";
+ 	std::error_code error;
+ 	const bool      exists = std::filesystem::exists(summary_path, error) &&
+ 	                    std::filesystem::file_size(summary_path, error) > 0;
+@@ -1788,10 +1822,11 @@ void BeginCapturedBuffer(VkCommandBuffer cb, uint64_t tick) {
+ 	g_capture_cb.store(cb, std::memory_order_relaxed);
+ }
+ 
+-void StartCapture(VkCommandBuffer cb, uint64_t tick, uint64_t flip) {
++void StartCapture(VkCommandBuffer cb, uint64_t tick, uint64_t flip, std::filesystem::path dir) {
+ 	auto&           s = g_state;
+ 	std::lock_guard lock(s.mutex);
+ 	auto            data = std::make_unique<CaptureData>();
++	data->dir        = std::move(dir);
+ 	data->index      = s.captures;
+ 	data->flip       = flip;
+ 	const auto stamps = GetConfig().stamps;
+@@ -1993,6 +2028,18 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
+ 	auto& s = g_state;
+ 	switch (s.phase) {
+ 		case Phase::Idle: {
++			// Armed by the capture key: frames only while a performance capture runs, the first
++			// one a second into it, into its gpuops folder.
++			const auto epoch = GetConfig().armed ? PerfCapture::Active() : 0;
++			if (GetConfig().armed) {
++				if (epoch == 0) {
++					return;
++				}
++				if (epoch != s.armed_epoch) {
++					s.armed_epoch = epoch;
++					s.next_ns     = NowNs() + 1'000'000'000u;
++				}
++			}
+ 			const auto flip = g_flip_seq.load(std::memory_order_acquire);
+ 			if (flip == s.seen_flip) {
+ 				return; // start only at a frame boundary
+@@ -2003,7 +2050,17 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
+ 			    !EnsurePool(graphics)) {
+ 				return;
+ 			}
+-			StartCapture(cb, current_tick, flip);
++			std::filesystem::path dir;
++			if (epoch != 0) {
++				const auto capture_dir = PerfCapture::Dir(epoch);
++				if (capture_dir.empty()) {
++					return;
++				}
++				dir = std::filesystem::path(capture_dir) / "gpuops";
++				// The frame this profiles runs slower (its stamps): the report leaves it out.
++				PaceLog::NoteMarker("gpuops-frame");
++			}
++			StartCapture(cb, current_tick, flip, std::move(dir));
+ 			return;
+ 		}
+ 		case Phase::Active: {
+diff --git a/src/graphics/host_gpu/renderer/gpuOpProfiler.h b/src/graphics/host_gpu/renderer/gpuOpProfiler.h
+index 8b1b84c0..388d10a3 100644
+--- a/src/graphics/host_gpu/renderer/gpuOpProfiler.h
++++ b/src/graphics/host_gpu/renderer/gpuOpProfiler.h
+@@ -42,6 +42,10 @@
+ //   KYTY_GPU_OP_PROFILE_MAX=<n>        stop after n captures (default 0 = unlimited)
+ //   KYTY_GPU_OP_PROFILE_QUERIES=<n>    timestamp query capacity per capture (default 262144)
+ //   KYTY_GPU_OP_PROFILE_DIR=<dir>      output directory when the hang trace is off
++//   KYTY_CAPTURE_GPU_OPS=1             with the capture key (common/perfCapture.h) instead of
++//                                      KYTY_GPU_OP_PROFILE: frames only while a performance capture
++//                                      runs, every KYTY_CAPTURE_GPU_OPS_PERIOD s (default 2), pass
++//                                      stamps by default, into <capture>/gpuops
+ //   KYTY_GPU_OP_PROFILE_STAMPS=ops|passes|alternate
+ //                                      ops (default): a stamp after every op (serializes the
+ //                                      GPU: a Sky Garden frame inflates about 5x). passes: stamps
+diff --git a/src/graphics/host_gpu/renderer/gpuTiming.cpp b/src/graphics/host_gpu/renderer/gpuTiming.cpp
+index 11202a9c..51d7aa3d 100644
+--- a/src/graphics/host_gpu/renderer/gpuTiming.cpp
++++ b/src/graphics/host_gpu/renderer/gpuTiming.cpp
+@@ -4,6 +4,7 @@
+ #include "common/hangTrace.h"
+ #include "common/liveSwitch.h"
+ #include "common/paceLog.h"
++#include "common/perfCapture.h"
+ #include "common/profiler.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/eopTimestamps.h"
+@@ -142,7 +143,9 @@ uint64_t ToUnsignedNs(double value) {
+ 
+ namespace GpuTiming {
+ 
+-bool Enabled() {
++namespace {
++// KYTY_GPU_TIMING / its consumers asked for timing for the whole run.
++bool Always() {
+ 	static const bool enabled = [] {
+ 		const auto* setting = std::getenv("KYTY_GPU_TIMING");
+ 		if (setting != nullptr && *setting != '\0') {
+@@ -152,6 +155,19 @@ bool Enabled() {
+ 	}();
+ 	return enabled;
+ }
++} // namespace
++
++bool Enabled() {
++	// A performance capture (common/perfCapture.h) records only while it runs (Recording()), but
++	// the timestamp ring and the calibration exist from the start.
++	static const bool enabled = Always() || PerfCapture::Configured();
++	return enabled;
++}
++
++bool Recording() noexcept {
++	static const bool always = Always();
++	return always || PerfCapture::Active() != 0;
++}
+ 
+ uint64_t NowNs() noexcept {
+ 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+@@ -208,6 +224,12 @@ void OnGuestFlip() {
+ 	}
+ 	const auto dropped     = g_dropped.exchange(0, std::memory_order_relaxed);
+ 	const auto unavailable = g_unavailable.exchange(0, std::memory_order_relaxed);
++	if (!Recording()) {
++		// Between captures: nothing is recorded; the next capture starts without a previous end.
++		g_have_previous_end = false;
++		g_work.clear();
++		return;
++	}
+ 	if (info.valid_bits == 0) {
+ 		g_work.clear();
+ 		return;
+@@ -415,7 +437,7 @@ GpuTimestampRing::~GpuTimestampRing() {
+ }
+ 
+ void GpuTimestampRing::BeginCommand(vk::CommandBuffer buffer, uint64_t record_ns) {
+-	if (!Valid()) {
++	if (!Valid() || !GpuTiming::Recording()) {
+ 		return;
+ 	}
+ 	EXIT_IF(m_recording != UINT32_MAX);
+diff --git a/src/graphics/host_gpu/renderer/gpuTiming.h b/src/graphics/host_gpu/renderer/gpuTiming.h
+index 3e110315..708f7e15 100644
+--- a/src/graphics/host_gpu/renderer/gpuTiming.h
++++ b/src/graphics/host_gpu/renderer/gpuTiming.h
+@@ -27,7 +27,11 @@ namespace GpuTiming {
+ // KYTY_GPU_TIMING=1/0 forces the diagnostic on/off. Unset, it follows KYTY_HANG_TRACE=1 or
+ // Profiler aggregate diagnostics (KYTY_PROFILE_FRAMES_ONLY=1 + KYTY_PROFILE_AGGREGATES=1), the two
+ // consumers of its results. Evaluated once; normal play records no timestamp commands.
++// KYTY_CAPTURE_KEY (common/perfCapture.h) also enables it, recording only during a capture.
+ [[nodiscard]] bool Enabled();
++// Timestamps are written now: always when Enabled() came from the switches above, and only while a
++// performance capture runs when it came from the capture key.
++[[nodiscard]] bool Recording() noexcept;
+ 
+ // steady_clock nanoseconds, the CPU domain of every sample and of the calibration mapping.
+ [[nodiscard]] uint64_t NowNs() noexcept;
 diff --git a/src/graphics/host_gpu/renderer/image/image.cpp b/src/graphics/host_gpu/renderer/image/image.cpp
 index 06af0896..0f69d638 100644
 --- a/src/graphics/host_gpu/renderer/image/image.cpp
@@ -6215,10 +7599,19 @@ index 3000169c..e981589c 100644
  		m_indirect_barrier_rendering = buffer.ActiveRenderingSerial();
  	}
 diff --git a/src/graphics/host_gpu/renderer/threadSampler.cpp b/src/graphics/host_gpu/renderer/threadSampler.cpp
-index 41a42226..2f96a166 100644
+index 41a42226..73bdf46a 100644
 --- a/src/graphics/host_gpu/renderer/threadSampler.cpp
 +++ b/src/graphics/host_gpu/renderer/threadSampler.cpp
-@@ -13,7 +13,9 @@
+@@ -3,6 +3,8 @@
+ #include "common/common.h"
+ #include "common/cpuPlacement.h"
+ #include "common/hostException.h"
++#include "common/perfCapture.h"
++#include "common/threads.h"
+ 
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+ 
+@@ -13,7 +15,9 @@
  #include <cstdio>
  #include <cstdlib>
  #include <cstring>
@@ -6228,7 +7621,7 @@ index 41a42226..2f96a166 100644
  #include <string>
  #include <thread>
  #include <unordered_map>
-@@ -34,6 +36,14 @@ namespace {
+@@ -34,6 +38,14 @@ namespace {
  
  constexpr uint32_t MaxFrames = 48;
  constexpr auto     Window    = std::chrono::seconds(10);
@@ -6243,10 +7636,76 @@ index 41a42226..2f96a166 100644
  
  struct Stack {
  	std::array<uint64_t, MaxFrames> frames {};
-@@ -139,6 +149,16 @@ public:
- 	      m_stack_low(stack_low), m_stack_high(stack_high), m_period_us(period_us),
- 	      m_copy_bytes(copy_bytes), m_copy(std::make_unique<uint8_t[]>(copy_bytes)) {}
+@@ -68,16 +80,50 @@ void RebaseRegisters(CONTEXT& context, uint64_t live, uint64_t copy, uint64_t si
+ 	}
+ }
  
++// Readable zeroes after the copy: an unwind step that adds a large allocation to the stack pointer
++// reads its return address there (zero: the walk ends) instead of past the buffer.
++constexpr size_t CopySlack = size_t {1} << 20u;
++
++// The loaded images, sorted by base: the only places where instructions with unwind data live.
++using Images = std::vector<std::pair<uint64_t, uint64_t>>; // [base, end)
++
++bool InImage(const Images& images, uint64_t address) {
++	auto it = std::upper_bound(images.begin(), images.end(), address,
++	                           [](uint64_t value, const auto& image) { return value < image.first; });
++	return it != images.begin() && address < std::prev(it)->second;
++}
++
+ // Unwinds a context whose stack registers point into `copy`. Plain data only: the guarded block
+ // cannot hold objects with destructors.
+-uint32_t UnwindCopy(CONTEXT* context, uint64_t live, uint64_t copy, uint64_t size, uint64_t* frames) {
++// Nothing here may fault: in the hybrid, AnyPS5's crash handler (CrashReport.cpp) runs before this
++// __try, prints a FATAL report for the first fault and parks every later faulting thread for good.
++// So every step is checked first: the instruction lies in a loaded image (its unwind data are
++// mapped; guest code without unwind data ends the walk unless it is a leaf), a function that
++// addresses its frame through a frame register has that register inside the copy, and the stack
++// pointer stays inside the copy (with CopySlack of zeroes behind it).
++uint32_t UnwindCopy(CONTEXT* context, uint64_t live, uint64_t copy, uint64_t size, uint64_t* frames,
++                    const Images& images) {
+ 	uint32_t count = 0;
+ 	Common::HostException::EnterProbe();
+ 	__try {
+ 		while (count < MaxFrames) {
+-			frames[count++]    = context->Rip;
++			frames[count++] = context->Rip;
++			if (!InImage(images, context->Rip)) {
++				break;
++			}
+ 			DWORD64 image_base = 0;
+ 			auto*   function   = RtlLookupFunctionEntry(context->Rip, &image_base, nullptr);
++			if (function != nullptr && (function->UnwindInfoAddress & 1u) == 0) {
++				// UNWIND_INFO byte 3: frame register (low nibble), 0 = none.
++				const auto* info      = reinterpret_cast<const uint8_t*>(image_base + function->UnwindInfoAddress);
++				const auto  frame_reg = static_cast<uint32_t>(info[3] & 0x0Fu);
++				if (frame_reg != 0) {
++					const auto value = (&context->Rax)[frame_reg];
++					if (value < copy || value >= copy + size) {
++						break;
++					}
++				}
++			}
+ 			if (function == nullptr) {
+ 				// A leaf function: the return address is at the stack pointer.
+ 				if (context->Rsp < copy || context->Rsp + 8 > copy + size) {
+@@ -137,12 +183,33 @@ public:
+ 	              uint64_t stack_high, uint32_t period_us, size_t copy_bytes)
+ 	    : m_name(std::move(name)), m_directory(std::move(directory)), m_thread(thread),
+ 	      m_stack_low(stack_low), m_stack_high(stack_high), m_period_us(period_us),
+-	      m_copy_bytes(copy_bytes), m_copy(std::make_unique<uint8_t[]>(copy_bytes)) {}
++	      m_copy_bytes(copy_bytes), m_copy(std::make_unique<uint8_t[]>(copy_bytes + CopySlack)) {}
++
++	// The loaded images for UnwindCopy (at the start and at every window or capture: modules loaded
++	// later only end those walks early until then).
++	void RefreshImages() {
++		m_images.clear();
++		for (const auto& module: Modules()) {
++			m_images.emplace_back(module.base, module.base + module.size);
++		}
++		std::sort(m_images.begin(), m_images.end());
++	}
++
 +	// Slow frames last at least `ns` (0: no slow-frame file).
 +	void SetSlowFrame(uint64_t ns) { m_slow_ns = ns; }
 +
@@ -6256,11 +7715,16 @@ index 41a42226..2f96a166 100644
 +		std::scoped_lock lock(m_frame_mutex);
 +		m_boundaries.push_back(now);
 +	}
-+
+ 
  	void Run() {
  		HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
  		                                      TIMER_ALL_ACCESS);
-@@ -156,6 +176,9 @@ public:
+ 		auto window_start = std::chrono::steady_clock::now();
++		RefreshImages();
+ 		for (;;) {
+ 			if (timer != nullptr) {
+ 				LARGE_INTEGER due {};
+@@ -156,6 +223,9 @@ public:
  			if (Sample(stack)) {
  				m_stacks[stack]++;
  				m_samples++;
@@ -6270,7 +7734,169 @@ index 41a42226..2f96a166 100644
  			} else {
  				m_lost++;
  			}
-@@ -208,31 +231,84 @@ private:
+@@ -163,11 +233,152 @@ public:
+ 			if (now - window_start >= Window) {
+ 				Dump(std::chrono::duration<double>(now - window_start).count());
+ 				window_start = now;
++				RefreshImages();
+ 			}
+ 		}
+ 	}
+ 
++	// Performance capture mode (common/perfCapture.h): idle until a capture runs, then one sample
++	// every period with its time, appended every 2 s (a capture cut short by a crash or a kill keeps
++	// what it has) to <capture>/cp-stacks.txt ("<id> frame;frame;..." per distinct stack, innermost
++	// first) and cp-samples.csv ("t_us,stack": time since the capture's origin; stack -1: the sample
++	// failed).
++	void RunCapture() {
++		HANDLE   timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++		                                        TIMER_ALL_ACCESS);
++		uint32_t epoch = 0;
++		uint64_t    origin_ns = 0;
++		uint64_t    flushed_ns = 0;
++		CaptureFiles files;
++		std::unordered_map<Stack, uint32_t, StackHash> ids;
++		std::vector<const Stack*>                      order;
++		std::vector<std::pair<uint64_t, int32_t>>      samples;
++		const auto finish = [&] {
++			files.Append(order, samples);
++			files.Close();
++			ids.clear();
++			order.clear();
++			samples.clear();
++			samples.shrink_to_fit();
++			epoch = 0;
++		};
++		for (;;) {
++			const auto active = PerfCapture::Active();
++			if (active != epoch) {
++				if (epoch != 0) {
++					finish();
++				}
++				if (active != 0) {
++					const auto dir = PerfCapture::Dir(active);
++					origin_ns      = PerfCapture::OriginNs();
++					flushed_ns     = SteadyNs();
++					epoch = !dir.empty() && files.Open(dir, m_name, GetThreadId(m_thread), m_period_us) ? active : 0;
++					samples.reserve(4096);
++					RefreshImages();
++				}
++			}
++			if (epoch == 0) {
++				Sleep(20);
++				continue;
++			}
++			if (const auto now = SteadyNs(); now - flushed_ns >= 2'000'000'000ull) {
++				flushed_ns = now;
++				files.Append(order, samples);
++			}
++			if (timer != nullptr) {
++				LARGE_INTEGER due {};
++				due.QuadPart = -static_cast<LONGLONG>(m_period_us) * 10;
++				SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
++				WaitForSingleObject(timer, INFINITE);
++			} else {
++				Sleep(1);
++			}
++			Stack      stack;
++			const auto now = SteadyNs();
++			int32_t    id  = -1;
++			if (Sample(stack)) {
++				const auto [it, added] = ids.try_emplace(stack, static_cast<uint32_t>(order.size()));
++				if (added) {
++					order.push_back(&it->first);
++				}
++				id = static_cast<int32_t>(it->second);
++			}
++			samples.emplace_back(now > origin_ns ? (now - origin_ns) / 1000u : 0, id);
++		}
++	}
++
+ private:
++	static std::string FrameText(const std::vector<Module>& modules, uint64_t address) {
++		for (const auto& module: modules) {
++			if (address >= module.base && address < module.base + module.size) {
++				char text[MAX_PATH + 32];
++				std::snprintf(text, sizeof(text), "%s+0x%llx", module.name.c_str(),
++				              static_cast<unsigned long long>(address - module.base));
++				return text;
++			}
++		}
++		char text[32];
++		std::snprintf(text, sizeof(text), "?+0x%llx", static_cast<unsigned long long>(address));
++		return text;
++	}
++
++	// The capture's two files, appended as the capture runs (new stacks, then the samples since the
++	// last append, which are dropped from memory).
++	struct CaptureFiles {
++		FILE*  stacks  = nullptr;
++		FILE*  samples = nullptr;
++		size_t written = 0;  // stacks already in the file
++
++		bool Open(const std::string& dir, const std::string& name, DWORD tid, uint32_t period_us) {
++			Close();
++			stacks  = std::fopen((dir + "cp-stacks.txt").c_str(), "w");
++			samples = std::fopen((dir + "cp-samples.csv").c_str(), "w");
++			if (stacks == nullptr || samples == nullptr) {
++				Close();
++				return false;
++			}
++			std::fprintf(stacks, "# thread=%s tid=%lu period_us=%u\n", name.c_str(), static_cast<unsigned long>(tid),
++			             period_us);
++			std::fprintf(samples, "t_us,stack\n");
++			written = 0;
++			return true;
++		}
++
++		void Append(const std::vector<const Stack*>& order, std::vector<std::pair<uint64_t, int32_t>>& pending) {
++			if (stacks == nullptr || samples == nullptr) {
++				return;
++			}
++			if (written < order.size()) {
++				const auto modules = Modules();
++				for (; written < order.size(); written++) {
++					std::fprintf(stacks, "%zu", written);
++					for (uint32_t i = 0; i < order[written]->count; i++) {
++						std::fprintf(stacks, "%c%s", i == 0 ? ' ' : ';',
++						             FrameText(modules, order[written]->frames[i]).c_str());
++					}
++					std::fputc('\n', stacks);
++				}
++				std::fflush(stacks);
++			}
++			for (const auto& [t_us, id]: pending) {
++				std::fprintf(samples, "%llu,%d\n", static_cast<unsigned long long>(t_us), id);
++			}
++			std::fflush(samples);
++			pending.clear();
++		}
++
++		void Close() {
++			if (stacks != nullptr) {
++				std::fclose(stacks);
++			}
++			if (samples != nullptr) {
++				std::fclose(samples);
++			}
++			stacks  = nullptr;
++			samples = nullptr;
++		}
++	};
++
+ 	bool Sample(Stack& stack) {
+ 		CONTEXT context {};
+ 		context.ContextFlags = CONTEXT_FULL;
+@@ -189,7 +400,7 @@ private:
+ 		}
+ 		const auto copy = reinterpret_cast<uint64_t>(m_copy.get());
+ 		RebaseRegisters(context, live, copy, size);
+-		stack.count = UnwindCopy(&context, live, copy, size, stack.frames.data());
++		stack.count = UnwindCopy(&context, live, copy, size, stack.frames.data(), m_images);
+ 		return stack.count != 0;
+ 	}
+ 
+@@ -208,31 +419,84 @@ private:
              std::snprintf(text, sizeof(text), "?+0x%llx", static_cast<unsigned long long>(address));
              return std::string(text);
  		};
@@ -6373,7 +7999,14 @@ index 41a42226..2f96a166 100644
  	}
  
  	std::string                                    m_name;
-@@ -247,10 +323,31 @@ private:
+@@ -242,18 +506,65 @@ private:
+ 	uint64_t                                       m_stack_high;
+ 	uint32_t                                       m_period_us;
+ 	size_t                                         m_copy_bytes;
+-	std::unique_ptr<uint8_t[]>                     m_copy;
++	std::unique_ptr<uint8_t[]>                     m_copy; // m_copy_bytes + CopySlack
++	Images                                         m_images;
+ 	std::unordered_map<Stack, uint32_t, StackHash> m_stacks;
  	uint64_t                                       m_samples = 0;
  	uint64_t                                       m_lost    = 0;
  	uint32_t                                       m_window  = 0;
@@ -6402,10 +8035,38 @@ index 41a42226..2f96a166 100644
 +	}
 +}
 +
++// A sampler that waits for performance captures (common/perfCapture.h).
++static void StartCaptureSampler(const char* name) {
++	const auto period = PerfCapture::Option("CP_SAMPLE_US", 1000);
++	if (!PerfCapture::Configured() || period <= 0) {
++		return;
++	}
++	const auto period_us = static_cast<uint32_t>(std::clamp(period, 100.0, 100000.0));
++	HANDLE     thread    = nullptr;
++	if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &thread,
++	                     THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0)) {
++		return;
++	}
++	ULONG_PTR low  = 0;
++	ULONG_PTR high = 0;
++	GetCurrentThreadStackLimits(&low, &high);
++	auto sampler = std::make_shared<ThreadSampler>(name, std::string(), thread, low, high, period_us, 32768);
++	std::thread([sampler] {
++		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++		Common::DescribeCurrentThread("Kyty.CpSampler");
++		Common::PlaceCurrentThreadCold();
++		sampler->RunCapture();
++	}).detach();
++}
++
  void StartThreadSampler(const char* name) {
  	const char* value = std::getenv("KYTY_CP_SAMPLER");
  	if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
-@@ -280,8 +377,13 @@ void StartThreadSampler(const char* name) {
++		StartCaptureSampler(name);
+ 		return;
+ 	}
+ 	auto period_us = static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+@@ -280,9 +591,15 @@ void StartThreadSampler(const char* name) {
  	ULONG_PTR low  = 0;
  	ULONG_PTR high = 0;
  	GetCurrentThreadStackLimits(&low, &high);
@@ -6419,9 +8080,11 @@ index 41a42226..2f96a166 100644
 +	}
 +	std::thread([sampler] {
  		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++		Common::DescribeCurrentThread("Kyty.CpSampler");
  		Common::PlaceCurrentThreadCold();
  		sampler->Run();
-@@ -297,6 +399,7 @@ void StartThreadSampler(const char* name) {
+ 	}).detach();
+@@ -297,6 +614,7 @@ void StartThreadSampler(const char* name) {
  namespace Libs::Graphics {
  
  void StartThreadSampler(const char* /*name*/) {}
@@ -6430,16 +8093,19 @@ index 41a42226..2f96a166 100644
  } // namespace Libs::Graphics
  
 diff --git a/src/graphics/host_gpu/renderer/threadSampler.h b/src/graphics/host_gpu/renderer/threadSampler.h
-index 58dddcc0..599fe629 100644
+index 58dddcc0..60ab64a5 100644
 --- a/src/graphics/host_gpu/renderer/threadSampler.h
 +++ b/src/graphics/host_gpu/renderer/threadSampler.h
-@@ -12,8 +12,14 @@ namespace Libs::Graphics {
+@@ -12,8 +12,17 @@ namespace Libs::Graphics {
  // "count module+offset;module+offset;..." lines (innermost frame first) for llvm-symbolizer.
  // Needs no administrator rights (unlike ETW sampling), so unattended timing runs can profile the
  // command processor. It costs the sampled thread a few microseconds per sample.
 +// With KYTY_CP_SLOW_FRAME_MS=<ms> as well, the samples taken during a guest frame that lasted at
 +// least that long (NoteThreadSamplerFrame marks the frames) also go to
 +// cp-slow-<name>-<window>.txt, in the same format, so that slow frames can be profiled apart.
++// Without KYTY_CP_SAMPLER but with the capture key (common/perfCapture.h), the helper thread
++// sleeps until a performance capture runs and then samples every KYTY_CAPTURE_CP_SAMPLE_US
++// (default 1000) into the capture's cp-stacks.txt / cp-samples.csv, with the time of each sample.
  void StartThreadSampler(const char* name);
  
 +// The sampled thread starts a guest frame (no-op unless the sampler and KYTY_CP_SLOW_FRAME_MS are on).
@@ -6783,6 +8449,34 @@ index 4542a7bd..49a3563a 100644
  		// S_MEMREALTIME reads a shader clock (KYTY_REALTIME_CLOCK, default on; VulkanCreateDevice).
  		if (ShaderRecompiler::GetCodegenOptions().realtime_clock &&
  		    HasExtension(available_extensions, VK_KHR_SHADER_CLOCK_EXTENSION_NAME)) {
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index 52631708..6201f493 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -5,6 +5,7 @@
+ #include "common/emulatorConfig.h"
+ #include "common/file.h"
+ #include "common/logging/log.h"
++#include "common/perfCapture.h"
+ #include "common/profiler.h"
+ #include "common/stringUtils.h"
+ #include "common/systemInfo.h"
+@@ -534,6 +535,15 @@ void WindowContext::ProcessEvent(double time_s) {
+ 					Controller::CycleKeyboardPlayer();
+ 				}
+ 				return;
++			case SDLK_F12:
++				// Performance capture (KYTY_CAPTURE_KEY=1, common/perfCapture.h): start / end early.
++				if (!PerfCapture::Configured()) {
++					break;
++				}
++				if (pressed) {
++					PerfCapture::Toggle();
++				}
++				return;
+ #if defined(__APPLE__)
+ 			case SDLK_P:
+ 				if ((event->key.mod & SDL_KMOD_GUI) == 0) {
 diff --git a/src/graphics/shader/recompiler/CodegenFingerprint.cpp b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
 index adee1150..97598dba 100644
 --- a/src/graphics/shader/recompiler/CodegenFingerprint.cpp

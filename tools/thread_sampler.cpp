@@ -1,12 +1,22 @@
 // thread_sampler: where the threads of a running process spend their time, by sampling.
 //
-//   thread_sampler <exe name> <seconds> <interval ms> <out file>
+//   thread_sampler <exe name | pid:N> <seconds> <interval ms> <out file>
+//                  [<samples.csv> <origin ns> [<stop event name>]]
 //
 // Every interval, each thread of the process is suspended, its instruction pointer read and the
 // thread resumed. A sample is counted under (thread, module+offset of the instruction pointer,
 // module+offset of the first return-address-like value on the stack outside the system DLLs), so a
 // thread waiting in ntdll shows who waits. The report lists, per thread, its CPU time over the
 // window (from GetThreadTimes), its samples by module and the top locations.
+//
+// With <samples.csv> (the performance capture, Kyty's common/perfCapture.h): every sample of a
+// thread that was running (not stopped right after a system call, i.e. not waiting) is also kept
+// with its time, "t_us,tid,stack" (us since <origin ns> on the steady clock of MSVC, which is
+// QueryPerformanceCounter scaled to ns), and <samples.csv minus .csv>-stacks.txt lists each stack:
+// "<id> module+offset;module+offset;..." (the instruction pointer, then up to 7 return-address-like
+// stack values inside loaded modules, innermost first: a heuristic, frames can be stale). The
+// thread names go to <samples.csv minus .csv>-threads.csv. The named event, when given and set,
+// ends the run early.
 #include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -18,6 +28,7 @@
 #include <map>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -73,27 +84,46 @@ std::uint64_t ThreadCpu(HANDLE thread) {
     return (static_cast<std::uint64_t>(kernel.dwHighDateTime) << 32 | kernel.dwLowDateTime) + (static_cast<std::uint64_t>(user.dwHighDateTime) << 32 | user.dwLowDateTime);
 }
 
+// The steady clock of MSVC's std::chrono (QueryPerformanceCounter in ns), the capture's clock.
+std::uint64_t SteadyNs() {
+    static const std::uint64_t frequency = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return static_cast<std::uint64_t>(f.QuadPart);
+    }();
+    LARGE_INTEGER counter{};
+    QueryPerformanceCounter(&counter);
+    const auto value = static_cast<std::uint64_t>(counter.QuadPart);
+    return (value / frequency) * 1000000000ull + (value % frequency) * 1000000000ull / frequency;
+}
+
 struct ThreadState {
     HANDLE handle = nullptr;
     std::uint64_t lastCpu = 0;
     std::uint64_t firstCpu = 0;
+    std::uint64_t checkCpu = 0;  // CPU time at the last activity check
+    bool active = true;          // used CPU since the last check: sampled
     std::uint64_t samples = 0;
     std::uint64_t idle = 0;
     std::wstring description;
 };
 
+constexpr std::size_t kRawFrames = 8;
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::fprintf(stderr, "usage: thread_sampler <exe name> <seconds> <interval ms> <out file>\n");
+    if (argc != 5 && argc != 7 && argc != 8) {
+        std::fprintf(stderr, "usage: thread_sampler <exe name | pid:N> <seconds> <interval ms> <out file> [<samples.csv> <origin ns> [<stop event>]]\n");
         return 2;
     }
     const std::string exe = argv[1];
     const double seconds = std::atof(argv[2]);
-    const DWORD interval = static_cast<DWORD>(std::atoi(argv[3]));
+    const double interval = std::max(0.5, std::atof(argv[3]));
     DWORD pid = 0;
-    {
+    if (exe.rfind("pid:", 0) == 0) {
+        pid = static_cast<DWORD>(std::strtoul(exe.c_str() + 4, nullptr, 10));
+    } else {
         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         PROCESSENTRY32 entry{sizeof(entry)};
         for (BOOL ok = Process32First(snapshot, &entry); ok; ok = Process32Next(snapshot, &entry)) {
@@ -105,20 +135,41 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "thread_sampler: %s is not running\n", exe.c_str());
         return 1;
     }
-    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
     if (process == nullptr) {
         std::fprintf(stderr, "thread_sampler: cannot open process %lu (error %lu)\n", pid, GetLastError());
         return 1;
     }
+    // Raw samples (performance capture).
+    FILE* raw = nullptr;
+    std::string rawBase;
+    std::uint64_t origin = 0;
+    HANDLE stop = nullptr;
+    if (argc >= 7) {
+        raw = std::fopen(argv[5], "w");
+        if (raw != nullptr) std::fprintf(raw, "t_us,tid,stack\n");
+        rawBase = argv[5];
+        if (rawBase.size() > 4 && rawBase.compare(rawBase.size() - 4, 4, ".csv") == 0) rawBase.resize(rawBase.size() - 4);
+        origin = std::strtoull(argv[6], nullptr, 10);
+    }
+    if (argc == 8) stop = OpenEventA(SYNCHRONIZE, FALSE, argv[7]);
+    std::unordered_map<std::string, std::uint32_t> stackIds;
+    std::vector<const std::string*> stackOrder;
+    std::unordered_map<std::uintptr_t, bool> afterSyscall;  // instruction pointer -> waiting
+
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     auto modules = LoadModules(process);
     std::map<DWORD, ThreadState> threads;
     std::map<std::tuple<DWORD, std::uintptr_t, std::uintptr_t>, std::uint64_t> counts;
-    const auto start = GetTickCount64();
-    auto lastRefresh = start - 2000;
+    const auto start = SteadyNs();
+    auto lastRefresh = start - 2000000000ull;
+    auto lastActivity = start;
+    // Not preempted while a thread of the game is suspended.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     std::uint64_t rounds = 0;
-    while (GetTickCount64() - start < static_cast<ULONGLONG>(seconds * 1000.0)) {
-        const auto now = GetTickCount64();
-        if (now - lastRefresh >= 1000) {
+    while (SteadyNs() - start < static_cast<std::uint64_t>(seconds * 1e9)) {
+        const auto now = SteadyNs();
+        if (now - lastRefresh >= 1000000000ull) {
             lastRefresh = now;
             modules = LoadModules(process);
             HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -129,7 +180,7 @@ int main(int argc, char** argv) {
                 if (thread == nullptr) continue;
                 auto& state = threads[entry.th32ThreadID];
                 state.handle = thread;
-                state.lastCpu = state.firstCpu = ThreadCpu(thread);
+                state.lastCpu = state.firstCpu = state.checkCpu = ThreadCpu(thread);
                 PWSTR description = nullptr;
                 if (SUCCEEDED(GetThreadDescription(thread, &description)) && description != nullptr) {
                     state.description = description;
@@ -138,42 +189,105 @@ int main(int argc, char** argv) {
             }
             CloseHandle(snapshot);
         }
+        // Every second: only threads that used at least 5% of a core since the last check are
+        // sampled. Each sample suspends the thread (and whoever waits on it); the frame-time cost
+        // grows with suspensions per second (measured: ~11,000/s +1.9 ms, ~3,200/s +0.7 ms,
+        // docs/port-notes.md). Threads below 5% do not decide a frame's time.
+        if (now - lastActivity >= 1000000000ull) {
+            lastActivity = now;
+            for (auto& [id, state] : threads) {
+                const auto cpu = ThreadCpu(state.handle);
+                state.active = cpu - state.checkCpu >= 500000;  // 50 ms in 100 ns units
+                state.checkCpu = cpu;
+            }
+        }
         DWORD code = 0;
         if (!GetExitCodeProcess(process, &code) || code != STILL_ACTIVE) break;
+        if (stop != nullptr && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) break;
         for (auto& [id, state] : threads) {
+            if (!state.active) continue;
             // Thread CPU times advance by clock ticks (about 15.6 ms), too coarse to tell a busy
-            // thread from a waiting one at this interval: every thread is sampled, and a wait
-            // shows as an instruction pointer in ntdll.
+            // thread from a waiting one at this interval: every active thread is sampled, and a
+            // wait shows as an instruction pointer right after a syscall.
             if (SuspendThread(state.handle) == static_cast<DWORD>(-1)) continue;
+            const auto sampleNs = SteadyNs();
             CONTEXT context{};
             context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
             const bool got = GetThreadContext(state.handle, &context) != 0;
-            std::uintptr_t caller = 0;
+            std::uint64_t stack[256] = {};
+            SIZE_T read = 0;
             if (got) {
-                std::uint64_t stack[256] = {};
-                SIZE_T read = 0;
                 ReadProcessMemory(process, reinterpret_cast<const void*>(context.Rsp), stack, sizeof(stack), &read);
-                for (std::size_t index = 0; index < read / sizeof(std::uint64_t); ++index) {
-                    const auto* module = Find(modules, static_cast<std::uintptr_t>(stack[index]));
-                    if (module != nullptr && !module->system) {
-                        caller = static_cast<std::uintptr_t>(stack[index]);
-                        break;
-                    }
-                }
             }
             ResumeThread(state.handle);
             if (!got) continue;
-            const auto* leaf = Find(modules, static_cast<std::uintptr_t>(context.Rip));
+            std::uintptr_t caller = 0;
+            for (std::size_t index = 0; index < read / sizeof(std::uint64_t); ++index) {
+                const auto* module = Find(modules, static_cast<std::uintptr_t>(stack[index]));
+                if (module != nullptr && !module->system) {
+                    caller = static_cast<std::uintptr_t>(stack[index]);
+                    break;
+                }
+            }
+            const auto rip = static_cast<std::uintptr_t>(context.Rip);
+            const auto* leaf = Find(modules, rip);
             ++state.samples;
-            ++counts[{id, static_cast<std::uintptr_t>(context.Rip), leaf != nullptr && leaf->system ? caller : 0}];
+            ++counts[{id, rip, leaf != nullptr && leaf->system ? caller : 0}];
+            if (raw == nullptr) continue;
+            // A thread stopped right after a `syscall` instruction (0F 05) is in the kernel: waiting.
+            auto waitIt = afterSyscall.find(rip);
+            if (waitIt == afterSyscall.end()) {
+                unsigned char bytes[2] = {};
+                SIZE_T got2 = 0;
+                const bool waiting = ReadProcessMemory(process, reinterpret_cast<const void*>(rip - 2), bytes, 2, &got2) && got2 == 2 && bytes[0] == 0x0F && bytes[1] == 0x05;
+                waitIt = afterSyscall.emplace(rip, waiting).first;
+            }
+            if (waitIt->second) continue;
+            std::string frames = Describe(modules, rip);
+            std::size_t kept = 1;
+            for (std::size_t index = 0; index < read / sizeof(std::uint64_t) && kept < kRawFrames; ++index) {
+                const auto value = static_cast<std::uintptr_t>(stack[index]);
+                const auto* module = Find(modules, value);
+                // The first page is the image header (module handles kept on the stack), not code.
+                if (value == rip || module == nullptr || value - module->base < 0x1000) continue;
+                frames += ';';
+                frames += Describe(modules, value);
+                ++kept;
+            }
+            auto [it, added] = stackIds.try_emplace(frames, static_cast<std::uint32_t>(stackOrder.size()));
+            if (added) stackOrder.push_back(&it->first);
+            std::fprintf(raw, "%llu,%lu,%u\n", static_cast<unsigned long long>(sampleNs > origin ? (sampleNs - origin) / 1000 : 0), id, it->second);
         }
         ++rounds;
-        Sleep(interval);
+        if (timer != nullptr) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(interval * 10000.0);
+            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            WaitForSingleObject(timer, INFINITE);
+        } else {
+            Sleep(static_cast<DWORD>(interval));
+        }
     }
-    const auto elapsed = (GetTickCount64() - start) / 1000.0;
+    const auto elapsed = (SteadyNs() - start) / 1e9;
+    if (raw != nullptr) {
+        std::fclose(raw);
+        if (FILE* file = std::fopen((rawBase + "-stacks.txt").c_str(), "w"); file != nullptr) {
+            for (std::size_t index = 0; index < stackOrder.size(); ++index) std::fprintf(file, "%zu %s\n", index, stackOrder[index]->c_str());
+            std::fclose(file);
+        }
+        if (FILE* file = std::fopen((rawBase + "-threads.csv").c_str(), "w"); file != nullptr) {
+            std::fprintf(file, "tid,name,cpu_s,samples\n");
+            for (const auto& [id, state] : threads) {
+                std::string name;
+                for (const wchar_t c : state.description) name += (c >= 32 && c < 127 && c != ',') ? static_cast<char>(c) : '_';
+                std::fprintf(file, "%lu,%s,%.3f,%llu\n", id, name.c_str(), (ThreadCpu(state.handle) - state.firstCpu) / 1e7, static_cast<unsigned long long>(state.samples));
+            }
+            std::fclose(file);
+        }
+    }
     FILE* out = std::fopen(argv[4], "w");
     if (out == nullptr) return 1;
-    std::fprintf(out, "pid %lu, %.1f s, %llu rounds of %lu ms\n", pid, elapsed, static_cast<unsigned long long>(rounds), interval);
+    std::fprintf(out, "pid %lu, %.1f s, %llu rounds of %.1f ms\n", pid, elapsed, static_cast<unsigned long long>(rounds), interval);
     std::vector<std::pair<DWORD, ThreadState*>> order;
     for (auto& [id, state] : threads) order.emplace_back(id, &state);
     for (auto& [id, state] : order) state->lastCpu = ThreadCpu(state->handle);

@@ -167,11 +167,12 @@ Measuring frame time (all off by default, costless when unset):
 | `KYTY_CP_SAMPLER=<µs>` | Samples the CP thread (copies its stack, unwinds later); writes `cp-sample-*.txt` (`KYTY_CP_SAMPLER_DIR`). `py -3 -I tools/cp_profile.py <the kyty_gpu.dll of that run> <files> [--focus NAME]` gives inclusive/self samples per function |
 | `KYTY_CP_GAP_STATS`, `KYTY_CP_COMMIT_STATS`, `KYTY_CP_PASS_STATS`, `KYTY_CP_OP_STATS`, `KYTY_GPU_OP_PROFILE` | Per-phase counters of the CP thread |
 | `KYTY_TEXTURE_HEAP_STATS=1` | Texture heap counters every 2,000 binds (crowd/seat bindless heap) |
-| `tools/thread_sampler.cpp` | External sampler of every thread (built: `work/tools/thread_sampler.exe`): `thread_sampler mlb26.exe <s> <ms> <out>`; `tools/symbolize_cdb.py` names AnyPS5 frames |
+| `tools/thread_sampler.cpp` | External sampler of the threads using 5 % of a core or more (built: `work/tools/thread_sampler.exe`): `thread_sampler mlb26.exe|pid:N <s> <ms> <out> [<samples.csv> <origin ns> [<stop event>]]` (the optional part: timestamped samples, used by the F12 capture); `tools/symbolize_cdb.py` names AnyPS5 frames |
 | `KYTY_FAULT_COST_LOG=<s>`, `KYTY_FAULT_MAP=1` | Page-fault and memory-protection cost per frame (on every 60 s by default), and which ranges and threads fault |
 | `KYTY_CP_SLOW_FRAME_MS=<ms>` | With `KYTY_CP_GAP_STATS`: a "CpSlow" line per slow frame (categories against the typical frame). With `KYTY_CP_SAMPLER`: also `cp-slow-*.txt`, stacks of slow frames only |
 | `KYTY_PROTECT_SLOW_US=<µs>` | A "SlowProtect" line per page-protection call over the threshold: size, address, thread, lock wait versus the host call |
 | `KYTY_FPS_LIMIT_HOTKEY=1` | Ctrl+F2 turns a frame cap on mid-run (on in `hybrid-env.cmd`); each change is logged as `marker:fps-limit` in the pace log's waits.csv |
+| `KYTY_CAPTURE_KEY=1` (on in `hybrid-env.cmd`) | **F12 performance capture** of the scene on screen: 20 s (`KYTY_CAPTURE_SECONDS`), beep at start, two at the end, F12 again ends it early. Folder `run-hybrid/captures/cap-<date>-<time>/` with pace.csv, cp-frames.csv (CP categories + faults per frame), counters.csv (profiler events/waits per frame), timestamped CP stacks and samples of the busy threads (`run-hybrid/tools/thread_sampler.exe`; while capturing a frame costs ~1 ms more), and with `KYTY_CAPTURE_GPU_OPS=1` (on) GPU time per pass of one frame every 2 s. `py -3 -I tools/capture_report.py <folder or latest>` explains the slow frames (stages, cadence, what grows). `KYTY_CAPTURE_AT=<s>` starts one capture unattended (agents' smoke runs). Spec: Kyty `src/common/perfCapture.h` |
 
 The plan for finding and fixing the frame-rate costs, with the evidence so far: `docs/fps-measurement-plan.md`.
 
