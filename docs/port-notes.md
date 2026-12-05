@@ -2,6 +2,27 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – kyty_gpu.dll built like Kyty's releases: x86-64-v3, LTO and PGO
+
+Our build had Kyty's slow build options (no `KYTY_MARCH`, no `KYTY_EMULATOR_IPO`, no profile). With the command
+thread's cost spread over many functions (RebindBuffers, ObtainBuffer, binding preparation, no single hot spot),
+whole-program optimization is the matching tool. `tools/build_kyty_variant.cmd` builds variants in their own
+trees; the PGO profile comes from one instrumented menu + gameplay smoke run (the bridge writes the counters every
+20 s, `KYTY_PGO_FILE`). Same scene, rotated normal / optimized / PGO, two runs each (hybrid-run177-182; the scene
+now runs at the game's 60 fps pace, so the command thread's own work per frame is the measure; `CpGaps` wall minus
+its idle/blocked/wait categories):
+
+| | normal (177, 180) | x86-64-v3 + LTO (178, 181) | + PGO (179, 182) |
+|---|---:|---:|---:|
+| command-thread work per frame | 14.2 / 13.9 ms | 11.6 / 11.3 ms | 9.7 / 9.6 ms |
+| draw commit per frame | 8.3 / 8.1 ms | 6.5 / 6.4 ms | 5.3 / 5.4 ms |
+| frames per 10 s | 591 | 600 | 600 |
+| frame p95 / p99 | 18.4-18.3 / 19.9-19.6 ms | 17.5-17.3 / 18.1-17.9 ms | 18.1-17.7 / 18.5 ms |
+
+`tools/build_kyty.cmd` now builds that way (PGO when `work/pgo/kyty.profdata` exists; `tools/train_kyty_pgo.sh`
+makes it). The profile counts Kyty's own code paths, no game data; it stays untracked. The shader cache key is
+unchanged (compile options only).
+
 ## 2026-12-04 – Indirect multi-draws with CPU-written arguments go native (Kyty patch 0001)
 
 After the VirtualQuery fix the user confirmed the stutter was much better, and the command thread was the frame's

@@ -122,7 +122,11 @@ Build (Kyty needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program F
 1. `tools/setup_kyty.sh` once, if `refs/kyty-int21` is missing (Kyty tag + AstroHybrid series + `engine/kyty-patches`).
 2. `cmd //c "tools\\build_kyty.cmd configure"` once; then after each Kyty change
    `cmd //c "tools\\kyty_ninja.cmd -k 0"` (compile) and `cmd //c "tools\\build_kyty.cmd dll"` (link `kyty_gpu.dll`
-   into `work/kyty-gpu`).
+   into `work/kyty-gpu`). The build is x86-64-v3 + LTO, plus PGO with `work/pgo/kyty.profdata` when it exists
+   (command-thread work per gameplay frame 14.0 -> 9.6 ms). `bash tools/train_kyty_pgo.sh` makes that profile
+   (instrumented build, one menu + gameplay smoke run, merge; 15-40 minutes, needs no player); retrain after
+   larger Kyty changes, then `configure` again. `tools/build_kyty_variant.cmd` builds variants in their own trees
+   for A/B runs.
 3. `py -3 -I tools/make_run_hybrid.py` copies the DLL into `run-hybrid/` and rebuilds the shims. After an AnyPS5
    library change: `tools/build_engine.sh libs`, then `py -3 -I tools/make_run_hybrid.py`. After a relinker or
    game-patch change: `tools/relink_hybrid.sh` (checks `tasklist`, hashes, lays out `run-hybrid/`, relinks).
