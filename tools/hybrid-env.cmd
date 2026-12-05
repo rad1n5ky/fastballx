@@ -120,6 +120,13 @@ rem of the GPU (docs/port-notes.md, 2026-12-05). Menu A/B (hybrid-run228/229): 5
 rem one vblank 195 -> 115; the player's runner pitch 54.2 -> 55.8 fps, slow frames 10.8 -> 7.4 %. Set
 rem KYTY_EOP_AHEAD=0 to turn it off, =strict to wait for the GPU while a shared buffer has a GPU write pending.
 if not defined KYTY_EOP_AHEAD set "KYTY_EOP_AHEAD=1"
+rem Dispatch grouping (FastballX, Kyty patch 0001, docs/dispatch-batching.md): the direct dispatches of a run
+rem with nothing between them become one dispatch per program (a batched variant reads each job's data from a
+rem table), keeping the guest's order wherever their memory meets. Verify mode (KYTY_DISPATCH_GROUP=verify,
+rem hybrid-run248): ~222k written spans per 10 s compared with the normal path, no mismatch. Menu A/B,
+rem alternating, last 60 s (ab-group-r1/r2): 57.4/58.6 -> 59.1/59.4 fps, game frame p95 20.6/19.8 -> 19.5/19.2
+rem ms, frames over one vblank 155/83 -> 56/37. Set KYTY_DISPATCH_GROUP=0 to turn it off.
+if not defined KYTY_DISPATCH_GROUP set "KYTY_DISPATCH_GROUP=1"
 
 if exist "%~dp0kyty-preset.cmd" (
     call "%~dp0kyty-preset.cmd"

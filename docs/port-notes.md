@@ -2,6 +2,37 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – Dispatch grouping built and on (`KYTY_DISPATCH_GROUP=1`)
+
+Design and findings: [dispatch-batching.md](dispatch-batching.md), section "As built".
+
+**Verify** (`KYTY_DISPATCH_GROUP=verify`, hybrid-run248, menu): about 222k written spans compared per 10 s,
+0 mismatches.
+
+**Write-range spans were 8 bytes loose on each side** (`WriteRangeEvaluator::AccessSpan`). Buffers without
+atomics now get exact dword spans. This also narrows what the normal path marks as GPU-written.
+
+**Batching** (menu, per 10 s, on): 240k dispatches became 32k batches (7.5 each).
+- Not grouped: 73k with images, and 195k from 14 "address memory" (BDA) programs, which have no variant yet.
+
+**Menu A/B**, alternating off/on, last 60 s (work/scratch/ab-group-r1/r2):
+
+| | off | on |
+|---|---|---|
+| fps | 57.4 / 58.6 | 59.1 / 59.4 |
+| game frame median ms | 17.18 / 16.86 | 16.80 / 16.73 |
+| game frame p95 ms | 20.56 / 19.84 | 19.50 / 19.21 |
+| frames over one vblank | 155 / 83 | 56 / 37 |
+
+- Command thread `disp.*`: about 4.2 to 3.8 ms a frame.
+
+**CP sampler** (hybrid-run249): what the grouping costs per frame.
+- Append: about 0.15 ms (write-range proof, conflict checks).
+- Flush: about 0.23 ms, two thirds of it in `BufferCache::ObtainWrittenBuffer` per window
+  (`PreserveImagesForGpuWrite`, locks).
+
+**Next:** trim the window binding cost, cover the BDA programs, then the wide shot.
+
 ## 2026-12-05 – A1 and dispatch batching measured (nothing built)
 
 **Stream copies** (`KYTY_STREAM_COPY_STATS=1`, hybrid-run232, menu, steady state between frames 3,000 and 3,600):
