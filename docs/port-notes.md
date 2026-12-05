@@ -2,6 +2,40 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – Third capture set: GPU-touched marks per 256 bytes, retired where the sequencer stops
+
+Player captures with the page-level retirement (`work/scratch/user-caps/`): 13:06 wide shot, 13:07 pitch without a
+runner, 13:08 pitch with a runner.
+
+- **Wide shot:** still CP bound (29.8 fps, CP 28.0 ms busy, GPU 8.8 ms). Lockstep reads 5,361 -> 1,117 per second.
+  The log shows 1,519 page marks retired. Of the stops left, 91 % hit pages no transition marked during the
+  capture, so stale, but the pages failed the retire check: 70 % sit beside a 1 KB `BufferDirtyAdd` range whose bytes
+  stay GPU-owned (nothing ever reads them back), and the check asked about the whole page.
+- **Pitch scenes:** GPU 16.1-16.9 ms per frame without a runner (at the 16.7 ms budget), 17.6-18.2 ms with one. Now
+  that frames are counted right, the GPU time is steady (no heavy frame). The runner doubles the dispatches of compute
+  shader `cs:0x6aff9a78726acbd9` (34 -> 67 per frame, 1.3 -> 3.5 ms). Single-workgroup dispatches are slow:
+  `cs:0x6aff9a78` 71 µs with 1 group, `cs:0xaf6fd298` 127 µs, `cs:0x2d8458d5` 38 µs; `cs:0x17052baf` 183 µs at
+  18 groups. Next: what these shaders do and how the recompiler translates them.
+
+**Fix (Kyty `gpuTouchedPages.h`):**
+- Marks are per 256-byte granule. A page summary bit stays set while any granule of the page is marked.
+- The sequencer's register reads use the granule query and read through the backing
+  (`Memory::TryReadBackingDirect`), because the page may be read-protected for GPU-owned bytes elsewhere on it.
+- Command buffers, which are parsed in place, keep the page query.
+- The retire check asks only the exact byte predicates. The tracker's page bit is dropped: it is GPU-dirty exactly
+  when the page holds GPU-dirty bytes.
+- A lockstep read retires its own quiet, clean granules right after the resolver reads them (`RetireRead`).
+- The background sweep halves refused runs down to 1 KB, and re-asks refused pages only every 8th pass.
+- Retirements run inside a sequence window, so the queries never miss a racing mark.
+
+Evidence:
+- Unit tests, including GPU-owned bytes beside clean ones and a refused page that becomes clean.
+- hybrid-run216, verify mode: 159 M untouched queries with 0 mismatches, 6.0 M sequencer verify checks, lockstep
+  reads 5 per 20 s capture (274 with sticky page marks, 47 with granules alone). 46 granules retired, 26 of them on
+  lockstep reads.
+- Self-play runs 217-218: median 16.96 / 17.50 ms, p95 20.83 / 20.94. Runs 210-213 had median 17.42-18.38 and p95
+  21.01-21.76. The wide shot needs the player's test.
+
 ## 2026-12-05 – Second capture set; stale GPU-touched marks retired; GPU op frames counted right
 
 Four more player captures (`work/scratch/user-caps/`): 12:26 pitch with a runner, 12:29 close-up (2 s), 12:29:45

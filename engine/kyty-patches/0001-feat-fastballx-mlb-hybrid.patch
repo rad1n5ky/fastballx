@@ -1046,7 +1046,7 @@ index 4babcd5f..c6db13eb 100644
  // Every record starts with the ring's header; ring.op is always CommandStream::Op::Count ("not a
  // recorder packet": the op ring reuses the CP recorder's ring and its Wrap records).
 diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
-index 3b0cb99a..7dc0bcfb 100644
+index 3b0cb99a..f2efa831 100644
 --- a/src/graphics/guest_gpu/graphicsRun.cpp
 +++ b/src/graphics/guest_gpu/graphicsRun.cpp
 @@ -25,6 +25,7 @@
@@ -1310,27 +1310,29 @@ index 3b0cb99a..7dc0bcfb 100644
  		MaybeFlushIdleGpu();
  	}
  }
-@@ -4310,6 +4438,19 @@ bool CommandProcessor::DeferFlipLabel(void* dst, uint32_t value, bool interrupt)
+@@ -4310,6 +4438,21 @@ bool CommandProcessor::DeferFlipLabel(void* dst, uint32_t value, bool interrupt)
  
  void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
  	g_gpu_timestamp_anchor.store(Sync::ReadReferenceClock(), std::memory_order_relaxed);
 +	// Buffers begun from here on belong to the next guest frame (GpuOpProfiler frames).
 +	CommandStream::g_cp_flips.fetch_add(1, std::memory_order_relaxed);
-+	// The sequencer's GPU-touched pages: retire the marks of pages quiet for a rotation and clean
-+	// now (gpuTouchedPages.h), on the GPU thread at the frame boundary.
++	// The sequencer's GPU-touched granules: retire the marks of granules quiet for a rotation and
++	// clean now (gpuTouchedPages.h), on the GPU thread at the frame boundary.
 +	if (GpuTouched::Enabled() && GpuTouched::RetireEnabled()) {
 +		GpuTouched::g_pages.Sweep(
 +		    [](uint64_t vaddr, uint64_t size) { return LibKernel::Memory::IsGpuRangeRetirable(vaddr, size); },
 +		    512);
 +		static uint32_t sweeps = 0;
 +		if (++sweeps % 3600u == 1u) {
-+			std::printf("GpuTouched: %" PRIu64 " page marks retired so far\n", GpuTouched::g_pages.Retired());
++			std::printf("GpuTouched: %" PRIu64 " granule marks retired so far (%" PRIu64
++			            " after lockstep reads), %" PRIu64 " clean checks\n",
++			            GpuTouched::g_pages.Retired(), GpuTouched::g_pages.ReadRetired(), GpuTouched::g_pages.Calls());
 +		}
 +	}
  	const FlipInfo flip {.handle    = op.handle,
  	                     .index     = op.index,
  	                     .flip_mode = op.flip_mode,
-@@ -4646,8 +4787,16 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
+@@ -4646,8 +4789,16 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
  	}
  	// KYTY_DISPATCH_OVERLAP (render.h): any operation but a direct dispatch (and the verifier's read
  	// checks) may order the dispatches around it: draws, synchronization, labels, waits, flips.
@@ -1349,7 +1351,7 @@ index 3b0cb99a..7dc0bcfb 100644
  	}
  	CommitStats::StepMark(CommitStats::Step::GapOpHead);
  	switch (kind) {
-@@ -4989,7 +5138,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
+@@ -4989,7 +5140,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
  	uint16_t   flags     = 0;
  	if (m_epoch_pending) {
  		flags |= CpSeq::FlagAdvanceEpoch;
@@ -1362,7 +1364,41 @@ index 3b0cb99a..7dc0bcfb 100644
  	}
  	uint64_t begin = 0;
  	uint64_t end   = 0;
-@@ -5135,6 +5288,7 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
+@@ -5120,6 +5275,24 @@ bool CommandProcessor::AwaitPendingWrites(uint64_t begin, uint64_t end) {
+ 	return true;
+ }
+ 
++// The sequencer's direct read of guest bytes no GPU-side transition marked (gpuTouchedPages.h):
++// the backing holds the authoritative bytes, which the serial CP would read too (P3-SEQUENCER.md
++// 2.5). Read through the backing, since GPU-owned bytes elsewhere on the page may have it
++// read-protected; in place only when no granule of its pages is marked. False: read in order.
++static bool TryReadUntouched(uint64_t address, uint64_t size, void* dst) {
++	if (GpuTouched::g_pages.AnyTouched(address, address + size)) {
++		return false;
++	}
++	if (LibKernel::Memory::TryReadBackingDirect(address, dst, size)) {
++		return true;
++	}
++	if (GpuTouched::g_pages.AnyPageTouched(address, address + size)) {
++		return false;
++	}
++	std::memcpy(dst, reinterpret_cast<const void*>(address), size);
++	return true;
++}
++
+ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void* dst) {
+ 	if (size == 0) {
+ 		return true;
+@@ -5127,14 +5300,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
+ 	if (!AwaitPendingWrites(address, address + size)) {
+ 		return false;
+ 	}
+-	if (!GpuTouched::g_pages.AnyTouched(address, address + size)) {
+-		// Never GPU-touched: the backing is authoritative and the read cannot fault
+-		// (gpuTouchedPages.h); the serial CP would read the same bytes (P3-SEQUENCER.md 2.5).
++	if (TryReadUntouched(address, size, dst)) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::CpSeqDirectReads);
+-		std::memcpy(dst, reinterpret_cast<const void*>(address), size);
  		return true;
  	}
  	Profiler::CountFrameEvent(Profiler::FrameEvent::CpSeqLockstepReads);
@@ -1370,7 +1406,30 @@ index 3b0cb99a..7dc0bcfb 100644
  	CpSeq::LockstepReadOp op;
  	op.address     = address;
  	op.size        = size;
-@@ -5171,6 +5325,7 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
+@@ -5145,6 +5316,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
+ 
+ CpSeq::Result CommandProcessor::ExecLockstepRead(const CpSeq::LockstepReadOp& op) {
+ 	ReadGuestForCp(op.address, op.size, reinterpret_cast<void*>(op.destination));
++	// The sequencer stopped for these bytes: retire their stale marks now (gpuTouchedPages.h).
++	if (GpuTouched::Enabled() && GpuTouched::RetireEnabled()) {
++		GpuTouched::g_pages.RetireRead(op.address, op.address + op.size, [](uint64_t vaddr, uint64_t size) {
++			return LibKernel::Memory::IsGpuRangeRetirable(vaddr, size);
++		});
++	}
+ 	return {};
+ }
+ 
+@@ -5158,7 +5335,8 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
+ 	if (!AwaitPendingWrites(rest_begin, rest_end)) {
+ 		return false;
+ 	}
+-	if (cursor.copy == nullptr && !GpuTouched::g_pages.AnyTouched(rest_begin, rest_end)) {
++	// Parsed in place: no granule of its pages may be marked (an in-place read may fault).
++	if (cursor.copy == nullptr && !GpuTouched::g_pages.AnyPageTouched(rest_begin, rest_end)) {
+ 		cursor.checked_epoch = m_barrier_epoch;
+ 		return true;
+ 	}
+@@ -5171,6 +5349,7 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
  	// GPU-touched command bytes (or a copy a CP write made stale): the resolver copies the rest
  	// of the buffer at this point of the stream.
  	Profiler::CountFrameEvent(Profiler::FrameEvent::CpSeqLockstepBuffers);
@@ -1378,7 +1437,30 @@ index 3b0cb99a..7dc0bcfb 100644
  	auto copy = std::make_shared<std::vector<uint32_t>>(rest_dw);
  	CpSeq::LockstepReadOp op;
  	op.address     = rest_begin;
-@@ -5804,6 +5959,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5601,7 +5780,7 @@ bool CommandProcessor::CheckCommandBytesPrefetch(Pm4Execution::BufferCursor& cur
+ 	const bool readable =
+ 	    !PrefetchOverlaps(rest_begin, rest_end) &&
+ 	    (cursor.copy != nullptr ? cursor.checked_epoch != 0
+-	                            : !GpuTouched::g_pages.AnyTouched(rest_begin, rest_end));
++	                            : !GpuTouched::g_pages.AnyPageTouched(rest_begin, rest_end));
+ 	if (!readable) {
+ 		// A pending CP write over the rest, GPU-touched bytes (the real parse reads them in
+ 		// lockstep), or a copy a CP write made stale.
+@@ -5616,12 +5795,10 @@ bool CommandProcessor::ReadGuestForPrefetch(uint64_t address, uint64_t size, voi
+ 	if (size == 0) {
+ 		return true;
+ 	}
+-	if (PrefetchOverlaps(address, address + size) ||
+-	    GpuTouched::g_pages.AnyTouched(address, address + size)) {
++	if (PrefetchOverlaps(address, address + size) || !TryReadUntouched(address, size, dst)) {
+ 		StopPrefetch(Profiler::FrameEvent::CpSeqPrefetchStopRead);
+ 		return false;
+ 	}
+-	std::memcpy(dst, reinterpret_cast<const void*>(address), size);
+ 	return true;
+ }
+ 
+@@ -5804,6 +5981,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  				if (elapsed < CpSeq::ResolverSpinNs()) {
  					continue;
  				}
@@ -1390,7 +1472,7 @@ index 3b0cb99a..7dc0bcfb 100644
  				if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
  					break;
  				}
-@@ -5846,6 +6006,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5846,6 +6028,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  			sequencer.NoteExecuted(sequence + 1u);
  			continue;
  		}
@@ -1402,7 +1484,7 @@ index 3b0cb99a..7dc0bcfb 100644
  		if (kind == CpSeq::OpKind::StreamEnd) {
  			EXIT_IF(view.As<CpSeq::StreamEndOp>().submission != submission);
  			if (m_verifier != nullptr && m_verifier->Follows(submission)) {
-@@ -5879,7 +6044,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5879,7 +6066,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  		}
  		// The back's per-packet work of the packets parsed since the previous op.
  		if ((header.flags & CpSeq::FlagAdvanceEpoch) != 0) {
@@ -2010,10 +2092,10 @@ index 00000000..2c4c43b0
 +
 +} // namespace Libs::Graphics::GpuTouched
 diff --git a/src/graphics/host_gpu/gpuTouchedPages.h b/src/graphics/host_gpu/gpuTouchedPages.h
-index f0416c76..1b9c5bb9 100644
+index f0416c76..353b8ac9 100644
 --- a/src/graphics/host_gpu/gpuTouchedPages.h
 +++ b/src/graphics/host_gpu/gpuTouchedPages.h
-@@ -4,24 +4,50 @@
+@@ -4,109 +4,149 @@
  #include <algorithm>
  #include <array>
  #include <atomic>
@@ -2030,62 +2112,88 @@ index f0416c76..1b9c5bb9 100644
 -// observable, and never cleared.
 +#include "common/perfCapture.h"
 +
-+// P3b (KYTY_CP_SEQ=1, Profiling/analysis/P3-SEQUENCER.md §2.5 (c)): a page bitmap of the guest
-+// address space, one bit per 4 KiB page, set for every page a GPU-side transition touched: the
++// P3b (KYTY_CP_SEQ=1, Profiling/analysis/P3-SEQUENCER.md §2.5 (c)): a bitmap of the guest address
++// space, one bit per 256-byte granule, set for every granule a GPU-side transition touched: the
 +// coherence-log sources that can make the exact clean predicate report a range unclean (buffer
 +// GPU-dirty ranges, tracker GPU marks, GPU-modified images, backing publications). Bits are set
-+// inside Coherence::Log::Append, before the transition becomes observable.
- //
- // The sequencer thread reads guest memory (command bytes, register-indirect pairs) directly only
--// when none of the pages was ever touched: then the backing held the authoritative bytes when it
--// looked, and reading it never faults. Otherwise the resolver reads them in order (lockstep).
-+// when none of the pages is marked: then the backing held the authoritative bytes when it looked,
-+// and reading it never faults. Otherwise the resolver reads them in order (lockstep).
++// inside Coherence::Log::Append, before the transition becomes observable. A page summary (one bit
++// per 4 KiB page, set when any granule of the page is marked) answers page-level questions.
++//
++// The sequencer thread reads guest memory directly only when none of it is marked: then the
++// backing held the authoritative bytes when it looked. Two queries:
++// - AnyTouched (granules): whether the backing may not hold the authoritative bytes. A read that
++//   passes it reads the backing (Memory::TryReadBackingDirect): the page itself may still be
++//   read-protected for GPU-owned bytes elsewhere on it.
++// - AnyPageTouched (pages): additionally whether an in-place read of the guest address may fault
++//   (protection is per page, and a protected page holds GPU-owned bytes, which stay marked). Used
++//   where the bytes are read in place (command buffers parsed where they are).
++// Otherwise the resolver reads them in order (lockstep).
 +//
 +// Retiring stale marks (KYTY_CP_SEQ_TOUCHED_RETIRE, default on; 0 = the original sticky bitmap).
-+// Upstream the bits were never cleared. In MLB the game reuses memory: a 1 KB buffer a shader
-+// wrote once keeps its 4 KiB page marked for the rest of the run, and register pairs the CPU
-+// writes there later (or elsewhere on the page) all stop the sequencer (FastballX
-+// docs/port-notes.md 2026-12-05: 94 % of the lockstep reads hit pages no transition marked again
-+// for 20 s; wide shots 5,400 stops/s, CP 33 ms per frame). So each mark also sets a bit in the
-+// current of two "recent" bitmaps, and the GPU thread (Sweep, at each executed guest flip) clears
-+// a page's main bit only when neither recent bitmap has it (no mark for at least one rotation,
-+// RetireFlips flips) and the exact predicates call the page clean (the caller's predicate, the
-+// same ones a resolver read uses). The recent bitmaps rotate every RetireFlips flips.
++// Upstream the bits were never cleared, per 4 KiB page. In MLB the game reuses memory: a 1 KB
++// buffer a shader wrote once kept its page marked for the rest of the run, and register pairs the
++// CPU writes there later (or elsewhere on the page) all stopped the sequencer (FastballX
++// docs/port-notes.md 2026-12-05: wide shots 5,400 stops/s, CP 28 ms per frame; with page-level
++// retirement still 1,100/s, 70 % of them beside a 1 KB range whose bytes stay GPU-owned because
++// nothing reads them back). So each mark also sets its granules in the current of two "recent"
++// bitmaps, and the GPU thread (Sweep, at each executed guest flip) clears a granule's main bit
++// only when neither recent bitmap has it (no mark for at least one rotation, RetireFlips flips)
++// and the exact predicates call it clean (the caller's predicate, byte-exact: the same ones a
++// resolver read uses). The recent bitmaps rotate every RetireFlips flips. A page's summary bit is
++// cleared when it has no marked granule left.
+ //
+-// The sequencer thread reads guest memory (command bytes, register-indirect pairs) directly only
+-// when none of the pages was ever touched: then the backing held the authoritative bytes when it
+-// looked, and reading it never faults. Otherwise the resolver reads them in order (lockstep).
++// Why this is as safe as the sticky bitmap:
++// - A retired granule is clean when retired, and every later transition that could make it
++//   unclean marks it again before becoming observable (the invariant the sticky bitmap relies on
++//   for the granules it never saw).
++// - Retirements run inside a sequence window (m_retiring odd); AnyTouched and AnyPageTouched read
++//   the bitmaps between two reads of the sequence and answer "touched" when a retirement ran
++//   meanwhile. A mark racing a retirement is never lost: Mark sets its recent bits, then the main
++//   bits, then the summary; Retire clears main bits, then re-reads the recent bits and restores the
++//   ones a mark set meanwhile, and clears a summary bit only when the page has no main bit, then
++//   re-reads the page and restores it (seq_cst throughout). A rotation clears the older recent
++//   bitmap only after a full period, by which time any mark that wrote it has also set its main
++//   bits.
++// - Ops between the resolver and the sequencer have not run yet, so their marks are not visible
++//   to either design; a guest that reads with the CP what a GPU write produced orders the two with
++//   a wait, and a wait is an ordering point (the sequencer stops until the resolver catches up).
  //
 -// Two levels: 4096 leaves of 64 GiB (48-bit addresses), each 2 MiB of bits, allocated on first
 -// mark and never freed. A mark of an unknown range sets the universe flag: every read is then
 -// done in lockstep. Marks and checks are lock-free (seq_cst), from any thread.
-+// Why this is as safe as the sticky bitmap:
-+// - A retired page is clean when retired, and every later transition that could make it unclean
-+//   marks it again before becoming observable (the invariant the sticky bitmap relies on for the
-+//   pages it never saw).
-+// - A mark racing a retirement is never lost: Mark sets the recent bit, then the main bit; Sweep
-+//   clears the main bit, then re-reads the recent bit and restores the main bit when it is set;
-+//   AnyTouched checks the main bit and, when that is clear, both recent bitmaps (seq_cst
-+//   throughout). A rotation clears the older recent bitmap only after a full period, by which time
-+//   any mark that wrote it has also set the main bit.
-+// - Ops between the resolver and the sequencer have not run yet, so their marks are not visible
-+//   to either design; a guest that reads with the CP what a GPU write produced orders the two with
-+//   a wait, and a wait is an ordering point (the sequencer stops until the resolver catches up).
-+//
-+// Two levels per bitmap: 4096 leaves of 64 GiB (48-bit addresses), each 2 MiB of bits, allocated
-+// on first mark and never freed. A mark of an unknown range sets the universe flag: every read is
-+// then done in lockstep. Marks and checks are lock-free (seq_cst), from any thread.
++// Two levels per bitmap: 65,536 leaves of 4 GiB (48-bit addresses), allocated on first mark and
++// never freed (granules: 2 MiB of bits per leaf, pages 128 KiB). A mark of an unknown range sets
++// the universe flag: every read is then done in lockstep. Marks and checks are lock-free
++// (seq_cst), from any thread.
  namespace Libs::Graphics::GpuTouched {
  
- inline constexpr uint32_t PageShift     = 12u;
-@@ -30,56 +56,39 @@ inline constexpr uint32_t LeafCount     = 1u << (48u - LeafShift);
- inline constexpr uint64_t PagesPerLeaf  = uint64_t {1} << (LeafShift - PageShift);
- inline constexpr uint64_t WordsPerLeaf  = PagesPerLeaf / 64u;
+-inline constexpr uint32_t PageShift     = 12u;
+-inline constexpr uint32_t LeafShift     = 36u; // 64 GiB per leaf
+-inline constexpr uint32_t LeafCount     = 1u << (48u - LeafShift);
+-inline constexpr uint64_t PagesPerLeaf  = uint64_t {1} << (LeafShift - PageShift);
+-inline constexpr uint64_t WordsPerLeaf  = PagesPerLeaf / 64u;
++inline constexpr uint32_t PageShift       = 12u;
++inline constexpr uint32_t GranuleShift    = 8u; // 256 bytes
++inline constexpr uint32_t GranulesPerPage = 1u << (PageShift - GranuleShift);
++inline constexpr uint32_t LeafShift       = 32u; // 4 GiB per leaf
++inline constexpr uint32_t LeafCount       = 1u << (48u - LeafShift);
  
 -class Pages {
-+// One page bitmap.
++static_assert(GranulesPerPage <= 64u && 64u % GranulesPerPage == 0u);
++
++// One bitmap of units of 1 << UnitShift bytes.
++template <uint32_t UnitShift>
 +class Bitmap {
  public:
 -	Pages() = default;
 -	~Pages() {
 +	using Word = std::atomic<uint64_t>;
++
++	static constexpr uint64_t UnitsPerLeaf = uint64_t {1} << (LeafShift - UnitShift);
++	static constexpr uint64_t WordsPerLeaf = UnitsPerLeaf / 64u;
 +
 +	Bitmap() = default;
 +	~Bitmap() {
@@ -2109,17 +2217,23 @@ index f0416c76..1b9c5bb9 100644
 -		}
 -		auto       page = begin >> PageShift;
 -		const auto last = (end - 1u) >> PageShift;
-+	// Sets the bits of pages [page, last]. True when one was not set before.
-+	bool Set(uint64_t page, uint64_t last) noexcept {
-+		bool fresh = false;
- 		while (page <= last) {
- 			auto*      words = Leaf(page >> (LeafShift - PageShift), true);
- 			const auto first = page & (PagesPerLeaf - 1u);
- 			// Pages of this leaf up to `last`.
- 			const auto count = std::min<uint64_t>(last - page + 1u, PagesPerLeaf - first);
+-		while (page <= last) {
+-			auto*      words = Leaf(page >> (LeafShift - PageShift), true);
+-			const auto first = page & (PagesPerLeaf - 1u);
+-			// Pages of this leaf up to `last`.
+-			const auto count = std::min<uint64_t>(last - page + 1u, PagesPerLeaf - first);
 -			SetBits(words, first, count);
+-			page += count;
++	// Sets the bits of units [unit, last]. True when one was not set before.
++	bool Set(uint64_t unit, uint64_t last) noexcept {
++		bool fresh = false;
++		while (unit <= last) {
++			auto*      words = Leaf(unit / UnitsPerLeaf, true);
++			const auto first = unit & (UnitsPerLeaf - 1u);
++			// Units of this leaf up to `last`.
++			const auto count = std::min<uint64_t>(last - unit + 1u, UnitsPerLeaf - first);
 +			fresh |= SetBits(words, first, count);
- 			page += count;
++			unit += count;
  		}
 +		return fresh;
  	}
@@ -2137,46 +2251,58 @@ index f0416c76..1b9c5bb9 100644
 -		}
 -		auto       page = begin >> PageShift;
 -		const auto last = (end - 1u) >> PageShift;
-+	[[nodiscard]] bool Any(uint64_t page, uint64_t last) const noexcept {
- 		while (page <= last) {
+-		while (page <= last) {
 -			const auto* words = m_leaves[page >> (LeafShift - PageShift)].load(
 -			    std::memory_order_seq_cst);
 -			const auto first = page & (PagesPerLeaf - 1u);
 -			const auto count = std::min<uint64_t>(last - page + 1u, PagesPerLeaf - first);
-+			const auto* words = m_leaves[page >> (LeafShift - PageShift)].load(std::memory_order_seq_cst);
-+			const auto  first = page & (PagesPerLeaf - 1u);
-+			const auto  count = std::min<uint64_t>(last - page + 1u, PagesPerLeaf - first);
++	[[nodiscard]] bool Any(uint64_t unit, uint64_t last) const noexcept {
++		while (unit <= last) {
++			const auto* words = m_leaves[unit / UnitsPerLeaf].load(std::memory_order_seq_cst);
++			const auto  first = unit & (UnitsPerLeaf - 1u);
++			const auto  count = std::min<uint64_t>(last - unit + 1u, UnitsPerLeaf - first);
  			if (words != nullptr && AnyBits(words, first, count)) {
  				return true;
  			}
-@@ -88,25 +97,30 @@ public:
+-			page += count;
++			unit += count;
+ 		}
  		return false;
  	}
  
 -	[[nodiscard]] bool Universe() const noexcept {
 -		return m_universe.load(std::memory_order_seq_cst);
-+	// The word of 64 pages starting at `page` (a multiple of 64), or nullptr when its leaf does not
-+	// exist.
-+	[[nodiscard]] Word* WordAt(uint64_t page) const noexcept {
-+		auto* words = m_leaves[page >> (LeafShift - PageShift)].load(std::memory_order_seq_cst);
-+		return words != nullptr ? &words[(page & (PagesPerLeaf - 1u)) >> 6u] : nullptr;
++	// The word holding `unit` (its 64-unit group), or nullptr when its leaf does not exist.
++	[[nodiscard]] Word* WordAt(uint64_t unit) const noexcept {
++		auto* words = m_leaves[unit / UnitsPerLeaf].load(std::memory_order_seq_cst);
++		return words != nullptr ? &words[(unit & (UnitsPerLeaf - 1u)) >> 6u] : nullptr;
  	}
  
 -	// Tests only.
 -	void ResetForTest() noexcept {
-+	[[nodiscard]] bool LeafExists(uint32_t leaf) const noexcept {
-+		return m_leaves[leaf].load(std::memory_order_seq_cst) != nullptr;
+-		for (auto& leaf: m_leaves) {
+-			if (auto* words = leaf.load(std::memory_order_relaxed); words != nullptr) {
+-				for (uint64_t i = 0; i < WordsPerLeaf; i++) {
+-					words[i].store(0, std::memory_order_relaxed);
++	// Leaves in the order they were created: LiveLeaf(i) is the leaf index plus one, or 0 while the
++	// creating thread has not published it yet.
++	[[nodiscard]] uint32_t LiveCount() const noexcept {
++		return std::min<uint32_t>(m_live_count.load(std::memory_order_seq_cst), LeafCount);
++	}
++	[[nodiscard]] uint32_t LiveLeaf(uint32_t i) const noexcept {
++		return m_live[i].load(std::memory_order_seq_cst);
 +	}
 +
 +	void Clear() noexcept {
- 		for (auto& leaf: m_leaves) {
--			if (auto* words = leaf.load(std::memory_order_relaxed); words != nullptr) {
-+			if (auto* words = leaf.load(std::memory_order_seq_cst); words != nullptr) {
- 				for (uint64_t i = 0; i < WordsPerLeaf; i++) {
--					words[i].store(0, std::memory_order_relaxed);
-+					if (words[i].load(std::memory_order_relaxed) != 0) {
-+						words[i].store(0, std::memory_order_seq_cst);
-+					}
++		for (uint32_t i = 0, n = LiveCount(); i < n; i++) {
++			const auto leaf = LiveLeaf(i);
++			auto*      words = leaf != 0 ? m_leaves[leaf - 1u].load(std::memory_order_seq_cst) : nullptr;
++			if (words == nullptr) {
++				continue; // being published: its bits stay (only ever conservative)
++			}
++			for (uint64_t w = 0; w < WordsPerLeaf; w++) {
++				if (words[w].load(std::memory_order_relaxed) != 0) {
++					words[w].store(0, std::memory_order_seq_cst);
  				}
  			}
  		}
@@ -2189,7 +2315,15 @@ index f0416c76..1b9c5bb9 100644
  	Word* Leaf(uint64_t index, bool create) noexcept {
  		auto* words = m_leaves[index].load(std::memory_order_seq_cst);
  		if (words != nullptr || !create) {
-@@ -121,18 +135,20 @@ private:
+@@ -115,24 +155,28 @@ private:
+ 		auto* fresh    = new Word[WordsPerLeaf] {};
+ 		Word* expected = nullptr;
+ 		if (m_leaves[index].compare_exchange_strong(expected, fresh, std::memory_order_seq_cst)) {
++			const auto slot = m_live_count.fetch_add(1, std::memory_order_seq_cst);
++			m_live[slot].store(static_cast<uint32_t>(index) + 1u, std::memory_order_seq_cst);
+ 			return fresh;
+ 		}
+ 		delete[] fresh;
  		return expected;
  	}
  
@@ -2197,12 +2331,16 @@ index f0416c76..1b9c5bb9 100644
 +	static bool SetBits(Word* words, uint64_t first, uint64_t count) noexcept {
 +		bool fresh = false;
  		while (count != 0) {
- 			const auto bit   = first & 63u;
- 			const auto take  = std::min<uint64_t>(count, 64u - bit);
- 			const auto mask  = (take == 64u ? ~uint64_t {0} : ((uint64_t {1} << take) - 1u)) << bit;
- 			auto&      word  = words[first >> 6u];
+-			const auto bit   = first & 63u;
+-			const auto take  = std::min<uint64_t>(count, 64u - bit);
+-			const auto mask  = (take == 64u ? ~uint64_t {0} : ((uint64_t {1} << take) - 1u)) << bit;
+-			auto&      word  = words[first >> 6u];
 -			if ((word.load(std::memory_order_relaxed) & mask) != mask) {
 -				word.fetch_or(mask, std::memory_order_seq_cst);
++			const auto bit  = first & 63u;
++			const auto take = std::min<uint64_t>(count, 64u - bit);
++			const auto mask = (take == 64u ? ~uint64_t {0} : ((uint64_t {1} << take) - 1u)) << bit;
++			auto&      word = words[first >> 6u];
 +			if ((word.load(std::memory_order_seq_cst) & mask) != mask) {
 +				fresh |= (word.fetch_or(mask, std::memory_order_seq_cst) & mask) != mask;
  			}
@@ -2213,11 +2351,15 @@ index f0416c76..1b9c5bb9 100644
  	}
  
  	static bool AnyBits(const Word* words, uint64_t first, uint64_t count) noexcept {
-@@ -150,7 +166,181 @@ private:
+@@ -149,8 +193,391 @@ private:
+ 		return false;
  	}
  
- 	std::array<std::atomic<Word*>, LeafCount> m_leaves {};
+-	std::array<std::atomic<Word*>, LeafCount> m_leaves {};
 -	std::atomic<bool>                        m_universe {false};
++	std::array<std::atomic<Word*>, LeafCount>    m_leaves {};
++	std::array<std::atomic<uint32_t>, LeafCount> m_live {};
++	std::atomic<uint32_t>                        m_live_count {0};
 +};
 +
 +// Whether stale marks are retired (KYTY_CP_SEQ_TOUCHED_RETIRE, default on).
@@ -2231,7 +2373,10 @@ index f0416c76..1b9c5bb9 100644
 +
 +class Pages {
 +public:
-+	// Flips per rotation of the recent bitmaps; a page is retired after at least this many flips
++	using Granules = Bitmap<GranuleShift>;
++	using PageMap  = Bitmap<PageShift>;
++
++	// Flips per rotation of the recent bitmaps; a granule is retired after at least this many flips
 +	// without a mark.
 +	static constexpr uint32_t RetireFlips = 30;
 +
@@ -2239,8 +2384,8 @@ index f0416c76..1b9c5bb9 100644
 +	Pages(const Pages&)            = delete;
 +	Pages& operator=(const Pages&) = delete;
 +
-+	// Marks every page of [begin, end). end = UINT64_MAX or a range beyond 48 bits: universe.
-+	// True when a page was not marked before.
++	// Marks every granule of [begin, end). end = UINT64_MAX or a range beyond 48 bits: universe.
++	// True when a granule was not marked before.
 +	bool Mark(uint64_t begin, uint64_t end) noexcept {
 +		if (begin >= end) {
 +			return false;
@@ -2248,101 +2393,72 @@ index f0416c76..1b9c5bb9 100644
 +		if (end > (uint64_t {1} << 48u)) {
 +			return !m_universe.exchange(true, std::memory_order_seq_cst);
 +		}
-+		const auto page = begin >> PageShift;
-+		const auto last = (end - 1u) >> PageShift;
++		const auto granule = begin >> GranuleShift;
++		const auto last    = (end - 1u) >> GranuleShift;
 +		if (RetireEnabled()) {
-+			// The recent bit first: a retirement racing this mark sees it (Sweep).
-+			m_recent[m_current.load(std::memory_order_seq_cst) & 1u].Set(page, last);
++			// The recent bits first: a retirement racing this mark sees them (Retire).
++			m_recent[m_current.load(std::memory_order_seq_cst) & 1u].Set(granule, last);
 +		}
-+		return m_main.Set(page, last);
++		const bool fresh = m_main.Set(granule, last);
++		m_summary.Set(begin >> PageShift, (end - 1u) >> PageShift);
++		return fresh;
 +	}
 +
-+	// Whether any page of [begin, end) is marked (or the universe flag is set).
++	// Whether any granule of [begin, end) is marked (or the universe flag is set): the backing may
++	// not hold the authoritative bytes.
 +	[[nodiscard]] bool AnyTouched(uint64_t begin, uint64_t end) const noexcept {
-+		if (m_universe.load(std::memory_order_seq_cst)) {
-+			return true;
-+		}
-+		if (begin >= end) {
-+			return false;
-+		}
-+		if (end > (uint64_t {1} << 48u)) {
-+			return true;
-+		}
-+		const auto page = begin >> PageShift;
-+		const auto last = (end - 1u) >> PageShift;
-+		if (m_main.Any(page, last)) {
-+			return true;
-+		}
-+		// A mark racing a retirement shows in a recent bitmap first.
-+		return RetireEnabled() && (m_recent[0].Any(page, last) || m_recent[1].Any(page, last));
++		return Query(begin, end, false);
++	}
++
++	// Whether any page of [begin, end) has a marked granule: an in-place read may also fault.
++	[[nodiscard]] bool AnyPageTouched(uint64_t begin, uint64_t end) const noexcept {
++		return Query(begin, end, true);
 +	}
 +
 +	[[nodiscard]] bool Universe() const noexcept {
 +		return m_universe.load(std::memory_order_seq_cst);
 +	}
 +
-+	// GPU thread, at each executed guest flip: retires the pages of one slice of the main bitmap
-+	// that no mark touched for a rotation and that `clean(vaddr, size)` (the exact predicates of a
-+	// resolver read, GPU thread) calls clean; rotates the recent bitmaps every RetireFlips calls.
-+	// At most `budget` predicate calls. Returns the pages retired.
++	// GPU thread, at each executed guest flip: retires the granules of one slice of the page
++	// summary that no mark touched for a rotation and that `clean(vaddr, size)` (the exact
++	// predicates of a resolver read, GPU thread) calls clean; rotates the recent bitmaps every
++	// RetireFlips calls. At most `budget` predicate calls. Returns the granules retired.
 +	template <typename Clean>
 +	uint64_t Sweep(Clean&& clean, uint32_t budget) noexcept {
 +		if (!RetireEnabled() || m_universe.load(std::memory_order_seq_cst)) {
 +			return 0;
 +		}
 +		uint64_t retired = 0;
-+		// One slice of the main bitmap per call: each live leaf once per RetireFlips calls.
-+		constexpr uint64_t SliceWords = (WordsPerLeaf + RetireFlips - 1u) / RetireFlips;
++		// One slice of the summary per call: each live leaf once per RetireFlips calls.
++		constexpr uint64_t SliceWords = (PageMap::WordsPerLeaf + RetireFlips - 1u) / RetireFlips;
 +		const auto         current    = m_current.load(std::memory_order_seq_cst) & 1u;
-+		auto               leaf       = m_cursor_leaf;
-+		for (uint32_t n = 0; n < LeafCount && !m_main.LeafExists(leaf); n++) {
-+			leaf          = (leaf + 1u) % LeafCount;
-+			m_cursor_word = 0;
-+		}
-+		if (m_main.LeafExists(leaf)) {
-+			const auto base = uint64_t {leaf} << (LeafShift - PageShift);
-+			const auto stop = std::min<uint64_t>(WordsPerLeaf, m_cursor_word + SliceWords);
-+			auto       w    = m_cursor_word;
-+			for (; w < stop && budget != 0; w++) {
-+				const auto page = base + (w << 6u);
-+				auto*      main = m_main.WordAt(page);
-+				auto       bits = main->load(std::memory_order_seq_cst);
-+				if (bits == 0) {
-+					continue;
-+				}
-+				const auto* r0 = m_recent[0].WordAt(page);
-+				const auto* r1 = m_recent[1].WordAt(page);
-+				bits &= ~((r0 != nullptr ? r0->load(std::memory_order_seq_cst) : 0) |
-+				          (r1 != nullptr ? r1->load(std::memory_order_seq_cst) : 0));
-+				// Runs of quiet pages, one predicate call per run.
-+				while (bits != 0 && budget != 0) {
-+					const auto first = static_cast<uint32_t>(std::countr_zero(bits));
-+					const auto run   = static_cast<uint32_t>(std::countr_one(bits >> first));
-+					const auto mask  = (run == 64u ? ~uint64_t {0} : ((uint64_t {1} << run) - 1u)) << first;
-+					bits &= ~mask;
-+					budget--;
-+					const auto vaddr = (page + first) << PageShift;
-+					if (clean(vaddr, uint64_t {run} << PageShift)) {
-+						retired += Retire(main, page, mask, current);
-+					} else if (run > 1) {
-+						// Page by page within the budget: one dirty page keeps only itself.
-+						for (uint32_t i = 0; i < run && budget != 0; i++) {
-+							budget--;
-+							if (clean(vaddr + (uint64_t {i} << PageShift), uint64_t {1} << PageShift)) {
-+								retired += Retire(main, page, uint64_t {1} << (first + i), current);
-+							}
-+						}
-+					}
-+				}
-+			}
-+			// Out of budget: the next call starts again at the word it stopped in.
-+			m_cursor_word = w;
-+			if (m_cursor_word >= WordsPerLeaf) {
++		const auto         live       = m_summary.LiveCount();
++		if (live != 0) {
++			if (m_cursor_live >= live) {
++				m_cursor_live = 0;
 +				m_cursor_word = 0;
-+				leaf          = (leaf + 1u) % LeafCount;
++				m_pass++;
++			}
++			if (const auto leaf = m_summary.LiveLeaf(m_cursor_live); leaf != 0) {
++				const auto base = uint64_t {leaf - 1u} * PageMap::UnitsPerLeaf;
++				const auto stop = std::min<uint64_t>(PageMap::WordsPerLeaf, m_cursor_word + SliceWords);
++				auto       w    = m_cursor_word;
++				while (w < stop) {
++					retired += SweepWord(base + (w << 6u), clean, budget, current);
++					if (budget == 0) {
++						break; // the next call starts again in this word
++					}
++					w++;
++				}
++				m_cursor_word = w;
++			} else {
++				m_cursor_word = PageMap::WordsPerLeaf; // not published yet: the next leaf
++			}
++			if (m_cursor_word >= PageMap::WordsPerLeaf) {
++				m_cursor_word = 0;
++				m_cursor_live++;
 +			}
 +		}
-+		m_cursor_leaf = leaf;
 +		if (++m_flips >= RetireFlips) {
 +			// Rotate: the older recent bitmap is emptied and becomes the current one. Its marks are at
 +			// least RetireFlips flips old and all set their main bits long ago.
@@ -2355,48 +2471,281 @@ index f0416c76..1b9c5bb9 100644
 +		return retired;
 +	}
 +
++	// GPU thread, after the resolver read [begin, end) in order (a lockstep read: the sequencer
++	// stopped for it): retires the granules of the read that no mark touched for a rotation when
++	// `clean` calls them clean now. These are the marks that cost, so they do not wait for the
++	// sweep. One predicate call per page of the read (at most MaxReadPages). Returns the granules
++	// retired.
++	static constexpr uint32_t MaxReadPages = 16;
++
++	template <typename Clean>
++	uint64_t RetireRead(uint64_t begin, uint64_t end, Clean&& clean) noexcept {
++		if (!RetireEnabled() || m_universe.load(std::memory_order_seq_cst) || begin >= end ||
++		    end > (uint64_t {1} << 48u)) {
++			return 0;
++		}
++		const auto current = m_current.load(std::memory_order_seq_cst) & 1u;
++		const auto first_g = begin >> GranuleShift;
++		const auto last_g  = (end - 1u) >> GranuleShift;
++		const auto last_p  = std::min<uint64_t>((end - 1u) >> PageShift, (begin >> PageShift) + MaxReadPages - 1u);
++		uint64_t   retired = 0;
++		for (auto page = begin >> PageShift; page <= last_p; page++) {
++			const auto page_g = page * GranulesPerPage;
++			const auto lo     = static_cast<uint32_t>(std::max(first_g, page_g) - page_g);
++			const auto hi     = static_cast<uint32_t>(std::min(last_g, page_g + GranulesPerPage - 1u) - page_g);
++			const auto span   = ((uint64_t {1} << (hi - lo + 1u)) - 1u) << lo;
++			const auto quiet  = PageGranules(m_main, page) & span & ~Busy(page);
++			if (quiet == 0) {
++				continue;
++			}
++			m_calls++;
++			const auto f = static_cast<uint32_t>(std::countr_zero(quiet));
++			const auto l = 63u - static_cast<uint32_t>(std::countl_zero(quiet));
++			if (clean((page << PageShift) + (uint64_t {f} << GranuleShift), uint64_t {l - f + 1u} << GranuleShift)) {
++				retired += Retire(page, quiet, current);
++			}
++		}
++		m_read_retired += retired;
++		m_retired += retired;
++		return retired;
++	}
++
++	// Granules retired so far (all, and by RetireRead), and predicate calls (GPU thread).
 +	[[nodiscard]] uint64_t Retired() const noexcept {
 +		return m_retired;
++	}
++	[[nodiscard]] uint64_t ReadRetired() const noexcept {
++		return m_read_retired;
++	}
++	[[nodiscard]] uint64_t Calls() const noexcept {
++		return m_calls;
 +	}
 +
 +	// Tests only.
 +	void ResetForTest() noexcept {
 +		m_main.Clear();
++		m_summary.Clear();
 +		m_recent[0].Clear();
 +		m_recent[1].Clear();
++		m_refused.Clear();
 +		m_universe.store(false, std::memory_order_seq_cst);
 +	}
 +
 +private:
-+	// Clears `mask` of the main word, then restores the pages a racing mark set meanwhile (its
-+	// recent bit, set before its main bit). Returns the pages retired.
-+	uint64_t Retire(Bitmap::Word* main, uint64_t page, uint64_t mask, uint32_t current) noexcept {
-+		main->fetch_and(~mask, std::memory_order_seq_cst);
-+		uint64_t raced = 0;
-+		for (const auto* recent: {m_recent[current].WordAt(page), m_recent[current ^ 1u].WordAt(page)}) {
-+			if (recent != nullptr) {
-+				raced |= recent->load(std::memory_order_seq_cst) & mask;
-+			}
++	static constexpr uint64_t PageGranuleMask = (uint64_t {1} << GranulesPerPage) - 1u;
++
++	[[nodiscard]] bool Query(uint64_t begin, uint64_t end, bool pages) const noexcept {
++		if (m_universe.load(std::memory_order_seq_cst)) {
++			return true;
 +		}
-+		if (raced != 0) {
-+			main->fetch_or(raced, std::memory_order_seq_cst);
++		if (begin >= end) {
++			return false;
 +		}
-+		return static_cast<uint64_t>(std::popcount(mask & ~raced));
++		if (end > (uint64_t {1} << 48u)) {
++			return true;
++		}
++		const auto before = m_retiring.load(std::memory_order_seq_cst);
++		bool       any    = m_summary.Any(begin >> PageShift, (end - 1u) >> PageShift);
++		if (any && !pages) {
++			any = m_main.Any(begin >> GranuleShift, (end - 1u) >> GranuleShift);
++		}
++		if (any) {
++			return true;
++		}
++		// A retirement that ran meanwhile may have hidden a mark for a moment: touched.
++		const auto after = m_retiring.load(std::memory_order_seq_cst);
++		return (before & 1u) != 0 || before != after;
 +	}
 +
-+	Bitmap                m_main;
-+	std::array<Bitmap, 2> m_recent;
-+	std::atomic<uint32_t> m_current {0};
-+	std::atomic<bool>     m_universe {false};
++	// The granule bits of `page` (GranulesPerPage of them) in `map`, and where they sit.
++	static uint64_t PageGranules(const Granules& map, uint64_t page) noexcept {
++		const auto* word = map.WordAt(page * GranulesPerPage);
++		return word != nullptr ? (word->load(std::memory_order_seq_cst) >> PageGranuleShift(page)) & PageGranuleMask
++		                       : 0;
++	}
++	static uint32_t PageGranuleShift(uint64_t page) noexcept {
++		return static_cast<uint32_t>((page * GranulesPerPage) & 63u);
++	}
++	// The granules of `page` marked within the last one or two rotations.
++	[[nodiscard]] uint64_t Busy(uint64_t page) const noexcept {
++		return PageGranules(m_recent[0], page) | PageGranules(m_recent[1], page);
++	}
++
++	// The marked pages of one summary word (64 pages from `first_page`).
++	template <typename Clean>
++	uint64_t SweepWord(uint64_t first_page, Clean& clean, uint32_t& budget, uint32_t current) noexcept {
++		auto* summary = m_summary.WordAt(first_page);
++		if (summary == nullptr) {
++			return 0;
++		}
++		auto     pages   = summary->load(std::memory_order_seq_cst);
++		uint64_t retired = 0;
++		// Pages the predicate refused last time (GPU-owned: render targets, buffers never read
++		// back) are asked again only every RefusedRetryPasses passes.
++		auto*      refused_word = m_refused.WordAt(first_page);
++		const auto refused =
++		    refused_word != nullptr && m_pass % RefusedRetryPasses != 0 ? refused_word->load(std::memory_order_relaxed) : 0;
++		while (pages != 0 && budget != 0) {
++			const auto i    = static_cast<uint32_t>(std::countr_zero(pages));
++			const auto page = first_page + i;
++			const auto main = PageGranules(m_main, page);
++			const auto busy = Busy(page);
++			if (main == 0) {
++				retired += Retire(page, 0, current); // only the summary bit is left
++				pages &= ~(uint64_t {1} << i);
++				continue;
++			}
++			if (((refused >> i) & 1u) != 0) {
++				pages &= ~(uint64_t {1} << i);
++				continue;
++			}
++			if ((main & busy) == 0) {
++				// A run of whole quiet pages: one predicate call for all of them.
++				uint32_t run = 1;
++				while (i + run < 64u && ((pages >> (i + run)) & 1u) != 0 && ((refused >> (i + run)) & 1u) == 0) {
++					const auto next = PageGranules(m_main, page + run);
++					if (next == 0 || (next & Busy(page + run)) != 0) {
++						break;
++					}
++					run++;
++				}
++				budget--;
++				m_calls++;
++				// A mark since the scan sets recent bits: those granules stay (and Retire re-checks).
++				if (clean(page << PageShift, uint64_t {run} << PageShift)) {
++					for (uint32_t k = 0; k < run; k++) {
++						retired += Retire(page + k, PageGranules(m_main, page + k) & ~Busy(page + k), current);
++						NoteRefused(page + k, false);
++					}
++				} else {
++					for (uint32_t k = 0; k < run && budget != 0; k++) {
++						retired += SweepPage(page + k, PageGranules(m_main, page + k) & ~Busy(page + k), clean,
++						                     budget, current, run == 1);
++					}
++				}
++				pages &= ~(run == 64u ? ~uint64_t {0} : (((uint64_t {1} << run) - 1u) << i));
++				continue;
++			}
++			retired += SweepPage(page, main & ~busy, clean, budget, current, false);
++			pages &= ~(uint64_t {1} << i);
++		}
++		return retired;
++	}
++
++	// The quiet granules of one page: runs of them, halved while the predicate refuses, down to
++	// SweepMinGranules (pages the GPU owns whole, render targets, cost a few calls, not one per
++	// granule; RetireRead retires single granules where the sequencer actually stops).
++	// `page_refused`: the predicate just refused the whole page.
++	static constexpr uint32_t SweepMinGranules = 4; // 1 KiB
++
++	static constexpr uint32_t RefusedRetryPasses = 8;
++
++	template <typename Clean>
++	uint64_t SweepPage(uint64_t page, uint64_t quiet, Clean& clean, uint32_t& budget, uint32_t current,
++	                   bool page_refused) noexcept {
++		uint64_t   retired = 0;
++		const auto calls   = m_calls;
++		while (quiet != 0 && budget != 0) {
++			const auto first = static_cast<uint32_t>(std::countr_zero(quiet));
++			const auto run   = static_cast<uint32_t>(std::countr_one(quiet >> first));
++			quiet &= ~(((uint64_t {1} << run) - 1u) << first);
++			retired += Split(page, first, run, clean, budget, current, page_refused && run == GranulesPerPage);
++		}
++		if (retired != 0 || m_calls != calls || page_refused) {
++			NoteRefused(page, retired == 0);
++		}
++		return retired;
++	}
++
++	// GPU thread: whether the predicate refused every quiet granule of `page` it was asked about.
++	void NoteRefused(uint64_t page, bool refused) noexcept {
++		const auto bit = uint64_t {1} << (page & 63u);
++		if (refused) {
++			m_refused.Set(page, page);
++		} else if (auto* word = m_refused.WordAt(page); word != nullptr &&
++		                                                (word->load(std::memory_order_relaxed) & bit) != 0) {
++			word->fetch_and(~bit, std::memory_order_relaxed);
++		}
++	}
++
++	template <typename Clean>
++	uint64_t Split(uint64_t page, uint32_t first, uint32_t count, Clean& clean, uint32_t& budget,
++	               uint32_t current, bool refused) noexcept {
++		if (!refused) {
++			if (budget == 0) {
++				return 0;
++			}
++			budget--;
++			m_calls++;
++			const auto vaddr = (page << PageShift) + (uint64_t {first} << GranuleShift);
++			if (clean(vaddr, uint64_t {count} << GranuleShift)) {
++				return Retire(page, ((uint64_t {1} << count) - 1u) << first, current);
++			}
++		}
++		if (count <= SweepMinGranules) {
++			return 0;
++		}
++		const auto half = count / 2u;
++		return Split(page, first, half, clean, budget, current, false) +
++		       Split(page, first + half, count - half, clean, budget, current, false);
++	}
++
++	// Inside a retirement window: clears the `granules` (bits of the page's GranulesPerPage) of
++	// `page`, restores the ones a racing mark set meanwhile (its recent bits, set before its main
++	// bits), and clears the page's summary bit when no granule of it is left, restoring it when a
++	// mark raced that. Returns the granules retired.
++	uint64_t Retire(uint64_t page, uint64_t granules, uint32_t current) noexcept {
++		m_retiring.fetch_add(1, std::memory_order_seq_cst);
++		uint64_t   retired = 0;
++		const auto shift   = PageGranuleShift(page);
++		if (granules != 0) {
++			auto*      main  = m_main.WordAt(page * GranulesPerPage);
++			const auto mask  = granules << shift;
++			main->fetch_and(~mask, std::memory_order_seq_cst);
++			uint64_t raced = 0;
++			for (const auto* recent: {m_recent[current].WordAt(page * GranulesPerPage),
++			                          m_recent[current ^ 1u].WordAt(page * GranulesPerPage)}) {
++				if (recent != nullptr) {
++					raced |= recent->load(std::memory_order_seq_cst) & mask;
++				}
++			}
++			if (raced != 0) {
++				main->fetch_or(raced, std::memory_order_seq_cst);
++			}
++			retired = static_cast<uint64_t>(std::popcount(mask & ~raced));
++		}
++		if (PageGranules(m_main, page) == 0) {
++			auto*      summary = m_summary.WordAt(page);
++			const auto bit     = uint64_t {1} << (page & 63u);
++			summary->fetch_and(~bit, std::memory_order_seq_cst);
++			if (PageGranules(m_main, page) != 0) {
++				summary->fetch_or(bit, std::memory_order_seq_cst);
++			}
++		}
++		m_retiring.fetch_add(1, std::memory_order_seq_cst);
++		return retired;
++	}
++
++	Granules                m_main;
++	PageMap                 m_summary;
++	std::array<Granules, 2> m_recent;
++	PageMap                 m_refused; // GPU thread only (Sweep)
++	std::atomic<uint32_t>   m_current {0};
++	std::atomic<bool>       m_universe {false};
++	// Odd while a retirement runs; Query answers "touched" when it changed during the query.
++	std::atomic<uint64_t> m_retiring {0};
 +	// Sweep state (GPU thread only).
-+	uint32_t m_cursor_leaf = 0;
++	uint32_t m_cursor_live = 0;
 +	uint64_t m_cursor_word = 0;
-+	uint32_t m_flips       = 0;
-+	uint64_t m_retired     = 0;
++	uint32_t m_flips        = 0;
++	uint64_t m_pass         = 0; // full passes over the live leaves
++	uint64_t m_retired      = 0;
++	uint64_t m_read_retired = 0;
++	uint64_t m_calls        = 0;
  };
  
  // The process-wide bitmap.
-@@ -166,10 +356,22 @@ inline Pages g_pages;
+@@ -166,10 +593,22 @@ inline Pages g_pages;
  	return enabled;
  }
  
@@ -11239,7 +11588,7 @@ index 45dc881a..0ebcd414 100644
 +    "rVjRvHJ0X6c"=kyty_gpu_nid_290
 +    "vSMAm3cxYTY"=kyty_gpu_nid_291
 diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
-index 6ea7c176..0aa64ca3 100644
+index 6ea7c176..1a99ecfc 100644
 --- a/src/kernel/memory.cpp
 +++ b/src/kernel/memory.cpp
 @@ -27,6 +27,7 @@
@@ -11250,21 +11599,23 @@ index 6ea7c176..0aa64ca3 100644
  #include <cinttypes>
  #include <cstddef>
  #include <cstdio>
-@@ -1172,6 +1173,19 @@ static bool IsGpuRangeCleanForBackingRead(uint64_t vaddr, uint64_t size) {
+@@ -1172,6 +1173,21 @@ static bool IsGpuRangeCleanForBackingRead(uint64_t vaddr, uint64_t size) {
  	       !resources.GetTextureCache().IsRegionGpuModified(vaddr, size);
  }
  
-+// GPU thread: whether the backing holds the authoritative bytes of a GPU range and reading it
-+// cannot fault, by the exact predicates (no GPU-dirty buffer bytes, no pending publication, no
-+// GPU-modified image region, no GPU-dirty tracker page). GpuTouched::Pages::Sweep retires the
-+// sequencer's marks of such pages. False off the GPU thread and outside GPU memory.
++// GPU thread: whether the backing holds the authoritative bytes of a GPU range, by the exact
++// byte-level predicates (no GPU-dirty buffer bytes, no pending publication, no GPU-modified image
++// region). GpuTouched::Pages::Sweep retires the sequencer's marks of such granules. The tracker's
++// GPU-dirty pages are not asked: a tracker page is GPU-dirty exactly when it holds GPU-dirty
++// bytes (MemoryTracker::ValidateGpuDirtyOwnership), so it would only refuse the clean bytes beside
++// them; reads of retired granules go through the backing (gpuTouchedPages.h). False off the GPU
++// thread and outside GPU memory.
 +bool IsGpuRangeRetirable(uint64_t vaddr, uint64_t size) {
 +	if (g_gpu_resources == nullptr || size == 0 || !IsGpuAddressRange(vaddr, size) ||
 +	    !Graphics::GuestGpu::IsGpuThread()) {
 +		return false;
 +	}
-+	return IsGpuRangeCleanForBackingRead(vaddr, size) &&
-+	       !GetGpuResources().GetBufferCache().IsRegionGpuModifiedRelaxed(vaddr, size);
++	return IsGpuRangeCleanForBackingRead(vaddr, size);
 +}
 +
  // KYTY_CLEAN_UNTOUCHED (drawPrep.cpp): no page of the range was ever touched by a GPU-side
@@ -12610,10 +12961,35 @@ index 68938810..d1ccfce7 100644
  // The host CPU's CPUID vendor string ("AuthenticAMD", "GenuineIntel", ...), and whether it names an
  // AMD design. --amd-cpu defaults to on for every other vendor (main.cpp).
 diff --git a/tests/CpSequencerTests.cpp b/tests/CpSequencerTests.cpp
-index 8d1d2756..579a8ec2 100644
+index 8d1d2756..d3bf3879 100644
 --- a/tests/CpSequencerTests.cpp
 +++ b/tests/CpSequencerTests.cpp
-@@ -295,6 +295,71 @@ void TestTouchedPages() {
+@@ -237,13 +237,19 @@ void TestTouchedPages() {
+ 	constexpr uint64_t base = 0x0000000203000000ull;
+ 	Check(!pages->AnyTouched(base, base + 0x100000), "a fresh bitmap is clean");
+ 	pages->Mark(base + 0x1234, base + 0x1238);
+-	Check(pages->AnyTouched(base + 0x1000, base + 0x1001) &&
+-	          pages->AnyTouched(base + 0x1fff, base + 0x2000) &&
+-	          !pages->AnyTouched(base + 0x2000, base + 0x3000) &&
++	Check(pages->AnyTouched(base + 0x1200, base + 0x1201) &&
++	          pages->AnyTouched(base + 0x12ff, base + 0x1300) &&
++	          !pages->AnyTouched(base + 0x1300, base + 0x2000) &&
++	          !pages->AnyTouched(base + 0x1000, base + 0x1200) &&
+ 	          !pages->AnyTouched(base, base + 0x1000) &&
+ 	          pages->AnyTouched(base, base + 0x100000),
+-	      "a mark covers its whole 4 KiB page and nothing else");
+-	// A range across a 64 GiB leaf boundary.
++	      "a mark covers its whole 256-byte granule and nothing else");
++	Check(pages->AnyPageTouched(base + 0x1000, base + 0x1001) &&
++	          pages->AnyPageTouched(base + 0x1fff, base + 0x2000) &&
++	          !pages->AnyPageTouched(base + 0x2000, base + 0x3000) &&
++	          !pages->AnyPageTouched(base, base + 0x1000),
++	      "the page query covers the mark's whole 4 KiB page and nothing else");
++	// A range across a leaf boundary.
+ 	constexpr uint64_t leaf = uint64_t {1} << GpuTouched::LeafShift;
+ 	pages->Mark(4u * leaf - 0x10, 4u * leaf + 0x10);
+ 	Check(pages->AnyTouched(4u * leaf - 1u, 4u * leaf) &&
+@@ -295,6 +301,116 @@ void TestTouchedPages() {
  	Check(seen_all.load(), "a mark finished before a check is seen by it");
  }
  
@@ -12632,9 +13008,11 @@ index 8d1d2756..579a8ec2 100644
 +	pages->Mark(dirty, dirty + 0x400);
 +	pages->Mark(active, active + 8);
 +	pages->Mark(shared, shared + 0x2000);
-+	const auto clean = [&](uint64_t vaddr, uint64_t size) {
-+		const auto end = vaddr + size;
-+		return !(vaddr < dirty + 0x1000 && dirty < end) && !(vaddr < shared + 0x2000 && shared + 0x1000 < end);
++	bool       dirty_owned = true;
++	const auto clean       = [&](uint64_t vaddr, uint64_t size) {
++        const auto end = vaddr + size;
++        return !(dirty_owned && vaddr < dirty + 0x1000 && dirty < end) &&
++               !(vaddr < shared + 0x2000 && shared + 0x1000 < end);
 +	};
 +	pages->Sweep(clean, 512);
 +	Check(pages->AnyTouched(quiet, quiet + 1), "a fresh mark is not retired by the next sweep");
@@ -12649,9 +13027,52 @@ index 8d1d2756..579a8ec2 100644
 +	Check(pages->AnyTouched(active, active + 1), "a page marked again stays");
 +	Check(!pages->AnyTouched(shared, shared + 0x1000) && pages->AnyTouched(shared + 0x1000, shared + 0x2000),
 +	      "in a run, only the unclean page stays");
-+	Check(pages->Retired() == 2, "two pages retired");
++	Check(!pages->AnyPageTouched(quiet, quiet + 0x1000) && !pages->AnyPageTouched(shared, shared + 0x1000) &&
++	          pages->AnyPageTouched(shared + 0x1000, shared + 0x2000),
++	      "a page with no marked granule left leaves the page query");
++	Check(pages->Retired() == 1u + GpuTouched::GranulesPerPage, "one granule and one page of granules retired");
 +	pages->Mark(quiet, quiet + 4);
-+	Check(pages->AnyTouched(quiet, quiet + 1), "a retired page is marked again");
++	Check(pages->AnyTouched(quiet, quiet + 1) && pages->AnyPageTouched(quiet + 0x800, quiet + 0x801),
++	      "a retired granule is marked again");
++	// A refused page is asked again less often, but still retired once it is clean.
++	dirty_owned = false;
++	for (uint32_t flip = 0; flip < 12u * Pages::RetireFlips; flip++) {
++		pages->Sweep(clean, 512);
++	}
++	Check(!pages->AnyTouched(dirty, dirty + 0x1000), "a refused page is retired once clean");
++
++	// GPU-owned bytes beside clean ones on one page (MLB's wide shots: a 1 KB range a shader wrote,
++	// never read back, and register pairs the CPU writes next to it): the whole page was marked;
++	// only the owned bytes' granules stay.
++	auto               mixed = std::make_unique<Pages>();
++	constexpr uint64_t owned = base + 0x40f10; // [owned, owned + 0x430): across a page boundary
++	mixed->Mark(base + 0x40000, base + 0x42000); // a page-wide mark of both pages
++	mixed->Mark(owned, owned + 0x430);
++	const auto owned_clean = [&](uint64_t vaddr, uint64_t size) {
++		return !(vaddr < owned + 0x430 && owned < vaddr + size);
++	};
++	for (uint32_t flip = 0; flip < 4u * Pages::RetireFlips; flip++) {
++		mixed->Sweep(owned_clean, 512);
++	}
++	Check(!mixed->AnyTouched(base + 0x40800, base + 0x40810) && !mixed->AnyTouched(base + 0x41400, base + 0x41410),
++	      "clean bytes beside GPU-owned ones are retired");
++	Check(mixed->AnyTouched(base + 0x40e00, base + 0x40e08),
++	      "the sweep splits no finer than 1 KiB");
++	// A lockstep read of a clean granule there retires it; one of the owned bytes keeps its mark.
++	const auto before = mixed->Retired();
++	Check(mixed->RetireRead(base + 0x40e00, base + 0x40e08, owned_clean) == 1 &&
++	          !mixed->AnyTouched(base + 0x40e00, base + 0x40f00) && mixed->ReadRetired() == 1 &&
++	          mixed->Retired() == before + 1,
++	      "a lockstep read retires its quiet clean granule");
++	Check(mixed->RetireRead(owned, owned + 8, owned_clean) == 0 && mixed->AnyTouched(owned, owned + 8) &&
++	          mixed->AnyTouched(owned + 0x428, owned + 0x430) && mixed->AnyTouched(base + 0x40f00, base + 0x40f01),
++	      "the GPU-owned bytes keep their granules");
++	mixed->Mark(base + 0x40d00, base + 0x40d10);
++	Check(mixed->RetireRead(base + 0x40d00, base + 0x40d08, owned_clean) == 0 && mixed->AnyTouched(base + 0x40d00, base + 0x40d01),
++	      "a lockstep read does not retire a granule marked within the rotation");
++	Check(mixed->AnyPageTouched(base + 0x40000, base + 0x40001) &&
++	          mixed->AnyPageTouched(base + 0x41000, base + 0x41001),
++	      "their pages stay in the page query (an in-place read may fault)");
 +
 +	// A marker thread re-marks pages that the sweeps keep retiring (the predicate calls everything
 +	// clean); right after each mark, the page reads as touched.
@@ -12685,7 +13106,7 @@ index 8d1d2756..579a8ec2 100644
  // The register snapshot ring of thread mode (cpSequencer.h): in-order release, capacity.
  void TestSnapshotRing() {
  	CpSeq::SnapshotRing ring(4);
-@@ -342,6 +407,7 @@ int main() {
+@@ -342,6 +458,7 @@ int main() {
  	TestWrap();
  	TestThreaded();
  	TestTouchedPages();
