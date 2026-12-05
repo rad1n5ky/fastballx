@@ -2,6 +2,51 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – Split-wave comparison and the cost of compute in the pitch
+
+Self-play runs 220 (normal split waves) and 219 (four shaders on the skip list) finished. Both captured 44
+dispatches of `6aff9a78` and 204 of `8e625f40` per frame. The raw traces contain no dispatch of `af6fd298` or
+`2d8458d5` in either run. Each run covered 30 op-stamped frames and 24 pass-stamped frames.
+
+| Self-play measurement | Normal split waves (220) | Skip list (219) |
+|---|---:|---:|
+| `6aff9a78`, mean µs per individually stamped dispatch | 30.0 | 37.7 |
+| `8e625f40`, mean µs per individually stamped dispatch | 5.2 | 6.4 |
+| `6aff9a78`, mean ms/frame in compute segments containing only this shader | 0.799 | 0.957 |
+| Whole pass-stamped GPU frame, median / p95 ms | 10.71 / 11.12 | 10.95 / 11.33 |
+| Presented frame, median / p95 ms outside the GPU profiling windows | 16.8 / 33.5 | 16.7 / 33.4 |
+
+Keep split waves enabled for normal play. Run 220 logged 31 sync blocks for `6aff9a78`, yet it ran faster split
+in this scene. The pair tests the GPU code and gives no evidence of a presented frame-time gain. The opt-in
+`KYTY_WAVE64_WARPS_SKIP` switch can repeat this comparison for a named program.
+
+The pitch captures from 13:07 and 13:08 have enough detail to time compute with overlap preserved. Section 9 of
+`tools/capture_report.py` now associates each `segment.compute` timestamp with all the shaders dispatched since the
+previous boundary. A segment containing several shaders contributes one time for the whole set. The sums from
+the raw rows match the profiler's compute totals for every pass-stamped run in these two captures and runs 219/220.
+
+| Mean GPU ms per frame in pass-stamped segments | No runner | Runner |
+|---|---:|---:|
+| `6aff9a78` alone | 0.809 (28 dispatches) | 1.557 (64 dispatches) |
+| `260eda6e`, `6aff9a78` and `af6fd298` together | 0.561 | 0.292 |
+| `17052baf` alone | 2.000 (11 dispatches) | 2.138 (12 dispatches) |
+| `2d8458d5` alone, all 26 dispatches | 0.086 | 0.085 |
+| All segments containing `8e625f40`, including other shaders in those segments | 0.147 | 0.142 |
+| Whole pass-stamped GPU frame, median / p95 | 16.47 / 16.85 | 18.09 / 18.20 |
+
+The runner adds 0.75 ms/frame in segments running `6aff9a78` alone. Two sequences seen only with the runner
+account for 0.615 ms/frame. Each occurs twice per frame. In dispatch order their X workgroup counts are
+`1,1,3,7,11,17,20,20,15,7,6` (0.348 ms/frame) and `1,2,31,321` (0.267 ms/frame). The common sequences
+`1,80,199`, `1,14,233` and `224,44,1` have similar cost in both captures. These sequences identify the work
+to select in a pitch trace. Individually stamping every dispatch put `2d8458d5` and `8e625f40` near 1 ms/frame each and overstated
+the time available from optimizing them. The largest individual shader cost in both pitches remains `17052baf`.
+
+Section 10 now derives one vblank from the present timestamps and vblank counter. On the 13:06 wide shot it gives
+a 16.7 ms budget and identifies the 28.0 ms command processor. Section 1 computes FPS over the included intervals.
+Section 11 uses the capture-start/end markers for reads per second (the recorded frame span for older traces).
+Run 216's five reads give 0.25/s. The wide-shot baseline with page retirement is 22,431 reads in 20.1 s. A player
+F12 capture of that same camera on the installed 256-byte retirement build is still needed.
+
 ## 2026-12-05 – Third capture set: GPU-touched marks per 256 bytes, retired where the sequencer stops
 
 Player captures with the page-level retirement (`work/scratch/user-caps/`): 13:06 wide shot, 13:07 pitch without a

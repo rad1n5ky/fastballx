@@ -21,7 +21,8 @@ Usage: py -3 -I tools/capture_report.py <capture folder> [--slow-ms MS] [--top N
                       grew most was running
   9. GPU passes       the GPU op profiler's summary (gpuops/, KYTY_CAPTURE_GPU_OPS=1): mean per frame by
                       key; with runs of consecutive frames (KYTY_CAPTURE_GPU_OPS_FRAMES) the GPU time
-                      of each frame and what the heaviest frame of a run has more than the others
+                      of each frame and what the heaviest frame of a run has more than the others.
+                      Raw pass traces identify the shaders sharing each timed compute segment.
  10. verdict          which stage is over the frame budget
  11. lockstep reads   command-stream reads of GPU-touched memory (lockstep-reads.csv), by what first
                       marked the page and by range
@@ -222,8 +223,8 @@ def frame_times(frames, threshold):
     if not intervals:
         say("no frames in pace.csv")
         return
-    span = (kept[-1]["end"] - kept[0]["start"]) / 1e6
-    say(f"1. frame times: {len(intervals)} frames in {span:.1f} s ({len(intervals) / max(span, 1e-9):.1f} fps), "
+    span = sum(intervals) / 1000
+    say(f"1. frame times: {len(intervals)} frames in {span:.1f} s of included intervals ({len(intervals) / span:.1f} fps), "
         f"{sum(1 for f in frames if f['excluded'])} left out (GPU op profiler frames)")
     say(f"   median {statistics.median(intervals):.1f} ms, p95 {pct(intervals, 0.95):.1f}, p99 {pct(intervals, 0.99):.1f}, "
         f"max {max(intervals):.1f}; over 25 ms {sum(1 for v in intervals if v > 25)}, over 33 ms "
@@ -538,14 +539,16 @@ def threads(folder, windows, symbols, top):
             say(f"   {100.0 * count / total:5.1f}%  {where}")
 
 
-def verdict(folder, frames, threshold):
+def verdict(folder, frames):
     """Which stage needs more than the display's frame. A stage over the budget makes frames
     alternate between one and two vblanks (a regular cadence of slow frames) without any spike."""
     kept = [f for f in frames if not f["excluded"]]
-    typical = [f["interval"] for f in kept if f["interval"] < threshold]
-    if not typical:
+    periods = [f["interval"] / f["vblanks"] for f in kept if f["vblanks"] > 0]
+    if not periods:
+        say("")
+        say("10. verdict unavailable (no measured vblank period)")
         return
-    budget = statistics.median(typical)
+    budget = statistics.median(periods)
     stages = []
     cp_rows = read_csv(folder / "cp-frames.csv")
     if cp_rows:
@@ -564,8 +567,7 @@ def verdict(folder, frames, threshold):
     over = sorted((s for s in stages if s[0] > budget * 1.02), reverse=True)
     near = sorted((s for s in stages if s[1] > budget), reverse=True)
     if over:
-        say(f"   -> {over[0][2].split(' (')[0]} is over budget on a median frame: the slow frames are mostly that "
-            f"stage falling a vblank behind (frames alternating 1 and 2 vblanks), not spikes. Make it cheaper.")
+        say(f"   -> {over[0][2].split(' (')[0]} exceeds one vblank on a median frame.")
     elif near:
         say(f"   -> {near[0][2].split(' (')[0]} goes over budget on its slower frames (p90): those frames slip a "
             f"vblank. Sections 4-8 show what grows in them.")
@@ -574,6 +576,46 @@ def verdict(folder, frames, threshold):
             "the pace (sections 6 and 8).")
     else:
         say("   -> no stage is over budget on a typical frame: the slow frames are spikes (sections 4-8).")
+
+
+def compute_segments(directory, summary_rows, pass_runs, per_frame, top):
+    """Attribute each segment.compute stamp once to the set of shaders that shared it."""
+    times, dispatches = collections.Counter(), collections.Counter()
+    frames = 0
+    for capture in sorted(pass_runs, key=int):
+        run = [r for r in summary_rows if r["capture"] == capture]
+        totals = {r["key"]: r for r in run if r["section"] == "totals"}
+        if any(num(totals.get(key, {}), "count") for key in ("truncated", "overflow_ops", "unavailable_stamps")):
+            continue
+        path = directory / f"gpuops-{totals['pass_stamps']['flip']}.csv"
+        if not path.is_file():
+            continue
+        # Boundaries and cb_begin are explicit rows. Emulator dispatches end in a
+        # different segment. With multiple shaders the stamp measures their combined time.
+        shaders = collections.Counter()
+        run_times, run_dispatches = collections.Counter(), collections.Counter()
+        segments = 0
+        with path.open(encoding="utf-8", errors="replace", newline="") as stream:
+            for row in csv.DictReader(stream):
+                if row.get("category") == "dispatch":
+                    shaders[row.get("shaders") or "unknown"] += 1
+                    continue
+                if row.get("site") == "segment.compute" and row.get("delta_ns") and shaders:
+                    key = tuple(sorted(shaders))
+                    run_times[key] += int(row["delta_ns"])
+                    run_dispatches[key] += shaders.total()
+                    segments += 1
+                shaders.clear()
+        expected = next((r for r in run if r["section"] == "scope" and r["key"] == "segment.compute"), None)
+        if expected and (segments != num(expected, "count") or run_times.total() != num(expected, "gpu_ns")):
+            continue  # Partial detail files would understate the per-frame cost.
+        times.update(run_times)
+        dispatches.update(run_dispatches)
+        frames += len(per_frame.get(capture, {})) or 1
+    if times:
+        say(f"   compute segments by shader set, {frames} pass-stamped frames (ms and dispatches per frame):")
+        for shaders, ns in times.most_common(top):
+            say(f"     {ns / frames / 1e6:7.3f} ms  x{dispatches[shaders] / frames:7.1f}  " + " + ".join(shaders))
 
 
 def gpu_passes(folder, top):
@@ -621,6 +663,7 @@ def gpu_passes(folder, top):
         f"{'pass-stamped ' if pass_runs else ''}runs (gpuops/), mean ms per frame by key; details in {summary}")
     for section in ("category", "scope", "render_target", "pipeline"):
         by_key(section, main, nframes, top // 2 if section != "category" else top)
+    compute_segments(summary.parent, rows, pass_runs, per_frame, top)
     if pass_runs and op_runs:
         n_op = frames_of(op_runs)
         say(f"   per draw and dispatch, from {n_op} frames in {len(op_runs)} op-stamped runs (each op stamped, so "
@@ -656,16 +699,21 @@ def gpu_passes(folder, top):
             say(f"     +{ms:5.2f}  {key[:110]}")
 
 
-def lockstep_reads(folder, top):
+def lockstep_reads(folder, top, waits, frames):
     """The sequencer's lockstep reads (lockstep-reads.csv): GPU-touched guest memory read by the command
     stream; each one stops the sequencer until the command processor catches up."""
     rows = read_csv(folder / "lockstep-reads.csv")
     if not rows:
         return
-    seconds = max(1e-3, (num(rows[-1], "t_us") - num(rows[0], "t_us")) / 1e6)
+    marks = {r["name"]: num(r, "begin_us") for r in waits if r.get("name") in
+             ("marker:capture-start", "marker:capture-end")}
+    span_us = marks.get("marker:capture-end", 0) - marks.get("marker:capture-start", 0)
+    if len(marks) != 2 or span_us <= 0:
+        span_us = frames[-1]["end"] - frames[0]["start"]
+    seconds = span_us / 1e6
     say("")
     say(f"11. lockstep reads (the command stream read GPU-touched memory, the sequencer stopped): {len(rows)}, "
-        f"{len(rows) / seconds:.0f}/s")
+        f"{len(rows) / seconds:.2f}/s over {seconds:.1f} s")
     kinds = collections.Counter((r["what"], r["mark_source"], r.get("mark_overlaps_read", "")) for r in rows)
     for (what, source, overlaps), n in kinds.most_common(top // 2):
         where = {"1": "on the bytes read", "0": "elsewhere on the page"}.get(overlaps, "")
@@ -733,8 +781,8 @@ def main():
     cp_stacks(folder, windows, symbols, args.top)
     threads(folder, windows, symbols, args.top)
     gpu_passes(folder, args.top)
-    verdict(folder, frames, threshold)
-    lockstep_reads(folder, args.top)
+    verdict(folder, frames)
+    lockstep_reads(folder, args.top, waits, frames)
     (folder / "report.txt").write_text("\n".join(OUT) + "\n", encoding="utf-8")
 
 
