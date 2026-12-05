@@ -19,7 +19,12 @@ Usage: py -3 -I tools/capture_report.py <capture folder> [--slow-ms MS] [--top N
                       against typical ones
   8. threads          busy time per thread per frame (thread-samples.csv) and what the thread that
                       grew most was running
-  9. GPU passes       the GPU op profiler's summary (gpuops/, KYTY_CAPTURE_GPU_OPS=1)
+  9. GPU passes       the GPU op profiler's summary (gpuops/, KYTY_CAPTURE_GPU_OPS=1): mean per frame by
+                      key; with runs of consecutive frames (KYTY_CAPTURE_GPU_OPS_FRAMES) the GPU time
+                      of each frame and what the heaviest frame of a run has more than the others
+ 10. verdict          which stage is over the frame budget
+ 11. lockstep reads   command-stream reads of GPU-touched memory (lockstep-reads.csv), by what first
+                      marked the page and by range
 
 A frame is slow when its interval is at least --slow-ms (default: 1.5 x the median interval). Its
 window is the time from the previous present to its own. Frames within 100 ms after a
@@ -578,10 +583,16 @@ def gpu_passes(folder, top):
     rows = read_csv(summary)
     if not rows:
         return
-    frames = {r["capture"] for r in rows}
+    # Each capture covers one or more consecutive frames (section "frame": key = frame index).
+    per_frame = collections.defaultdict(dict)  # capture -> {frame: ms}
+    for r in rows:
+        if r["section"] == "frame" and r.get("gpu_ns"):
+            per_frame[r["capture"]][int(r["key"])] = num(r, "gpu_ns") / 1e6
+    captures = {r["capture"] for r in rows}
+    nframes = sum(len(v) for v in per_frame.values()) or len(captures)
     say("")
-    say(f"9. GPU time of {len(frames)} measured frames (gpuops/, one frame every few seconds), mean ms per frame "
-        f"by key; details in {summary}")
+    say(f"9. GPU time of {nframes} measured frames in {len(captures)} runs (gpuops/), mean ms per frame by key; "
+        f"details in {summary}")
     for section in ("category", "scope", "render_target", "pipeline"):
         sums, counts = collections.Counter(), collections.Counter()
         for r in rows:
@@ -595,7 +606,61 @@ def gpu_passes(folder, top):
         for key, ns in sums.most_common(top // 2 if section != "category" else top):
             if ns <= 0:
                 break
-            say(f"     {ns / len(frames) / 1e6:7.2f} ms  x{counts[key] / len(frames):7.1f}  {key[:110]}")
+            say(f"     {ns / nframes / 1e6:7.2f} ms  x{counts[key] / nframes:7.1f}  {key[:110]}")
+    runs = {c: v for c, v in per_frame.items() if len(v) >= 3}
+    if not runs:
+        return
+    say("   GPU ms of consecutive frames, per run:")
+    for c in sorted(runs, key=int):
+        say(f"     run {c:>3}: " + " ".join(f"{runs[c][f]:5.1f}" for f in sorted(runs[c])))
+    # What the heaviest frame of each run has more than the run's other frames (mean over runs).
+    for section, label in (("frame_target", "render target (whole passes)"), ("frame_scope", "scope")):
+        extra = collections.Counter()
+        for c, times in runs.items():
+            heavy = max(times, key=times.get)
+            values = collections.defaultdict(lambda: collections.Counter())
+            for r in rows:
+                if r["capture"] == c and r["section"] == section and r.get("gpu_ns"):
+                    frame, key = r["key"].split("|", 1)
+                    values[key][int(frame)] += num(r, "gpu_ns") / 1e6
+            others = [f for f in times if f != heavy]
+            for key, by in values.items():
+                extra[key] += (by[heavy] - sum(by[f] for f in others) / len(others)) / len(runs)
+        say(f"   the heaviest frame of a run against its other frames, by {label} (ms):")
+        for key, ms in extra.most_common(top // 2):
+            if ms < 0.1:
+                break
+            say(f"     +{ms:5.2f}  {key[:110]}")
+
+
+def lockstep_reads(folder, top):
+    """The sequencer's lockstep reads (lockstep-reads.csv): GPU-touched guest memory read by the command
+    stream; each one stops the sequencer until the command processor catches up."""
+    rows = read_csv(folder / "lockstep-reads.csv")
+    if not rows:
+        return
+    seconds = max(1e-3, (num(rows[-1], "t_us") - num(rows[0], "t_us")) / 1e6)
+    say("")
+    say(f"11. lockstep reads (the command stream read GPU-touched memory, the sequencer stopped): {len(rows)}, "
+        f"{len(rows) / seconds:.0f}/s")
+    kinds = collections.Counter((r["what"], r["mark_source"], r.get("mark_overlaps_read", "")) for r in rows)
+    for (what, source, overlaps), n in kinds.most_common(top // 2):
+        where = {"1": "on the bytes read", "0": "elsewhere on the page"}.get(overlaps, "")
+        say(f"   {n:7d}  {what:14s} page first marked by {source} {where}")
+    ranges = collections.Counter()
+    info = {}
+    for r in rows:
+        key = (r["mark_begin"], r["mark_end"])
+        ranges[key] += 1
+        info[key] = (r["mark_source"], r["mark_age_ms"])
+    say("   by the first mark's range (begin..end, size, source, age at read):")
+    for (b, e), n in ranges.most_common(top // 2):
+        size = int(e, 16) - int(b, 16) if b.startswith("0x") and e.startswith("0x") else 0
+        src, age = info[(b, e)]
+        say(f"   {n:7d}  {b}..{e} {size / 1024:9.1f} KB  {src}, {float(age) / 1000:.1f} s before")
+    addresses = collections.Counter(int(r["address"], 16) >> 12 for r in rows)
+    say(f"   distinct pages read: {len(addresses)}; busiest: " +
+        ", ".join(f"0x{p << 12:x} x{n}" for p, n in addresses.most_common(6)))
 
 
 def main():
@@ -631,6 +696,7 @@ def main():
     threads(folder, windows, symbols, args.top)
     gpu_passes(folder, args.top)
     verdict(folder, frames, threshold)
+    lockstep_reads(folder, args.top)
     (folder / "report.txt").write_text("\n".join(OUT) + "\n", encoding="utf-8")
 
 

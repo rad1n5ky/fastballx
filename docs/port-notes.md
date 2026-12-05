@@ -2,6 +2,32 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – First F12 captures from the player: two kinds of slow scene
+
+Five captures (copied to `work/scratch/user-caps/`), the user's scenes: pitching with a runner on base (11:42),
+the same pitch without a runner (11:48), wide shot and close-up (11:43, 11:45, 11:47).
+
+- **Pitch without a runner:** 57 fps (60 outside the profiled frames), no slow frames, GPU 15.1 ms, CP 10 ms.
+- **Pitch with a runner (the HUD's runner picture):** GPU busy 15.1 -> 17.65 ms per frame, command buffers 32 -> 46.
+  It runs in a 4-5 frame cycle: one light frame (12-13 ms), two or three at ~17 ms, one at 22 ms with twice the
+  command buffers. Frames alternate 1 and 2 vblanks (46 fps). New render targets only with the runner:
+  512x512 RGBA16F + D32 and a 512x1536 D16 shadow map, ~42 draws each.
+- **11:45 (the worst, 37 fps, stalls to 100 ms):** for its first 10 s the CP thread needs ~33 ms per frame, then
+  17 ms. The difference: ~4,800 sequencer lockstep reads per second (~160 per frame; 0 afterwards) and 46 MB/s of
+  image downloads. Each lockstep read stops the CP sequencer until the command processor has executed everything
+  before it, so the draw-prep window restarts empty (DrawPrepCommitWaitsBarrier 1 -> 14 per frame).
+- 11:43 and 11:47: GPU over budget on slower frames (11:43: GPU 28 ms on the slow ones), CP near its budget.
+
+The reads come from `ReadRegisterPairs` (register-indirect packets) when a page of the pairs is in the sticky
+GPU-touched bitmap (`gpuTouchedPages.h`: 4 KiB pages, marked by GPU-side transitions, never cleared). New capture
+file lockstep-reads.csv says what first marked each page. In the self-play scene (hybrid-run206, 51 reads/s):
+74 % hit a page whose mark (a 1 KB `BufferDirtyAdd`, a shader-written buffer, 50+ s earlier) lies elsewhere on the
+page (false sharing), 26 % read bytes that range covered itself (memory the game reuses). Next: the same file from
+the 11:45 scene, then make the bitmap exact enough (finer than a page, cleared when the CPU owns the bytes again).
+
+GPU op captures now cover 6 consecutive frames (`KYTY_CAPTURE_GPU_OPS_FRAMES`), so cycles of a few frames show,
+with per-frame summary sections and "what the heaviest frame of a run adds" in the report.
+
 ## 2026-12-05 – F12 performance capture of the scene on screen (Kyty patch 0001, tools)
 
 The user sees scenes that drop frames with a regular, spiky frame time. Instead of a new switch per

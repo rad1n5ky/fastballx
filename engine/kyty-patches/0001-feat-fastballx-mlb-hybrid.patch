@@ -771,10 +771,10 @@ index 00000000..a9638581
 +} // namespace PerfCapture
 diff --git a/src/common/perfCapture.h b/src/common/perfCapture.h
 new file mode 100644
-index 00000000..7dee8135
+index 00000000..0bda0517
 --- /dev/null
 +++ b/src/common/perfCapture.h
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,77 @@
 +#ifndef COMMON_INCLUDE_PERFCAPTURE_H_
 +#define COMMON_INCLUDE_PERFCAPTURE_H_
 +
@@ -807,9 +807,14 @@ index 00000000..7dee8135
 +//                       <exe dir>/tools/thread_sampler.exe (KYTY_CAPTURE_THREAD_SAMPLE_MS, default
 +//                       20; 0 = off; only threads using 5% of a core or more): per-thread
 +//                       summary and timestamped samples
-+//   gpuops/             KYTY_CAPTURE_GPU_OPS=1 (set at launch): per-pass GPU time of one frame
-+//                       every KYTY_CAPTURE_GPU_OPS_PERIOD seconds (default 2), the GPU op profiler's
-+//                       files; those frames are marked "gpuops-frame" in the waits file
++//   gpuops/             KYTY_CAPTURE_GPU_OPS=1 (set at launch): per-pass GPU time of runs of
++//                       KYTY_CAPTURE_GPU_OPS_FRAMES consecutive frames (default 6) every
++//                       KYTY_CAPTURE_GPU_OPS_PERIOD seconds (default 2), the GPU op profiler's files
++//                       (summary sections frame, frame_target, frame_scope per frame); those frames
++//                       are marked "gpuops-frame" in the waits file
++//   lockstep-reads.csv  every read of GPU-touched guest memory by the CP sequencer (each stops it),
++//                       with what first marked the page and whether that mark covers the bytes read
++//                       (graphics/host_gpu/gpuTouchedPages.h)
 +// tools/capture_report.py reads the folder.
 +// KYTY_CAPTURE_AT=<s>: also start one capture that many seconds after launch (unattended runs).
 +// KYTY_CAPTURE_COUNTERS=0: no counters.csv (the profiler counters then stay off during a capture).
@@ -1039,7 +1044,7 @@ index 4babcd5f..c6db13eb 100644
  // Every record starts with the ring's header; ring.op is always CommandStream::Op::Count ("not a
  // recorder packet": the op ring reuses the CP recorder's ring and its Wrap records).
 diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
-index 3b0cb99a..0b8f6ff1 100644
+index 3b0cb99a..1bb7b6e3 100644
 --- a/src/graphics/guest_gpu/graphicsRun.cpp
 +++ b/src/graphics/guest_gpu/graphicsRun.cpp
 @@ -123,6 +123,21 @@ static bool NativeIndirectEnabled() {
@@ -1327,7 +1332,23 @@ index 3b0cb99a..0b8f6ff1 100644
  	}
  	uint64_t begin = 0;
  	uint64_t end   = 0;
-@@ -5804,6 +5943,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5135,6 +5274,7 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
+ 		return true;
+ 	}
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::CpSeqLockstepReads);
++	GpuTouched::NoteLockstepRead(address, size, "pairs");
+ 	CpSeq::LockstepReadOp op;
+ 	op.address     = address;
+ 	op.size        = size;
+@@ -5171,6 +5311,7 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
+ 	// GPU-touched command bytes (or a copy a CP write made stale): the resolver copies the rest
+ 	// of the buffer at this point of the stream.
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::CpSeqLockstepBuffers);
++	GpuTouched::NoteLockstepRead(rest_begin, rest_dw * sizeof(uint32_t), cursor.copy != nullptr ? "commands-copy" : "commands");
+ 	auto copy = std::make_shared<std::vector<uint32_t>>(rest_dw);
+ 	CpSeq::LockstepReadOp op;
+ 	op.address     = rest_begin;
+@@ -5804,6 +5945,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  				if (elapsed < CpSeq::ResolverSpinNs()) {
  					continue;
  				}
@@ -1339,7 +1360,7 @@ index 3b0cb99a..0b8f6ff1 100644
  				if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
  					break;
  				}
-@@ -5846,6 +5990,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5846,6 +5992,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  			sequencer.NoteExecuted(sequence + 1u);
  			continue;
  		}
@@ -1351,7 +1372,7 @@ index 3b0cb99a..0b8f6ff1 100644
  		if (kind == CpSeq::OpKind::StreamEnd) {
  			EXIT_IF(view.As<CpSeq::StreamEndOp>().submission != submission);
  			if (m_verifier != nullptr && m_verifier->Follows(submission)) {
-@@ -5879,7 +6028,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5879,7 +6030,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  		}
  		// The back's per-packet work of the packets parsed since the previous op.
  		if ((header.flags & CpSeq::FlagAdvanceEpoch) != 0) {
@@ -1364,6 +1385,20 @@ index 3b0cb99a..0b8f6ff1 100644
  		}
  		if (packet > m_resolver_packets) {
  			if (m_deferred_eop_flushes != 0) {
+diff --git a/src/graphics/host_gpu/coherenceLog.h b/src/graphics/host_gpu/coherenceLog.h
+index 48618411..8a23d4e4 100644
+--- a/src/graphics/host_gpu/coherenceLog.h
++++ b/src/graphics/host_gpu/coherenceLog.h
+@@ -109,7 +109,8 @@ public:
+ 		                           source == Source::BufferDirtyAdd ||
+ 		                               source == Source::TrackerGpuMark ||
+ 		                               source == Source::ImageGpuModified ||
+-		                               source == Source::PublicationBegin);
++		                               source == Source::PublicationBegin,
++		                           static_cast<uint8_t>(source));
+ 		const auto generation = m_generation.fetch_add(1, std::memory_order_seq_cst) + 1u;
+ 		auto&      entry      = m_entries[generation & (Capacity - 1u)];
+ 		// Slots are written in turn: the writer of this lap waits until the previous lap's writer
 diff --git a/src/graphics/host_gpu/faultCost.cpp b/src/graphics/host_gpu/faultCost.cpp
 index 0d95ca1c..6c854f54 100644
 --- a/src/graphics/host_gpu/faultCost.cpp
@@ -1749,6 +1784,251 @@ index 6f339c68..9454834a 100644
  } // namespace Libs::Graphics::FaultCost
  
  #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_FAULTCOST_H_
+diff --git a/src/graphics/host_gpu/gpuTouchedPages.cpp b/src/graphics/host_gpu/gpuTouchedPages.cpp
+new file mode 100644
+index 00000000..7a0a9d82
+--- /dev/null
++++ b/src/graphics/host_gpu/gpuTouchedPages.cpp
+@@ -0,0 +1,156 @@
++#include "graphics/host_gpu/gpuTouchedPages.h"
++
++#include "common/perfCapture.h"
++
++#include <atomic>
++#include <chrono>
++#include <cinttypes>
++#include <cstdio>
++#include <map>
++#include <mutex>
++#include <string>
++
++// Performance-capture diagnostics of the sticky GPU-touched pages (gpuTouchedPages.h): which
++// transition first marked a page, and which pages the sequencer's lockstep reads hit.
++
++namespace Libs::Graphics::GpuTouched {
++
++namespace {
++
++// Coherence::Source, in order (coherenceLog.h).
++constexpr const char* kSourceNames[] = {
++    "Universe",         "BufferDirtyAdd",   "BufferDirtySubtract", "PublicationBegin",
++    "PublicationEnd",   "ContentRevisions", "ImageRegister",       "ImageUnregister",
++    "ImageGpuModified", "ImageGpuClear",    "TrackerGpuMark",      "TrackerGpuUnmark",
++    "TrackerDownload",  "TrackerReadbackUnmark", "MapMemory",      "UnmapMemory",
++    "OcclusionWrite",   "LodStatsWrite",    "CpWrite",             "Test",
++};
++
++const char* SourceName(uint8_t source) {
++	return source < std::size(kSourceNames) ? kSourceNames[source] : "?";
++}
++
++struct FirstMark {
++	uint64_t end    = 0;
++	uint64_t ns     = 0;
++	uint8_t  source = 0;
++};
++
++constexpr size_t kMaxMarks = size_t {1} << 20u;
++
++std::mutex                    g_mutex;
++std::map<uint64_t, FirstMark> g_marks; // by range begin
++uint32_t                      g_epoch = 0;
++FILE*                         g_file  = nullptr;
++uint32_t                      g_rows  = 0;
++std::atomic<bool>             g_open {false};
++
++uint64_t NowNs() noexcept {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                 std::chrono::steady_clock::now().time_since_epoch())
++	                                 .count());
++}
++
++bool On() noexcept {
++	static const bool on = PerfCapture::Configured();
++	return on;
++}
++
++// Caller holds g_mutex. A first mark on the pages of [address, address + size): pages are marked
++// whole, so a mark of other bytes of the page makes the read lockstep too. The one overlapping the
++// read's own bytes wins, else the latest-starting one on its pages.
++const FirstMark* Find(uint64_t address, uint64_t size, uint64_t& begin, bool& overlaps) {
++	overlaps = false;
++	const auto page_begin = address & ~((uint64_t {1} << PageShift) - 1u);
++	const auto page_end   = ((address + std::max<uint64_t>(size, 1) - 1u) | ((uint64_t {1} << PageShift) - 1u)) + 1u;
++	const FirstMark* on_page = nullptr;
++	auto it = g_marks.lower_bound(page_end);
++	for (int i = 0; i < 1024 && it != g_marks.begin(); i++) {
++		--it;
++		if (it->second.end <= page_begin) {
++			continue;
++		}
++		if (it->first < address + size && address < it->second.end) {
++			begin    = it->first;
++			overlaps = true;
++			return &it->second;
++		}
++		if (on_page == nullptr) {
++			on_page = &it->second;
++			begin   = it->first;
++		}
++	}
++	return on_page;
++}
++
++// Caller holds g_mutex: the capture's file follows the running capture.
++void SyncFile(uint32_t epoch) {
++	if (epoch == g_epoch) {
++		return;
++	}
++	if (g_file != nullptr) {
++		std::fclose(g_file);
++		g_file = nullptr;
++	}
++	g_epoch = epoch;
++	g_rows  = 0;
++	if (epoch != 0) {
++		if (const auto dir = PerfCapture::Dir(epoch); !dir.empty()) {
++			g_file = std::fopen((dir + "lockstep-reads.csv").c_str(), "w");
++			if (g_file != nullptr) {
++				std::fprintf(g_file, "t_us,what,address,size,mark_source,mark_overlaps_read,mark_begin,mark_end,mark_age_ms\n");
++			}
++		}
++	}
++	g_open.store(g_file != nullptr, std::memory_order_relaxed);
++}
++
++} // namespace
++
++void RecordFirstMark(uint64_t begin, uint64_t end, uint8_t source) noexcept {
++	if (!On()) {
++		return;
++	}
++	const auto ns = NowNs();
++	try {
++		std::lock_guard lock(g_mutex);
++		if (g_marks.size() >= kMaxMarks) {
++			return;
++		}
++		auto [it, added] = g_marks.try_emplace(begin, FirstMark {end, ns, source});
++		if (!added && end > it->second.end) {
++			g_marks.try_emplace(it->second.end, FirstMark {end, ns, source});
++		}
++	} catch (...) {
++	}
++}
++
++void NoteLockstepRead(uint64_t address, uint64_t size, const char* what) noexcept {
++	if (!On()) {
++		return;
++	}
++	const auto epoch = PerfCapture::Active();
++	if (epoch == 0 && !g_open.load(std::memory_order_relaxed)) {
++		return;
++	}
++	const auto      now = NowNs();
++	std::lock_guard lock(g_mutex);
++	SyncFile(epoch);
++	if (g_file == nullptr) {
++		return;
++	}
++	const auto origin   = PerfCapture::OriginNs();
++	uint64_t   begin    = 0;
++	bool       overlaps = false;
++	const auto* mark    = Find(address, size, begin, overlaps);
++	std::fprintf(g_file, "%" PRIu64 ",%s,0x%" PRIx64 ",%" PRIu64 ",%s,%d,0x%" PRIx64 ",0x%" PRIx64 ",%.1f\n",
++	             now > origin ? (now - origin) / 1000u : 0, what, address, size,
++	             mark != nullptr ? SourceName(mark->source) : (g_pages.Universe() ? "universe" : "unknown"),
++	             overlaps ? 1 : 0, mark != nullptr ? begin : 0, mark != nullptr ? mark->end : 0,
++	             mark != nullptr && now > mark->ns ? static_cast<double>(now - mark->ns) / 1e6 : 0.0);
++	if (++g_rows % 64u == 0) {
++		std::fflush(g_file);
++	}
++}
++
++} // namespace Libs::Graphics::GpuTouched
+diff --git a/src/graphics/host_gpu/gpuTouchedPages.h b/src/graphics/host_gpu/gpuTouchedPages.h
+index f0416c76..abbdcf31 100644
+--- a/src/graphics/host_gpu/gpuTouchedPages.h
++++ b/src/graphics/host_gpu/gpuTouchedPages.h
+@@ -42,24 +42,26 @@ public:
+ 	Pages& operator=(const Pages&) = delete;
+ 
+ 	// Marks every page of [begin, end). end = UINT64_MAX or a range beyond 48 bits: universe.
+-	void Mark(uint64_t begin, uint64_t end) noexcept {
++	// True when a page was not marked before.
++	bool Mark(uint64_t begin, uint64_t end) noexcept {
+ 		if (begin >= end) {
+-			return;
++			return false;
+ 		}
+ 		if (end > (uint64_t {1} << 48u)) {
+-			m_universe.store(true, std::memory_order_seq_cst);
+-			return;
++			return !m_universe.exchange(true, std::memory_order_seq_cst);
+ 		}
+-		auto       page = begin >> PageShift;
+-		const auto last = (end - 1u) >> PageShift;
++		bool       fresh = false;
++		auto       page  = begin >> PageShift;
++		const auto last  = (end - 1u) >> PageShift;
+ 		while (page <= last) {
+ 			auto*      words = Leaf(page >> (LeafShift - PageShift), true);
+ 			const auto first = page & (PagesPerLeaf - 1u);
+ 			// Pages of this leaf up to `last`.
+ 			const auto count = std::min<uint64_t>(last - page + 1u, PagesPerLeaf - first);
+-			SetBits(words, first, count);
++			fresh |= SetBits(words, first, count);
+ 			page += count;
+ 		}
++		return fresh;
+ 	}
+ 
+ 	// Whether any page of [begin, end) was ever marked (or the universe flag is set).
+@@ -121,18 +123,20 @@ private:
+ 		return expected;
+ 	}
+ 
+-	static void SetBits(Word* words, uint64_t first, uint64_t count) noexcept {
++	static bool SetBits(Word* words, uint64_t first, uint64_t count) noexcept {
++		bool fresh = false;
+ 		while (count != 0) {
+ 			const auto bit   = first & 63u;
+ 			const auto take  = std::min<uint64_t>(count, 64u - bit);
+ 			const auto mask  = (take == 64u ? ~uint64_t {0} : ((uint64_t {1} << take) - 1u)) << bit;
+ 			auto&      word  = words[first >> 6u];
+ 			if ((word.load(std::memory_order_relaxed) & mask) != mask) {
+-				word.fetch_or(mask, std::memory_order_seq_cst);
++				fresh |= (word.fetch_or(mask, std::memory_order_seq_cst) & mask) != mask;
+ 			}
+ 			first += take;
+ 			count -= take;
+ 		}
++		return fresh;
+ 	}
+ 
+ 	static bool AnyBits(const Word* words, uint64_t first, uint64_t count) noexcept {
+@@ -166,10 +170,18 @@ inline Pages g_pages;
+ 	return enabled;
+ }
+ 
++// Performance capture (common/perfCapture.h, F12 armed): what first marked each page (the
++// coherence source, the range and the time), recorded only when a mark sets new bits, and the
++// sequencer's lockstep reads during a capture with the first mark of the page they hit, into
++// <capture>/lockstep-reads.csv (gpuTouchedPages.cpp). Nothing when the capture key is off.
++void RecordFirstMark(uint64_t begin, uint64_t end, uint8_t source) noexcept;
++// what: "pairs" (register-indirect pairs), "commands" (command buffer bytes).
++void NoteLockstepRead(uint64_t address, uint64_t size, const char* what) noexcept;
++
+ // Coherence::Log::Append: the sources whose transitions can make a range unclean.
+-inline void NoteTransition(uint64_t begin, uint64_t end, bool unclean_source) noexcept {
+-	if (unclean_source && Enabled()) {
+-		g_pages.Mark(begin, end);
++inline void NoteTransition(uint64_t begin, uint64_t end, bool unclean_source, uint8_t source) noexcept {
++	if (unclean_source && Enabled() && g_pages.Mark(begin, end)) {
++		RecordFirstMark(begin, end, source);
+ 	}
+ }
+ 
 diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
 index 9ec58c25..1f7d5982 100644
 --- a/src/graphics/host_gpu/graphicContext.h
@@ -5248,7 +5528,7 @@ index e207ee4e..63d7536a 100644
  
  bool SamePrep(const PipelineCache::StagePrep& a, const PipelineCache::StagePrep& b) {
 diff --git a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp b/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
-index 232ec096..c74a6033 100644
+index 232ec096..3195f07b 100644
 --- a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
 +++ b/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
 @@ -2,6 +2,8 @@
@@ -5260,26 +5540,30 @@ index 232ec096..c74a6033 100644
  #include "common/profiler.h"
  #include "graphics/host_gpu/graphicContext.h"
  
-@@ -77,6 +79,7 @@ enum class StampMode : uint8_t { Ops, Passes, Alternate };
+@@ -77,7 +79,9 @@ enum class StampMode : uint8_t { Ops, Passes, Alternate };
  struct Config {
  	bool      counters     = false; // publish per-flip counters
  	bool      capture      = false; // sampled timestamp captures
 +	bool      armed        = false; // ... only during performance captures (KYTY_CAPTURE_GPU_OPS=1)
  	double    period_s     = 0.0;
++	uint32_t  frames       = 1; // consecutive guest frames per capture
  	uint64_t  max_captures = 0;
  	uint32_t  queries      = 262144;
-@@ -115,6 +118,18 @@ const Config& GetConfig() {
+ 	StampMode stamps       = StampMode::Ops;
+@@ -115,6 +119,20 @@ const Config& GetConfig() {
  				c.stamps = StampMode::Alternate;
  			}
  		}
-+		// KYTY_CAPTURE_GPU_OPS=1 with the capture key (common/perfCapture.h): one frame every
-+		// KYTY_CAPTURE_GPU_OPS_PERIOD seconds (default 2) while a capture runs, pass stamps unless
-+		// KYTY_GPU_OP_PROFILE_STAMPS says otherwise. The hooks are installed at launch.
++		// KYTY_CAPTURE_GPU_OPS=1 with the capture key (common/perfCapture.h): a run of
++		// KYTY_CAPTURE_GPU_OPS_FRAMES consecutive frames (default 6: cycles of a few frames show)
++		// every KYTY_CAPTURE_GPU_OPS_PERIOD seconds (default 2) while a capture runs, pass stamps
++		// unless KYTY_GPU_OP_PROFILE_STAMPS says otherwise. The hooks are installed at launch.
 +		if (!c.capture && EnvSet("KYTY_CAPTURE_GPU_OPS") &&
 +		    std::strcmp(std::getenv("KYTY_CAPTURE_GPU_OPS"), "0") != 0 && PerfCapture::Configured()) {
 +			c.capture  = true;
 +			c.armed    = true;
 +			c.period_s = std::max(0.1, PerfCapture::Option("GPU_OPS_PERIOD", 2.0));
++			c.frames   = static_cast<uint32_t>(std::clamp(PerfCapture::Option("GPU_OPS_FRAMES", 6.0), 1.0, 60.0));
 +			if (!EnvSet("KYTY_GPU_OP_PROFILE_STAMPS")) {
 +				c.stamps = StampMode::Passes;
 +			}
@@ -5287,7 +5571,15 @@ index 232ec096..c74a6033 100644
  		if (EnvSet("KYTY_GPU_OP_COUNTERS")) {
  			c.counters = std::strcmp(std::getenv("KYTY_GPU_OP_COUNTERS"), "0") != 0;
  		} else {
-@@ -381,6 +396,7 @@ struct PassRecord {
+@@ -367,6 +385,7 @@ struct OpRecord {
+ struct CbRecord {
+ 	uint64_t tick  = 0;
+ 	uint32_t query = kNone;
++	uint32_t frame = 0; // guest frame of the capture (0 = the first)
+ };
+ 
+ struct PassRecord {
+@@ -381,6 +400,7 @@ struct PassRecord {
  };
  
  struct CaptureData {
@@ -5295,7 +5587,12 @@ index 232ec096..c74a6033 100644
  	uint64_t                index      = 0;
  	uint64_t                flip       = 0;
  	uint64_t                start_ns   = 0;
-@@ -449,6 +465,7 @@ struct State {
+@@ -445,10 +465,12 @@ struct State {
+ 	std::mutex                   mutex;
+ 	Phase                        phase      = Phase::Idle;
+ 	uint64_t                     seen_flip  = 0;
++	uint64_t                     marked_flip = 0; // armed mode: the last frame marked in the pace log
+ 	uint64_t                     start_flip = 0;
  	uint64_t                     next_ns    = 0;
  	uint64_t                     last_tick  = 0;
  	uint64_t                     captures   = 0;
@@ -5303,7 +5600,7 @@ index 232ec096..c74a6033 100644
  	bool                         disabled   = false;
  	std::unique_ptr<CaptureData> data;
  	uint32_t                     next_query   = 0;
-@@ -771,8 +788,25 @@ void Accumulate(AggregateMap& map, const std::string& key, uint64_t ns, uint64_t
+@@ -771,8 +793,25 @@ void Accumulate(AggregateMap& map, const std::string& key, uint64_t ns, uint64_t
  }
  
  void Writer::Write(CaptureData& capture) {
@@ -5331,7 +5628,7 @@ index 232ec096..c74a6033 100644
  	}
  	const uint64_t mask = capture.valid_bits >= 64 ? std::numeric_limits<uint64_t>::max()
  	                                               : (uint64_t {1} << capture.valid_bits) - 1u;
-@@ -842,7 +876,7 @@ void Writer::Write(CaptureData& capture) {
+@@ -842,7 +881,7 @@ void Writer::Write(CaptureData& capture) {
  	};
  
  	// Per-op rows.
@@ -5340,7 +5637,31 @@ index 232ec096..c74a6033 100644
  	auto*      op_file = std::fopen(op_path.string().c_str(), "wb");
  	std::string buffer;
  	buffer.reserve(size_t {1} << 20u);
-@@ -1075,7 +1109,7 @@ void Writer::Write(CaptureData& capture) {
+@@ -863,6 +902,10 @@ void Writer::Write(CaptureData& capture) {
+ 
+ 	AggregateMap by_kind, by_category, by_site, by_scope, by_scope_site, by_pipeline, by_target,
+ 	    by_caller, barrier_sites, pass_sites, end_sites;
++	// Captures of several frames (KYTY_CAPTURE_GPU_OPS_FRAMES): GPU time per frame, and per frame
++	// by render target (whole passes, their end op carries the pass time with pass stamps) and by
++	// scope ("<frame>|<key>").
++	AggregateMap by_frame, by_frame_target, by_frame_scope;
+ 	uint64_t stamped = 0, unavailable = 0, unstamped = 0, draws = 0, dispatches = 0, barriers = 0;
+ 	uint64_t transitions = 0, pass_begins = 0, op_ns = 0, span_ns = 0, gap_ns = 0;
+ 	bool     have_first = false, have_last = false;
+@@ -954,6 +997,12 @@ void Writer::Write(CaptureData& capture) {
+ 		const bool  has_pipeline = IsDraw(op.kind) || IsDispatch(op.kind);
+ 		const std::string& shaders = has_pipeline ? pipeline_key(op.pipeline) : std::string {};
+ 
++		const auto frame = capture.cbs[op.cb].frame;
++		Accumulate(by_frame, fmt::format("{}", frame), delta);
++		Accumulate(by_frame_scope, fmt::format("{}|{}", frame, scope), delta);
++		if (op.pass != kNone && op.kind != OpKind::BeginRendering) {
++			Accumulate(by_frame_target, fmt::format("{}|{}", frame, pass_key(op.pass)), delta);
++		}
+ 		Accumulate(by_kind, kind.name, delta);
+ 		Accumulate(by_category, kind.category, delta);
+ 		Accumulate(by_site, site, delta);
+@@ -1075,7 +1124,7 @@ void Writer::Write(CaptureData& capture) {
  	}
  
  	// Summary rows.
@@ -5349,7 +5670,22 @@ index 232ec096..c74a6033 100644
  	std::error_code error;
  	const bool      exists = std::filesystem::exists(summary_path, error) &&
  	                    std::filesystem::file_size(summary_path, error) > 0;
-@@ -1788,10 +1822,11 @@ void BeginCapturedBuffer(VkCommandBuffer cb, uint64_t tick) {
+@@ -1158,6 +1207,9 @@ void Writer::Write(CaptureData& capture) {
+ 	emit("barrier_site", barrier_sites, kAll, false, true);
+ 	emit("render_pass_site", pass_sites, kAll, false, false);
+ 	emit("end_rendering_site", end_sites, kAll, false, false);
++	emit("frame", by_frame, kAll, false, false);
++	emit("frame_target", by_frame_target, kAll, false, false);
++	emit("frame_scope", by_frame_scope, kAll, false, false);
+ 	std::fwrite(out.data(), 1, out.size(), summary);
+ 	std::fclose(summary);
+ 
+@@ -1784,14 +1836,16 @@ void BeginCapturedBuffer(VkCommandBuffer cb, uint64_t tick) {
+ 	CbRecord record;
+ 	record.tick  = tick;
+ 	record.query = AllocateStamp(cb);
++	record.frame = static_cast<uint32_t>(g_flip_seq.load(std::memory_order_acquire) - s.start_flip);
+ 	s.data->cbs.push_back(record);
  	g_capture_cb.store(cb, std::memory_order_relaxed);
  }
  
@@ -5362,7 +5698,7 @@ index 232ec096..c74a6033 100644
  	data->index      = s.captures;
  	data->flip       = flip;
  	const auto stamps = GetConfig().stamps;
-@@ -1993,6 +2028,18 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
+@@ -1993,6 +2047,18 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
  	auto& s = g_state;
  	switch (s.phase) {
  		case Phase::Idle: {
@@ -5381,7 +5717,7 @@ index 232ec096..c74a6033 100644
  			const auto flip = g_flip_seq.load(std::memory_order_acquire);
  			if (flip == s.seen_flip) {
  				return; // start only at a frame boundary
-@@ -2003,7 +2050,17 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
+@@ -2003,7 +2069,18 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
  			    !EnsurePool(graphics)) {
  				return;
  			}
@@ -5393,13 +5729,28 @@ index 232ec096..c74a6033 100644
 +					return;
 +				}
 +				dir = std::filesystem::path(capture_dir) / "gpuops";
-+				// The frame this profiles runs slower (its stamps): the report leaves it out.
++				// The frames this profiles run slower (their stamps): the report leaves them out.
 +				PaceLog::NoteMarker("gpuops-frame");
++				s.marked_flip = flip;
 +			}
 +			StartCapture(cb, current_tick, flip, std::move(dir));
  			return;
  		}
  		case Phase::Active: {
+@@ -2011,7 +2088,12 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
+ 			{
+ 				std::lock_guard lock(s.mutex);
+ 				overflow = s.data != nullptr && s.data->overflow != 0;
+-				if (g_flip_seq.load(std::memory_order_acquire) == s.start_flip && !overflow) {
++				const auto flip = g_flip_seq.load(std::memory_order_acquire);
++				if (flip < s.start_flip + GetConfig().frames && !overflow) {
++					if (GetConfig().armed && flip != s.marked_flip) {
++						PaceLog::NoteMarker("gpuops-frame");
++						s.marked_flip = flip;
++					}
+ 					BeginCapturedBuffer(cb, current_tick);
+ 					return;
+ 				}
 diff --git a/src/graphics/host_gpu/renderer/gpuOpProfiler.h b/src/graphics/host_gpu/renderer/gpuOpProfiler.h
 index 8b1b84c0..388d10a3 100644
 --- a/src/graphics/host_gpu/renderer/gpuOpProfiler.h
