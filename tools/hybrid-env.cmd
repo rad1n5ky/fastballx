@@ -113,6 +113,13 @@ rem match A/B, same scene, last 60 s (hybrid-run153 off, 152 on): 36.2 -> 53.0 f
 rem 24.4/43.8 -> 17.4/24.8 ms, GPU busy median 21.7 -> 15.3 ms. Changes the shader cache key: the first start
 rem after switching recompiles every shader. Set KYTY_WAVE64_WARPS=0 to turn it off.
 if not defined KYTY_WAVE64_WARPS set "KYTY_WAVE64_WARPS=1"
+rem End-of-frame interrupt ahead of the GPU (FastballX, Kyty patch 0001): MLB waits for the previous frame's
+rem end-of-pipe interrupt before submitting the next frame, so each frame cost the command thread plus the
+rem GPU's tail in series. The interrupt is raised once its submission is recorded, at most one frame ahead
+rem of the GPU (docs/port-notes.md, 2026-12-05). Menu A/B (hybrid-run228/229): 55.1 -> 57.1 fps, frames over
+rem one vblank 195 -> 115; the player's runner pitch 54.2 -> 55.8 fps, slow frames 10.8 -> 7.4 %. Set
+rem KYTY_EOP_AHEAD=0 to turn it off, =strict to wait for the GPU while a shared buffer has a GPU write pending.
+if not defined KYTY_EOP_AHEAD set "KYTY_EOP_AHEAD=1"
 
 if exist "%~dp0kyty-preset.cmd" (
     call "%~dp0kyty-preset.cmd"

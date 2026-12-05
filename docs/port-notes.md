@@ -41,7 +41,27 @@ The CP's commit work per frame is unchanged (10.03 vs 10.24 ms). The pace log's 
 because the CP now runs while the GPU finishes the previous frame. The expected gain is larger where the GPU tail is
 long: runner pitch, where GPU busy is ~15.6 ms against ~13 ms of CP. In the menu, 1,874 of 3,600 events found a shared buffer
 (`KYTY_SHARED_BUFFERS`, read and written in place) with a GPU write pending. `KYTY_EOP_AHEAD=strict` waits for
-the GPU in that case if gameplay shows wrong data. The game has not been played with this on yet.
+the GPU in that case if gameplay shows wrong data.
+
+Player captures with it on (`work/scratch/user-caps/`), no image problems reported; now on in `hybrid-env.cmd`:
+
+| Scene | Capture | fps | frames ≥ 25 ms | CP wall median | GPU per frame |
+|---|---|---:|---:|---:|---:|
+| Runner pitch, off | 14:49 (`144930`) | 54.2 | 10.8 % | 18.47 ms | ~15.6 ms busy |
+| Runner pitch, on | 16:37 (`163714`) | 55.8 | 7.4 % | 17.86 ms (2.6 idle) | 17.5 ms pass-stamped |
+| Runner pitch with a pitch selected, on | 16:37 (`163755`) | 59.3 | 1.1 % | 16.87 ms | ~17 ms |
+| Wide stadium, on | 16:41 (`164129`) | 37.2 | median 33.1 ms | 26.2 ms, never idle | 12.3 ms |
+
+The runner pitch is now GPU-bound. In its 17.5 ms of GPU time:
+- `cs:0x6aff9a78`: 1.36 ms over 41 dispatches, plus 0.57 ms shared with `af6fd298`/`260eda6e`.
+- `cs:0x17052baf`: 1.0 ms.
+- Kyty's own work between guest ops (`segment.emulator`): 2.1 ms.
+- The crowd draws (`vs:fbe3d141`, 740 a frame): 1.4 ms.
+
+The wide shot is command-thread-bound. It has 1,946 draw commits and 1,664 dispatches a frame, against 1,706 commits at 14:08.
+Its CP frame splits as: commit 13.3 ms, dispatch rebind 3.5 ms, other dispatch work 5.4 ms.
+Binding work (ObtainBuffer, RebindBuffers, CommitBindings, PrepareBindings, FindBuffers, texture memo) is about a third
+of the CP thread's own samples, ~8.6 ms a frame. That is A1's target.
 
 ## 2026-12-05 – Indexed VGPRs on by default
 
