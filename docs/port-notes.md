@@ -2,6 +2,51 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – Runner pitch and wide stadium shot on the 256-byte retirement build
+
+Player captures `cap-20261205-140635` and `cap-20261205-140801` are under `work/scratch/user-caps/`.
+
+| Scene | Presented frame median / p95 | CP busy median / p95 | Pass-stamped GPU median / p95 | Sequencer lockstep reads |
+|---|---:|---:|---:|---:|
+| Runner pitch, 14:06 | 33.1 / 33.6 ms | 15.13 / 19.89 ms | 24.15 / 24.26 ms | 34 (1.69/s) |
+| Wide stadium, 14:08 | 16.8 / 33.5 ms | 20.14 / 25.10 ms | 9.43 / 9.58 ms | 165 (8.21/s) |
+
+**Wide stadium.** The 13:06 wide capture on page retirement had 22,431 lockstep reads (1,116/s). The new
+capture recorded over 99% fewer stops. The two stadium shots have different
+workloads (1,990 and 1,706 draw commits per frame), so their frame times include the effect of the scene.
+Draw commit still costs 10.52 ms of CP time at the median. The processor used about 1,631 worker-prepared
+binding plans per frame. Buffer resolution, texture view resolution and barrier/descriptor work remain
+in commit after preparation. This is the serial work the mirror-binding design in
+[the big gains plan](big-gains-plan.md#a1-in-kytys-terms-analysis-2026-12-04-nothing-built) targets.
+
+**Runner pitch.** `17052baf` does 36 dispatches of 18 workgroups per frame here, in three chains of 12
+interleaved with `c453f32c`. `17052baf` alone costs 6.36 ms/frame (174 µs median, 206 µs p95 per dispatch).
+`6aff9a78` alone costs 2.31 ms/frame. Individual timestamps and pass timestamps agree on the cost of the
+heavy chain. The three chains explain the tripling of `17052baf` GPU time since the 13:08 capture (12 calls).
+
+**Addressable VGPRs in Kyty.** The old lowering expands every relative register access into SSA selects
+across the possible registers and rebuilds switches from those selects. `KYTY_INDEXED_VGPRS=1` gives an
+eligible one-wave compute shader directly indexed workgroup storage with disjoint slots for each guest
+lane. Direct accesses retain their SSA values within a block and publish writes when the code takes an
+indirect access or crosses a block boundary. Out-of-range reads select VGPR0. Inactive lanes and invalid
+writes use a separate slot. Eligibility checks the actual device shared-memory limit and leaves room for
+split-wave exchanges. If descriptor provenance needs SSA registers, the translator retries with them.
+
+- Offline recompile of `17052baf` using its 64×1×1 workgroup and split waves. Vulkan 1.2 validation passes.
+  The module goes from 511,112 to 206,938 words, and the 1,704 `OpSwitch` instructions disappear.
+- The installed build with indexing enabled reached the main menu at 37 s (`work/scratch/hybrid-indexed-vgpr-smoke`).
+  Startup replay compiled 524 permutations. In the saved runtime cache, the `17052baf` permutation matching
+  the baseline's static state and resource specialization changed from 518,772 to 215,134 words. It was the
+  only program using indexed VGPR storage in that cache.
+- `shader_recompiler_compute_tests --movrel-only` passes lane 33 masked writes, fixed and indexed reads,
+  and out-of-range cases in both wave layouts. The program-cache tests pass.
+- `--indexed-vgpr-bench` runs the same 18-workgroup, 48-iteration read/write loop on the RTX 3060 Ti
+  in alternating modes and checks every lane's checksum. Median GPU time per dispatch was 187.26 / 186.72 µs
+  with SSA switches and 16.64 / 16.26 µs with direct indexing.
+
+The new switch is opt-in pending the matching runner pitch capture. Capture the same pitch with 36 dispatches
+of `17052baf` per frame and compare its pass-stamped segments and the whole GPU frame against 14:06.
+
 ## 2026-12-05 – Split-wave comparison and the cost of compute in the pitch
 
 Self-play runs 220 (normal split waves) and 219 (four shaders on the skip list) finished. Both captured 44
