@@ -9779,6 +9779,58 @@ index f990631b..e9464ef9 100644
  		return skipped;
  	}
  	IR::EliminateDeadCode(ir.blocks);
+diff --git a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+index 75a6cb82..becfa316 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+@@ -15,8 +15,10 @@
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <mutex>
+ #include <unordered_set>
++#include <vector>
+ 
+ namespace Libs::Graphics::ShaderRecompiler::Spirv {
+ 
+@@ -28,6 +30,28 @@ enum HostFloatControlBits : uint32_t {
+ 	DenormPreserveF64 = 1u << 2u,
+ };
+ 
++// KYTY_WAVE64_WARPS_SKIP=<hex hash>,... (FastballX): those programs keep two lanes per
++// invocation under KYTY_WAVE64_WARPS (per-program A/B: a branchy program pays a workgroup barrier
++// for every wave-wide decision when split). Part of the codegen fingerprint like every KYTY_*
++// switch here.
++bool Wave64WarpsFor(uint64_t shader_hash) {
++	static const std::vector<uint64_t> skip = [] {
++		std::vector<uint64_t> list;
++		const char*           value = std::getenv("KYTY_WAVE64_WARPS_SKIP");
++		while (value != nullptr && *value != '\0') {
++			char*      end  = nullptr;
++			const auto hash = std::strtoull(value, &end, 16);
++			if (end == value) {
++				break;
++			}
++			list.push_back(hash);
++			value = *end == ',' ? end + 1 : end;
++		}
++		return list;
++	}();
++	return std::find(skip.begin(), skip.end(), shader_hash) == skip.end();
++}
++
+ std::atomic_uint32_t g_host_float_controls {0};
+ std::atomic_bool     g_storage_dword_loads_return_zero {false};
+ std::atomic_bool     g_uniform_dword_loads_return_zero {false};
+@@ -633,6 +657,7 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program,
+ 	    program.lane_local ? 1u : ShaderLanesPerInvocation(program.stage, program.wave_size, input_info);
+ 	if (state.lane_count == 2 && GetCodegenOptions().wave64_warps &&
+ 	    program.stage == ShaderType::Compute && !program.dispatcher_fallback &&
++	    Wave64WarpsFor(program.shader_hash) &&
+ 	    // BVH node counts (KYTY_RT_NODE_BUDGET/STATS) report per two-lane invocation.
+ 	    !IR::UsesBvhNodeCount(program) &&
+ 	    !state.requirements.compute_derivatives && !state.requirements.shared_int64_atomics &&
 diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
 index cd6e9720..bc1904d1 100644
 --- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
