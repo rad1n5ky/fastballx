@@ -2,6 +2,47 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – Frame chain: end-of-frame interrupt raised ahead of the GPU (`KYTY_EOP_AHEAD`, opt-in)
+
+**Bindings (A1) measured first.** In the diagnostic build's menu run (hybrid-run223), about 20k binding lookups per frame cost
+about 4 ms of CP time in release, spread over many small costs. Stream copies of CPU-written rings are the
+largest part (about 5.9k misses a frame at ~400 ns). No single change there is worth more than a fraction of that.
+
+**The frame chain is the structural cost.** The CP trace (hybrid-run224, `KYTY_HANG_TRACE_CP=1`) shows one
+end-of-pipe label with an interrupt per frame (`0x20a4ca490`, counter values). The game waits for that interrupt
+for frame N, then submits frame N+1 about 0.05 ms later, so a frame costs CP translation plus the GPU's tail in series.
+On the console the command processor is hardware and that tail overlaps.
+
+`KYTY_EOP_AHEAD=1` writes that label and raises its interrupt as soon as the CP has finished the submission that
+holds it. It runs at most one such event ahead of the GPU: the next one waits for the previous one's tick.
+Two crashes on the way showed what "frame done" lets the game do. Both had the same bad label address,
+0x1300000001, at the same tick:
+- The game reuses the same top-level command buffer every frame. So the label waits for the end of its submission,
+  not for the CP to reach the packet: the sequencer may still be reading the packets after it.
+- The game keeps small per-buffer labels (value 1) inside its command memory and rewrites that memory once it
+  hears "frame done". A split-mode label written later at completion landed in the next frame's packets.
+  So every earlier pending label of the frame (tick up to the event's) is written first, with its record-time
+  value, and its completion then skips the write (`GuestGpu::WriteDeferredLabelsAhead`). A pending GDS snapshot,
+  whose value only the GPU has, makes the event wait for its tick instead. With `KYTY_EOP_TIMESTAMPS=gpu`, those
+  clock values then hold CP time, as in record mode.
+
+Menu, same build, alternate runs:
+
+| | off | on |
+|---|---:|---:|
+| pace log, last 40 s (228 / 229): fps | 55.1 | 57.1 |
+| game frame median / p95 | 18.15 / 21.32 ms | 17.47 / 20.50 ms |
+| frames over one vblank | 195 | 115 |
+| F12 capture (231 / 230): fps | 49.3 | 53.2 |
+| frames ≥ 25 ms | 21.6 % | 12.7 % |
+| CP idle per frame | 1.71 ms | none |
+
+The CP's commit work per frame is unchanged (10.03 vs 10.24 ms). The pace log's "cp" column grows only
+because the CP now runs while the GPU finishes the previous frame. The expected gain is larger where the GPU tail is
+long: runner pitch, where GPU busy is ~15.6 ms against ~13 ms of CP. In the menu, 1,874 of 3,600 events found a shared buffer
+(`KYTY_SHARED_BUFFERS`, read and written in place) with a GPU write pending. `KYTY_EOP_AHEAD=strict` waits for
+the GPU in that case if gameplay shows wrong data. The game has not been played with this on yet.
+
 ## 2026-12-05 – Indexed VGPRs on by default
 
 The player's 14:49 runner-pitch capture (`work/scratch/user-caps/cap-20261205-144930`, `KYTY_INDEXED_VGPRS=1`)
