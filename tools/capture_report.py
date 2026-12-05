@@ -585,34 +585,57 @@ def gpu_passes(folder, top):
         return
     # Each capture covers one or more consecutive frames (section "frame": key = frame index).
     per_frame = collections.defaultdict(dict)  # capture -> {frame: ms}
+    pass_runs = set()  # runs with pass stamps; the others stamp every op (timed per draw and dispatch)
     for r in rows:
         if r["section"] == "frame" and r.get("gpu_ns"):
             per_frame[r["capture"]][int(r["key"])] = num(r, "gpu_ns") / 1e6
+        if r["section"] == "totals" and r["key"] == "pass_stamps" and r.get("count") == "1":
+            pass_runs.add(r["capture"])
     captures = {r["capture"] for r in rows}
-    nframes = sum(len(v) for v in per_frame.values()) or len(captures)
-    say("")
-    say(f"9. GPU time of {nframes} measured frames in {len(captures)} runs (gpuops/), mean ms per frame by key; "
-        f"details in {summary}")
-    for section in ("category", "scope", "render_target", "pipeline"):
+    op_runs = captures - pass_runs
+
+    def frames_of(group):
+        return sum(len(per_frame[c]) if c in per_frame else 1 for c in group)
+
+    def by_key(section, group, nframes, limit):
         sums, counts = collections.Counter(), collections.Counter()
         for r in rows:
-            if r["section"] == section and r.get("gpu_ns"):
+            if r["capture"] in group and r["section"] == section and r.get("gpu_ns"):
                 sums[r["key"]] += num(r, "gpu_ns")
                 counts[r["key"]] += num(r, "count")
-        # Pass stamps (the capture's default) time passes and segments only, not single draws.
         if sum(sums.values()) <= 0:
-            continue
+            return False
         say(f"   by {section}:")
-        for key, ns in sums.most_common(top // 2 if section != "category" else top):
+        for key, ns in sums.most_common(limit):
             if ns <= 0:
                 break
             say(f"     {ns / nframes / 1e6:7.2f} ms  x{counts[key] / nframes:7.1f}  {key[:110]}")
+        return True
+
+    # Pass-stamped runs keep the GPU's overlap (frame and pass times close to an unprofiled frame);
+    # op-stamped runs time each draw and dispatch, so they name the costly shaders, with totals that run high.
+    main = pass_runs or captures
+    nframes = frames_of(main)
+    say("")
+    say(f"9. GPU time of {nframes} measured frames in {len(main)} "
+        f"{'pass-stamped ' if pass_runs else ''}runs (gpuops/), mean ms per frame by key; details in {summary}")
+    for section in ("category", "scope", "render_target", "pipeline"):
+        by_key(section, main, nframes, top // 2 if section != "category" else top)
+    if pass_runs and op_runs:
+        n_op = frames_of(op_runs)
+        say(f"   per draw and dispatch, from {n_op} frames in {len(op_runs)} op-stamped runs (each op stamped, so "
+            f"overlap is lost and totals run high; the order is what counts):")
+        by_key("scope", op_runs, n_op, top // 2)
+        by_key("pipeline", op_runs, n_op, top)
     runs = {c: v for c, v in per_frame.items() if len(v) >= 3}
     if not runs:
         return
-    say("   GPU ms of consecutive frames, per run:")
+    say("   GPU ms of consecutive frames, per run (ops = op-stamped):")
     for c in sorted(runs, key=int):
-        say(f"     run {c:>3}: " + " ".join(f"{runs[c][f]:5.1f}" for f in sorted(runs[c])))
+        mode = "ops" if pass_runs and c in op_runs else "   "
+        say(f"     run {c:>3} {mode}: " + " ".join(f"{runs[c][f]:5.1f}" for f in sorted(runs[c])))
+    if pass_runs:
+        runs = {c: v for c, v in runs.items() if c in pass_runs} or runs
     # What the heaviest frame of each run has more than the run's other frames (mean over runs).
     for section, label in (("frame_target", "render target (whole passes)"), ("frame_scope", "scope")):
         extra = collections.Counter()
@@ -647,6 +670,21 @@ def lockstep_reads(folder, top):
     for (what, source, overlaps), n in kinds.most_common(top // 2):
         where = {"1": "on the bytes read", "0": "elsewhere on the page"}.get(overlaps, "")
         say(f"   {n:7d}  {what:14s} page first marked by {source} {where}")
+    if rows and "last_age_ms" in rows[0]:
+        # Whether the GPU side marks these pages again while the capture runs: a recent mark on the bytes
+        # read is a real GPU-to-command-stream dependency; none since the capture began is a stale mark.
+        buckets = collections.Counter()
+        for r in rows:
+            if not r["last_age_ms"]:
+                buckets["not marked again during the capture"] += 1
+                continue
+            age = float(r["last_age_ms"])
+            where = "on the bytes read" if r["last_overlaps_read"] == "1" else "elsewhere on the page"
+            span = "< 1 frame" if age < 17 else "< 10 frames" if age < 167 else ">= 10 frames"
+            buckets[f"marked again {span} before, {where}"] += 1
+        say("   latest mark on the pages read:")
+        for key, n in buckets.most_common():
+            say(f"   {n:7d}  {100.0 * n / len(rows):5.1f}%  {key}")
     ranges = collections.Counter()
     info = {}
     for r in rows:

@@ -771,10 +771,10 @@ index 00000000..a9638581
 +} // namespace PerfCapture
 diff --git a/src/common/perfCapture.h b/src/common/perfCapture.h
 new file mode 100644
-index 00000000..0bda0517
+index 00000000..64a876b7
 --- /dev/null
 +++ b/src/common/perfCapture.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,79 @@
 +#ifndef COMMON_INCLUDE_PERFCAPTURE_H_
 +#define COMMON_INCLUDE_PERFCAPTURE_H_
 +
@@ -807,11 +807,13 @@ index 00000000..0bda0517
 +//                       <exe dir>/tools/thread_sampler.exe (KYTY_CAPTURE_THREAD_SAMPLE_MS, default
 +//                       20; 0 = off; only threads using 5% of a core or more): per-thread
 +//                       summary and timestamped samples
-+//   gpuops/             KYTY_CAPTURE_GPU_OPS=1 (set at launch): per-pass GPU time of runs of
-+//                       KYTY_CAPTURE_GPU_OPS_FRAMES consecutive frames (default 6) every
-+//                       KYTY_CAPTURE_GPU_OPS_PERIOD seconds (default 2), the GPU op profiler's files
-+//                       (summary sections frame, frame_target, frame_scope per frame); those frames
-+//                       are marked "gpuops-frame" in the waits file
++//   gpuops/             KYTY_CAPTURE_GPU_OPS=1 (set at launch): GPU time of runs of
++//                       KYTY_CAPTURE_GPU_OPS_FRAMES consecutive guest frames (default 6, counted by
++//                       the CP's flips) every KYTY_CAPTURE_GPU_OPS_PERIOD seconds (default 2), the GPU
++//                       op profiler's files (summary sections frame, frame_target, frame_scope per
++//                       frame); runs alternate pass stamps (per pass) and op stamps (per draw and
++//                       dispatch, so per shader); those frames are marked "gpuops-frame" in the
++//                       waits file
 +//   lockstep-reads.csv  every read of GPU-touched guest memory by the CP sequencer (each stops it),
 +//                       with what first marked the page and whether that mark covers the bytes read
 +//                       (graphics/host_gpu/gpuTouchedPages.h)
@@ -1044,10 +1046,18 @@ index 4babcd5f..c6db13eb 100644
  // Every record starts with the ring's header; ring.op is always CommandStream::Op::Count ("not a
  // recorder packet": the op ring reuses the CP recorder's ring and its Wrap records).
 diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
-index 3b0cb99a..1bb7b6e3 100644
+index 3b0cb99a..7dc0bcfb 100644
 --- a/src/graphics/guest_gpu/graphicsRun.cpp
 +++ b/src/graphics/guest_gpu/graphicsRun.cpp
-@@ -123,6 +123,21 @@ static bool NativeIndirectEnabled() {
+@@ -25,6 +25,7 @@
+ #include "graphics/host_gpu/gpuTouchedPages.h"
+ #include "graphics/host_gpu/pageManager.h"
+ #include "graphics/host_gpu/readFaultDiag.h"
++#include "graphics/host_gpu/renderer/commandStream.h"
+ #include "graphics/host_gpu/renderer/cpCommit.h"
+ #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+@@ -123,6 +124,21 @@ static bool NativeIndirectEnabled() {
  	return enabled;
  }
  
@@ -1069,7 +1079,7 @@ index 3b0cb99a..1bb7b6e3 100644
  // KYTY_INDIRECT_DRAW_INDEX (default on; =0 off): DRAW_(INDEX_)INDIRECT_MULTI with DRAW_INDEX_ENABLE
  // has the CP write each record's index into the user SGPR at DRAW_INDEX_LOC before that record
  // draws. Kyty ignored it, so every record saw the SGPR's previous value: Wolverine's title mesh
-@@ -1802,6 +1817,7 @@ bool GuestGpu::Process(Submission& submission) {
+@@ -1802,6 +1818,7 @@ bool GuestGpu::Process(Submission& submission) {
  		CommitStats::OnFrameBoundary();
  		CpGaps::NoteFrame();
  		Common::PrepPhases::NoteFrame();
@@ -1077,7 +1087,7 @@ index 3b0cb99a..1bb7b6e3 100644
  	}
  	if (first_slice && RepeatTrace::Enabled()) {
  		// KYTY_CP_REPEAT_TRACE: a guest frame starts with the processor reset after
-@@ -1932,6 +1948,7 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
+@@ -1932,6 +1949,7 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
  			CommitStats::OnFrameBoundary();
  			CpGaps::NoteFrame();
  			Common::PrepPhases::NoteFrame();
@@ -1085,7 +1095,7 @@ index 3b0cb99a..1bb7b6e3 100644
  		}
  	}
  	cp.BufferInit();
-@@ -2223,13 +2240,18 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
+@@ -2223,13 +2241,18 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
  		if (SyncEpoch::Enabled() &&
  		    DrawPrep::AdvancesSyncEpoch(packet_header & ~1u, packet + 1, remaining_dw)) {
  			m_epoch_pending = true;
@@ -1105,7 +1115,7 @@ index 3b0cb99a..1bb7b6e3 100644
  		}
  		if (m_packet_hook) [[unlikely]] {
  			// Window fences commit every pending draw before their handler runs.
-@@ -2666,9 +2688,15 @@ void CommandProcessor::ValidateIndirectSource(const DrawIndirectSource& source)
+@@ -2666,9 +2689,15 @@ void CommandProcessor::ValidateIndirectSource(const DrawIndirectSource& source)
  	}
  }
  
@@ -1122,7 +1132,7 @@ index 3b0cb99a..1bb7b6e3 100644
  bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
  	if (!NativeIndirectEnabled() || !GuestRange {source.args_addr, source.ArgsSize()}.Valid() ||
  	    (source.count_addr != 0 && !GuestRange {source.count_addr, sizeof(uint32_t)}.Valid())) {
-@@ -2681,7 +2709,20 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
+@@ -2681,7 +2710,20 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
  	};
  	if (!gpu_owned(source.args_addr, source.ArgsSize()) &&
  	    (source.count_addr == 0 || !gpu_owned(source.count_addr, sizeof(uint32_t)))) {
@@ -1144,7 +1154,7 @@ index 3b0cb99a..1bb7b6e3 100644
  	}
  	if (!source.indexed) {
  		source.index_base_addr     = 0;
-@@ -2709,6 +2750,7 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
+@@ -2709,6 +2751,7 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
  
  	if (!m_renderer.GetRenderExecutor().DrawIndirectNative(m_submit_id, CurrentBuffer(), source)) {
  		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawIndirectFallback);
@@ -1152,7 +1162,7 @@ index 3b0cb99a..1bb7b6e3 100644
  		return false;
  	}
  	if (source.count_addr == 0) {
-@@ -2916,7 +2958,71 @@ static void WriteDrawIndexSgpr(HW::Shader* shaders, uint32_t encoded_sgpr, uint3
+@@ -2916,7 +2959,71 @@ static void WriteDrawIndexSgpr(HW::Shader* shaders, uint32_t encoded_sgpr, uint3
  	}
  }
  
@@ -1224,7 +1234,7 @@ index 3b0cb99a..1bb7b6e3 100644
  	if ((op.flags & CpSeq::IndirectFlagSetInstances) != 0) {
  		m_num_instances = op.num_instances;
  		m_pending_num_instances.clear();
-@@ -2947,7 +3053,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2947,7 +3054,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  
  	// The renderer rejects strides shorter than a record; the CPU path below reports them.
  	const auto args_base = op.args_base + op.data_offset;
@@ -1235,7 +1245,7 @@ index 3b0cb99a..1bb7b6e3 100644
  	    TryDrawIndirectNative({.args_addr           = args_base,
  	                           .stride              = stride_in_bytes,
  	                           .max_count           = max_count_or_count,
-@@ -2956,8 +3064,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2956,8 +3065,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  	                           .index_base_addr     = op.index_base_addr,
  	                           .index_buffer_size   = op.index_buffer_size,
  	                           .index_type_and_size = op.index_type_and_size})) {
@@ -1251,7 +1261,7 @@ index 3b0cb99a..1bb7b6e3 100644
  
  	uint32_t draw_count = max_count_or_count;
  	if (count_addr != 0) {
-@@ -2968,6 +3083,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2968,6 +3084,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  	}
  
  	if (draw_count == 0) {
@@ -1261,7 +1271,7 @@ index 3b0cb99a..1bb7b6e3 100644
  		return;
  	}
  	const auto args_size = indexed ? sizeof(DrawIndexedIndirectArgs) : sizeof(DrawIndirectArgs);
-@@ -2983,6 +3101,7 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2983,6 +3102,7 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  
  		if (!indexed) {
  			const auto args = ReadGuestForCp<DrawIndirectArgs>(args_addr);
@@ -1269,7 +1279,7 @@ index 3b0cb99a..1bb7b6e3 100644
  			m_num_instances = args.instance_count;
  			ExecDrawAuto(CpuIndirectAutoDraw(args.vertex_count_per_instance, args.instance_count,
  			                                 args.start_vertex_location,
-@@ -3008,11 +3127,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -3008,11 +3128,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  			}
  		}
  
@@ -1285,7 +1295,7 @@ index 3b0cb99a..1bb7b6e3 100644
  }
  
  void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
-@@ -3096,9 +3219,13 @@ void CommandProcessor::ExecDispatchDirect(const CpSeq::DispatchDirectOp& op) {
+@@ -3096,9 +3220,13 @@ void CommandProcessor::ExecDispatchDirect(const CpSeq::DispatchDirectOp& op) {
  			RepeatTrace::OnDispatch(static_cast<uint32_t>(m_interrupt_event_id), shaders.GetCs(),
  			                        thread_group_x, thread_group_y, thread_group_z, mode);
  		}
@@ -1300,7 +1310,27 @@ index 3b0cb99a..1bb7b6e3 100644
  		MaybeFlushIdleGpu();
  	}
  }
-@@ -4646,8 +4773,16 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
+@@ -4310,6 +4438,19 @@ bool CommandProcessor::DeferFlipLabel(void* dst, uint32_t value, bool interrupt)
+ 
+ void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
+ 	g_gpu_timestamp_anchor.store(Sync::ReadReferenceClock(), std::memory_order_relaxed);
++	// Buffers begun from here on belong to the next guest frame (GpuOpProfiler frames).
++	CommandStream::g_cp_flips.fetch_add(1, std::memory_order_relaxed);
++	// The sequencer's GPU-touched pages: retire the marks of pages quiet for a rotation and clean
++	// now (gpuTouchedPages.h), on the GPU thread at the frame boundary.
++	if (GpuTouched::Enabled() && GpuTouched::RetireEnabled()) {
++		GpuTouched::g_pages.Sweep(
++		    [](uint64_t vaddr, uint64_t size) { return LibKernel::Memory::IsGpuRangeRetirable(vaddr, size); },
++		    512);
++		static uint32_t sweeps = 0;
++		if (++sweeps % 3600u == 1u) {
++			std::printf("GpuTouched: %" PRIu64 " page marks retired so far\n", GpuTouched::g_pages.Retired());
++		}
++	}
+ 	const FlipInfo flip {.handle    = op.handle,
+ 	                     .index     = op.index,
+ 	                     .flip_mode = op.flip_mode,
+@@ -4646,8 +4787,16 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
  	}
  	// KYTY_DISPATCH_OVERLAP (render.h): any operation but a direct dispatch (and the verifier's read
  	// checks) may order the dispatches around it: draws, synchronization, labels, waits, flips.
@@ -1319,7 +1349,7 @@ index 3b0cb99a..1bb7b6e3 100644
  	}
  	CommitStats::StepMark(CommitStats::Step::GapOpHead);
  	switch (kind) {
-@@ -4989,7 +5124,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
+@@ -4989,7 +5138,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
  	uint16_t   flags     = 0;
  	if (m_epoch_pending) {
  		flags |= CpSeq::FlagAdvanceEpoch;
@@ -1332,7 +1362,7 @@ index 3b0cb99a..1bb7b6e3 100644
  	}
  	uint64_t begin = 0;
  	uint64_t end   = 0;
-@@ -5135,6 +5274,7 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
+@@ -5135,6 +5288,7 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
  		return true;
  	}
  	Profiler::CountFrameEvent(Profiler::FrameEvent::CpSeqLockstepReads);
@@ -1340,7 +1370,7 @@ index 3b0cb99a..1bb7b6e3 100644
  	CpSeq::LockstepReadOp op;
  	op.address     = address;
  	op.size        = size;
-@@ -5171,6 +5311,7 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
+@@ -5171,6 +5325,7 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
  	// GPU-touched command bytes (or a copy a CP write made stale): the resolver copies the rest
  	// of the buffer at this point of the stream.
  	Profiler::CountFrameEvent(Profiler::FrameEvent::CpSeqLockstepBuffers);
@@ -1348,7 +1378,7 @@ index 3b0cb99a..1bb7b6e3 100644
  	auto copy = std::make_shared<std::vector<uint32_t>>(rest_dw);
  	CpSeq::LockstepReadOp op;
  	op.address     = rest_begin;
-@@ -5804,6 +5945,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5804,6 +5959,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  				if (elapsed < CpSeq::ResolverSpinNs()) {
  					continue;
  				}
@@ -1360,7 +1390,7 @@ index 3b0cb99a..1bb7b6e3 100644
  				if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
  					break;
  				}
-@@ -5846,6 +5992,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5846,6 +6006,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  			sequencer.NoteExecuted(sequence + 1u);
  			continue;
  		}
@@ -1372,7 +1402,7 @@ index 3b0cb99a..1bb7b6e3 100644
  		if (kind == CpSeq::OpKind::StreamEnd) {
  			EXIT_IF(view.As<CpSeq::StreamEndOp>().submission != submission);
  			if (m_verifier != nullptr && m_verifier->Follows(submission)) {
-@@ -5879,7 +6030,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5879,7 +6044,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  		}
  		// The back's per-packet work of the packets parsed since the previous op.
  		if ((header.flags & CpSeq::FlagAdvanceEpoch) != 0) {
@@ -1786,10 +1816,10 @@ index 6f339c68..9454834a 100644
  #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_FAULTCOST_H_
 diff --git a/src/graphics/host_gpu/gpuTouchedPages.cpp b/src/graphics/host_gpu/gpuTouchedPages.cpp
 new file mode 100644
-index 00000000..7a0a9d82
+index 00000000..2c4c43b0
 --- /dev/null
 +++ b/src/graphics/host_gpu/gpuTouchedPages.cpp
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,189 @@
 +#include "graphics/host_gpu/gpuTouchedPages.h"
 +
 +#include "common/perfCapture.h"
@@ -1826,13 +1856,18 @@ index 00000000..7a0a9d82
 +	uint64_t end    = 0;
 +	uint64_t ns     = 0;
 +	uint8_t  source = 0;
++	uint32_t count  = 1; // marks of this range (last marks: during the capture)
 +};
 +
 +constexpr size_t kMaxMarks = size_t {1} << 20u;
 +
-+std::mutex                    g_mutex;
-+std::map<uint64_t, FirstMark> g_marks; // by range begin
-+uint32_t                      g_epoch = 0;
++using Marks = std::map<uint64_t, FirstMark>; // by range begin
++
++std::mutex g_mutex;
++Marks      g_marks;          // first marks (new bits), since launch
++Marks      g_last;           // every mark during the running capture (latest per range)
++uint32_t   g_last_epoch = 0; // the capture g_last belongs to
++uint32_t   g_epoch      = 0;
 +FILE*                         g_file  = nullptr;
 +uint32_t                      g_rows  = 0;
 +std::atomic<bool>             g_open {false};
@@ -1848,31 +1883,43 @@ index 00000000..7a0a9d82
 +	return on;
 +}
 +
-+// Caller holds g_mutex. A first mark on the pages of [address, address + size): pages are marked
-+// whole, so a mark of other bytes of the page makes the read lockstep too. The one overlapping the
-+// read's own bytes wins, else the latest-starting one on its pages.
-+const FirstMark* Find(uint64_t address, uint64_t size, uint64_t& begin, bool& overlaps) {
++// Caller holds g_mutex. A mark on the pages of [address, address + size): pages are marked whole,
++// so a mark of other bytes of the page makes the read lockstep too. The latest mark overlapping
++// the read's own bytes wins, else the latest one elsewhere on its pages.
++const FirstMark* Find(const Marks& marks, uint64_t address, uint64_t size, uint64_t& begin, bool& overlaps) {
 +	overlaps = false;
 +	const auto page_begin = address & ~((uint64_t {1} << PageShift) - 1u);
 +	const auto page_end   = ((address + std::max<uint64_t>(size, 1) - 1u) | ((uint64_t {1} << PageShift) - 1u)) + 1u;
-+	const FirstMark* on_page = nullptr;
-+	auto it = g_marks.lower_bound(page_end);
-+	for (int i = 0; i < 1024 && it != g_marks.begin(); i++) {
++	const FirstMark* best = nullptr;
++	auto it = marks.lower_bound(page_end);
++	for (int i = 0; i < 1024 && it != marks.begin(); i++) {
 +		--it;
 +		if (it->second.end <= page_begin) {
 +			continue;
 +		}
-+		if (it->first < address + size && address < it->second.end) {
++		const bool on_bytes = it->first < address + size && address < it->second.end;
++		if (best == nullptr || (on_bytes && !overlaps) || (on_bytes == overlaps && it->second.ns > best->ns)) {
++			best     = &it->second;
 +			begin    = it->first;
-+			overlaps = true;
-+			return &it->second;
-+		}
-+		if (on_page == nullptr) {
-+			on_page = &it->second;
-+			begin   = it->first;
++			overlaps = on_bytes;
 +		}
 +	}
-+	return on_page;
++	return best;
++}
++
++void Insert(Marks& marks, uint64_t begin, uint64_t end, uint64_t ns, uint8_t source, bool latest) {
++	auto [it, added] = marks.try_emplace(begin, FirstMark {end, ns, source});
++	if (added) {
++		return;
++	}
++	if (latest) {
++		it->second.count++;
++		it->second.ns     = ns;
++		it->second.source = source;
++		it->second.end    = std::max(it->second.end, end);
++	} else if (end > it->second.end) {
++		marks.try_emplace(it->second.end, FirstMark {end, ns, source});
++	}
 +}
 +
 +// Caller holds g_mutex: the capture's file follows the running capture.
@@ -1890,7 +1937,8 @@ index 00000000..7a0a9d82
 +		if (const auto dir = PerfCapture::Dir(epoch); !dir.empty()) {
 +			g_file = std::fopen((dir + "lockstep-reads.csv").c_str(), "w");
 +			if (g_file != nullptr) {
-+				std::fprintf(g_file, "t_us,what,address,size,mark_source,mark_overlaps_read,mark_begin,mark_end,mark_age_ms\n");
++				std::fprintf(g_file, "t_us,what,address,size,mark_source,mark_overlaps_read,mark_begin,mark_end,mark_age_ms,"
++				             "last_source,last_overlaps_read,last_begin,last_end,last_age_ms,last_count\n");
 +			}
 +		}
 +	}
@@ -1899,19 +1947,23 @@ index 00000000..7a0a9d82
 +
 +} // namespace
 +
-+void RecordFirstMark(uint64_t begin, uint64_t end, uint8_t source) noexcept {
++void RecordMark(uint64_t begin, uint64_t end, uint8_t source, bool fresh) noexcept {
 +	if (!On()) {
 +		return;
 +	}
-+	const auto ns = NowNs();
++	const auto ns    = NowNs();
++	const auto epoch = PerfCapture::Active();
 +	try {
 +		std::lock_guard lock(g_mutex);
-+		if (g_marks.size() >= kMaxMarks) {
-+			return;
++		if (fresh && g_marks.size() < kMaxMarks) {
++			Insert(g_marks, begin, end, ns, source, false);
 +		}
-+		auto [it, added] = g_marks.try_emplace(begin, FirstMark {end, ns, source});
-+		if (!added && end > it->second.end) {
-+			g_marks.try_emplace(it->second.end, FirstMark {end, ns, source});
++		if (epoch != g_last_epoch) {
++			g_last.clear();
++			g_last_epoch = epoch;
++		}
++		if (epoch != 0 && g_last.size() < kMaxMarks) {
++			Insert(g_last, begin, end, ns, source, true);
 +		}
 +	} catch (...) {
 +	}
@@ -1934,12 +1986,23 @@ index 00000000..7a0a9d82
 +	const auto origin   = PerfCapture::OriginNs();
 +	uint64_t   begin    = 0;
 +	bool       overlaps = false;
-+	const auto* mark    = Find(address, size, begin, overlaps);
-+	std::fprintf(g_file, "%" PRIu64 ",%s,0x%" PRIx64 ",%" PRIu64 ",%s,%d,0x%" PRIx64 ",0x%" PRIx64 ",%.1f\n",
++	const auto* mark    = Find(g_marks, address, size, begin, overlaps);
++	std::fprintf(g_file, "%" PRIu64 ",%s,0x%" PRIx64 ",%" PRIu64 ",%s,%d,0x%" PRIx64 ",0x%" PRIx64 ",%.1f,",
 +	             now > origin ? (now - origin) / 1000u : 0, what, address, size,
 +	             mark != nullptr ? SourceName(mark->source) : (g_pages.Universe() ? "universe" : "unknown"),
 +	             overlaps ? 1 : 0, mark != nullptr ? begin : 0, mark != nullptr ? mark->end : 0,
 +	             mark != nullptr && now > mark->ns ? static_cast<double>(now - mark->ns) / 1e6 : 0.0);
++	// The latest mark on these pages during the capture (none: not marked again since it began).
++	uint64_t   last_begin    = 0;
++	bool       last_overlaps = false;
++	const auto* last         = epoch == g_last_epoch ? Find(g_last, address, size, last_begin, last_overlaps) : nullptr;
++	if (last != nullptr) {
++		std::fprintf(g_file, "%s,%d,0x%" PRIx64 ",0x%" PRIx64 ",%.3f,%u\n", SourceName(last->source),
++		             last_overlaps ? 1 : 0, last_begin, last->end,
++		             now > last->ns ? static_cast<double>(now - last->ns) / 1e6 : 0.0, last->count);
++	} else {
++		std::fprintf(g_file, ",,,,,\n");
++	}
 +	if (++g_rows % 64u == 0) {
 +		std::fflush(g_file);
 +	}
@@ -1947,30 +2010,108 @@ index 00000000..7a0a9d82
 +
 +} // namespace Libs::Graphics::GpuTouched
 diff --git a/src/graphics/host_gpu/gpuTouchedPages.h b/src/graphics/host_gpu/gpuTouchedPages.h
-index f0416c76..abbdcf31 100644
+index f0416c76..1b9c5bb9 100644
 --- a/src/graphics/host_gpu/gpuTouchedPages.h
 +++ b/src/graphics/host_gpu/gpuTouchedPages.h
-@@ -42,24 +42,26 @@ public:
- 	Pages& operator=(const Pages&) = delete;
+@@ -4,24 +4,50 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <bit>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
  
- 	// Marks every page of [begin, end). end = UINT64_MAX or a range beyond 48 bits: universe.
--	void Mark(uint64_t begin, uint64_t end) noexcept {
-+	// True when a page was not marked before.
-+	bool Mark(uint64_t begin, uint64_t end) noexcept {
- 		if (begin >= end) {
--			return;
-+			return false;
+-// P3b (KYTY_CP_SEQ=1, Profiling/analysis/P3-SEQUENCER.md §2.5 (c)): a sticky page bitmap of the
+-// guest address space, one bit per 4 KiB page, set for every page a GPU-side transition ever
+-// touched: the coherence-log sources that can make the exact clean predicate report a range
+-// unclean (buffer GPU-dirty ranges, tracker GPU marks, GPU-modified images, backing
+-// publications). Bits are set inside Coherence::Log::Append, before the transition becomes
+-// observable, and never cleared.
++#include "common/perfCapture.h"
++
++// P3b (KYTY_CP_SEQ=1, Profiling/analysis/P3-SEQUENCER.md §2.5 (c)): a page bitmap of the guest
++// address space, one bit per 4 KiB page, set for every page a GPU-side transition touched: the
++// coherence-log sources that can make the exact clean predicate report a range unclean (buffer
++// GPU-dirty ranges, tracker GPU marks, GPU-modified images, backing publications). Bits are set
++// inside Coherence::Log::Append, before the transition becomes observable.
+ //
+ // The sequencer thread reads guest memory (command bytes, register-indirect pairs) directly only
+-// when none of the pages was ever touched: then the backing held the authoritative bytes when it
+-// looked, and reading it never faults. Otherwise the resolver reads them in order (lockstep).
++// when none of the pages is marked: then the backing held the authoritative bytes when it looked,
++// and reading it never faults. Otherwise the resolver reads them in order (lockstep).
++//
++// Retiring stale marks (KYTY_CP_SEQ_TOUCHED_RETIRE, default on; 0 = the original sticky bitmap).
++// Upstream the bits were never cleared. In MLB the game reuses memory: a 1 KB buffer a shader
++// wrote once keeps its 4 KiB page marked for the rest of the run, and register pairs the CPU
++// writes there later (or elsewhere on the page) all stop the sequencer (FastballX
++// docs/port-notes.md 2026-12-05: 94 % of the lockstep reads hit pages no transition marked again
++// for 20 s; wide shots 5,400 stops/s, CP 33 ms per frame). So each mark also sets a bit in the
++// current of two "recent" bitmaps, and the GPU thread (Sweep, at each executed guest flip) clears
++// a page's main bit only when neither recent bitmap has it (no mark for at least one rotation,
++// RetireFlips flips) and the exact predicates call the page clean (the caller's predicate, the
++// same ones a resolver read uses). The recent bitmaps rotate every RetireFlips flips.
+ //
+-// Two levels: 4096 leaves of 64 GiB (48-bit addresses), each 2 MiB of bits, allocated on first
+-// mark and never freed. A mark of an unknown range sets the universe flag: every read is then
+-// done in lockstep. Marks and checks are lock-free (seq_cst), from any thread.
++// Why this is as safe as the sticky bitmap:
++// - A retired page is clean when retired, and every later transition that could make it unclean
++//   marks it again before becoming observable (the invariant the sticky bitmap relies on for the
++//   pages it never saw).
++// - A mark racing a retirement is never lost: Mark sets the recent bit, then the main bit; Sweep
++//   clears the main bit, then re-reads the recent bit and restores the main bit when it is set;
++//   AnyTouched checks the main bit and, when that is clear, both recent bitmaps (seq_cst
++//   throughout). A rotation clears the older recent bitmap only after a full period, by which time
++//   any mark that wrote it has also set the main bit.
++// - Ops between the resolver and the sequencer have not run yet, so their marks are not visible
++//   to either design; a guest that reads with the CP what a GPU write produced orders the two with
++//   a wait, and a wait is an ordering point (the sequencer stops until the resolver catches up).
++//
++// Two levels per bitmap: 4096 leaves of 64 GiB (48-bit addresses), each 2 MiB of bits, allocated
++// on first mark and never freed. A mark of an unknown range sets the universe flag: every read is
++// then done in lockstep. Marks and checks are lock-free (seq_cst), from any thread.
+ namespace Libs::Graphics::GpuTouched {
+ 
+ inline constexpr uint32_t PageShift     = 12u;
+@@ -30,56 +56,39 @@ inline constexpr uint32_t LeafCount     = 1u << (48u - LeafShift);
+ inline constexpr uint64_t PagesPerLeaf  = uint64_t {1} << (LeafShift - PageShift);
+ inline constexpr uint64_t WordsPerLeaf  = PagesPerLeaf / 64u;
+ 
+-class Pages {
++// One page bitmap.
++class Bitmap {
+ public:
+-	Pages() = default;
+-	~Pages() {
++	using Word = std::atomic<uint64_t>;
++
++	Bitmap() = default;
++	~Bitmap() {
+ 		for (auto& leaf: m_leaves) {
+ 			delete[] leaf.load(std::memory_order_relaxed);
  		}
- 		if (end > (uint64_t {1} << 48u)) {
+ 	}
+-	Pages(const Pages&)            = delete;
+-	Pages& operator=(const Pages&) = delete;
++	Bitmap(const Bitmap&)            = delete;
++	Bitmap& operator=(const Bitmap&) = delete;
+ 
+-	// Marks every page of [begin, end). end = UINT64_MAX or a range beyond 48 bits: universe.
+-	void Mark(uint64_t begin, uint64_t end) noexcept {
+-		if (begin >= end) {
+-			return;
+-		}
+-		if (end > (uint64_t {1} << 48u)) {
 -			m_universe.store(true, std::memory_order_seq_cst);
 -			return;
-+			return !m_universe.exchange(true, std::memory_order_seq_cst);
- 		}
+-		}
 -		auto       page = begin >> PageShift;
 -		const auto last = (end - 1u) >> PageShift;
-+		bool       fresh = false;
-+		auto       page  = begin >> PageShift;
-+		const auto last  = (end - 1u) >> PageShift;
++	// Sets the bits of pages [page, last]. True when one was not set before.
++	bool Set(uint64_t page, uint64_t last) noexcept {
++		bool fresh = false;
  		while (page <= last) {
  			auto*      words = Leaf(page >> (LeafShift - PageShift), true);
  			const auto first = page & (PagesPerLeaf - 1u);
@@ -1983,8 +2124,72 @@ index f0416c76..abbdcf31 100644
 +		return fresh;
  	}
  
- 	// Whether any page of [begin, end) was ever marked (or the universe flag is set).
-@@ -121,18 +123,20 @@ private:
+-	// Whether any page of [begin, end) was ever marked (or the universe flag is set).
+-	[[nodiscard]] bool AnyTouched(uint64_t begin, uint64_t end) const noexcept {
+-		if (m_universe.load(std::memory_order_seq_cst)) {
+-			return true;
+-		}
+-		if (begin >= end) {
+-			return false;
+-		}
+-		if (end > (uint64_t {1} << 48u)) {
+-			return true;
+-		}
+-		auto       page = begin >> PageShift;
+-		const auto last = (end - 1u) >> PageShift;
++	[[nodiscard]] bool Any(uint64_t page, uint64_t last) const noexcept {
+ 		while (page <= last) {
+-			const auto* words = m_leaves[page >> (LeafShift - PageShift)].load(
+-			    std::memory_order_seq_cst);
+-			const auto first = page & (PagesPerLeaf - 1u);
+-			const auto count = std::min<uint64_t>(last - page + 1u, PagesPerLeaf - first);
++			const auto* words = m_leaves[page >> (LeafShift - PageShift)].load(std::memory_order_seq_cst);
++			const auto  first = page & (PagesPerLeaf - 1u);
++			const auto  count = std::min<uint64_t>(last - page + 1u, PagesPerLeaf - first);
+ 			if (words != nullptr && AnyBits(words, first, count)) {
+ 				return true;
+ 			}
+@@ -88,25 +97,30 @@ public:
+ 		return false;
+ 	}
+ 
+-	[[nodiscard]] bool Universe() const noexcept {
+-		return m_universe.load(std::memory_order_seq_cst);
++	// The word of 64 pages starting at `page` (a multiple of 64), or nullptr when its leaf does not
++	// exist.
++	[[nodiscard]] Word* WordAt(uint64_t page) const noexcept {
++		auto* words = m_leaves[page >> (LeafShift - PageShift)].load(std::memory_order_seq_cst);
++		return words != nullptr ? &words[(page & (PagesPerLeaf - 1u)) >> 6u] : nullptr;
+ 	}
+ 
+-	// Tests only.
+-	void ResetForTest() noexcept {
++	[[nodiscard]] bool LeafExists(uint32_t leaf) const noexcept {
++		return m_leaves[leaf].load(std::memory_order_seq_cst) != nullptr;
++	}
++
++	void Clear() noexcept {
+ 		for (auto& leaf: m_leaves) {
+-			if (auto* words = leaf.load(std::memory_order_relaxed); words != nullptr) {
++			if (auto* words = leaf.load(std::memory_order_seq_cst); words != nullptr) {
+ 				for (uint64_t i = 0; i < WordsPerLeaf; i++) {
+-					words[i].store(0, std::memory_order_relaxed);
++					if (words[i].load(std::memory_order_relaxed) != 0) {
++						words[i].store(0, std::memory_order_seq_cst);
++					}
+ 				}
+ 			}
+ 		}
+-		m_universe.store(false, std::memory_order_seq_cst);
+ 	}
+ 
+ private:
+-	using Word = std::atomic<uint64_t>;
+-
+ 	Word* Leaf(uint64_t index, bool create) noexcept {
+ 		auto* words = m_leaves[index].load(std::memory_order_seq_cst);
+ 		if (words != nullptr || !create) {
+@@ -121,18 +135,20 @@ private:
  		return expected;
  	}
  
@@ -1996,8 +2201,9 @@ index f0416c76..abbdcf31 100644
  			const auto take  = std::min<uint64_t>(count, 64u - bit);
  			const auto mask  = (take == 64u ? ~uint64_t {0} : ((uint64_t {1} << take) - 1u)) << bit;
  			auto&      word  = words[first >> 6u];
- 			if ((word.load(std::memory_order_relaxed) & mask) != mask) {
+-			if ((word.load(std::memory_order_relaxed) & mask) != mask) {
 -				word.fetch_or(mask, std::memory_order_seq_cst);
++			if ((word.load(std::memory_order_seq_cst) & mask) != mask) {
 +				fresh |= (word.fetch_or(mask, std::memory_order_seq_cst) & mask) != mask;
  			}
  			first += take;
@@ -2007,25 +2213,211 @@ index f0416c76..abbdcf31 100644
  	}
  
  	static bool AnyBits(const Word* words, uint64_t first, uint64_t count) noexcept {
-@@ -166,10 +170,18 @@ inline Pages g_pages;
+@@ -150,7 +166,181 @@ private:
+ 	}
+ 
+ 	std::array<std::atomic<Word*>, LeafCount> m_leaves {};
+-	std::atomic<bool>                        m_universe {false};
++};
++
++// Whether stale marks are retired (KYTY_CP_SEQ_TOUCHED_RETIRE, default on).
++[[nodiscard]] inline bool RetireEnabled() noexcept {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_CP_SEQ_TOUCHED_RETIRE");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	return enabled;
++}
++
++class Pages {
++public:
++	// Flips per rotation of the recent bitmaps; a page is retired after at least this many flips
++	// without a mark.
++	static constexpr uint32_t RetireFlips = 30;
++
++	Pages() = default;
++	Pages(const Pages&)            = delete;
++	Pages& operator=(const Pages&) = delete;
++
++	// Marks every page of [begin, end). end = UINT64_MAX or a range beyond 48 bits: universe.
++	// True when a page was not marked before.
++	bool Mark(uint64_t begin, uint64_t end) noexcept {
++		if (begin >= end) {
++			return false;
++		}
++		if (end > (uint64_t {1} << 48u)) {
++			return !m_universe.exchange(true, std::memory_order_seq_cst);
++		}
++		const auto page = begin >> PageShift;
++		const auto last = (end - 1u) >> PageShift;
++		if (RetireEnabled()) {
++			// The recent bit first: a retirement racing this mark sees it (Sweep).
++			m_recent[m_current.load(std::memory_order_seq_cst) & 1u].Set(page, last);
++		}
++		return m_main.Set(page, last);
++	}
++
++	// Whether any page of [begin, end) is marked (or the universe flag is set).
++	[[nodiscard]] bool AnyTouched(uint64_t begin, uint64_t end) const noexcept {
++		if (m_universe.load(std::memory_order_seq_cst)) {
++			return true;
++		}
++		if (begin >= end) {
++			return false;
++		}
++		if (end > (uint64_t {1} << 48u)) {
++			return true;
++		}
++		const auto page = begin >> PageShift;
++		const auto last = (end - 1u) >> PageShift;
++		if (m_main.Any(page, last)) {
++			return true;
++		}
++		// A mark racing a retirement shows in a recent bitmap first.
++		return RetireEnabled() && (m_recent[0].Any(page, last) || m_recent[1].Any(page, last));
++	}
++
++	[[nodiscard]] bool Universe() const noexcept {
++		return m_universe.load(std::memory_order_seq_cst);
++	}
++
++	// GPU thread, at each executed guest flip: retires the pages of one slice of the main bitmap
++	// that no mark touched for a rotation and that `clean(vaddr, size)` (the exact predicates of a
++	// resolver read, GPU thread) calls clean; rotates the recent bitmaps every RetireFlips calls.
++	// At most `budget` predicate calls. Returns the pages retired.
++	template <typename Clean>
++	uint64_t Sweep(Clean&& clean, uint32_t budget) noexcept {
++		if (!RetireEnabled() || m_universe.load(std::memory_order_seq_cst)) {
++			return 0;
++		}
++		uint64_t retired = 0;
++		// One slice of the main bitmap per call: each live leaf once per RetireFlips calls.
++		constexpr uint64_t SliceWords = (WordsPerLeaf + RetireFlips - 1u) / RetireFlips;
++		const auto         current    = m_current.load(std::memory_order_seq_cst) & 1u;
++		auto               leaf       = m_cursor_leaf;
++		for (uint32_t n = 0; n < LeafCount && !m_main.LeafExists(leaf); n++) {
++			leaf          = (leaf + 1u) % LeafCount;
++			m_cursor_word = 0;
++		}
++		if (m_main.LeafExists(leaf)) {
++			const auto base = uint64_t {leaf} << (LeafShift - PageShift);
++			const auto stop = std::min<uint64_t>(WordsPerLeaf, m_cursor_word + SliceWords);
++			auto       w    = m_cursor_word;
++			for (; w < stop && budget != 0; w++) {
++				const auto page = base + (w << 6u);
++				auto*      main = m_main.WordAt(page);
++				auto       bits = main->load(std::memory_order_seq_cst);
++				if (bits == 0) {
++					continue;
++				}
++				const auto* r0 = m_recent[0].WordAt(page);
++				const auto* r1 = m_recent[1].WordAt(page);
++				bits &= ~((r0 != nullptr ? r0->load(std::memory_order_seq_cst) : 0) |
++				          (r1 != nullptr ? r1->load(std::memory_order_seq_cst) : 0));
++				// Runs of quiet pages, one predicate call per run.
++				while (bits != 0 && budget != 0) {
++					const auto first = static_cast<uint32_t>(std::countr_zero(bits));
++					const auto run   = static_cast<uint32_t>(std::countr_one(bits >> first));
++					const auto mask  = (run == 64u ? ~uint64_t {0} : ((uint64_t {1} << run) - 1u)) << first;
++					bits &= ~mask;
++					budget--;
++					const auto vaddr = (page + first) << PageShift;
++					if (clean(vaddr, uint64_t {run} << PageShift)) {
++						retired += Retire(main, page, mask, current);
++					} else if (run > 1) {
++						// Page by page within the budget: one dirty page keeps only itself.
++						for (uint32_t i = 0; i < run && budget != 0; i++) {
++							budget--;
++							if (clean(vaddr + (uint64_t {i} << PageShift), uint64_t {1} << PageShift)) {
++								retired += Retire(main, page, uint64_t {1} << (first + i), current);
++							}
++						}
++					}
++				}
++			}
++			// Out of budget: the next call starts again at the word it stopped in.
++			m_cursor_word = w;
++			if (m_cursor_word >= WordsPerLeaf) {
++				m_cursor_word = 0;
++				leaf          = (leaf + 1u) % LeafCount;
++			}
++		}
++		m_cursor_leaf = leaf;
++		if (++m_flips >= RetireFlips) {
++			// Rotate: the older recent bitmap is emptied and becomes the current one. Its marks are at
++			// least RetireFlips flips old and all set their main bits long ago.
++			m_flips          = 0;
++			const auto older = current ^ 1u;
++			m_recent[older].Clear();
++			m_current.store(older, std::memory_order_seq_cst);
++		}
++		m_retired += retired;
++		return retired;
++	}
++
++	[[nodiscard]] uint64_t Retired() const noexcept {
++		return m_retired;
++	}
++
++	// Tests only.
++	void ResetForTest() noexcept {
++		m_main.Clear();
++		m_recent[0].Clear();
++		m_recent[1].Clear();
++		m_universe.store(false, std::memory_order_seq_cst);
++	}
++
++private:
++	// Clears `mask` of the main word, then restores the pages a racing mark set meanwhile (its
++	// recent bit, set before its main bit). Returns the pages retired.
++	uint64_t Retire(Bitmap::Word* main, uint64_t page, uint64_t mask, uint32_t current) noexcept {
++		main->fetch_and(~mask, std::memory_order_seq_cst);
++		uint64_t raced = 0;
++		for (const auto* recent: {m_recent[current].WordAt(page), m_recent[current ^ 1u].WordAt(page)}) {
++			if (recent != nullptr) {
++				raced |= recent->load(std::memory_order_seq_cst) & mask;
++			}
++		}
++		if (raced != 0) {
++			main->fetch_or(raced, std::memory_order_seq_cst);
++		}
++		return static_cast<uint64_t>(std::popcount(mask & ~raced));
++	}
++
++	Bitmap                m_main;
++	std::array<Bitmap, 2> m_recent;
++	std::atomic<uint32_t> m_current {0};
++	std::atomic<bool>     m_universe {false};
++	// Sweep state (GPU thread only).
++	uint32_t m_cursor_leaf = 0;
++	uint64_t m_cursor_word = 0;
++	uint32_t m_flips       = 0;
++	uint64_t m_retired     = 0;
+ };
+ 
+ // The process-wide bitmap.
+@@ -166,10 +356,22 @@ inline Pages g_pages;
  	return enabled;
  }
  
 +// Performance capture (common/perfCapture.h, F12 armed): what first marked each page (the
-+// coherence source, the range and the time), recorded only when a mark sets new bits, and the
-+// sequencer's lockstep reads during a capture with the first mark of the page they hit, into
++// coherence source, the range and the time; recorded when a mark sets new bits), every mark while
++// a capture runs (the latest per range and how often), and the sequencer's lockstep reads during a
++// capture with the first and the latest mark of the pages they hit, into
 +// <capture>/lockstep-reads.csv (gpuTouchedPages.cpp). Nothing when the capture key is off.
-+void RecordFirstMark(uint64_t begin, uint64_t end, uint8_t source) noexcept;
++void RecordMark(uint64_t begin, uint64_t end, uint8_t source, bool fresh) noexcept;
 +// what: "pairs" (register-indirect pairs), "commands" (command buffer bytes).
 +void NoteLockstepRead(uint64_t address, uint64_t size, const char* what) noexcept;
 +
  // Coherence::Log::Append: the sources whose transitions can make a range unclean.
 -inline void NoteTransition(uint64_t begin, uint64_t end, bool unclean_source) noexcept {
--	if (unclean_source && Enabled()) {
--		g_pages.Mark(begin, end);
 +inline void NoteTransition(uint64_t begin, uint64_t end, bool unclean_source, uint8_t source) noexcept {
-+	if (unclean_source && Enabled() && g_pages.Mark(begin, end)) {
-+		RecordFirstMark(begin, end, source);
+ 	if (unclean_source && Enabled()) {
+-		g_pages.Mark(begin, end);
++		const bool fresh = g_pages.Mark(begin, end);
++		if (fresh || PerfCapture::Active() != 0) {
++			RecordMark(begin, end, source, fresh);
++		}
  	}
  }
  
@@ -4425,6 +4817,64 @@ index ecf5f09d..7c264721 100644
  			return;
  		}
  		// Skip the copy when this alias already holds exactly the owner's native bits: its last
+diff --git a/src/graphics/host_gpu/renderer/commandRecorder.cpp b/src/graphics/host_gpu/renderer/commandRecorder.cpp
+index a441c6b8..5d2ab559 100644
+--- a/src/graphics/host_gpu/renderer/commandRecorder.cpp
++++ b/src/graphics/host_gpu/renderer/commandRecorder.cpp
+@@ -293,7 +293,7 @@ struct CommandRecorder::NativeExecutor {
+ 		}
+ 		if (owner.m_gpu_ops) {
+ 			GpuOpProfiler::OnBeginCommand(owner.m_graphics, command, p.tick,
+-			                              owner.m_master.KnownGpuTick());
++			                              owner.m_master.KnownGpuTick(), p.cp_flip);
+ 		}
+ 	}
+ 
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index f86d3b5c..420a5df8 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -647,7 +647,8 @@ CommandBuffer& CommandScheduler::BeginCommand() {
+ 	}
+ 	if (m_gpu_ops) {
+ 		GpuOpProfiler::OnBeginCommand(m_graphics, m_command.m_buffer, m_master.CurrentTick(),
+-		                              m_master.KnownGpuTick());
++		                              m_master.KnownGpuTick(),
++		                              CommandStream::g_cp_flips.load(std::memory_order_relaxed));
+ 	}
+ 	return m_command;
+ }
+diff --git a/src/graphics/host_gpu/renderer/commandStream.cpp b/src/graphics/host_gpu/renderer/commandStream.cpp
+index a92aa20d..2ee4b3b2 100644
+--- a/src/graphics/host_gpu/renderer/commandStream.cpp
++++ b/src/graphics/host_gpu/renderer/commandStream.cpp
+@@ -874,7 +874,7 @@ void Encoder::Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns
+ 	m_cb_digest  = 0;
+ 	m_cb_packets = 0;
+ 	auto w       = Open(Op::Begin, Sz<BeginPacket>(), false);
+-	w.Put(BeginPacket {command, tick, record_ns});
++	w.Put(BeginPacket {command, tick, record_ns, g_cp_flips.load(std::memory_order_relaxed)});
+ 	Close(w, m_options.verify ? VerifyHash::Begin(command, tick) : 0);
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/commandStream.h b/src/graphics/host_gpu/renderer/commandStream.h
+index 6569e510..93f5ae7f 100644
+--- a/src/graphics/host_gpu/renderer/commandStream.h
++++ b/src/graphics/host_gpu/renderer/commandStream.h
+@@ -143,7 +143,13 @@ struct BeginPacket {
+ 	vk::CommandBuffer command   = nullptr;
+ 	uint64_t          tick      = 0;
+ 	uint64_t          record_ns = 0;
++	uint64_t          cp_flip   = 0; // g_cp_flips when the producer began the buffer
+ };
++
++// Guest flips the command processor executed (CommandProcessor::ExecFlip increments it before the
++// flip's buffer is submitted): the guest frame of a command buffer, in command-stream order.
++// Completed presentations lag behind it (GpuOpProfiler frames, gpuOpProfiler.h).
++inline std::atomic<uint64_t> g_cp_flips {0};
+ struct SubmitPacket {
+ 	SubmitInfo submit;
+ 	uint64_t   tick                = 0;
 diff --git a/src/graphics/host_gpu/renderer/context.cpp b/src/graphics/host_gpu/renderer/context.cpp
 index cb883de2..61e37f0c 100644
 --- a/src/graphics/host_gpu/renderer/context.cpp
@@ -5528,7 +5978,7 @@ index e207ee4e..63d7536a 100644
  
  bool SamePrep(const PipelineCache::StagePrep& a, const PipelineCache::StagePrep& b) {
 diff --git a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp b/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
-index 232ec096..3195f07b 100644
+index 232ec096..52429245 100644
 --- a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
 +++ b/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
 @@ -2,6 +2,8 @@
@@ -5550,14 +6000,16 @@ index 232ec096..3195f07b 100644
  	uint64_t  max_captures = 0;
  	uint32_t  queries      = 262144;
  	StampMode stamps       = StampMode::Ops;
-@@ -115,6 +119,20 @@ const Config& GetConfig() {
+@@ -115,6 +119,22 @@ const Config& GetConfig() {
  				c.stamps = StampMode::Alternate;
  			}
  		}
 +		// KYTY_CAPTURE_GPU_OPS=1 with the capture key (common/perfCapture.h): a run of
 +		// KYTY_CAPTURE_GPU_OPS_FRAMES consecutive frames (default 6: cycles of a few frames show)
-+		// every KYTY_CAPTURE_GPU_OPS_PERIOD seconds (default 2) while a capture runs, pass stamps
-+		// unless KYTY_GPU_OP_PROFILE_STAMPS says otherwise. The hooks are installed at launch.
++		// every KYTY_CAPTURE_GPU_OPS_PERIOD seconds (default 2) while a capture runs, alternating
++		// pass stamps (frame and pass times close to an unprofiled frame) and op stamps (time per
++		// draw and dispatch, so per shader) unless KYTY_GPU_OP_PROFILE_STAMPS says otherwise. The
++		// hooks are installed at launch.
 +		if (!c.capture && EnvSet("KYTY_CAPTURE_GPU_OPS") &&
 +		    std::strcmp(std::getenv("KYTY_CAPTURE_GPU_OPS"), "0") != 0 && PerfCapture::Configured()) {
 +			c.capture  = true;
@@ -5565,13 +6017,13 @@ index 232ec096..3195f07b 100644
 +			c.period_s = std::max(0.1, PerfCapture::Option("GPU_OPS_PERIOD", 2.0));
 +			c.frames   = static_cast<uint32_t>(std::clamp(PerfCapture::Option("GPU_OPS_FRAMES", 6.0), 1.0, 60.0));
 +			if (!EnvSet("KYTY_GPU_OP_PROFILE_STAMPS")) {
-+				c.stamps = StampMode::Passes;
++				c.stamps = StampMode::Alternate;
 +			}
 +		}
  		if (EnvSet("KYTY_GPU_OP_COUNTERS")) {
  			c.counters = std::strcmp(std::getenv("KYTY_GPU_OP_COUNTERS"), "0") != 0;
  		} else {
-@@ -367,6 +385,7 @@ struct OpRecord {
+@@ -367,6 +387,7 @@ struct OpRecord {
  struct CbRecord {
  	uint64_t tick  = 0;
  	uint32_t query = kNone;
@@ -5579,7 +6031,7 @@ index 232ec096..3195f07b 100644
  };
  
  struct PassRecord {
-@@ -381,6 +400,7 @@ struct PassRecord {
+@@ -381,6 +402,7 @@ struct PassRecord {
  };
  
  struct CaptureData {
@@ -5587,7 +6039,7 @@ index 232ec096..3195f07b 100644
  	uint64_t                index      = 0;
  	uint64_t                flip       = 0;
  	uint64_t                start_ns   = 0;
-@@ -445,10 +465,12 @@ struct State {
+@@ -445,10 +467,12 @@ struct State {
  	std::mutex                   mutex;
  	Phase                        phase      = Phase::Idle;
  	uint64_t                     seen_flip  = 0;
@@ -5600,7 +6052,7 @@ index 232ec096..3195f07b 100644
  	bool                         disabled   = false;
  	std::unique_ptr<CaptureData> data;
  	uint32_t                     next_query   = 0;
-@@ -771,8 +793,25 @@ void Accumulate(AggregateMap& map, const std::string& key, uint64_t ns, uint64_t
+@@ -771,8 +795,25 @@ void Accumulate(AggregateMap& map, const std::string& key, uint64_t ns, uint64_t
  }
  
  void Writer::Write(CaptureData& capture) {
@@ -5628,7 +6080,7 @@ index 232ec096..3195f07b 100644
  	}
  	const uint64_t mask = capture.valid_bits >= 64 ? std::numeric_limits<uint64_t>::max()
  	                                               : (uint64_t {1} << capture.valid_bits) - 1u;
-@@ -842,7 +881,7 @@ void Writer::Write(CaptureData& capture) {
+@@ -842,7 +883,7 @@ void Writer::Write(CaptureData& capture) {
  	};
  
  	// Per-op rows.
@@ -5637,7 +6089,7 @@ index 232ec096..3195f07b 100644
  	auto*      op_file = std::fopen(op_path.string().c_str(), "wb");
  	std::string buffer;
  	buffer.reserve(size_t {1} << 20u);
-@@ -863,6 +902,10 @@ void Writer::Write(CaptureData& capture) {
+@@ -863,6 +904,10 @@ void Writer::Write(CaptureData& capture) {
  
  	AggregateMap by_kind, by_category, by_site, by_scope, by_scope_site, by_pipeline, by_target,
  	    by_caller, barrier_sites, pass_sites, end_sites;
@@ -5648,7 +6100,7 @@ index 232ec096..3195f07b 100644
  	uint64_t stamped = 0, unavailable = 0, unstamped = 0, draws = 0, dispatches = 0, barriers = 0;
  	uint64_t transitions = 0, pass_begins = 0, op_ns = 0, span_ns = 0, gap_ns = 0;
  	bool     have_first = false, have_last = false;
-@@ -954,6 +997,12 @@ void Writer::Write(CaptureData& capture) {
+@@ -954,6 +999,12 @@ void Writer::Write(CaptureData& capture) {
  		const bool  has_pipeline = IsDraw(op.kind) || IsDispatch(op.kind);
  		const std::string& shaders = has_pipeline ? pipeline_key(op.pipeline) : std::string {};
  
@@ -5661,7 +6113,7 @@ index 232ec096..3195f07b 100644
  		Accumulate(by_kind, kind.name, delta);
  		Accumulate(by_category, kind.category, delta);
  		Accumulate(by_site, site, delta);
-@@ -1075,7 +1124,7 @@ void Writer::Write(CaptureData& capture) {
+@@ -1075,7 +1126,7 @@ void Writer::Write(CaptureData& capture) {
  	}
  
  	// Summary rows.
@@ -5670,7 +6122,7 @@ index 232ec096..3195f07b 100644
  	std::error_code error;
  	const bool      exists = std::filesystem::exists(summary_path, error) &&
  	                    std::filesystem::file_size(summary_path, error) > 0;
-@@ -1158,6 +1207,9 @@ void Writer::Write(CaptureData& capture) {
+@@ -1158,6 +1209,9 @@ void Writer::Write(CaptureData& capture) {
  	emit("barrier_site", barrier_sites, kAll, false, true);
  	emit("render_pass_site", pass_sites, kAll, false, false);
  	emit("end_rendering_site", end_sites, kAll, false, false);
@@ -5680,11 +6132,20 @@ index 232ec096..3195f07b 100644
  	std::fwrite(out.data(), 1, out.size(), summary);
  	std::fclose(summary);
  
-@@ -1784,14 +1836,16 @@ void BeginCapturedBuffer(VkCommandBuffer cb, uint64_t tick) {
+@@ -1774,7 +1828,7 @@ bool EnsurePool(GraphicContext& graphics) {
+ }
+ 
+ // Caller holds g_state.mutex.
+-void BeginCapturedBuffer(VkCommandBuffer cb, uint64_t tick) {
++void BeginCapturedBuffer(VkCommandBuffer cb, uint64_t tick, uint64_t flip) {
+ 	auto& s          = g_state;
+ 	s.current_cb     = static_cast<uint32_t>(s.data->cbs.size());
+ 	s.current_pass   = kNone;
+@@ -1784,14 +1838,16 @@ void BeginCapturedBuffer(VkCommandBuffer cb, uint64_t tick) {
  	CbRecord record;
  	record.tick  = tick;
  	record.query = AllocateStamp(cb);
-+	record.frame = static_cast<uint32_t>(g_flip_seq.load(std::memory_order_acquire) - s.start_flip);
++	record.frame = static_cast<uint32_t>(flip - s.start_flip);
  	s.data->cbs.push_back(record);
  	g_capture_cb.store(cb, std::memory_order_relaxed);
  }
@@ -5698,10 +6159,47 @@ index 232ec096..3195f07b 100644
  	data->index      = s.captures;
  	data->flip       = flip;
  	const auto stamps = GetConfig().stamps;
-@@ -1993,6 +2047,18 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
+@@ -1815,7 +1871,7 @@ void StartCapture(VkCommandBuffer cb, uint64_t tick, uint64_t flip) {
+ 	// Outside rendering, before any stamp of this capture. Later submissions on the queue are
+ 	// ordered after the reset by the query-reset execution dependency.
+ 	g_real.vkCmdResetQueryPool(cb, static_cast<VkQueryPool>(s.pool), 0, s.capacity);
+-	BeginCapturedBuffer(cb, tick);
++	BeginCapturedBuffer(cb, tick, flip);
+ }
+ 
+ // Stops stamping; the capture waits for its last tick.
+@@ -1835,7 +1891,7 @@ void CloseCapture(uint64_t last_tick) {
+ }
+ 
+ // All captured ticks completed: read without waiting and hand off to the writer.
+-void CollectCapture() {
++void CollectCapture(uint64_t flip) {
+ 	auto&                        s = g_state;
+ 	std::unique_ptr<CaptureData> data;
+ 	{
+@@ -1858,7 +1914,7 @@ void CollectCapture() {
+ 		++s.captures;
+ 		s.phase     = Phase::Idle;
+ 		s.next_ns   = NowNs() + static_cast<uint64_t>(GetConfig().period_s * 1e9);
+-		s.seen_flip = g_flip_seq.load(std::memory_order_acquire);
++		s.seen_flip = flip;
+ 	}
+ 	GetWriter().Push(std::move(data));
+ }
+@@ -1980,7 +2036,7 @@ void InstallHooks(GraphicContext& /*graphics*/) {
+ }
+ 
+ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t current_tick,
+-                    uint64_t known_gpu_tick) {
++                    uint64_t known_gpu_tick, uint64_t cp_flip) {
+ 	if (!Detail::g_active) {
+ 		return;
+ 	}
+@@ -1993,7 +2049,21 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
  	auto& s = g_state;
  	switch (s.phase) {
  		case Phase::Idle: {
+-			const auto flip = g_flip_seq.load(std::memory_order_acquire);
 +			// Armed by the capture key: frames only while a performance capture runs, the first
 +			// one a second into it, into its gpuops folder.
 +			const auto epoch = GetConfig().armed ? PerfCapture::Active() : 0;
@@ -5714,10 +6212,13 @@ index 232ec096..3195f07b 100644
 +					s.next_ns     = NowNs() + 1'000'000'000u;
 +				}
 +			}
- 			const auto flip = g_flip_seq.load(std::memory_order_acquire);
++			// Frames are the CP's flips carried with the buffer, not completed presentations,
++			// which lag and would put two guest frames under one index.
++			const auto flip = cp_flip;
  			if (flip == s.seen_flip) {
  				return; // start only at a frame boundary
-@@ -2003,7 +2069,18 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
+ 			}
+@@ -2003,7 +2073,18 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
  			    !EnsurePool(graphics)) {
  				return;
  			}
@@ -5737,22 +6238,42 @@ index 232ec096..3195f07b 100644
  			return;
  		}
  		case Phase::Active: {
-@@ -2011,7 +2088,12 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
+@@ -2011,8 +2092,13 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
  			{
  				std::lock_guard lock(s.mutex);
  				overflow = s.data != nullptr && s.data->overflow != 0;
 -				if (g_flip_seq.load(std::memory_order_acquire) == s.start_flip && !overflow) {
-+				const auto flip = g_flip_seq.load(std::memory_order_acquire);
+-					BeginCapturedBuffer(cb, current_tick);
++				const auto flip = cp_flip;
 +				if (flip < s.start_flip + GetConfig().frames && !overflow) {
 +					if (GetConfig().armed && flip != s.marked_flip) {
 +						PaceLog::NoteMarker("gpuops-frame");
 +						s.marked_flip = flip;
 +					}
- 					BeginCapturedBuffer(cb, current_tick);
++					BeginCapturedBuffer(cb, current_tick, flip);
  					return;
  				}
+ 				if (overflow) {
+@@ -2025,7 +2111,7 @@ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t
+ 		}
+ 		case Phase::Pending:
+ 			if (known_gpu_tick >= s.last_tick) {
+-				CollectCapture();
++				CollectCapture(cp_flip);
+ 			}
+ 			return;
+ 	}
+@@ -2045,7 +2131,7 @@ void OnSchedulerShutdown(GraphicContext& graphics) {
+ 	}
+ 	if (s.phase == Phase::Pending) {
+ 		// The scheduler waited for every submitted tick before calling this.
+-		CollectCapture();
++		CollectCapture(s.seen_flip);
+ 	}
+ 	if (s.pool != nullptr) {
+ 		graphics.device.destroyQueryPool(s.pool, nullptr);
 diff --git a/src/graphics/host_gpu/renderer/gpuOpProfiler.h b/src/graphics/host_gpu/renderer/gpuOpProfiler.h
-index 8b1b84c0..388d10a3 100644
+index 8b1b84c0..3a1d1c1d 100644
 --- a/src/graphics/host_gpu/renderer/gpuOpProfiler.h
 +++ b/src/graphics/host_gpu/renderer/gpuOpProfiler.h
 @@ -42,6 +42,10 @@
@@ -5766,6 +6287,22 @@ index 8b1b84c0..388d10a3 100644
  //   KYTY_GPU_OP_PROFILE_STAMPS=ops|passes|alternate
  //                                      ops (default): a stamp after every op (serializes the
  //                                      GPU: a Sky Garden frame inflates about 5x). passes: stamps
+@@ -161,9 +165,13 @@ private:
+ void InstallHooks(GraphicContext& graphics);
+ 
+ // Guest command scheduler only, directly after vkBeginCommandBuffer (and the KYTY_GPU_TIMING
+-// start stamp), outside any rendering scope. current_tick is the tick this buffer will signal.
++// start stamp), outside any rendering scope. current_tick is the tick this buffer will signal;
++// cp_flip is CommandStream::g_cp_flips when the command processor began the buffer (in the
++// recorder: from its begin packet), the guest frame it belongs to. Captures start and count frames
++// by it: completed presentations (OnGuestFlip) lag the command stream, so a presentation that
++// slipped a vblank put two guest frames' buffers under one frame.
+ void OnBeginCommand(GraphicContext& graphics, vk::CommandBuffer buffer, uint64_t current_tick,
+-                    uint64_t known_gpu_tick);
++                    uint64_t known_gpu_tick, uint64_t cp_flip);
+ // Guest scheduler shutdown, after every submitted tick completed: collects an open capture,
+ // destroys the query pool and flushes the writer thread.
+ void OnSchedulerShutdown(GraphicContext& graphics);
 diff --git a/src/graphics/host_gpu/renderer/gpuTiming.cpp b/src/graphics/host_gpu/renderer/gpuTiming.cpp
 index 11202a9c..51d7aa3d 100644
 --- a/src/graphics/host_gpu/renderer/gpuTiming.cpp
@@ -10702,7 +11239,7 @@ index 45dc881a..0ebcd414 100644
 +    "rVjRvHJ0X6c"=kyty_gpu_nid_290
 +    "vSMAm3cxYTY"=kyty_gpu_nid_291
 diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
-index 6ea7c176..e7a13b47 100644
+index 6ea7c176..0aa64ca3 100644
 --- a/src/kernel/memory.cpp
 +++ b/src/kernel/memory.cpp
 @@ -27,6 +27,7 @@
@@ -10713,6 +11250,40 @@ index 6ea7c176..e7a13b47 100644
  #include <cinttypes>
  #include <cstddef>
  #include <cstdio>
+@@ -1172,6 +1173,19 @@ static bool IsGpuRangeCleanForBackingRead(uint64_t vaddr, uint64_t size) {
+ 	       !resources.GetTextureCache().IsRegionGpuModified(vaddr, size);
+ }
+ 
++// GPU thread: whether the backing holds the authoritative bytes of a GPU range and reading it
++// cannot fault, by the exact predicates (no GPU-dirty buffer bytes, no pending publication, no
++// GPU-modified image region, no GPU-dirty tracker page). GpuTouched::Pages::Sweep retires the
++// sequencer's marks of such pages. False off the GPU thread and outside GPU memory.
++bool IsGpuRangeRetirable(uint64_t vaddr, uint64_t size) {
++	if (g_gpu_resources == nullptr || size == 0 || !IsGpuAddressRange(vaddr, size) ||
++	    !Graphics::GuestGpu::IsGpuThread()) {
++		return false;
++	}
++	return IsGpuRangeCleanForBackingRead(vaddr, size) &&
++	       !GetGpuResources().GetBufferCache().IsRegionGpuModifiedRelaxed(vaddr, size);
++}
++
+ // KYTY_CLEAN_UNTOUCHED (drawPrep.cpp): no page of the range was ever touched by a GPU-side
+ // transition (the sticky pages of gpuTouchedPages.h, maintained with KYTY_CP_SEQ=1). Such a range
+ // is clean for a backing read: every source that can make the exact predicates below refuse it
+diff --git a/src/kernel/memory.h b/src/kernel/memory.h
+index d22ef90a..a280ef97 100644
+--- a/src/kernel/memory.h
++++ b/src/kernel/memory.h
+@@ -169,6 +169,9 @@ bool HashGpuCleanBacking(uint64_t vaddr, uint64_t size, uint64_t& digest,
+ // The clean verdict of TryReadGpuCleanBacking without reading bytes (GPU thread; true for
+ // ranges outside GPU memory).
+ [[nodiscard]] bool     IsGpuCleanForRead(uint64_t vaddr, uint64_t size);
++// GPU thread: the exact clean predicates plus no GPU-dirty tracker page, without the verdict cache
++// or the untouched shortcut (GpuTouched::Pages::Sweep). False off the GPU thread.
++[[nodiscard]] bool     IsGpuRangeRetirable(uint64_t vaddr, uint64_t size);
+ // After a clean coherence-log check of the range over [since, now] (DrawPrep::Validate,
+ // KYTY_DRAW_PREP_CLEAN_SINCE): IsGpuCleanForRead with page verdicts kept since `since`.
+ [[nodiscard]] bool     IsGpuCleanForReadSince(uint64_t vaddr, uint64_t size, uint64_t since);
 diff --git a/src/kernel/memoryAddressSpace.inc b/src/kernel/memoryAddressSpace.inc
 index 24f538d2..e25b54ec 100644
 --- a/src/kernel/memoryAddressSpace.inc
@@ -12038,6 +12609,90 @@ index 68938810..d1ccfce7 100644
  
  // The host CPU's CPUID vendor string ("AuthenticAMD", "GenuineIntel", ...), and whether it names an
  // AMD design. --amd-cpu defaults to on for every other vendor (main.cpp).
+diff --git a/tests/CpSequencerTests.cpp b/tests/CpSequencerTests.cpp
+index 8d1d2756..579a8ec2 100644
+--- a/tests/CpSequencerTests.cpp
++++ b/tests/CpSequencerTests.cpp
+@@ -295,6 +295,71 @@ void TestTouchedPages() {
+ 	Check(seen_all.load(), "a mark finished before a check is seen by it");
+ }
+ 
++// Retiring stale marks (gpuTouchedPages.h, KYTY_CP_SEQ_TOUCHED_RETIRE default on): a page is
++// retired only after a rotation without marks and when the predicate calls it clean; a mark racing
++// the sweeps is never lost.
++void TestTouchedRetire() {
++	using GpuTouched::Pages;
++	auto pages = std::make_unique<Pages>();
++	constexpr uint64_t base   = 0x0000000203000000ull;
++	constexpr uint64_t quiet  = base + 0x1000;   // marked once, clean
++	constexpr uint64_t dirty  = base + 0x5000;   // marked once, the predicate keeps it
++	constexpr uint64_t active = base + 0x9000;   // marked again every few flips
++	constexpr uint64_t shared = base + 0x20000;  // two pages: one clean, one dirty in the same run
++	pages->Mark(quiet + 0x10, quiet + 0x20);
++	pages->Mark(dirty, dirty + 0x400);
++	pages->Mark(active, active + 8);
++	pages->Mark(shared, shared + 0x2000);
++	const auto clean = [&](uint64_t vaddr, uint64_t size) {
++		const auto end = vaddr + size;
++		return !(vaddr < dirty + 0x1000 && dirty < end) && !(vaddr < shared + 0x2000 && shared + 0x1000 < end);
++	};
++	pages->Sweep(clean, 512);
++	Check(pages->AnyTouched(quiet, quiet + 1), "a fresh mark is not retired by the next sweep");
++	for (uint32_t flip = 1; flip < 4u * Pages::RetireFlips; flip++) {
++		if (flip % 5u == 0) {
++			pages->Mark(active, active + 8);
++		}
++		pages->Sweep(clean, 512);
++	}
++	Check(!pages->AnyTouched(quiet, quiet + 0x1000), "a quiet clean page is retired after a rotation");
++	Check(pages->AnyTouched(dirty, dirty + 1), "a page the predicate calls unclean stays");
++	Check(pages->AnyTouched(active, active + 1), "a page marked again stays");
++	Check(!pages->AnyTouched(shared, shared + 0x1000) && pages->AnyTouched(shared + 0x1000, shared + 0x2000),
++	      "in a run, only the unclean page stays");
++	Check(pages->Retired() == 2, "two pages retired");
++	pages->Mark(quiet, quiet + 4);
++	Check(pages->AnyTouched(quiet, quiet + 1), "a retired page is marked again");
++
++	// A marker thread re-marks pages that the sweeps keep retiring (the predicate calls everything
++	// clean); right after each mark, the page reads as touched.
++	auto racing = std::make_unique<Pages>();
++	std::atomic<bool> stop {false};
++	std::atomic<bool> lost {false};
++	constexpr uint64_t span = 4096;
++	std::thread marker([&] {
++		uint64_t state = 0x9e3779b97f4a7c15ull;
++		for (uint32_t i = 0; i < 400000; i++) {
++			state = state * 6364136223846793005ull + 1442695040888963407ull;
++			const auto address = base + ((state >> 33u) % span) * 0x1000u;
++			racing->Mark(address, address + 16u);
++			if (!racing->AnyTouched(address, address + 16u)) {
++				lost.store(true);
++			}
++		}
++		stop.store(true);
++	});
++	const auto all_clean = [](uint64_t, uint64_t) { return true; };
++	uint64_t   sweeps    = 0;
++	while (!stop.load()) {
++		racing->Sweep(all_clean, 512);
++		sweeps++;
++	}
++	marker.join();
++	Check(!lost.load(), "a mark racing the sweeps is never lost");
++	Check(sweeps > 2u * Pages::RetireFlips && racing->Retired() != 0, "the race test retired pages");
++}
++
+ // The register snapshot ring of thread mode (cpSequencer.h): in-order release, capacity.
+ void TestSnapshotRing() {
+ 	CpSeq::SnapshotRing ring(4);
+@@ -342,6 +407,7 @@ int main() {
+ 	TestWrap();
+ 	TestThreaded();
+ 	TestTouchedPages();
++	TestTouchedRetire();
+ 	TestSnapshotRing();
+ 	if (g_failures != 0) {
+ 		std::printf("cp sequencer tests: %d failure(s)\n", g_failures);
 diff --git a/tests/MemoryTrackerTests.cpp b/tests/MemoryTrackerTests.cpp
 index ba21e8cc..f3da2156 100644
 --- a/tests/MemoryTrackerTests.cpp

@@ -2,6 +2,41 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – Second capture set; stale GPU-touched marks retired; GPU op frames counted right
+
+Four more player captures (`work/scratch/user-caps/`): 12:26 pitch with a runner, 12:29 close-up (2 s), 12:29:45
+pitch without a runner at ~50 fps, 12:31 wide shot of the stadium.
+
+- **Wide shot (28.5 fps, median 33.3 ms):** command processor (CP) bound, 28.6 ms busy per frame, GPU only 9.4 ms.
+  5,361 sequencer lockstep reads per second; every one stops the sequencer until the CP catches up. 69 % hit a page
+  whose mark lies elsewhere on the page, and the marks are ~28 s old: 1 KB `BufferDirtyAdd` ranges in memory the
+  game later reuses for register pairs.
+- **Both pitch scenes:** GPU bound. GPU busy 17.3 ms (runner) and 18.4 ms (no runner) per frame against 16.7 ms, so
+  frames alternate 1 and 2 vblanks (44-45 fps). CP 11.6-13 ms. Compute outside render passes (`segment.compute`)
+  ~7 ms per frame, draws ~5 ms. The close-up is GPU bound too (p90 24 ms).
+
+**Fix 1, stale marks (Kyty `gpuTouchedPages.h`):** the GPU-touched bitmap was sticky forever. Now a mark also sets
+a bit in a "recent" bitmap; two of them rotate every 30 flips. The GPU thread sweeps 512 pages per flip and clears
+marks of pages that no GPU-side transition touched for a full rotation and that are clean now
+(`Memory::IsGpuRangeRetirable`: clean for backing reads, not GPU-modified in the buffer cache). A mark racing the
+sweep is restored. `KYTY_CP_SEQ_TOUCHED_RETIRE=0` keeps the old sticky behaviour. Unit test `TestTouchedRetire`
+(quiet, dirty, active, split runs, concurrent marker). Correctness: `KYTY_CP_SEQ_VERIFY=1` shows no read divergences
+or mismatches, `KYTY_CLEAN_UNTOUCHED=verify` 0 mismatches. Self-play: lockstep reads 274 -> 0 per capture, untouched
+certificates 96.8 -> 98.9 %. Frame time in self-play (no stale reads there to remove), alternating runs 210-213:
+off 18.07 / 17.85 ms median (p95 21.62 / 21.01), on 18.38 / 17.42 (p95 21.76 / 21.06): no cost. The wide shot
+(where the reads were) needs the player's test.
+
+**Fix 2, GPU op frames:** the "heavy frame every 4-5" in the pitch captures (30 ms GPU, then 12 ms) was the profiler
+counting frames by completed presentations, which lag and put two guest frames under one index. Frames are now
+the CP's flips (`CommandStream::g_cp_flips`, carried in each command buffer's `BeginPacket`). hybrid-run214
+(self-play): every pass-stamped run reads a steady 10.3-11.0 ms per frame.
+
+**Captures now alternate stamps:** odd GPU op runs stamp passes (times close to an unprofiled frame), even runs stamp
+every draw and dispatch (+40 % total, but they rank shaders). The report's section 9 lists pipelines from the
+op-stamped runs. In self-play the top compute shaders are `cs:0x6aff9a78726acbd9` (44 dispatches, 1.3 ms),
+`cs:0x8e625f4056266a9c` (204, 1.05 ms) and `cs:0x85a341eab38cdf76` (132, 0.9 ms). Next: the same list from the
+pitch scenes, where compute is 7 ms.
+
 ## 2026-12-05 – First F12 captures from the player: two kinds of slow scene
 
 Five captures (copied to `work/scratch/user-caps/`), the user's scenes: pitching with a runner on base (11:42),
