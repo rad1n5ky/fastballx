@@ -9661,10 +9661,19 @@ index 64a611f2..22d2c4a0 100644
  
  #endif /* EMULATOR_INCLUDE_EMULATOR_GRAPHICS_VIDEOOUT_H_ */
 diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
-index 4542a7bd..49a3563a 100644
+index 4542a7bd..23f48d47 100644
 --- a/src/graphics/presentation/window/vulkanWindow.cpp
 +++ b/src/graphics/presentation/window/vulkanWindow.cpp
-@@ -2237,6 +2237,21 @@ void WindowContext::CreateVulkan() {
+@@ -1262,6 +1262,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		    subgroup_size_control.minSubgroupSize <= 32u && subgroup_size_control.maxSubgroupSize >= 32u;
+ 		ShaderRecompiler::SetHostComputeSubgroups32(!graphics.compute_subgroup_size_control_enabled &&
+ 		                                            (fixed_32 || required_32));
++		ShaderRecompiler::SetHostComputeSharedMemoryLimit(
++		    graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
+ 	}
+ 	{
+ 		// KYTY_WAVE32_CLUSTERS: the stages whose wave32 programs can share a host subgroup with a
+@@ -2237,6 +2239,21 @@ void WindowContext::CreateVulkan() {
  			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
  			graphic_ctx.memory_budget_ext_enabled = true;
  		}
@@ -9715,10 +9724,21 @@ index 52631708..6201f493 100644
  			case SDLK_P:
  				if ((event->key.mod & SDL_KMOD_GUI) == 0) {
 diff --git a/src/graphics/shader/recompiler/CodegenFingerprint.cpp b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
-index adee1150..97598dba 100644
+index adee1150..4c12e122 100644
 --- a/src/graphics/shader/recompiler/CodegenFingerprint.cpp
 +++ b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
-@@ -114,6 +114,12 @@ std::vector<uint8_t> CodegenFingerprint() {
+@@ -65,6 +65,10 @@ std::vector<uint8_t> CodegenFingerprint() {
+ 
+ 	const auto& options = GetCodegenOptions();
+ 	b.U8(options.movrel_range ? 1u : 0u);
++	if (options.indexed_vgprs) {
++		b.Text("indexed_vgprs");
++		b.U32(GetHostComputeSharedMemoryLimit());
++	}
+ 	b.U8(options.fast_float_min_max ? 1u : 0u);
+ 	b.U8(options.fast_pkrtz ? 1u : 0u);
+ 	b.U8(options.single_f2i_saturation ? 1u : 0u);
+@@ -114,6 +118,12 @@ std::vector<uint8_t> CodegenFingerprint() {
  	b.U8(options.ps_per_vertex ? 1u : 0u);
  	b.U8(options.clip_guard ? 1u : 0u);
  	// Switches added since: only when on, so caches made with them off stay valid.
@@ -9732,24 +9752,48 @@ index adee1150..97598dba 100644
  		b.Text("branchless_loads");
  	}
 diff --git a/src/graphics/shader/recompiler/CodegenOptions.cpp b/src/graphics/shader/recompiler/CodegenOptions.cpp
-index 6cd6a763..34cf8a5b 100644
+index 6cd6a763..4655a7e2 100644
 --- a/src/graphics/shader/recompiler/CodegenOptions.cpp
 +++ b/src/graphics/shader/recompiler/CodegenOptions.cpp
-@@ -24,6 +24,9 @@ CodegenOptions FromEnvironment() {
+@@ -24,6 +24,10 @@ CodegenOptions FromEnvironment() {
  	options.movrel_range = EnvFlag("KYTY_MOVREL_RANGE", options.movrel_range);
  	options.movrel_known_zeros = EnvFlag("KYTY_MOVREL_KNOWN_ZEROS", options.movrel_known_zeros);
  	options.movrel_switch      = EnvFlag("KYTY_MOVREL_SWITCH", options.movrel_switch);
 +	options.movrel_write_switch =
 +	    EnvFlag("KYTY_MOVREL_WRITE_SWITCH", options.movrel_write_switch);
 +	options.movrel_read_cases = EnvFlag("KYTY_MOVREL_READ_CASES", options.movrel_read_cases);
++	options.indexed_vgprs = EnvFlag("KYTY_INDEXED_VGPRS", options.indexed_vgprs);
  	options.uniform_lane_reads = EnvFlag("KYTY_UNIFORM_LANE_READS", options.uniform_lane_reads);
  	options.short_f32_helpers  = EnvFlag("KYTY_SHORT_F32_HELPERS", options.short_f32_helpers);
  	options.fast_float_min_max = EnvFlag("KYTY_FAST_FMINMAX", options.fast_float_min_max);
+@@ -156,6 +160,7 @@ CodegenOptions& Storage() {
+ 
+ namespace {
+ std::atomic<bool> g_host_compute_subgroups_32 {false};
++std::atomic_uint32_t g_host_compute_shared_memory_limit {0};
+ } // namespace
+ 
+ void SetHostComputeSubgroups32(bool fixed_32) {
+@@ -166,6 +171,14 @@ bool GetHostComputeSubgroups32() {
+ 	return g_host_compute_subgroups_32.load(std::memory_order_relaxed);
+ }
+ 
++void SetHostComputeSharedMemoryLimit(uint32_t bytes) {
++	g_host_compute_shared_memory_limit.store(bytes, std::memory_order_relaxed);
++}
++
++uint32_t GetHostComputeSharedMemoryLimit() {
++	return g_host_compute_shared_memory_limit.load(std::memory_order_relaxed);
++}
++
+ namespace {
+ std::atomic<bool> g_host_uniform_buffer_robust {false};
+ } // namespace
 diff --git a/src/graphics/shader/recompiler/CodegenOptions.h b/src/graphics/shader/recompiler/CodegenOptions.h
-index 1d71d48c..f95f8dcb 100644
+index 1d71d48c..631577e7 100644
 --- a/src/graphics/shader/recompiler/CodegenOptions.h
 +++ b/src/graphics/shader/recompiler/CodegenOptions.h
-@@ -88,6 +88,17 @@ struct CodegenOptions {
+@@ -88,6 +88,20 @@ struct CodegenOptions {
  	// an OpSwitch on M0 / 16 whose cases hold the select chains of their 16 index values. M0 is
  	// uniform, so the host runs one short chain instead of a select per register. Exact.
  	bool movrel_switch = true;
@@ -9764,14 +9808,53 @@ index 1d71d48c..f95f8dcb 100644
 +	// bucket of a V_MOVRELS read chain is a second OpSwitch on M0 & 15 whose merge phi picks the
 +	// register, instead of a compare and select per value: two uniform branches a read. Exact.
 +	bool movrel_read_cases = true;
++	// KYTY_INDEXED_VGPRS=1: give compute shaders' relative VGPR accesses an addressable
++	// register file in workgroup memory, with a private slot for each guest lane.
++	bool indexed_vgprs = false;
  	// KYTY_UNIFORM_LANE_READS (default on since claude/u59-gpu; =0 off): the shuffle result of V_READFIRSTLANE/V_READLANE
  	// (every lane already holds the same value) passes through OpGroupNonUniformBroadcastFirst,
  	// which returns it unchanged but lets the host compiler treat it and everything derived from
+@@ -413,6 +427,8 @@ inline constexpr uint32_t LoopGuardHashGdsFromEnd = RtNodeStatsGdsFromEnd + RtNo
+ // it once; false until then, which keeps lane-local programs off).
+ void               SetHostComputeSubgroups32(bool fixed_32);
+ [[nodiscard]] bool GetHostComputeSubgroups32();
++void               SetHostComputeSharedMemoryLimit(uint32_t bytes);
++[[nodiscard]] uint32_t GetHostComputeSharedMemoryLimit();
+ // KYTY_UNIFORM_BUFFERS needs a device that reads 0 for a uniform dword past the bound range
+ // (Spirv::HostBufferRobustness::uniform_dword_loads_return_zero, mirrored here by
+ // Spirv::SetHostBufferRobustness for IR::UniformBufferResources).
 diff --git a/src/graphics/shader/recompiler/ShaderRecompiler.cpp b/src/graphics/shader/recompiler/ShaderRecompiler.cpp
-index f990631b..e9464ef9 100644
+index f990631b..c7ded614 100644
 --- a/src/graphics/shader/recompiler/ShaderRecompiler.cpp
 +++ b/src/graphics/shader/recompiler/ShaderRecompiler.cpp
-@@ -954,6 +954,7 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
+@@ -768,7 +768,8 @@ static std::string DescribeCallTargets(std::span<const CallTarget> targets, uint
+ 	return text.empty() ? "no callee found" : text;
+ }
+ 
+-TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOptions& options) {
++static TranslateResult TranslateProgramImpl(std::span<const uint32_t> code,
++                                            const CompileOptions& options, bool allow_indexed_vgprs) {
+ 	if (code.empty()) {
+ 		EXIT("shader recompiler input is empty\n");
+ 	}
+@@ -905,6 +906,7 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
+ 	    .user_data_count  = static_cast<uint32_t>(options.user_data.size()),
+ 	    .input_info       = options.input_info,
+ 	    .embedded_fetch   = embedded_fetch.loads.empty() ? nullptr : &embedded_fetch,
++	    .allow_indexed_vgprs = allow_indexed_vgprs,
+ 	};
+ 	LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " IR TranslateProgram\n",
+ 	     GetDumpLabel(options), StageName(options.stage), options.shader_hash);
+@@ -950,10 +952,16 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
+ 	if (const auto unresolved_pc =
+ 	        IR::TrackResources(ir, variant_reads, GetCodegenOptions().bda_writes);
+ 	    unresolved_pc != UINT32_MAX) {
++		if (ir.indexed_vgpr_count != 0) {
++			// A shader may use V_READLANE to spill descriptor words. The scalar provenance
++			// pass can trace those through SSA registers but cannot follow mutable stores.
++			return TranslateProgramImpl(code, options, false);
++		}
+ 		NoteSkippedProgram(options, unresolved_pc,
  		                   "computes a descriptor at runtime that has no BDA path");
  		TranslateResult skipped;
  		skipped.skip_dispatch = true;
@@ -9779,6 +9862,17 @@ index f990631b..e9464ef9 100644
  		return skipped;
  	}
  	IR::EliminateDeadCode(ir.blocks);
+@@ -966,6 +974,10 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
+ 	return result;
+ }
+ 
++TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOptions& options) {
++	return TranslateProgramImpl(code, options, true);
++}
++
+ // A shader with BVH instructions: its module size on the log (one line per shader) and, with
+ // KYTY_RT_DUMP_DIR=<dir>, the module itself (rt_<stage>_<hash>.spv) for spirv-val and spirv-opt.
+ static void NoteBvhKernelModule(const IR::Program& ir, const std::vector<uint32_t>& spirv,
 diff --git a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
 index 75a6cb82..becfa316 100644
 --- a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
@@ -9884,6 +9978,45 @@ index cd6e9720..bc1904d1 100644
  	const auto kind = IR::DescriptorBindingForImage(image);
  	EXIT_IF(!kind.has_value());
  	if (array_index == 0u) {
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterHelpers.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterHelpers.cpp
+index d97e5304..da572d47 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterHelpers.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterHelpers.cpp
+@@ -4,6 +4,34 @@
+ 
+ namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
+ 
++namespace {
++
++uint32_t IndexedVgprPointer(EmitterState& state, uint32_t index) {
++	// Adjacent guest lanes use adjacent dwords. The builtin already maps both halves
++	// of a dual-lane host invocation to their own guest invocation indices.
++	const auto lane = EmitLocalInvocationIndex(state);
++	const auto row = EmitBinaryU32(state, spv::OpShiftLeftLogical, index, ConstantU32(state, 6u));
++	const auto slot = EmitAddU32(state, row, lane);
++	const auto pointer = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpAccessChain,
++	                          TypePointer(state, spv::StorageClassWorkgroup, TypeU32(state)),
++	                          pointer, state.indexed_vgpr_variable, slot);
++	return pointer;
++}
++
++} // namespace
++
++uint32_t EmitLoadIndexedVgpr(EmitterState& state, uint32_t index) {
++	const auto pointer = IndexedVgprPointer(state, index);
++	const auto value = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
++	return value;
++}
++
++void EmitStoreIndexedVgpr(EmitterState& state, uint32_t index, uint32_t value) {
++	state.builder.AddFunction(spv::OpStore, IndexedVgprPointer(state, index), value);
++}
++
+ DppTargetLane EmitDppPermTargetLane(EmitterState& state, uint32_t subid, uint32_t control,
+                                     uint32_t lane_bits) {
+ 	// Each lane of a group takes its lane_bits-wide source index from control.
 diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp
 index 63a760f7..ed5c5b60 100644
 --- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp
@@ -9916,11 +10049,32 @@ index 63a760f7..ed5c5b60 100644
  		if (image.indirect_root != mem.resource) {
  			const auto sample = EmitSample(mem.resource);
  			auto       result = sample;
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h
+index 03690011..d077fba0 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h
+@@ -384,6 +384,8 @@ inline constexpr auto EmitImageAtomicXor64     = EmitImage;
+ inline constexpr auto EmitImageAtomicFMin32    = EmitImage;
+ inline constexpr auto EmitImageAtomicFMax32    = EmitImage;
+ void                  EmitUnreachable(ValueEmitContext& ctx, const IR::Inst& inst);
++uint32_t              EmitLoadIndexedVgpr(EmitterState& state, uint32_t index);
++void                  EmitStoreIndexedVgpr(EmitterState& state, uint32_t index, uint32_t value);
+ inline constexpr auto EmitPhi                        = EmitUnreachable;
+ inline constexpr auto EmitTessellationBase           = EmitUnreachable;
+ inline constexpr auto EmitGetThreadBitScalarRegister = EmitUnreachable;
 diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
-index 55365145..3eb3dcfe 100644
+index 55365145..09b2d6d0 100644
 --- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
 +++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
-@@ -177,6 +177,9 @@ struct EmitterState {
+@@ -127,6 +127,7 @@ struct EmitterState {
+ 	const SpirvRequirements                          requirements;
+ 	uint32_t                                         lane_count              = 1;
+ 	uint32_t                                         lane_half               = 0;
++	uint32_t                                         indexed_vgpr_variable   = 0;
+ 	// KYTY_WAVE64_WARPS (split wave): a wave64 compute workgroup of one wave runs as two 32-wide
+ 	// host subgroups, one guest lane per invocation (lane_count 1). Cross-lane operations
+ 	// exchange the halves through workgroup memory (ExchangeWaveValue), and DS accesses
+@@ -177,6 +178,9 @@ struct EmitterState {
  	uint32_t                                         lds_u64_variable        = 0;
  	std::array<uint32_t, 2>                          scratch_variable {};
  	std::array<uint32_t, IR::ImageBindingCount>      image_variables {};
@@ -9930,7 +10084,7 @@ index 55365145..3eb3dcfe 100644
  	uint32_t                   sampler_variable                      = 0;
  	uint32_t                   main_func                             = 0;
  	uint32_t                   mesh_guest_func                       = 0;
-@@ -221,6 +224,13 @@ struct EmitterState {
+@@ -221,6 +225,13 @@ struct EmitterState {
  	std::unordered_set<const IR::Inst*> indexed_select_heads;
  	std::unordered_set<const IR::Inst*> indexed_select_members;
  	std::unordered_set<const IR::Inst*> indexed_select_compares;
@@ -9944,6 +10098,32 @@ index 55365145..3eb3dcfe 100644
  };
  
  uint32_t TypeVoid(EmitterState& state);
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+index 633b5cdc..514f6752 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+@@ -586,7 +586,7 @@ void DefineInputs(EmitterState& state) {
+ 		    })) {
+ 			add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
+ 		}
+-	} else if (state.program.lane_local || state.split_wave) {
++	} else if (state.program.lane_local || state.split_wave || state.program.indexed_vgpr_count != 0u) {
+ 		// KYTY_LANE_LOCAL: the guest lane of ADD_TID buffers (BufferLane). KYTY_WAVE64_WARPS: the
+ 		// guest lane (EmitSubgroupLocalInvocationId) and the exchange slot.
+ 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
+@@ -832,6 +832,12 @@ void DefineModule(EmitterState& state) {
+ 	DefineOutputs(state);
+ 	DefineTessellationInterfaces(state);
+ 	DefineDescriptors(state);
++	if (state.program.indexed_vgpr_count != 0u) {
++		const auto slots = (state.program.indexed_vgpr_count + 1u) * 64u;
++		state.indexed_vgpr_variable = state.builder.DefineGlobalVariable(
++		    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, slots), spv::StorageClassWorkgroup);
++		state.builder.AddName(state.indexed_vgpr_variable, "indexed_vgprs");
++	}
+ 	if (state.split_wave) {
+ 		// Two alternating halves of one dword per guest lane (ExchangeWaveValue).
+ 		state.wave_exchange_variable = state.builder.DefineGlobalVariable(
 diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
 index 05061b80..793c68d5 100644
 --- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
@@ -10365,6 +10545,291 @@ index 05061b80..793c68d5 100644
  	switch (inst.GetOpcode()) {
  #define VALUE_OPCODE(name, ...)                                                                    \
  	case IR::ValueOpcode::name: return Invoke(Emit##name, ctx, inst);
+diff --git a/src/graphics/shader/recompiler/frontend/translate/Control.cpp b/src/graphics/shader/recompiler/frontend/translate/Control.cpp
+index b1ef3816..53d95525 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/Control.cpp
++++ b/src/graphics/shader/recompiler/frontend/translate/Control.cpp
+@@ -478,6 +478,13 @@ void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
+ 	const auto base     = inst.src0.reg;
+ 	const auto m0       = ir.BitwiseAnd(ReadU32(ConditionOperand(Decoder::OperandKind::M0)),
+ 	                                    IR::U32(IR::Value(0xffu)));
++	if (program.indexed_vgpr_count != 0u) {
++		const auto index = ir.IAdd(IR::U32(IR::Value(base)), m0);
++		const auto in_range = ir.ULessThan(index, IR::U32(IR::Value(program.indexed_vgpr_count)));
++		const auto source = ir.Select(in_range, index, IR::U32(IR::Value(0u)));
++		WriteOperand(DestinationOperand(inst), ir.LoadIndexedVgpr(source));
++		return;
++	}
+ 	auto       selected = ir.GetVectorReg(static_cast<IR::VectorReg>(base));
+ 	for (uint32_t index = base + 1u; index < current_vector_limit; index++) {
+ 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
+@@ -506,6 +513,13 @@ void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
+ 	const auto value = ReadU32(inst.src0);
+ 	const auto m0    = ir.BitwiseAnd(ReadU32(ConditionOperand(Decoder::OperandKind::M0)),
+ 	                                 IR::U32(IR::Value(0xffu)));
++	if (program.indexed_vgpr_count != 0u) {
++		const auto index = ir.IAdd(IR::U32(IR::Value(base)), m0);
++		const auto sink = IR::U32(IR::Value(program.indexed_vgpr_count));
++		const auto write = ir.LogicalAnd(ir.GetExec(), ir.ULessThan(index, sink));
++		ir.StoreIndexedVgpr(ir.Select(write, index, sink), value);
++		return;
++	}
+ 	for (uint32_t index = base; index < current_vector_limit; index++) {
+ 		const auto reg   = static_cast<IR::VectorReg>(index);
+ 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
+diff --git a/src/graphics/shader/recompiler/frontend/translate/Translate.cpp b/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
+index 731fcc20..5e80025a 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
++++ b/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
+@@ -1149,6 +1149,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ 	}
+ 
+ 	uint32_t vector_limit = 1u;
++	bool has_relative_move = false;
++	bool uses_ds = false;
+ 	for (const auto& cfg_block: cfg.blocks) {
+ 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
+ 			if (index >= decoded.instructions.size()) {
+@@ -1160,6 +1162,22 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ 				continue;
+ 			}
+ 			IncludeInstructionVectorRegisters(instruction, vector_limit);
++			has_relative_move |= instruction.opcode == Decoder::Opcode::V_MOVRELS_B32 ||
++			                     instruction.opcode == Decoder::Opcode::V_MOVRELD_B32;
++			uses_ds |= instruction.family == Decoder::Family::DS;
++		}
++	}
++	if (GetCodegenOptions().indexed_vgprs && options.allow_indexed_vgprs && has_relative_move &&
++	    !uses_ds && !result.dispatcher_fallback && options.stage == ShaderType::Compute &&
++	    options.wave_size == 64u) {
++		const auto& cs = *options.input_info.compute;
++		// One guest wave per group. Allow a register sink for masked/invalid writes, and
++		// leave room for the split-wave exchange even when it is disabled.
++		const auto shared_bytes = ((vector_limit + 1u) * 64u + 128u) * sizeof(uint32_t);
++		if (cs.threads_num[0] == 64u && cs.threads_num[1] == 1u && cs.threads_num[2] == 1u &&
++		    cs.lds_size_dwords == 0u && !cs.lds_storage &&
++		    shared_bytes <= GetHostComputeSharedMemoryLimit()) {
++			result.indexed_vgpr_count = vector_limit;
+ 		}
+ 	}
+ 
+@@ -1203,7 +1221,10 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ 	}
+ 	{
+ 		result.blocks.front()->AddBranch(result.blocks.at(block_indices.at(cfg.blocks.front().id)));
+-		IR::IREmitter entry_ir(result.blocks.front());
++		IR::IREmitter entry_ir(result.blocks.front(), result.indexed_vgpr_count);
++		for (uint32_t index = 0; index < result.indexed_vgpr_count; ++index) {
++			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(index), IR::U32(IR::Value(0u)));
++		}
+ 		const auto    builtin = [&](IR::StageInputKind kind, uint32_t component = 0u) {
+ 			return IR::U32(
+ 			    entry_ir.Emit(IR::ValueOpcode::GetBuiltin,
+@@ -1495,6 +1516,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ 				    static_cast<IR::ScalarReg>(options.input_info.vertex->start_instance_sgpr), base_instance);
+ 			}
+ 		}
++		entry_ir.FlushIndexedVgprs();
+ 	}
+ 	const bool flush_f32_inputs = options.stage == ShaderType::Compute &&
+ 	                             (options.input_info.compute->float_mode & 0x10u) == 0;
+@@ -1529,6 +1551,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ 			translator.TranslateInstruction(instruction);
+ 		}
+ 		translator.AddBranchCondition(cfg_block, result.block_info[typed_index]);
++		translator.FlushIndexedVgprs();
+ 		lds_write_pending = translator.LdsWritePending();
+ 	}
+ 	if (IR::ValidationEnabled()) {
+diff --git a/src/graphics/shader/recompiler/frontend/translate/Translate.h b/src/graphics/shader/recompiler/frontend/translate/Translate.h
+index 7bc12960..22115a0b 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/Translate.h
++++ b/src/graphics/shader/recompiler/frontend/translate/Translate.h
+@@ -30,6 +30,7 @@ struct TranslateOptions {
+ 	uint32_t                      user_data_count     = 64;
+ 	ShaderStageInputInfo          input_info;
+ 	const EmbeddedFetchPlan*      embedded_fetch = nullptr;
++	bool                          allow_indexed_vgprs = true;
+ };
+ 
+ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& cfg,
+diff --git a/src/graphics/shader/recompiler/frontend/translate/Translator.h b/src/graphics/shader/recompiler/frontend/translate/Translator.h
+index 8ed4ea41..629ba92d 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/Translator.h
++++ b/src/graphics/shader/recompiler/frontend/translate/Translator.h
+@@ -11,13 +11,14 @@ class Translator {
+ public:
+ 	Translator(IR::Program& program, IR::Block* block, uint32_t vector_limit,
+ 	           bool flush_f32_inputs, bool graphics_compute)
+-	    : program(program), ir(block), current_vector_limit(vector_limit),
++	    : program(program), ir(block, program.indexed_vgpr_count), current_vector_limit(vector_limit),
+ 	      flush_f32_inputs(flush_f32_inputs), graphics_compute(graphics_compute) {}
+ 
+ 	void TranslateInstruction(const Decoder::Instruction& inst);
+ 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
+ 	                            uint32_t component_count, const ShaderBufferResource& resource);
+ 	void AddBranchCondition(const CFG::BasicBlock& source, IR::BlockInfo& info);
++	void FlushIndexedVgprs() { ir.FlushIndexedVgprs(); }
+ 	// LDS writes not yet ordered by a barrier; carried across blocks in program order.
+ 	[[nodiscard]] bool LdsWritePending() const { return lds_write_pending; }
+ 	void               SetLdsWritePending(bool pending) { lds_write_pending = pending; }
+diff --git a/src/graphics/shader/recompiler/ir/IREmitter.cpp b/src/graphics/shader/recompiler/ir/IREmitter.cpp
+index 70d5c033..070e9419 100644
+--- a/src/graphics/shader/recompiler/ir/IREmitter.cpp
++++ b/src/graphics/shader/recompiler/ir/IREmitter.cpp
+@@ -1,14 +1,19 @@
+ #include "graphics/shader/recompiler/ir/IREmitter.h"
+ 
++#include <algorithm>
++
+ namespace Libs::Graphics::ShaderRecompiler::IR {
+ 
+-IREmitter::IREmitter(Block* value_block): block(value_block) {
++IREmitter::IREmitter(Block* value_block, uint32_t indexed_vgpr_count)
++    : block(value_block), indexed_vgpr_values(indexed_vgpr_count) {
+ 	EXIT_IF(block == nullptr);
+ }
+ 
+ void IREmitter::SetBlock(Block* value_block) {
+ 	EXIT_IF(value_block == nullptr);
++	FlushIndexedVgprs();
+ 	block = value_block;
++	std::ranges::fill(indexed_vgpr_values, IndexedVgpr {});
+ }
+ 
+ Value IREmitter::Emit(ValueOpcode opcode, std::initializer_list<Value> args, uint64_t flags) {
+@@ -45,13 +50,47 @@ void IREmitter::SetScalarMaskTag(ScalarReg reg, U1 value) {
+ }
+ 
+ U32 IREmitter::GetVectorReg(VectorReg reg) {
++	const auto index = RegIndex(reg);
++	if (index < indexed_vgpr_values.size()) {
++		auto& value = indexed_vgpr_values[index].value;
++		if (value.IsEmpty()) {
++			value = Emit(ValueOpcode::LoadIndexedVgpr, {Value(index)});
++		}
++		return U32(value);
++	}
+ 	return U32(Emit(ValueOpcode::GetVectorRegister, {Value(reg)}));
+ }
+ 
+ void IREmitter::SetVectorReg(VectorReg reg, U32 value) {
++	const auto index = RegIndex(reg);
++	if (index < indexed_vgpr_values.size()) {
++		indexed_vgpr_values[index] = {value, true};
++		return;
++	}
+ 	Emit(ValueOpcode::SetVectorRegister, {Value(reg), value});
+ }
+ 
++U32 IREmitter::LoadIndexedVgpr(U32 index) {
++	FlushIndexedVgprs();
++	return U32(Emit(ValueOpcode::LoadIndexedVgpr, {index}));
++}
++
++void IREmitter::StoreIndexedVgpr(U32 index, U32 value) {
++	FlushIndexedVgprs();
++	Emit(ValueOpcode::StoreIndexedVgpr, {index, value});
++	std::ranges::fill(indexed_vgpr_values, IndexedVgpr {});
++}
++
++void IREmitter::FlushIndexedVgprs() {
++	for (uint32_t index = 0; index < indexed_vgpr_values.size(); ++index) {
++		auto& slot = indexed_vgpr_values[index];
++		if (slot.dirty) {
++			Emit(ValueOpcode::StoreIndexedVgpr, {Value(index), slot.value});
++			slot.dirty = false;
++		}
++	}
++}
++
+ U1 IREmitter::GetGotoVariable(uint32_t id) {
+ 	return U1(Emit(ValueOpcode::GetGotoVariable, {Value(id)}));
+ }
+diff --git a/src/graphics/shader/recompiler/ir/IREmitter.h b/src/graphics/shader/recompiler/ir/IREmitter.h
+index b0f2072b..8e233f22 100644
+--- a/src/graphics/shader/recompiler/ir/IREmitter.h
++++ b/src/graphics/shader/recompiler/ir/IREmitter.h
+@@ -5,12 +5,13 @@
+ #include <cstring>
+ #include <initializer_list>
+ #include <type_traits>
++#include <vector>
+ 
+ namespace Libs::Graphics::ShaderRecompiler::IR {
+ 
+ class IREmitter {
+ public:
+-	explicit IREmitter(Block* block);
++	explicit IREmitter(Block* block, uint32_t indexed_vgpr_count = 0);
+ 
+ 	void SetBlock(Block* block);
+ 
+@@ -33,6 +34,9 @@ public:
+ 	void SetScalarMaskTag(ScalarReg reg, U1 value);
+ 	U32  GetVectorReg(VectorReg reg);
+ 	void SetVectorReg(VectorReg reg, U32 value);
++	U32  LoadIndexedVgpr(U32 index);
++	void StoreIndexedVgpr(U32 index, U32 value);
++	void FlushIndexedVgprs();
+ 	U1   GetGotoVariable(uint32_t id);
+ 	void SetGotoVariable(uint32_t id, U1 value);
+ 	U1   GetScc();
+@@ -81,6 +85,13 @@ public:
+ 
+ private:
+ 	Block* block = nullptr;
++	struct IndexedVgpr {
++		Value value;
++		bool dirty = false;
++	};
++	// Keep direct accesses in SSA within the block. Indirect accesses and block exits
++	// publish pending writes to the register file.
++	std::vector<IndexedVgpr> indexed_vgpr_values;
+ };
+ 
+ } // namespace Libs::Graphics::ShaderRecompiler::IR
+diff --git a/src/graphics/shader/recompiler/ir/Program.cpp b/src/graphics/shader/recompiler/ir/Program.cpp
+index 74316e84..0a5eb493 100644
+--- a/src/graphics/shader/recompiler/ir/Program.cpp
++++ b/src/graphics/shader/recompiler/ir/Program.cpp
+@@ -72,6 +72,10 @@ bool EquivalentValue(const ResourcePlan& program, Value left, Value right,
+ 	    lhs->NumArgs() != rhs->NumArgs()) {
+ 		return false;
+ 	}
++	// Two loads of the same VGPR may have a different reaching store.
++	if (lhs->GetOpcode() == ValueOpcode::LoadIndexedVgpr) {
++		return false;
++	}
+ 	if (std::ranges::find(visited, std::pair {lhs, rhs}) != visited.end()) {
+ 		return true;
+ 	}
+diff --git a/src/graphics/shader/recompiler/ir/ProgramClone.cpp b/src/graphics/shader/recompiler/ir/ProgramClone.cpp
+index 81199983..7809a807 100644
+--- a/src/graphics/shader/recompiler/ir/ProgramClone.cpp
++++ b/src/graphics/shader/recompiler/ir/ProgramClone.cpp
+@@ -32,11 +32,11 @@ namespace {
+ #if defined(_MSC_VER) && defined(_WIN64) && defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL == 0
+ // Update CloneProgram, then these sizes, when one of these types changes.
+ // Members: Inst 7 (opcode, flags, parent, args, phi_blocks, uses, evaluation_index); Block 4 plus
+-// the SSA scratch arrays; ResourcePlan 29; Program 14 beyond ResourcePlan.
++// the SSA scratch arrays; ResourcePlan 29; Program 15 beyond ResourcePlan.
+ static_assert(sizeof(Inst) == 104, "IR::Inst changed: update CloneProgram");
+ static_assert(sizeof(Block) == 9256, "IR::Block changed: update CloneProgram");
+ static_assert(sizeof(ResourcePlan) == 712, "IR::ResourcePlan changed: update CloneProgram");
+-static_assert(sizeof(Program) == 1016, "IR::Program changed: update CloneProgram");
++static_assert(sizeof(Program) == 1024, "IR::Program changed: update CloneProgram");
+ static_assert(sizeof(BlockInfo) == 192, "IR::BlockInfo changed: update CloneProgram");
+ static_assert(sizeof(DescriptorSource) == 240, "IR::DescriptorSource changed: update CloneProgram");
+ static_assert(sizeof(ResourceBlock) == 64, "IR::ResourceBlock changed: update CloneProgram");
+@@ -289,6 +289,7 @@ bool CloneProgram(const Program& source, Program& target) {
+ 	}
+ 	target.wave_size           = source.wave_size;
+ 	target.scratch_dwords      = source.scratch_dwords;
++	target.indexed_vgpr_count   = source.indexed_vgpr_count;
+ 	target.dispatcher_fallback = source.dispatcher_fallback;
+ 	target.lane_local          = source.lane_local;
+ 	target.cfg_failure_kind    = source.cfg_failure_kind;
 diff --git a/src/graphics/shader/recompiler/ir/ProgramCodec.cpp b/src/graphics/shader/recompiler/ir/ProgramCodec.cpp
 index 297388eb..6d1d7937 100644
 --- a/src/graphics/shader/recompiler/ir/ProgramCodec.cpp
@@ -10400,7 +10865,7 @@ index 4734fa07..6c6aa5fd 100644
  
  } // namespace Libs::Graphics::ShaderRecompiler::IR
 diff --git a/src/graphics/shader/recompiler/ir/ShaderIR.h b/src/graphics/shader/recompiler/ir/ShaderIR.h
-index c6b1dbc3..bf77aef8 100644
+index c6b1dbc3..cf6e2463 100644
 --- a/src/graphics/shader/recompiler/ir/ShaderIR.h
 +++ b/src/graphics/shader/recompiler/ir/ShaderIR.h
 @@ -549,6 +549,13 @@ struct DescriptorBinding {
@@ -10463,6 +10928,38 @@ index c6b1dbc3..bf77aef8 100644
  struct SrtRead {
  	Value    value;
  	uint32_t flat_offset = 0;
+@@ -902,6 +934,8 @@ struct Program: ResourcePlan {
+ 	BlockList                           blocks;
+ 	uint32_t                      wave_size      = 64;
+ 	uint32_t                      scratch_dwords = 0;
++	// The number of live VGPR slots in the addressable register file (zero uses SSA VGPRs).
++	uint32_t                      indexed_vgpr_count = 0;
+ 	// KYTY_LANE_LOCAL: a wave64 workgroup program proven lane-local (Frontend::IsWaveLaneLocal) and
+ 	// translated for a host with 32-wide subgroups: it runs one guest lane per host invocation.
+ 	bool                          lane_local          = false;
+diff --git a/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.cpp b/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.cpp
+index f89ef082..de9da4f5 100644
+--- a/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.cpp
++++ b/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.cpp
+@@ -92,6 +92,7 @@ bool HasSideEffects(ValueOpcode opcode) {
+ 		case ValueOpcode::ReferenceU32:
+ 		case ValueOpcode::SetAttribute:
+ 		case ValueOpcode::SetTessellationAttribute:
++		case ValueOpcode::StoreIndexedVgpr:
+ 		case ValueOpcode::MeshAllocate:
+ 		case ValueOpcode::StoreCompletion:
+ 		case ValueOpcode::DataCacheInvalidate:
+diff --git a/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.inc b/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.inc
+index 1344885d..001b25e9 100644
+--- a/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.inc
++++ b/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.inc
+@@ -383,3 +383,6 @@ VALUE_OPCODE(Sendmsg, Void)
+ VALUE_OPCODE(TtraceData, Void)
+ VALUE_OPCODE(InstPrefetch, Void)
+ VALUE_OPCODE(SelectU32, U32, U1, U32, U32)
++// Mutable per-lane storage for VGPRs that relative moves can address.
++VALUE_OPCODE(LoadIndexedVgpr, U32, U32)
++VALUE_OPCODE(StoreIndexedVgpr, Void, U32, U32)
 diff --git a/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp b/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp
 index b098dee8..6c4b2d94 100644
 --- a/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp
@@ -13216,7 +13713,7 @@ index ba21e8cc..f3da2156 100644
    TestRangeSignature();
    TestRangeDirtiedSignature();
 diff --git a/tests/ShaderCodegenTests.inc b/tests/ShaderCodegenTests.inc
-index 20483549..b962e188 100644
+index 20483549..a4bb25ef 100644
 --- a/tests/ShaderCodegenTests.inc
 +++ b/tests/ShaderCodegenTests.inc
 @@ -120,6 +120,8 @@ void CheckMoveRelValueSet(VulkanHarness *vulkan) {
@@ -13228,7 +13725,7 @@ index 20483549..b962e188 100644
    CodegenOptions slow = fast;
    slow.movrel_range = false;
    std::vector<u32> fast_spirv;
-@@ -241,6 +243,60 @@ void CheckMoveRelKnownZeros(VulkanHarness *vulkan) {
+@@ -241,6 +243,198 @@ void CheckMoveRelKnownZeros(VulkanHarness *vulkan) {
                words[1][1]);
  }
  
@@ -13286,10 +13783,148 @@ index 20483549..b962e188 100644
 +  std::printf("[codegen] %-32s ok\n", test.name);
 +}
 +
++void CheckIndexedVgprs(VulkanHarness *vulkan) {
++  constexpr u32 Base = 40, Lanes = 64, Output = 1;
++  TestCase test;
++  test.name = "CodegenIndexedVgprs";
++  test.compute_info.threads_num[0] = Lanes;
++  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
++  test.compute_info.thread_ids_num = 1;
++  test.compute_info.lds_size_dwords = 0;
++  test.has_compute_info = true;
++  AppendVMovU32(&test.code, Base, 100u);
++  AppendVMovU32(&test.code, Base + 1u, 200u);
++  AppendSmemLoadOpcode(&test.code, 0x08, 33, 0);
++  test.code.push_back(EncodeSopp(0x0c, 0));
++  test.code.push_back(EncodeSMovB32(124, 33)); // M0
++  test.code.push_back(EncodeSop1(0x04, 8, 126)); // Save EXEC.
++  test.code.push_back(EncodeVopc(0xc2, InlineU32(33), 0));
++  test.code.push_back(EncodeSop1(0x04, 126, 106)); // Only lane 33 writes.
++  test.code.push_back(EncodeVop1(0x42, Base, Vgpr(0)));
++  test.code.push_back(EncodeSop1(0x04, 126, 8));
++  test.code.push_back(EncodeVop1(0x43, 10, Vgpr(Base)));
++  AppendStoreVgprAtLaneDwordOffset(&test.code, 10, 0, Output);
++  AppendStoreVgprAtLaneDwordOffset(&test.code, Base, 0, Output + Lanes);
++  AppendEnd(&test.code);
++  ShaderRecompiler::SetHostComputeSharedMemoryLimit(
++      vulkan->RuntimeContext().GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
++  for (const bool split : {false, true}) {
++    auto options = GetCodegenOptions();
++    options.indexed_vgprs = true;
++    options.wave64_warps = split;
++    ScopedCodegenOptions scope(options);
++    for (const u32 offset : {0u, 1u, 255u}) {
++      test.initial = {offset};
++      std::vector<u32> expected(Output + 2u * Lanes);
++      expected[0] = offset;
++      for (u32 lane = 0; lane < Lanes; ++lane) {
++        expected[Output + lane] = offset == 255u || lane == 33u ? lane : (offset + 1u) * 100u;
++        expected[Output + Lanes + lane] = offset == 0u && lane == 33u ? lane : 100u;
++      }
++      std::vector<u32> spirv;
++      const auto actual = RunCollect(vulkan, test, expected.size(), &spirv);
++      RequireEqualWords(test.name, "indexed and fixed register readback", expected, actual);
++      Require(test.name, "indexed storage", CountSpirv(spirv, "indexed_vgprs") != 0,
++              "expected the addressable register file");
++    }
++  }
++  std::printf("[codegen] %-32s ok\n", test.name);
++  ShaderRecompiler::SetHostComputeSharedMemoryLimit(0);
++}
++
++void BenchmarkIndexedVgprs(VulkanHarness *vulkan) {
++  // Scalar indices change at runtime. Each wave updates its own register array and
++  // stores its checksum to a separate buffer range. Both paths run the same loop.
++  constexpr u32 Groups = 18, Lanes = 64, Iterations = 48, Moves = 8, Registers = 156;
++  TestCase test;
++  test.name = "IndexedVgprLoop";
++  test.has_compute_info = true;
++  test.compute_info.threads_num[0] = Lanes;
++  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
++  test.compute_info.thread_ids_num = 1;
++  test.compute_info.lds_size_dwords = 0;
++  test.compute_info.group_id[0] = true;
++  test.compute_info.workgroup_register = 32;
++  test.dispatch_x = Groups;
++  auto &code = test.code;
++  code.push_back(EncodeVop1(0x01, 2, 32)); // Workgroup ID.
++  code.push_back(EncodeVop2(0x1a, 2, InlineU32(8), 2));
++  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0));
++  code.push_back(EncodeVop2(0x25, 1, Vgpr(2), 1)); // Output byte offset.
++  for (u32 reg = 20; reg < Registers; ++reg) {
++    code.push_back(EncodeVop2(0x25, reg, 255u, 0));
++    code.push_back(100u * reg);
++  }
++  AppendVMovU32(&code, 4, 0);
++  AppendSMovLiteral(&code, 60, Iterations);
++  code.push_back(EncodeSMovB32(61, 32));
++  const auto loop = static_cast<int32_t>(code.size());
++  code.push_back(EncodeSop2(0x0e, 62, 61, InlineU32(63))); // s_and_b32
++  code.push_back(EncodeSMovB32(124, 62));
++  for (u32 i = 0; i < Moves; ++i) {
++    code.push_back(EncodeVop1(0x43, 8, Vgpr(20u + 2u * i)));
++    code.push_back(EncodeVop1(0x43, 9, Vgpr(84u + i)));
++    code.push_back(EncodeVop2(0x25, 4, Vgpr(8), 4)); // v_add_nc_u32
++    code.push_back(EncodeVop2(0x1d, 4, Vgpr(9), 4)); // v_xor_b32
++    code.push_back(EncodeVop1(0x42, 20u + i, Vgpr(4)));
++  }
++  code.push_back(EncodeSop2(0x00, 61, 61, InlineU32(11)));
++  code.push_back(EncodeSop2(0x01, 60, 60, InlineU32(1)));
++  code.push_back(EncodeSopc(0x07, 60, InlineU32(0)));
++  const auto branch = static_cast<int32_t>(code.size());
++  code.push_back(EncodeSopp(0x05, static_cast<u32>(loop - branch - 1) & 0xffffu));
++  AppendBufferStoreDword(&code, 4, 1);
++  AppendEnd(&code);
++
++  test.initial.resize(Groups * Lanes);
++  std::vector<u32> expected(test.initial.size());
++  for (u32 group = 0; group < Groups; ++group) {
++    for (u32 lane = 0; lane < Lanes; ++lane) {
++      std::array<u32, Registers> registers{};
++      for (u32 reg = 20; reg < Registers; ++reg) {
++        registers[reg] = 100u * reg + lane;
++      }
++      u32 checksum = 0;
++      for (u32 iteration = 0; iteration < Iterations; ++iteration) {
++        const auto offset = (group + 11u * iteration) & 63u;
++        for (u32 i = 0; i < Moves; ++i) {
++          checksum = (checksum + registers[20u + 2u * i + offset]) ^
++                     registers[84u + i + offset];
++          registers[20u + i + offset] = checksum;
++        }
++      }
++      expected[group * Lanes + lane] = checksum;
++    }
++  }
++  ShaderRecompiler::SetHostComputeSharedMemoryLimit(
++      vulkan->RuntimeContext().GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
++  for (const bool indexed : {false, true, false, true}) {
++    auto options = GetCodegenOptions();
++    options.indexed_vgprs = indexed;
++    options.wave64_warps = true;
++    ScopedCodegenOptions scope(options);
++    const auto shader = CompileCase(test, vulkan->SubgroupSize());
++    ValidateSpirv(test.name, shader.spirv);
++    auto buffer = vulkan->CreateStorageBuffer(test.name, test.initial, test.initial.size());
++    std::array<double, 9> elapsed{};
++    for (auto &time : elapsed) {
++      vulkan->Dispatch(test, shader, buffer, nullptr, nullptr, nullptr, nullptr, nullptr,
++                       {}, 1, &time);
++    }
++    RequireEqualWords(test.name, "loop readback", expected,
++                      vulkan->ReadBuffer(test.name, buffer, expected.size()));
++    vulkan->DestroyBuffer(&buffer);
++    std::sort(elapsed.begin(), elapsed.end());
++    std::printf("[codegen] %s indexed=%d: %.2f us median (%zu SPIR-V words)\n",
++                test.name, indexed, elapsed[elapsed.size() / 2u], shader.spirv.size());
++  }
++  ShaderRecompiler::SetHostComputeSharedMemoryLimit(0);
++}
++
  // KYTY_UNIFORM_LANE_READS: V_READFIRSTLANE and V_READLANE results go through
  // OpGroupNonUniformBroadcastFirst, which must not change them (wave32: one guest lane per host
  // invocation; wave64: two per invocation on 32-lane hosts).
-@@ -2108,6 +2164,7 @@ void RunAll(VulkanHarness *vulkan) {
+@@ -2108,6 +2302,7 @@ void RunAll(VulkanHarness *vulkan) {
    CheckIndirectImageLodStats();
    CheckMoveRelValueSet(vulkan);
    CheckMoveRelKnownZeros(vulkan);
@@ -13311,10 +13946,19 @@ index aec59314..cc074e98 100644
                   [](CodegenOptions &o) { o.uniform_lane_reads = !o.uniform_lane_reads; });
    options_differ("short_f32_helpers",
 diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
-index 70000059..398b3e63 100644
+index 70000059..43189533 100644
 --- a/tests/ShaderRecompilerComputeTests.cpp
 +++ b/tests/ShaderRecompilerComputeTests.cpp
-@@ -59242,6 +59242,15 @@ int main(int argc, char **argv) {
+@@ -2501,6 +2501,8 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
+   ShaderVertexInputInfo vertex{};
+   size_t corpus_user_data_count = 0;
+   if (name.find("_cs_") != std::string::npos) {
++    // Use a 48 KiB shared-memory budget for offline codegen.
++    ShaderRecompiler::SetHostComputeSharedMemoryLimit(48u * 1024u);
+     options.stage = ShaderType::Compute;
+     compute.threads_num[0] = 64;
+     compute.threads_num[1] = 1;
+@@ -59242,6 +59244,21 @@ int main(int argc, char **argv) {
      BdaWriteTests::RunAll(&vulkan);
      return 0;
    }
@@ -13325,6 +13969,12 @@ index 70000059..398b3e63 100644
 +    CodegenTests::CheckMoveRelValueSet(&vulkan);
 +    CodegenTests::CheckMoveRelKnownZeros(&vulkan);
 +    CodegenTests::CheckMoveRelWriteSwitch(&vulkan);
++    CodegenTests::CheckIndexedVgprs(&vulkan);
++    return 0;
++  }
++  if (argc == 2 && std::strcmp(argv[1], "--indexed-vgpr-bench") == 0) {
++    VulkanHarness vulkan;
++    CodegenTests::BenchmarkIndexedVgprs(&vulkan);
 +    return 0;
 +  }
    if (argc == 2 && std::strcmp(argv[1], "--codegen-only") == 0) {
