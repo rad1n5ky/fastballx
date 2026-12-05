@@ -130,10 +130,32 @@ index 4babcd5f..c6db13eb 100644
  // Every record starts with the ring's header; ring.op is always CommandStream::Op::Count ("not a
  // recorder packet": the op ring reuses the CP recorder's ring and its Wrap records).
 diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
-index 3b0cb99a..42563a37 100644
+index 3b0cb99a..0b8f6ff1 100644
 --- a/src/graphics/guest_gpu/graphicsRun.cpp
 +++ b/src/graphics/guest_gpu/graphicsRun.cpp
-@@ -1802,6 +1802,7 @@ bool GuestGpu::Process(Submission& submission) {
+@@ -123,6 +123,21 @@ static bool NativeIndirectEnabled() {
+ 	return enabled;
+ }
+ 
++// CPU-written argument records also go to the host GPU (KYTY_NATIVE_INDIRECT=gpu: GPU-owned ones
++// only, the previous behaviour): one prepared draw and one host indirect command for the whole
++// packet, where the CPU path prepares and records every record as its own draw. The CP reads the
++// count; the renderer copies the records into the stream ring (DrawIndirectSource::cpu_snapshot),
++// so they are neither cached nor write-protected and need no argument barrier. MLB The Show 26's
++// gameplay draws ~1,860 such packets (~145,000 records) per 10 s: the CPU path cost the command
++// thread 1.8 s of them; median frame 17.4 -> 16.9 ms, p95 21.3 -> 18.2 ms (FastballX runs 167-174).
++static bool NativeIndirectCpuArgs() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_NATIVE_INDIRECT");
++		return value == nullptr || std::strcmp(value, "gpu") != 0;
++	}();
++	return enabled;
++}
++
+ // KYTY_INDIRECT_DRAW_INDEX (default on; =0 off): DRAW_(INDEX_)INDIRECT_MULTI with DRAW_INDEX_ENABLE
+ // has the CP write each record's index into the user SGPR at DRAW_INDEX_LOC before that record
+ // draws. Kyty ignored it, so every record saw the SGPR's previous value: Wolverine's title mesh
+@@ -1802,6 +1817,7 @@ bool GuestGpu::Process(Submission& submission) {
  		CommitStats::OnFrameBoundary();
  		CpGaps::NoteFrame();
  		Common::PrepPhases::NoteFrame();
@@ -141,7 +163,7 @@ index 3b0cb99a..42563a37 100644
  	}
  	if (first_slice && RepeatTrace::Enabled()) {
  		// KYTY_CP_REPEAT_TRACE: a guest frame starts with the processor reset after
-@@ -1932,6 +1933,7 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
+@@ -1932,6 +1948,7 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
  			CommitStats::OnFrameBoundary();
  			CpGaps::NoteFrame();
  			Common::PrepPhases::NoteFrame();
@@ -149,7 +171,7 @@ index 3b0cb99a..42563a37 100644
  		}
  	}
  	cp.BufferInit();
-@@ -2223,13 +2225,18 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
+@@ -2223,13 +2240,18 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
  		if (SyncEpoch::Enabled() &&
  		    DrawPrep::AdvancesSyncEpoch(packet_header & ~1u, packet + 1, remaining_dw)) {
  			m_epoch_pending = true;
@@ -169,7 +191,187 @@ index 3b0cb99a..42563a37 100644
  		}
  		if (m_packet_hook) [[unlikely]] {
  			// Window fences commit every pending draw before their handler runs.
-@@ -3096,9 +3103,13 @@ void CommandProcessor::ExecDispatchDirect(const CpSeq::DispatchDirectOp& op) {
+@@ -2666,9 +2688,15 @@ void CommandProcessor::ValidateIndirectSource(const DrawIndirectSource& source)
+ 	}
+ }
+ 
++namespace IndirectMultiStats {
++// Set by TryDrawIndirectNative (command thread): the arguments were GPU data, the renderer refused.
++static bool g_renderer_refused = false;
++} // namespace IndirectMultiStats
++
+ // Takes the host indirect path when the argument (or count) bytes are GPU-owned, i.e. when a CPU
+ // read would page-fault and drain the GPU. CPU-clean arguments stay on the CPU path, which then
+-// reads them without synchronization.
++// reads them without synchronization, only with KYTY_NATIVE_INDIRECT=gpu; otherwise they go over
++// as a stream-ring snapshot (NativeIndirectCpuArgs).
+ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
+ 	if (!NativeIndirectEnabled() || !GuestRange {source.args_addr, source.ArgsSize()}.Valid() ||
+ 	    (source.count_addr != 0 && !GuestRange {source.count_addr, sizeof(uint32_t)}.Valid())) {
+@@ -2681,7 +2709,20 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
+ 	};
+ 	if (!gpu_owned(source.args_addr, source.ArgsSize()) &&
+ 	    (source.count_addr == 0 || !gpu_owned(source.count_addr, sizeof(uint32_t)))) {
+-		return false;
++		if (!NativeIndirectCpuArgs()) {
++			return false;
++		}
++		// CPU-written records: read the count as the CPU path does, and let the renderer copy
++		// the records it covers into the stream ring when it records the draw.
++		if (source.count_addr != 0) {
++			const auto count = std::min(ReadGuestForCp<uint32_t>(source.count_addr), source.max_count);
++			if (count == 0) {
++				return true; // nothing drawn, the instance count unchanged (as on the CPU path)
++			}
++			source.max_count  = count;
++			source.count_addr = 0;
++		}
++		source.cpu_snapshot = true;
+ 	}
+ 	if (!source.indexed) {
+ 		source.index_base_addr     = 0;
+@@ -2709,6 +2750,7 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
+ 
+ 	if (!m_renderer.GetRenderExecutor().DrawIndirectNative(m_submit_id, CurrentBuffer(), source)) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawIndirectFallback);
++		IndirectMultiStats::g_renderer_refused = true;
+ 		return false;
+ 	}
+ 	if (source.count_addr == 0) {
+@@ -2916,7 +2958,71 @@ static void WriteDrawIndexSgpr(HW::Shader* shaders, uint32_t encoded_sgpr, uint3
+ 	}
+ }
+ 
++// KYTY_CP_OP_STATS=1: every 10 s, how DRAW_(INDEX_)INDIRECT_MULTI packets were drawn. CPU-path
++// packets are split by reason (draw index SGPR, CPU-written arguments, renderer refusal) with
++// their record counts, empty records and command-thread time.
++namespace IndirectMultiStats {
++static bool Enabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_CP_OP_STATS");
++		return value != nullptr && value[0] == '1';
++	}();
++	return enabled;
++}
++enum Reason : uint32_t { Native, DrawIndex, CpuArgs, Refused, ReasonCount };
++struct Totals {
++	std::array<uint64_t, ReasonCount> packets {};
++	std::array<uint64_t, ReasonCount> records {};
++	std::array<uint64_t, ReasonCount> empty {};
++	std::array<uint64_t, ReasonCount> ns {};
++	std::array<uint64_t, 5>           sizes {}; // CPU-path packets with 1, 2-4, 5-16, 17-64, >64 records
++	uint64_t                          last_print = 0;
++};
++static Totals g_totals;
++static uint64_t NowNs() {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                 std::chrono::steady_clock::now().time_since_epoch())
++	                                 .count());
++}
++static void Note(Reason reason, uint32_t records, uint32_t empty, uint64_t start_ns) {
++	const auto now = NowNs();
++	g_totals.packets[reason]++;
++	g_totals.records[reason] += records;
++	g_totals.empty[reason] += empty;
++	g_totals.ns[reason] += now - start_ns;
++	if (reason != Native) {
++		g_totals.sizes[records <= 1 ? 0 : records <= 4 ? 1 : records <= 16 ? 2 : records <= 64 ? 3 : 4]++;
++	}
++	if (g_totals.last_print == 0) {
++		g_totals.last_print = now;
++	} else if (now - g_totals.last_print >= 10'000'000'000ull) {
++		static const char* const names[ReasonCount] = {"native", "draw-index", "cpu-args", "refused"};
++		std::string line = "IndirectMulti 10s:";
++		for (uint32_t r = 0; r < ReasonCount; r++) {
++			char part[160];
++			std::snprintf(part, sizeof(part),
++			              " %s %" PRIu64 " packets %" PRIu64 " records (%" PRIu64 " empty) %.1f ms;",
++			              names[r], g_totals.packets[r], g_totals.records[r], g_totals.empty[r],
++			              static_cast<double>(g_totals.ns[r]) / 1e6);
++			line += part;
++		}
++		char sizes[160];
++		std::snprintf(sizes, sizeof(sizes),
++		              " cpu sizes 1:%" PRIu64 " 2-4:%" PRIu64 " 5-16:%" PRIu64 " 17-64:%" PRIu64
++		              " >64:%" PRIu64,
++		              g_totals.sizes[0], g_totals.sizes[1], g_totals.sizes[2], g_totals.sizes[3],
++		              g_totals.sizes[4]);
++		line += sizes;
++		std::printf("%s\n", line.c_str());
++		std::fflush(stdout);
++		g_totals            = {};
++		g_totals.last_print = now;
++	}
++}
++} // namespace IndirectMultiStats
++
+ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
++	const uint64_t stats_start = IndirectMultiStats::Enabled() ? IndirectMultiStats::NowNs() : 0;
+ 	if ((op.flags & CpSeq::IndirectFlagSetInstances) != 0) {
+ 		m_num_instances = op.num_instances;
+ 		m_pending_num_instances.clear();
+@@ -2947,7 +3053,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+ 
+ 	// The renderer rejects strides shorter than a record; the CPU path below reports them.
+ 	const auto args_base = op.args_base + op.data_offset;
+-	if ((draw_index_shaders == nullptr || max_count_or_count == 1) &&
++	IndirectMultiStats::g_renderer_refused = false;
++	const bool native_allowed = draw_index_shaders == nullptr || max_count_or_count == 1;
++	if (native_allowed &&
+ 	    TryDrawIndirectNative({.args_addr           = args_base,
+ 	                           .stride              = stride_in_bytes,
+ 	                           .max_count           = max_count_or_count,
+@@ -2956,8 +3064,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+ 	                           .index_base_addr     = op.index_base_addr,
+ 	                           .index_buffer_size   = op.index_buffer_size,
+ 	                           .index_type_and_size = op.index_type_and_size})) {
++		if (stats_start != 0) {
++			IndirectMultiStats::Note(IndirectMultiStats::Native, max_count_or_count, 0, stats_start);
++		}
+ 		return;
+ 	}
++	const auto stats_reason = !native_allowed ? IndirectMultiStats::DrawIndex
++	                          : IndirectMultiStats::g_renderer_refused ? IndirectMultiStats::Refused
++	                                                                   : IndirectMultiStats::CpuArgs;
++	uint32_t   stats_empty  = 0;
+ 
+ 	uint32_t draw_count = max_count_or_count;
+ 	if (count_addr != 0) {
+@@ -2968,6 +3083,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+ 	}
+ 
+ 	if (draw_count == 0) {
++		if (stats_start != 0) {
++			IndirectMultiStats::Note(stats_reason, 0, 0, stats_start);
++		}
+ 		return;
+ 	}
+ 	const auto args_size = indexed ? sizeof(DrawIndexedIndirectArgs) : sizeof(DrawIndirectArgs);
+@@ -2983,6 +3101,7 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+ 
+ 		if (!indexed) {
+ 			const auto args = ReadGuestForCp<DrawIndirectArgs>(args_addr);
++			stats_empty += args.vertex_count_per_instance == 0 ? 1u : 0u;
+ 			m_num_instances = args.instance_count;
+ 			ExecDrawAuto(CpuIndirectAutoDraw(args.vertex_count_per_instance, args.instance_count,
+ 			                                 args.start_vertex_location,
+@@ -3008,11 +3127,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+ 			}
+ 		}
+ 
++		stats_empty += index_count == 0 ? 1u : 0u;
+ 		m_num_instances = args.instance_count;
+ 		ExecDrawIndex(CpuIndirectIndexDraw(index_addr, index_count, args.instance_count,
+ 		                                   static_cast<int32_t>(args.base_vertex_location),
+ 		                                   args.start_instance_location, op.index_type_and_size));
+ 	}
++	if (stats_start != 0) {
++		IndirectMultiStats::Note(stats_reason, draw_count, stats_empty, stats_start);
++	}
+ }
+ 
+ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
+@@ -3096,9 +3219,13 @@ void CommandProcessor::ExecDispatchDirect(const CpSeq::DispatchDirectOp& op) {
  			RepeatTrace::OnDispatch(static_cast<uint32_t>(m_interrupt_event_id), shaders.GetCs(),
  			                        thread_group_x, thread_group_y, thread_group_z, mode);
  		}
@@ -184,7 +386,7 @@ index 3b0cb99a..42563a37 100644
  		MaybeFlushIdleGpu();
  	}
  }
-@@ -4646,8 +4657,16 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
+@@ -4646,8 +4773,16 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
  	}
  	// KYTY_DISPATCH_OVERLAP (render.h): any operation but a direct dispatch (and the verifier's read
  	// checks) may order the dispatches around it: draws, synchronization, labels, waits, flips.
@@ -203,7 +405,7 @@ index 3b0cb99a..42563a37 100644
  	}
  	CommitStats::StepMark(CommitStats::Step::GapOpHead);
  	switch (kind) {
-@@ -4989,7 +5008,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
+@@ -4989,7 +5124,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
  	uint16_t   flags     = 0;
  	if (m_epoch_pending) {
  		flags |= CpSeq::FlagAdvanceEpoch;
@@ -216,7 +418,7 @@ index 3b0cb99a..42563a37 100644
  	}
  	uint64_t begin = 0;
  	uint64_t end   = 0;
-@@ -5804,6 +5827,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5804,6 +5943,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  				if (elapsed < CpSeq::ResolverSpinNs()) {
  					continue;
  				}
@@ -228,7 +430,7 @@ index 3b0cb99a..42563a37 100644
  				if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
  					break;
  				}
-@@ -5846,6 +5874,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5846,6 +5990,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  			sequencer.NoteExecuted(sequence + 1u);
  			continue;
  		}
@@ -240,7 +442,7 @@ index 3b0cb99a..42563a37 100644
  		if (kind == CpSeq::OpKind::StreamEnd) {
  			EXIT_IF(view.As<CpSeq::StreamEndOp>().submission != submission);
  			if (m_verifier != nullptr && m_verifier->Follows(submission)) {
-@@ -5879,7 +5912,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5879,7 +6028,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  		}
  		// The back's per-packet work of the packets parsed since the previous op.
  		if ((header.flags & CpSeq::FlagAdvanceEpoch) != 0) {
@@ -5023,7 +5225,7 @@ index 00000000..351efed1
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_TEXTUREHEAP_H_
 diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
-index 616078de..aac53021 100644
+index 616078de..57e47fa0 100644
 --- a/src/graphics/host_gpu/renderer/render.h
 +++ b/src/graphics/host_gpu/renderer/render.h
 @@ -12,6 +12,7 @@
@@ -5045,7 +5247,18 @@ index 616078de..aac53021 100644
  enum class CommandBufferDebugOp : uint32_t {
  	DispatchDirect,
  	DrawIndex,
-@@ -311,6 +316,9 @@ public:
+@@ -104,6 +109,10 @@ struct DrawIndirectSource {
+ 	uint64_t index_base_addr     = 0;
+ 	uint32_t index_buffer_size   = 0;
+ 	uint32_t index_type_and_size = 0;
++	// CPU-written records (no GPU-dirty byte, count_addr already read into max_count): the renderer
++	// copies them into the stream ring when it records the draw, as the CPU path read them, so the
++	// buffer cache neither caches nor write-protects them and no GPU-write barrier precedes them.
++	bool cpu_snapshot = false;
+ 
+ 	[[nodiscard]] uint32_t RecordSize() const { return indexed ? 20u : 16u; }
+ 	// Bytes covering every record that max_count allows.
+@@ -311,6 +320,9 @@ public:
  	// returns true and 	ake is set, the pending request was dropped: the caller skips its
  	// ShaderWriteHazard request and keeps its own ShaderAccess request after the dispatch.
  	[[nodiscard]] bool TakeDispatchOverlap(bool lds, bool take) const;
@@ -5055,7 +5268,7 @@ index 616078de..aac53021 100644
  	// Whether anything is pending, and whether queued upload copies are (RequestUploadCopy).
  	[[nodiscard]] bool HasPendingBarriers() const noexcept { return !m_pending.Empty(); }
  	[[nodiscard]] bool HasPendingUploads() const noexcept { return !m_pending.uploads.empty(); }
-@@ -383,6 +391,10 @@ public:
+@@ -383,6 +395,10 @@ public:
  	// descriptor update of set 0 at that bind point, both of which go through this class.
  	void BindDescriptorSet(vk::PipelineBindPoint point, vk::PipelineLayout layout,
  	                       vk::DescriptorSet set);
@@ -5066,7 +5279,7 @@ index 616078de..aac53021 100644
  	// Records vkCmdPushConstants(layout, stages, 0, size, data) unless the last update recorded
  	// in this command buffer was exactly this one and no other update can have been recorded
  	// since (KYTY_PUSH_CONSTANT_SHADOW). Other recorders reach the native handle only through
-@@ -1060,11 +1072,17 @@ public:
+@@ -1060,11 +1076,17 @@ public:
  	~RenderExecutor();
  	KYTY_CLASS_NO_COPY(RenderExecutor);
  
@@ -5085,7 +5298,7 @@ index 616078de..aac53021 100644
  
  	// plan: the committed draw's binding plan for this stage (KYTY_DRAW_PREP_BINDINGS), or null.
  	// keep_images (KYTY_DRAW_RUN continuation): the stage's texture and sampler bindings are the
-@@ -1212,6 +1230,22 @@ private:
+@@ -1212,6 +1234,22 @@ private:
  	// fresh: the writes refer to an upload made for this command (KYTY_SET_REUSE_FRESH).
  	void CommitDescriptorSet(CommandBuffer& buffer, vk::PipelineBindPoint point,
  	                         const PipelineCache::Pipeline& pipeline, bool fresh);
@@ -5108,7 +5321,7 @@ index 616078de..aac53021 100644
  	// Records the metadata clears a dispatch's buffer writes establish; whether it recorded one
  	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
  	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
-@@ -1377,6 +1411,39 @@ private:
+@@ -1377,6 +1415,39 @@ private:
  	// KYTY_NATIVE_INDIRECT_MESH (meshIndirect.h): created by the first native indirect mesh draw.
  	std::unique_ptr<MeshIndirect::Converter> m_mesh_indirect;
  
@@ -5148,7 +5361,7 @@ index 616078de..aac53021 100644
  	// KYTY_DRAW_RUN (drawPrep/drawRun.h): the run the last recorded draw can seed and the committed
  	// draw's part in it (GPU thread; draws hold the render mutex).
  	struct DrawRunImage {
-@@ -1522,6 +1589,38 @@ private:
+@@ -1522,6 +1593,38 @@ private:
  	bool          m_run_prev_valid     = false; // m_run.valid when the committed draw began
  	bool          m_run_active         = false; // the draw takes the delta path
  	uint64_t      m_rebind_epoch       = 0;     // KYTY_REBIND_AFTER_JOIN: UnregisterEpoch at resolution
@@ -5834,7 +6047,7 @@ index 0adaebd0..bdb1bdc5 100644
  		m_command_scheduler.Wait(*tick);
  		m_command_scheduler.WaitPriorityOperations(*tick);
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 3000169c..7cda9e8e 100644
+index 3000169c..e981589c 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
 @@ -34,6 +34,7 @@
@@ -5845,7 +6058,67 @@ index 3000169c..7cda9e8e 100644
  #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
  #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
  #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
-@@ -1904,8 +1905,8 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
+@@ -1277,6 +1278,9 @@ struct PreparedIndirectBuffers {
+ 	vk::DeviceSize args_offset  = 0;
+ 	vk::Buffer     count        = nullptr;
+ 	vk::DeviceSize count_offset = 0;
++	// The records may come from a shader or transfer write (cache buffers): the indirect-argument
++	// barrier is required. Not for a stream-ring snapshot, which the host wrote before submission.
++	bool           needs_barrier = true;
+ };
+ 
+ // Pure superset of the ConsumeMetadataColorOperation, DepthStencilCopy and ResolveColorTargets
+@@ -1328,10 +1332,31 @@ static std::optional<bool> ResolveNativePrimitiveRestart(const CommandBuffer& bu
+ 
+ // Argument and count records stay in GPU memory. The stream-buffer path of ObtainBuffer only
+ // applies to CPU-written ranges, whose snapshot is then equally current.
++// A cpu_snapshot source is copied into the stream ring instead (only when `snapshot`: the
++// acquisition before the shader bindings has nothing to acquire for it).
+ static PreparedIndirectBuffers ObtainIndirectBuffers(CommandBuffer&            buffer,
+-                                                     const DrawIndirectSource& source) {
++                                                     const DrawIndirectSource& source,
++                                                     bool                      snapshot) {
+ 	auto&                   cache = buffer.GetContext().GetBufferCache();
+ 	PreparedIndirectBuffers prepared;
++	if (source.cpu_snapshot) {
++		EXIT_IF(source.count_addr != 0);
++		if (!snapshot) {
++			return prepared;
++		}
++		auto&      ring             = cache.GetUtilityBuffer(MemoryUsage::Stream);
++		const auto size             = source.ArgsSize();
++		const auto [mapped, offset] = ring.Map(size, 4, false);
++		if (mapped != nullptr && Libs::LibKernel::Memory::TryReadBacking(source.args_addr, mapped, size)) {
++			ring.Commit();
++			EXIT_IF((offset & 3u) != 0);
++			prepared.args          = ring.Handle();
++			prepared.args_offset   = offset;
++			prepared.needs_barrier = false;
++			return prepared;
++		}
++		// No ring space or no backing: the cached records, as for GPU-written ones.
++	}
+ 	const auto [args, args_offset] = cache.ObtainBuffer(source.args_addr, source.ArgsSize(), false);
+ 	EXIT_IF(args == nullptr || (args_offset & 3u) != 0);
+ 	prepared.args        = args->Handle();
+@@ -1346,6 +1371,16 @@ static PreparedIndirectBuffers ObtainIndirectBuffers(CommandBuffer&            b
+ 	return prepared;
+ }
+ 
++// The acquisitions after the shader bindings (each may follow a cache merge). A stream-ring
++// snapshot is unaffected by merges and is taken once.
++static void ReacquireIndirectBuffers(CommandBuffer& buffer, const DrawIndirectSource& source,
++                                     PreparedIndirectBuffers& prepared) {
++	if (prepared.args != nullptr && !prepared.needs_barrier) {
++		return;
++	}
++	prepared = ObtainIndirectBuffers(buffer, source, true);
++}
++
+ // Shader and transfer writes (compute culling, DMA, cache uploads) -> indirect command fetch.
+ // Must be recorded outside a rendering instance.
+ static void IndirectArgumentsBarrier(const CommandBuffer& buffer, const CommandSink& vk_buffer) {
+@@ -1904,8 +1939,8 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
  static void SwapStagePrepMembers(PipelineCache::StagePrep& a, PipelineCache::StagePrep& b) noexcept {
  	auto& [a_resources, a_specialization, a_permutation] = a;
  	auto& [b_resources, b_specialization, b_permutation] = b;
@@ -5856,7 +6129,7 @@ index 3000169c..7cda9e8e 100644
  	auto& [a_spec_buffers, a_spec_images] = a_specialization;
  	auto& [b_spec_buffers, b_spec_images] = b_specialization;
  	a_buffers.swap(b_buffers);
-@@ -1914,6 +1915,7 @@ static void SwapStagePrepMembers(PipelineCache::StagePrep& a, PipelineCache::Sta
+@@ -1914,6 +1949,7 @@ static void SwapStagePrepMembers(PipelineCache::StagePrep& a, PipelineCache::Sta
  	a_srt.swap(b_srt);
  	a_user_data.swap(b_user_data);
  	std::swap(a_fill, b_fill);
@@ -5864,7 +6137,7 @@ index 3000169c..7cda9e8e 100644
  	a_spec_buffers.swap(b_spec_buffers);
  	a_spec_images.swap(b_spec_images);
  	std::swap(a_permutation, b_permutation);
-@@ -1924,7 +1926,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
+@@ -1924,7 +1960,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
  	const auto& y = b.resources;
  	return x.buffers == y.buffers && x.images == y.images && x.samplers == y.samplers &&
  	       x.flattened_srt == y.flattened_srt && x.user_data == y.user_data &&
@@ -5874,6 +6147,73 @@ index 3000169c..7cda9e8e 100644
  	       a.permutation == b.permutation;
  }
  
+@@ -3992,7 +4029,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		// first; acquiring them again after the bindings then finds the same or a merged,
+ 		// still covering, buffer and merges nothing. Mesh shaders read indices by address (the
+ 		// range registered above), not through an index buffer binding.
+-		(void)ObtainIndirectBuffers(buffer, *indirect);
++		(void)ObtainIndirectBuffers(buffer, *indirect, false);
+ 		if (index_source.size != 0 && !mesh_active) {
+ 			(void)m_context.GetBufferCache().ObtainBuffer(index_source.address, index_source.size,
+ 			                                              false);
+@@ -4079,7 +4116,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		mesh_slot = m_mesh_indirect->Reserve();
+ 	}
+ 	if (indirect != nullptr) {
+-		indirect_buffers = ObtainIndirectBuffers(buffer, *indirect);
++		ReacquireIndirectBuffers(buffer, *indirect, indirect_buffers);
+ 	}
+ 	CommitStats::StepMark(CommitStats::Step::IndexPrepare);
+ 	CommitStats::Mark(CommitStats::Phase::VertexIndex);
+@@ -4093,8 +4130,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	// bindings, which are made again after it (their reservations follow the image identities).
+ 	// KYTY_DRAW_RUN_INDIRECT: an indirect continuation also needs the argument barrier of this
+ 	// rendering instance (recording one ends rendering, which a continuation never does).
+-	const bool run_indirect_barrier =
+-	    indirect != nullptr && buffer.ActiveRenderingSerial() != m_indirect_barrier_rendering;
++	const bool run_indirect_barrier = indirect != nullptr && indirect_buffers.needs_barrier &&
++	                                  buffer.ActiveRenderingSerial() != m_indirect_barrier_rendering;
+ 	// KYTY_DRAW_RUN_TARGETS: kept targets whose attachments changed during the buffer work are
+ 	// resolved now, with the same repeated binding work as a continuation's fallback.
+ 	const bool targets_late = m_run_targets_kept &&
+@@ -4134,7 +4171,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		}
+ 		index_binding = PrepareIndexBuffer(buffer, index_source);
+ 		if (indirect != nullptr) {
+-			indirect_buffers = ObtainIndirectBuffers(buffer, *indirect);
++			ReacquireIndirectBuffers(buffer, *indirect, indirect_buffers);
+ 		}
+ 	}
+ 	// KYTY_REBIND_AFTER_JOIN: a buffer the bindings resolved was retired since (a later lookup of
+@@ -4163,7 +4200,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 				index_binding = PrepareIndexBuffer(buffer, index_source);
+ 			}
+ 			if (indirect != nullptr) {
+-				indirect_buffers = ObtainIndirectBuffers(buffer, *indirect);
++				ReacquireIndirectBuffers(buffer, *indirect, indirect_buffers);
+ 			}
+ 		}
+ 	}
+@@ -4501,7 +4538,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	if (!draw.IsIndexed()) {
+ 		SetDrawDebugPhase(buffer, submit_id, draw, emit, 0x400u);
+ 	}
+-	if (indirect != nullptr) {
++	// A stream-ring snapshot of CPU-written records needs no barrier (host writes before submission).
++	const bool indirect_barrier = indirect != nullptr && indirect_buffers.needs_barrier;
++	if (indirect_barrier) {
+ 		// Pipeline barriers cannot be recorded inside dynamic rendering. Every buffer write is
+ 		// recorded outside rendering or ends it (ShaderWriteBarrier), so the rendering instance
+ 		// begun right after the previous barrier needs no new one while it remains active.
+@@ -4522,7 +4561,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	if (m_depth_feedback.valid) {
+ 		NoteDepthFeedback(buffer);
+ 	}
+-	if (indirect != nullptr) {
++	if (indirect_barrier) {
+ 		// A state change above only switched instances; no buffer write came in between.
+ 		m_indirect_barrier_rendering = buffer.ActiveRenderingSerial();
+ 	}
 diff --git a/src/graphics/host_gpu/renderer/threadSampler.cpp b/src/graphics/host_gpu/renderer/threadSampler.cpp
 index 41a42226..2f96a166 100644
 --- a/src/graphics/host_gpu/renderer/threadSampler.cpp
@@ -7366,10 +7706,61 @@ index 295bdf38..47771855 100644
  
  typedef struct KytyGpuPacket { /* identical to AGC's Packet and AnyPS5's Packet */
 diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
-index 5d9aa65f..06d6fe68 100644
+index 5d9aa65f..d316de31 100644
 --- a/src/hybrid/kytyGpuBridge.cpp
 +++ b/src/hybrid/kytyGpuBridge.cpp
-@@ -538,7 +538,7 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
+@@ -454,6 +454,40 @@ void* BridgeFunction(const char* name) {
+ void* g_staged[g_row_count];
+ bool  g_stage_only = false;
+ 
++#if defined(KYTY_PGO_GENERATE)
++} // namespace
++// compiler-rt profile runtime (instrumented builds, CMake KYTY_PGO_GENERATE).
++extern "C" void __llvm_profile_set_filename(const char*);
++extern "C" int  __llvm_profile_write_file(void);
++namespace {
++// The DLL has no main(): main.cpp's StartPgoDumps, for kyty_gpu.dll. The profile runtime writes its
++// counters only at a normal exit, and the hybrid is usually stopped with TerminateProcess, so with
++// KYTY_PGO_FILE=<file.profraw> a thread writes them every KYTY_PGO_DUMP_SECONDS (default 20) to
++// <file>.tmp and renames that over <file>: the file always holds the last complete dump.
++void StartPgoDumps() {
++	const char* file = std::getenv("KYTY_PGO_FILE");
++	if (file == nullptr || *file == '\0') {
++		Log(1, "PGO: instrumented build without KYTY_PGO_FILE: no profile is written");
++		return;
++	}
++	const char* seconds_text = std::getenv("KYTY_PGO_DUMP_SECONDS");
++	const int   seconds      = (seconds_text != nullptr && std::atoi(seconds_text) > 0) ? std::atoi(seconds_text) : 20;
++	static const std::string target = file;
++	static const std::string temp   = target + ".tmp";
++	Log(0, "PGO: writing the profile to %s every %d s", target.c_str(), seconds);
++	std::thread([seconds]() {
++		for (uint32_t dump = 1;; dump++) {
++			std::this_thread::sleep_for(std::chrono::seconds(seconds));
++			__llvm_profile_set_filename(temp.c_str());
++			const bool written = __llvm_profile_write_file() == 0;
++			const bool renamed = written && MoveFileExA(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
++			Log(written && renamed ? 0 : 2, "PGO: dump %u %s", dump,
++			    !written ? "failed to write" : (!renamed ? "failed to rename" : "written"));
++		}
++	}).detach();
++}
++#endif
++
+ int ApiInit(const KytyGpuHostCallbacks* host) {
+ 	if (host == nullptr) {
+ 		return KYTY_GPU_E_ARGUMENT;
+@@ -470,6 +504,9 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
+ 	if (g_state.load() != State::Loaded) {
+ 		return KYTY_GPU_E_STATE;
+ 	}
++#if defined(KYTY_PGO_GENERATE)
++	StartPgoDumps();
++#endif
+ 	// A smaller (older) table leaves the fields it does not have null.
+ 	g_host = {};
+ 	std::memcpy(&g_host, host, std::min<size_t>(host->struct_size, sizeof(KytyGpuHostCallbacks)));
+@@ -538,7 +575,7 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
  		case CoreAccess::Execute: access = GpuAccess::Execute; break;
  		default: return false;
  	}
@@ -7378,7 +7769,7 @@ index 5d9aa65f..06d6fe68 100644
  		Libs::Graphics::FaultCost::SetFaultInstruction(info.exception_address);
  	}
  	// ASTROHYBRID_GUEST_LOAD_FAULTS=1 (default off): a read fault taken by the game's own code (an
-@@ -555,16 +555,54 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
+@@ -555,16 +592,54 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
  		                    &Loader::X64InstructionEmulator::ApplyGuestLoad);
  		return true;
  	}();
@@ -7439,7 +7830,7 @@ index 5d9aa65f..06d6fe68 100644
  }
  
  uint32_t EnvironmentSize(const char* name, uint32_t fallback) {
-@@ -683,6 +721,20 @@ int ApiStartGraphics() {
+@@ -683,6 +758,20 @@ int ApiStartGraphics() {
  			return KYTY_GPU_E_HOST_CALLBACK;
  		}
  		Libs::LibKernel::Memory::AdoptHostPlaceholders(LowBase, LowSize);

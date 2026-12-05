@@ -2,6 +2,39 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-04 – Indirect multi-draws with CPU-written arguments go native (Kyty patch 0001)
+
+After the VirtualQuery fix the user confirmed the stutter was much better, and the command thread was the frame's
+long pole in gameplay (CP ~16.5-17.5 ms, GPU busy ~15.5 ms). Its profile (hybrid-run164, `KYTY_CP_SAMPLER`) put
+11.7 % of all samples under `ExecDrawIndirectMulti`, all of it in per-record `ExecDrawIndex` calls: program lookup,
+binding resolution and recording for every record, on the command thread (the sequencer only prepares draws ahead
+that it publishes itself).
+
+New counter (`KYTY_CP_OP_STATS=1`, "IndirectMulti 10s" every 10 s: packets, records and CP time per path; costs
+nothing when off), hybrid-run165: in steady gameplay ~1,860 `DRAW_INDEX_INDIRECT_MULTI` packets per 10 s with
+~145,000 records, half of them 2-4 records, half more than 64 (~155), in pairs. None used the draw-index SGPR and
+none had GPU-written arguments: Kyty's native path (one prepared draw, one `vkCmdDrawIndexedIndirect`) was only
+taken for GPU-owned records, so every packet went the CPU path. Its cost: 1.8 s of command-thread time per 10 s.
+
+**Fix:** CPU-written records also take the native path. The command thread reads the count as the CPU path did
+(a zero count draws nothing), and the renderer copies the records into the stream ring when it records the draw
+(`DrawIndirectSource::cpu_snapshot`): no buffer-cache entry, no write protection, no argument barrier (that barrier
+ended the rendering instance). `KYTY_NATIVE_INDIRECT=gpu` restores the old split. The same packets now cost the
+command thread ~0.36 s per 10 s.
+
+Same scene, alternating (smoke runs, `AFTER_MENU=90`, `spikes.py` over the last 60 s):
+
+| | CPU path (167, 169) | native, cached args (168, 170, 171, 173) | native, stream snapshot (172, 174) |
+|---|---:|---:|---:|
+| median frame | 17.65 / 17.05 ms | 16.84-16.86 ms | 16.85 / 16.86 ms |
+| p95 | 21.9 / 20.7 ms | 18.2-18.4 ms | 18.19 / 18.18 ms |
+| p99 | 23.5 / 22.5 ms | 19.5-19.8 ms | 19.46 / 19.47 ms |
+| frames over 22 ms | 4.6 % / 1.6 % | 0-1 | 0 / 6 |
+| fps, last 60 s | 54.8 / 56.8 | 58.8-58.9 | 58.9 / 58.3 |
+
+The scene now runs at the game's own ~60 fps pace (CP ~13.4 ms, GPU busy ~15.0 ms). Run 174's 4 frames over 50 ms
+were the game submitting late, not Kyty. The image of these draws still needs the player's check.
+
 ## 2026-12-04 – The "slow page protection state" found: AnyPS5's VirtualQuery checks (AnyPS5 patch 0004)
 
 The user reported heavy stutter in the frame-time graph after split waves. The game enters a gameplay scene by
