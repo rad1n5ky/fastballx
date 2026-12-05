@@ -8,7 +8,9 @@ run/ stays the working AnyPS5 layout and is only read. run-hybrid/ gets:
   libs/libSceAgc.prx, libSceAgcDriver.prx, libSceVideoOut.prx
                                    forwarder DLLs: each NID resolves to kyty_gpu.dll; the three
                                    AnyPS5-internal imports of libSceSystemService to kyty_gpu_host.dll
-  kyty_gpu.dll (+ .pdb)            work/kyty-gpu (exe directory, where forwarders resolve)
+  kyty_gpu.dll (+ .pdb)            work/kyty-gpu (exe directory, where forwarders resolve); also kept as
+                                   work/kyty-gpu-history/kyty_gpu-<write time>.dll/.pdb (newest 16), so
+                                   capture_report.py names the stacks of a capture taken with an older build
   kyty_gpu_host.dll                copy of libKytyGpuHost.prx under the name kyty_gpu.dll loads
   tools/thread_sampler.exe         work/tools (built from tools/thread_sampler.cpp), for the F12 capture
   play-hybrid.cmd                  copy of tools/play-hybrid.cmd when missing (the player's launcher)
@@ -34,6 +36,7 @@ RUN = ROOT / "run"
 OUT = ROOT / "run-hybrid"
 BUILT = ROOT / "build" / "core" / "libs" / "libs"
 KYTY_GPU = ROOT / "work" / "kyty-gpu"
+HISTORY = ROOT / "work" / "kyty-gpu-history"
 NIDS = ROOT / "refs" / "kyty-int21" / "src" / "hybrid" / "kytyGpuNids.inc"
 KYTY_PRESET = ROOT / "refs" / "kyty-int21" / "tools" / "u59-preset.json"
 LLVM = pathlib.Path(r"C:\Program Files\LLVM\bin")
@@ -71,6 +74,28 @@ def copy(source, target):
     if target.is_dir():
         sys.exit(f"refusing: {target} is a directory")
     shutil.copy2(source, target)
+
+
+def file_time(path):
+    """The FILETIME (100 ns since 1601) of path's last write, as the F12 capture's info.txt records it."""
+    return path.stat().st_mtime_ns // 100 + 116444736000000000
+
+
+def archive_build(dll, pdb, keep=16):
+    """Keep this kyty_gpu.dll and .pdb under their write time; prune the oldest files beyond keep builds."""
+    if not dll.exists() or not pdb.exists():
+        return
+    HISTORY.mkdir(exist_ok=True)
+    stem = f"kyty_gpu-{file_time(dll)}"
+    for source, suffix in ((dll, ".dll"), (pdb, ".pdb")):
+        target = HISTORY / (stem + suffix)
+        if not target.exists():
+            shutil.copy2(source, target)
+    builds = sorted(p for p in HISTORY.glob("kyty_gpu-*.dll") if p.is_file())
+    for old in builds[:-keep]:
+        for path in (old, old.with_suffix(".pdb")):
+            if path.is_file():
+                path.unlink()
 
 
 def junction(link_path, target):
@@ -135,6 +160,7 @@ def main():
     for name in ("kyty_gpu.dll", "kyty_gpu.pdb"):
         if (KYTY_GPU / name).exists():
             copy(KYTY_GPU / name, OUT / name)
+    archive_build(OUT / "kyty_gpu.dll", OUT / "kyty_gpu.pdb")
     # The F12 performance capture runs it from <exe dir>/tools (Kyty common/perfCapture.h).
     sampler = ROOT / "work" / "tools" / "thread_sampler.exe"
     if sampler.exists():

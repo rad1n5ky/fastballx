@@ -30,7 +30,8 @@ Usage: py -3 -I tools/capture_report.py <capture folder> [--slow-ms MS] [--top N
 A frame is slow when its interval is at least --slow-ms (default: 1.5 x the median interval). Its
 window is the time from the previous present to its own. Frames within 100 ms after a
 "gpuops-frame" marker are left out (the GPU op profiler slows the frame it measures).
-Names: kyty_gpu.dll frames through llvm-symbolizer and its .pdb (--run, default C:/fbx/run-hybrid),
+Names: kyty_gpu.dll frames through llvm-symbolizer and the capture's own build, kept by make_run_hybrid.py
+in work/kyty-gpu-history (else the .dll/.pdb of --run, default C:/fbx/run-hybrid, with a warning),
 AnyPS5 libraries (.prx) through their COFF symbols; game code stays mlb26.exe+offset.
 """
 import argparse
@@ -78,13 +79,35 @@ def num(row, key):
 
 # ---- symbols ------------------------------------------------------------------------------------
 
+HISTORY = pathlib.Path(r"C:\fbx\work\kyty-gpu-history")
+
+
 class Symbols:
-    def __init__(self, run):
+    def __init__(self, run, folder=None):
         self.run = pathlib.Path(run)
         self.cache = {}
         self.coff = {}
+        self.pdb = None
+        self.kyty = None
+        # The capture's own build (info.txt "--- kyty_gpu.dll <path> written <FILETIME>"), kept by
+        # make_run_hybrid.py; the run folder's DLL names a capture of an older build wrongly.
+        info = pathlib.Path(folder) / "info.txt" if folder else None
+        written = None
+        if info is not None and info.exists():
+            match = re.search(r"^--- kyty_gpu\.dll .* written (\d+)", info.read_text(errors="replace"), re.M)
+            written = match.group(1) if match else None
+        if written:
+            dll, pdb = HISTORY / f"kyty_gpu-{written}.dll", HISTORY / f"kyty_gpu-{written}.pdb"
+            current = self.run / "kyty_gpu.dll"
+            if dll.exists() and pdb.exists():
+                self.kyty, self.pdb = dll, pdb
+            elif current.exists() and str(current.stat().st_mtime_ns // 100 + 116444736000000000) != written:
+                print(f"warning: the capture's kyty_gpu.dll (written {written}) is not in {HISTORY}; "
+                      "kyty_gpu.dll names come from a different build and may be wrong", file=sys.stderr)
 
     def module_file(self, module):
+        if module.lower() == "kyty_gpu.dll" and self.kyty is not None:
+            return self.kyty
         for candidate in (self.run / module, self.run / "libs" / module):
             if candidate.exists():
                 return candidate
@@ -136,8 +159,9 @@ class Symbols:
                 ordered = sorted(offsets)
                 text = "\n".join(hex(o) for o in ordered) + "\n"
                 try:
+                    pdb = [f"--pdb={self.pdb}"] if self.pdb is not None else []
                     out = subprocess.run([str(LLVM), "--relative-address", "--no-inlines",
-                                          f"--obj={self.module_file(module)}"], input=text,
+                                          f"--obj={self.module_file(module)}"] + pdb, input=text,
                                          capture_output=True, text=True, check=True).stdout
                     blocks = [b for b in out.replace("\r\n", "\n").split("\n\n") if b.strip()]
                     if len(blocks) == len(ordered):
@@ -771,7 +795,7 @@ def main():
         sys.exit("no frames")
     threshold = args.slow_ms or 1.5 * statistics.median(intervals)
     windows = Windows(frames, threshold)
-    symbols = Symbols(args.run)
+    symbols = Symbols(args.run, folder)
     frame_times(frames, threshold)
     cadence(frames, threshold)
     stages(frames, threshold)
