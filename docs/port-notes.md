@@ -33,6 +33,34 @@ atomics now get exact dword spans. This also narrows what the normal path marks 
 
 **Next:** trim the window binding cost, cover the BDA programs, then the wide shot.
 
+**The player's match with grouping on.**
+- Runner pitch: 59.2 fps, 1.4 % slow frames (cap-191256, hybrid-run250-user).
+- One freeze after "Pitch thrown", when the camera cut to the wide shot:
+  - the game reported "GPU busy… Kick failed to complete";
+  - the CP's 10-s counters stopped;
+  - the Windows event log has no GPU timeout, and the log has no device loss.
+  - The player could not reproduce it (hybrid-run252-user). `tools/hang_dump.sh <out>` attaches cdb
+    non-invasively and prints every thread's stack, for the next freeze; it was tested on a live menu run.
+
+**Wide shot** (cap-194357, hybrid-run252-user): 30.1 fps, CP-bound. `tools/cp_frames_compare.py` gives the
+median per CP frame, against the morning's wide shot without grouping (cap-164129):
+
+| | before | after |
+|---|---|---|
+| CP busy | 26.0 ms | 23.9 ms |
+| disp.rebind | 3.38 ms | 2.07 ms |
+| disp.program | 1.07 ms | 0.80 ms |
+| disp.emit | 1.07 ms | 0.68 ms |
+| commit (draws) | 12.9 ms | 11.7 ms |
+
+- GPU busy is 13.1 ms median, so the GPU is not the limit.
+- CP split: draws about 70 % (~2,270 draws a frame, about 7 µs each), dispatches about 28 %; the grouping's own
+  append and flush are 5.4 %.
+- Gameplay coverage per 10 s: about 165k dispatches grouped; not grouped: 138k from address-memory (BDA)
+  programs and 77k with images.
+- Even with dispatches at zero cost, the draws alone (~16.6 ms) fill the 16.7 ms budget. So 60 fps in the wide
+  shot needs the draw side: A2 (parallel recording), since A1 is blocked (entry below).
+
 ## 2026-12-05 – A1 and dispatch batching measured (nothing built)
 
 **Stream copies** (`KYTY_STREAM_COPY_STATS=1`, hybrid-run232, menu, steady state between frames 3,000 and 3,600):
