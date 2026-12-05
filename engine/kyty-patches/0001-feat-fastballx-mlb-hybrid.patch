@@ -9790,10 +9790,10 @@ index 6cd6a763..4655a7e2 100644
  std::atomic<bool> g_host_uniform_buffer_robust {false};
  } // namespace
 diff --git a/src/graphics/shader/recompiler/CodegenOptions.h b/src/graphics/shader/recompiler/CodegenOptions.h
-index 1d71d48c..631577e7 100644
+index 1d71d48c..18d20c2e 100644
 --- a/src/graphics/shader/recompiler/CodegenOptions.h
 +++ b/src/graphics/shader/recompiler/CodegenOptions.h
-@@ -88,6 +88,20 @@ struct CodegenOptions {
+@@ -88,6 +88,22 @@ struct CodegenOptions {
  	// an OpSwitch on M0 / 16 whose cases hold the select chains of their 16 index values. M0 is
  	// uniform, so the host runs one short chain instead of a select per register. Exact.
  	bool movrel_switch = true;
@@ -9808,13 +9808,15 @@ index 1d71d48c..631577e7 100644
 +	// bucket of a V_MOVRELS read chain is a second OpSwitch on M0 & 15 whose merge phi picks the
 +	// register, instead of a compare and select per value: two uniform branches a read. Exact.
 +	bool movrel_read_cases = true;
-+	// KYTY_INDEXED_VGPRS=1: give compute shaders' relative VGPR accesses an addressable
-+	// register file in workgroup memory, with a private slot for each guest lane.
-+	bool indexed_vgprs = false;
++	// KYTY_INDEXED_VGPRS (FastballX, default on; =0 off): give compute shaders' relative VGPR
++	// accesses an addressable register file in workgroup memory, with a private slot for each
++	// guest lane, instead of select chains over every register. MLB's cs 0x17052baf522a6f1b:
++	// 177 -> 80 µs a dispatch in the runner pitch (FastballX docs/port-notes.md 2026-12-05).
++	bool indexed_vgprs = true;
  	// KYTY_UNIFORM_LANE_READS (default on since claude/u59-gpu; =0 off): the shuffle result of V_READFIRSTLANE/V_READLANE
  	// (every lane already holds the same value) passes through OpGroupNonUniformBroadcastFirst,
  	// which returns it unchanged but lets the host compiler treat it and everything derived from
-@@ -413,6 +427,8 @@ inline constexpr uint32_t LoopGuardHashGdsFromEnd = RtNodeStatsGdsFromEnd + RtNo
+@@ -413,6 +429,8 @@ inline constexpr uint32_t LoopGuardHashGdsFromEnd = RtNodeStatsGdsFromEnd + RtNo
  // it once; false until then, which keeps lane-local programs off).
  void               SetHostComputeSubgroups32(bool fixed_32);
  [[nodiscard]] bool GetHostComputeSubgroups32();

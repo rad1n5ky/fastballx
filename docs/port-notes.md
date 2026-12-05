@@ -2,6 +2,18 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – Indexed VGPRs on by default
+
+The player's 14:49 runner-pitch capture (`work/scratch/user-caps/cap-20261205-144930`, `KYTY_INDEXED_VGPRS=1`)
+against 14:06 (off), from the op-stamped runs:
+- `cs:0x17052baf` went from 176.7 to 80.5 µs a dispatch. The scene had 11 dispatches a frame against 36 at
+  14:06, so compare per dispatch.
+- Presented frames 54 fps (median 16.7 ms, p95 33.4 ms); GPU busy median 15.6 ms (p90 16.3 ms), now under budget.
+- `cs:0x6aff9a78` is unchanged at ~45 µs a dispatch and is the largest compute cost left there.
+
+`KYTY_INDEXED_VGPRS` is now on by default in Kyty's `CodegenOptions` (`=0` turns it off). `--movrel-only` passes;
+hybrid-run221 reaches the menu at 38 s with no fault. The first start recompiles every shader once.
+
 ## 2026-12-05 – Runner pitch and wide stadium shot on the 256-byte retirement build
 
 Player captures `cap-20261205-140635` and `cap-20261205-140801` are under `work/scratch/user-caps/`.
