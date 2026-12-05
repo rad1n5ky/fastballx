@@ -3471,7 +3471,7 @@ index 36331355..b01ff367 100644
  		}
  		for (const auto [first, last]: normal) {
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-index b8b4737a..e2c20683 100644
+index b8b4737a..133aa622 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 @@ -411,6 +411,137 @@ void ReportReadFaultPublished(uint32_t frame) {
@@ -4753,7 +4753,91 @@ index b8b4737a..e2c20683 100644
  	std::fflush(stdout);
  	totals            = {};
  	totals.printed_ns = now;
-@@ -4480,7 +5401,10 @@ void StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size) {
+@@ -3979,6 +4900,73 @@ void PrintBindingMemoStats() {
+ }
+ } // namespace
+ 
++// KYTY_STREAM_COPY_STATS=1 (FastballX diagnostic, default off): what the read bindings' stream copies
++// (CPU-written ranges copied into the stream buffer on a memo miss) copy, per frame: copies, bytes,
++// distinct ranges, distinct 4 KiB and 64 KiB pages, copies of a range already copied that frame (a later
++// tick or sync epoch), and copies by size. Printed every 600 frames.
++namespace {
++struct StreamCopyStats {
++	std::mutex                   mutex;
++	uint32_t                     frame  = 0;
++	uint64_t                     frames = 0;
++	uint64_t                     copies = 0;
++	uint64_t                     bytes  = 0;
++	uint64_t                     keys   = 0;
++	uint64_t                     pages4 = 0;
++	uint64_t                     pages64 = 0;
++	uint64_t                     repeats = 0;
++	uint64_t                     sizes[6] {};
++	std::unordered_set<uint64_t> frame_keys;
++	std::unordered_set<uint64_t> frame_pages4;
++	std::unordered_set<uint64_t> frame_pages64;
++};
++
++bool StreamCopyStatsEnabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_STREAM_COPY_STATS");
++		return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
++	}();
++	return enabled;
++}
++
++void NoteStreamCopy(uint64_t vaddr, uint64_t size, uint32_t frame) {
++	static StreamCopyStats s;
++	std::scoped_lock       lock(s.mutex);
++	if (frame != s.frame) {
++		if (s.frame != 0) {
++			s.frames++;
++			s.keys += s.frame_keys.size();
++			s.pages4 += s.frame_pages4.size();
++			s.pages64 += s.frame_pages64.size();
++			if (s.frames % 600u == 0u) {
++				const double f = static_cast<double>(s.frames);
++				std::printf("StreamCopyStats %" PRIu64 " frames, per frame: %.0f copies, %.1f KiB, %.0f "
++				            "distinct ranges, %.0f copied again, %.0f 4K pages, %.0f 64K pages | sizes <=64 "
++				            "%.0f <=256 %.0f <=1K %.0f <=4K %.0f <=64K %.0f more %.0f\n",
++				            s.frames, s.copies / f, s.bytes / f / 1024.0, s.keys / f, s.repeats / f,
++				            s.pages4 / f, s.pages64 / f, s.sizes[0] / f, s.sizes[1] / f, s.sizes[2] / f,
++				            s.sizes[3] / f, s.sizes[4] / f, s.sizes[5] / f);
++				std::fflush(stdout);
++			}
++		}
++		s.frame_keys.clear();
++		s.frame_pages4.clear();
++		s.frame_pages64.clear();
++		s.frame = frame;
++	}
++	s.copies++;
++	s.bytes += size;
++	s.repeats += s.frame_keys.insert(vaddr * 0x9e3779b97f4a7c15ull ^ size).second ? 0u : 1u;
++	for (uint64_t page = vaddr >> 12u; page <= (vaddr + size - 1u) >> 12u; page++) {
++		s.frame_pages4.insert(page);
++	}
++	for (uint64_t page = vaddr >> 16u; page <= (vaddr + size - 1u) >> 16u; page++) {
++		s.frame_pages64.insert(page);
++	}
++	s.sizes[size <= 64 ? 0 : size <= 256 ? 1 : size <= 1024 ? 2 : size <= 4096 ? 3 : size <= 65536 ? 4 : 5]++;
++}
++} // namespace
++
+ // KYTY_CP_COMMIT_STATS=steps: the memo lookup's time by outcome (diagnostic only).
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(uint64_t vaddr, uint64_t size,
+                                                             BufferId id) {
+@@ -4186,6 +5174,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 	}
+ 	BufferLookupStats::SetOutcome(result.first == &m_stream_buffer ? LookupOutcome::MissStream
+ 	                                                               : LookupOutcome::MissCached);
++	if (StreamCopyStatsEnabled() && result.first == &m_stream_buffer && size != 0) [[unlikely]] {
++		NoteStreamCopy(vaddr, size, m_memory_tracker.Frame());
++	}
+ 	const BufferLookupStats::PartScope record_scope(BufferLookupStats::Part::ReadRecord);
+ 	RecordBinding(vaddr, size, epoch, before, result, obtained);
+ 	return result;
+@@ -4480,7 +5471,10 @@ void StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size) {
  std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64_t size,
                                                            bool is_written, bool is_texel_buffer,
                                                            BufferId id, BufferId* obtained) {
@@ -4765,7 +4849,7 @@ index b8b4737a..e2c20683 100644
  		// A small read of a CPU-dirty range that is not GPU-dirty is copied into the stream buffer.
  		// KYTY_BUFFER_RANGE_MEMO: the decision depends only on the range's tracker bits, so a
  		// Stream or Clean fact recorded under the current signature decides it without the two
-@@ -4555,6 +5479,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+@@ -4555,6 +5549,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
  				read = true;
  			} else if (mapped != nullptr && TryDeferStreamCopy(mapped, vaddr, size)) {
  				read = true; // KYTY_STREAM_COPY_DEFER: the recorder copies the bytes
@@ -4775,7 +4859,7 @@ index b8b4737a..e2c20683 100644
  			} else if (mapped != nullptr) {
  				// KYTY_CP_COMMIT=streamread: the reservation is committed only after a successful
  				// read, so the direct read may leave partial bytes in it when it fails.
-@@ -4590,7 +5517,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+@@ -4590,7 +5587,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
  		// dirty bytes are never cached clean. The tracker GPU bits that SynchronizeBuffer just
  		// set are only ever set together with this Add; clean-read verdicts never read them.
  		// A range already contained is left as it is (the Add would change nothing).
@@ -4785,7 +4869,7 @@ index b8b4737a..e2c20683 100644
  			CleanVerdict::Invalidate(vaddr, size, Coherence::Source::BufferDirtyAdd);
  			m_gpu_modified_ranges.Add(vaddr, size);
  		}
-@@ -4642,7 +5570,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr,
+@@ -4642,7 +5640,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr,
  		(void)SynchronizeBuffer(buffer, range.address, range.size, true, false, nullptr,
  		                        "written-binding");
  		PreserveImagesForGpuWrite(id, range.address, range.size);
@@ -4794,7 +4878,7 @@ index b8b4737a..e2c20683 100644
  			CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtyAdd);
  			m_gpu_modified_ranges.Add(range.address, range.size);
  		}
-@@ -4959,10 +5887,12 @@ void BufferCache::CommitImageBytes(Buffer& buffer, const RangeSet& ranges) {
+@@ -4959,10 +5957,12 @@ void BufferCache::CommitImageBytes(Buffer& buffer, const RangeSet& ranges) {
  	buffer.MarkContentWritten();
  	ranges.ForEach([&](uint64_t begin, uint64_t end) {
  		const auto size = end - begin;
@@ -4810,7 +4894,7 @@ index b8b4737a..e2c20683 100644
  		NoteBufferContentWrite(begin, size);
  		ForgetKnownFills(begin, size);
  		HangTrace::NoteGpuWrite(begin, size);
-@@ -5257,7 +6187,9 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
+@@ -5257,7 +6257,9 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
  	size_t scanned = 0;
  	m_lru_cache.ForEachItemBelow(limit_tick, [&](BufferId id) {
  		const auto& buffer = m_slot_buffers[id];
@@ -4821,7 +4905,7 @@ index b8b4737a..e2c20683 100644
  			candidates[candidate_count++] = id;
  		}
  		return ++scanned >= 4096 || candidate_count >= candidates.size();
-@@ -5285,6 +6217,7 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
+@@ -5285,6 +6287,7 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
  }
  
  void BufferCache::RunGarbageCollector() {
@@ -4829,7 +4913,7 @@ index b8b4737a..e2c20683 100644
  	MaintainHotPages();
  	const auto tick = m_gc_tick++;
  	if (m_graphics.CanReportMemoryUsage()) {
-@@ -6130,10 +7063,12 @@ void BufferCache::SettleBdaWrittenRange(uint64_t vaddr, uint64_t size, uint64_t
+@@ -6130,10 +7133,12 @@ void BufferCache::SettleBdaWrittenRange(uint64_t vaddr, uint64_t size, uint64_t
  		auto& buffer = m_slot_buffers[id];
  		(void)SynchronizeBuffer(buffer, start, bytes, true, false, nullptr, "bda-write");
  		buffer.MarkContentWritten();
@@ -7143,7 +7227,7 @@ index 5194b4bf..3ef1d9c4 100644
  	uint64_t         track_addr     = 0;
  	uint64_t         track_addr_end = 0;
 diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
-index 3ec93a4c..7d7dc261 100644
+index 3ec93a4c..5083c06c 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
 +++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
 @@ -247,8 +247,11 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
@@ -7175,7 +7259,33 @@ index 3ec93a4c..7d7dc261 100644
  		uint64_t address = 0;
  		uint64_t size    = 0;
  		if (use_plan) {
-@@ -2242,6 +2252,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+@@ -1954,6 +1964,25 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
+ 		BufferLookupStats::PartScope find_scope(BufferLookupStats::Part::FindCall);
+ 		prepared.buffer_sources.push_back({address, size, cache.FindBuffer(address, size)});
+ 	}
++	// KYTY_BINDING_VLOG=<hex shader hash> (FastballX diagnostic, default off): that shader's buffer
++	// ranges, one line per binding, for its first 2,000 bindings after 60 s.
++	static const uint64_t vlog_hash = [] {
++		const auto* value = std::getenv("KYTY_BINDING_VLOG");
++		return value != nullptr ? std::strtoull(value, nullptr, 16) : uint64_t {0};
++	}();
++	if (vlog_hash != 0 && program.shader_hash == vlog_hash) [[unlikely]] {
++		static const auto start = std::chrono::steady_clock::now();
++		static uint32_t   lines = 0;
++		if (std::chrono::steady_clock::now() - start > std::chrono::seconds(60) && lines < 2000) {
++			for (uint32_t i = 0; i < prepared.buffer_sources.size() && lines < 2000; i++, lines++) {
++				const auto& source = prepared.buffer_sources[i];
++				std::printf("VLOG %016" PRIx64 " epoch %" PRIu64 " b%u 0x%" PRIx64 " +0x%" PRIx64 " %s%s\n",
++				            program.shader_hash, SyncEpoch::Current(), i, source.address, source.size,
++				            program.info.buffers[i].written ? "w" : "r",
++				            reuse != nullptr && (*reuse)[i] != 0 ? " reused" : "");
++			}
++		}
++	}
+ }
+ 
+ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
+@@ -2242,6 +2271,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
  		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
  			const auto& source   = prepared.buffer_sources[i];
  			const auto& resource = program.info.buffers[i];
@@ -7185,7 +7295,7 @@ index 3ec93a4c..7d7dc261 100644
  			if (source.address != 0 && source.size != 0 && !resource.written && !resource.formatted) {
  				cache.PrefetchReadBindingHint(source.address, source.size);
  			}
-@@ -2251,7 +2264,15 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+@@ -2251,7 +2283,15 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
  	CommitStats::StepMark(CommitStats::Step::RbHead);
  	const auto* uniform_binding = ShaderRecompiler::IR::FindBinding(
  	    program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
@@ -7201,7 +7311,7 @@ index 3ec93a4c..7d7dc261 100644
  		uint32_t buffer_offset = 0;
  		const std::vector<GuestRange>* written = nullptr;
  		// Read-only bindings return nullptr without consulting the write proof.
-@@ -2311,6 +2332,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+@@ -2311,6 +2351,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
  	const auto& snapshot = *prepared.runtime->resources;
  	auto&       images   = prepared.images;
  	EXIT_IF(images.size() != program.info.images.size());
@@ -7211,7 +7321,7 @@ index 3ec93a4c..7d7dc261 100644
  	auto& texture_cache = m_context.GetTextureCache();
  	// KYTY_DRAW_SEQUENCE_FAST (textures): when every binding would get TryAcquireView's hit and
  	// nothing else (TextureBindingMemo::TryRepeatViews, one texture-cache lock for the stage).
-@@ -3144,6 +3168,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+@@ -3144,6 +3187,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
  			pass->descriptor_ticks += CpGaps::Tsc() - descriptor_start;
  		}
  	}

@@ -2,6 +2,30 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – A1 and dispatch batching measured (nothing built)
+
+**Stream copies** (`KYTY_STREAM_COPY_STATS=1`, hybrid-run232, menu, steady state between frames 3,000 and 3,600):
+- 6,300 stream copies a frame, 3.2 MiB in total.
+- They cover only 672 distinct 4 KiB pages (2.7 MiB); 990 of the copies repeat a range already copied that frame.
+- So copying each CPU-written page once per submission would copy less than the per-binding copies do now.
+
+The mirror-buffer A1 still needs to know which pages changed. The rings live in guest memory that AnyPS5 maps as a
+shared section with an alias view (0x1080000000 aliases 0x1680000000; ring writes fault at 0x1085…). Windows' write-watch
+works only on private memory, which cannot be aliased. Protecting the pages instead costs ~23 µs per fault
+(menu captures), about 15 ms a frame over 672 pages. A1 as planned is therefore blocked, not just large.
+
+**Dispatch chains.**
+- The wide shot has ~1,380 guest dispatches a frame, mostly chains of 5-11 shaders repeated 25-40 times.
+- The menu runs the same shaders (~920 a frame), so the work can be measured without a player.
+- The dispatch-run counters (hybrid-run232): of 1.7 M same-shader dispatches, 0.4 M continued; 6.6 M bindings
+  were resolved again because a V# moved, 1.25 M because user data changed.
+- `KYTY_BINDING_VLOG=8e625f4056266a9c` (hybrid-run234) shows that shader's 204-dispatch run:
+  - every V# moves by exactly one job's size: b1/b2/b4 read 12.1 MiB contiguous, b3 0.6 MiB, b0 a 16-byte constant ring;
+  - b5 writes 21 MiB of ranges inside a 36 MiB window.
+  - So one binding per window plus a per-job offset table covers the whole run, the morph batch's shape.
+  - That run is worth ~1 ms of CP a frame. The larger part of the wide shot's dispatch time is in interleaved
+    chains, which can only be batched after reordering them across repeats.
+
 ## 2026-12-05 – Frame chain: end-of-frame interrupt raised ahead of the GPU (`KYTY_EOP_AHEAD`, opt-in)
 
 **Bindings (A1) measured first.** In the diagnostic build's menu run (hybrid-run223), about 20k binding lookups per frame cost
