@@ -2,6 +2,46 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – Nsight traces of both slow scenes; lane-local compute with per-lane LDS (`KYTY_LANE_LOCAL=1`, on)
+
+**Nsight GPU Trace** (launched through the Nsight MCP server with `work/scratch/nsight-env.json`; traces in
+`work/scratch/nsight/`). Shaders were named with `tools/progcache.py find-lines` (a trace's SPIR-V line count is
+the instruction count plus a few header lines).
+- Wide shot: ~22 ms of GPU a frame (~40 fps). The top shader is the fragment shader `0x97b05ce7`, 13.5 %.
+- Substitution screen (the player heads): `cs:0x3883335b` 12 %, `f7c13e41` 10.5 % (instruction-cache misses
+  from its 264k-word SPIR-V), `6aff9a78` 9.3 %. `3883335b` waits on memory latency (WAIT stalls 51 %). Its 384-thread
+  workgroups are several waves, so `KYTY_WAVE64_WARPS` (one-wave groups only) does not apply. Each host thread ran
+  two guest lanes in series.
+
+**Why lane-local refused it.** `KYTY_LANE_LOCAL` (chenxiao07) runs a proven program one lane per host thread for
+any workgroup, but its proof refused all LDS. `3883335b` uses LDS only to spill four values per lane: the
+address is `4*(x + 8y + 64z)` from the local thread ID, offsets 0/1536/3072/4608, no barriers. The proof
+(`LaneLocal.cpp`) now tracks, per VGPR, a form `a*x + b*y + c*z + k` of the thread ID through moves, adds, shifts
+and multiplies by constants. A write keeps the form only under an EXEC holding every lane, or if the form is the
+same as before. An LDS read or write passes if:
+- its address has such a form;
+- no byte is touched by two threads of the workgroup (checked over every thread);
+- it stays inside the allocation.
+
+Translate passes the workgroup (`LaneLocalWorkgroup`). `tests/LaneLocalTests.cpp` has 6 new cases (29/29 pass).
+The corpus tool takes `KYTY_CORPUS_SUBGROUPS32=1`. Offline, `3883335b` goes from 68,892 to 32,765 SPIR-V words.
+Menu smoke run (hybrid-run255): 63 of 89 compute programs are lane-local, no errors. Refused programs either
+really share LDS (9) or read other lanes (`V_MOVREL`, `V_WRITELANE`: `f7c13e41`, `17052baf`, `6aff9a78`).
+
+**The player's run with it on** (hybrid-run256-user):
+
+| Capture | Frame (med / p95) | GPU a frame | CP busy | Bound by |
+|---|---|---|---|---|
+| 213650 (substitution screen) | 33.2 / 33.6 ms | 26.8 ms (cap-194357: 32.5) | 21.0 ms | both |
+| 213620 (wide shot) | 33.2 / 33.6 ms | 13.7 ms | 25.9 ms | **CP** (2,060 commits, commit 12.4 ms) |
+
+- `3883335b`: 3.45 to 2.56 ms a dispatch (2 a frame). The same shader with the same dispatch count, but the two
+  numbers come from different sessions.
+- The substitution screen's compute went from 21.2 to 15.7 ms a frame. That scene also had fewer `6aff9a78`
+  dispatches (64 vs 112), so not all of the drop is this change.
+- Both scenes stay at 30 fps, because the command thread is over one vblank in both (21-26 ms). The wide shot's
+  GPU (13.7 ms) now has room. The next big cost common to both is the CP's draw commit (A2).
+
 ## 2026-12-05 – Which slow scenes are GPU-bound, and what a draw's commit costs (A2 sizing)
 
 **Per capture** (hybrid-run252-user and run250-user, F12 captures; medians from pace.csv and cp-frames.csv):
@@ -12,10 +52,11 @@ Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry s
 | 193630 | 16.7 / 33.3 | 13.7 | 16.6 | 0.3 | CP, near 60 fps |
 | 193715 | 33.3 / 34.1 | 14.7 | 30.2 | 0.1 | CP (draws 13.3 ms, dispatches 11.2 ms) |
 | 194248 | 16.8 / 33.6 | 21.9 | 21.5 | 0.3 | both; plus 12.5 ms/frame in fault handlers |
-| 194357 (wide shot) | 33.4 / 33.7 | **32.5** | 23.9 | 9.3 | **GPU** |
+| 194357 (substitution screen, player heads; first named the wide shot) | 33.4 / 33.7 | **32.5** | 23.9 | 9.3 | **GPU** |
 | 194658 (substitute screen) | 16.7 / 33.5 | 18.0 | 14.2 | 5.1 | faults: 59.7 ms/frame in fault handlers |
 
-**The wide shot is GPU-bound.** Its GPU profile (6 pass-stamped frames every 2 s) is 21.2 ms of compute
+**The substitution screen is GPU-bound** (the player says cap-194357 is the screen where a substitute is
+picked and the players' heads render, not the wide shot; the wide shot traced later runs at ~40 fps). Its GPU profile (6 pass-stamped frames every 2 s) is 21.2 ms of compute
 segments and 11.6 ms of render passes a frame. `cs:0x3883335bdf871ce5` alone takes **6.9 ms**: 2 dispatches a
 frame at 3.4 ms each, 17.7 % of GPU time, the same in every measured frame. Then `6aff9a78` 3.6 ms (112
 dispatches), `17052baf` 2.0 ms, `f7c13e41` 2.0 ms. `3883335b` is 1,980 guest dwords and 69,129 SPIR-V words
@@ -80,8 +121,8 @@ atomics now get exact dword spans. This also narrows what the normal path marks 
   - The player could not reproduce it (hybrid-run252-user). `tools/hang_dump.sh <out>` attaches cdb
     non-invasively and prints every thread's stack, for the next freeze; it was tested on a live menu run.
 
-**Wide shot** (cap-194357, hybrid-run252-user): 30.1 fps, **GPU-bound** (corrected in the entry above; this
-entry first said CP-bound). `tools/cp_frames_compare.py` gives the median per CP frame, against the morning's
+**Wide shot** (cap-194357, hybrid-run252-user; in fact the substitution screen, see the entry above): 30.1 fps,
+**GPU-bound** (corrected in the entry above; this entry first said CP-bound). `tools/cp_frames_compare.py` gives the median per CP frame, against the morning's
 wide shot without grouping (cap-164129):
 
 | | before | after |

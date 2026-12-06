@@ -13049,11 +13049,456 @@ index b1ef3816..53d95525 100644
  	for (uint32_t index = base; index < current_vector_limit; index++) {
  		const auto reg   = static_cast<IR::VectorReg>(index);
  		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
+diff --git a/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp b/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
+index eb4b26bd..2c18870e 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
++++ b/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
+@@ -8,6 +8,7 @@
+ #include <bitset>
+ #include <cstdlib>
+ #include <deque>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ #include <unordered_map>
+@@ -35,6 +36,12 @@
+ // (VCC: a mask holding EXEC's lanes, or zero in the whole wave). Up to the merge of the two ways, both ways must keep
+ // that half's lanes inactive (EXEC narrowed, or set from masks without them) and pass no barrier, and the scalar
+ // registers read after the merge must be the same both ways: not written, or masks without the half's lanes.
++//
++// LDS (given the workgroup): reads and writes at an address made from the lane's local thread ID (a*x + b*y + c*z +
++// k, tracked per VGPR through moves, adds, shifts and multiplies by constants, and kept only for writes on every lane
++// or of the same form), when no byte is touched by two threads of the workgroup: each lane then has slots of its own
++// (a shader spilling registers there), which one invocation per lane keeps as they were. Other LDS use is refused: a
++// wave's lanes may exchange data there without a barrier.
+ namespace Libs::Graphics::ShaderRecompiler::Frontend {
+ 
+ namespace {
+@@ -260,11 +267,83 @@ const char* RefusedOpcode(const Instruction& inst) {
+ 		case Opcode::UNSUPPORTED: return "unknown instruction";
+ 		default: break;
+ 	}
+-	// LDS: a wave's lanes may exchange data there without a barrier (a 64-thread group has none).
+-	if (inst.family == Family::DS) return "LDS";
+ 	return nullptr;
+ }
+ 
++// The bytes an LDS read or write touches at each of its addresses; 0 for the other DS operations (atomics, lane
++// swizzles and permutes, ADDTID, ordered counts).
++uint32_t LdsAccessBytes(Opcode opcode) {
++	switch (opcode) {
++		case Opcode::DS_READ_U8:
++		case Opcode::DS_READ_I8:
++		case Opcode::DS_WRITE_B8:
++		case Opcode::DS_WRITE_B8_D16_HI: return 1;
++		case Opcode::DS_READ_U16:
++		case Opcode::DS_READ_I16:
++		case Opcode::DS_READ_U16_D16:
++		case Opcode::DS_READ_U16_D16_HI:
++		case Opcode::DS_WRITE_B16:
++		case Opcode::DS_WRITE_B16_D16_HI: return 2;
++		case Opcode::DS_READ_B32:
++		case Opcode::DS_WRITE_B32:
++		case Opcode::DS_READ2_B32:
++		case Opcode::DS_WRITE2_B32:
++		case Opcode::DS_READ2ST64_B32:
++		case Opcode::DS_WRITE2ST64_B32: return 4;
++		case Opcode::DS_READ_B64:
++		case Opcode::DS_WRITE_B64:
++		case Opcode::DS_READ2_B64:
++		case Opcode::DS_WRITE2_B64:
++		case Opcode::DS_READ2ST64_B64:
++		case Opcode::DS_WRITE2ST64_B64: return 8;
++		case Opcode::DS_READ_B96:
++		case Opcode::DS_WRITE_B96: return 12;
++		case Opcode::DS_READ_B128:
++		case Opcode::DS_WRITE_B128: return 16;
++		default: return 0;
++	}
++}
++
++// LDS reads and writes at two addresses (OFFSET0 and OFFSET1, scaled by the decoder).
++bool LdsTwoAddresses(Opcode opcode) {
++	switch (opcode) {
++		case Opcode::DS_READ2_B32:
++		case Opcode::DS_WRITE2_B32:
++		case Opcode::DS_READ2ST64_B32:
++		case Opcode::DS_WRITE2ST64_B32:
++		case Opcode::DS_READ2_B64:
++		case Opcode::DS_WRITE2_B64:
++		case Opcode::DS_READ2ST64_B64:
++		case Opcode::DS_WRITE2ST64_B64: return true;
++		default: return false;
++	}
++}
++
++// The VGPRs a load writes: its dwords, components, enabled channels (a gather four); with TFE or LWE one more, the
++// texture-fail status; an LDS read at two addresses both.
++uint32_t LoadedVgprs(const Instruction& inst) {
++	auto count = std::max({inst.data_dwords, inst.data_components, static_cast<uint32_t>(std::popcount(inst.dmask)), 1u});
++	if (inst.family == Family::MIMG && magic_enum::enum_name(inst.opcode).starts_with("IMAGE_GATHER"))
++		count = std::max(count, 4u);
++	if (inst.tfe || inst.lwe) ++count;
++	if (inst.family == Family::DS && LdsTwoAddresses(inst.opcode)) return std::max(count, LdsAccessBytes(inst.opcode) / 2u);
++	return count;
++}
++
++// A VGPR's value per lane from the lane's local thread ID (x, y, z): a*x + b*y + c*z + k, exactly (every term and the
++// value for each thread of the workgroup under 2^31: no wrap, no 24-bit operand cut).
++struct IdForm {
++	uint32_t a = 0, b = 0, c = 0, k = 0;
++	bool     operator==(const IdForm&) const = default;
++};
++
++struct LdsAccess {
++	IdForm   address;
++	uint32_t offset = 0;
++	uint32_t bytes  = 0;
++	bool     operator==(const LdsAccess&) const = default;
++};
++
+ // DPP within a row of 16 lanes (quad permutes, row shifts and rotates, mirrors, RDNA row share/xmask); not the wave
+ // shifts or row broadcasts.
+ bool LaneLocalDpp(uint32_t control) {
+@@ -289,9 +368,25 @@ struct State {
+ 	bool             scc_mask = false;
+ 	bool             active   = true; // each half has an active lane
+ 	bool             uniform_load_rule = false; // UniformLoad applies (the proof's second pass)
++	// LDS (given the workgroup): VGPRs holding a form of the thread ID in every lane (a cleared one keeps the form
++	// {}); EXEC holding every lane of the workgroup's; pairs holding such an EXEC, saved.
++	std::array<IdForm, 256> ids {};
++	std::bitset<256>        id_valid;
++	bool                    exec_full = true;
++	Scalars                 full_exec;
+ 	bool             operator==(const State&) const = default;
+ 
++	void ClearId(uint32_t reg) {
++		if (reg >= 256) return;
++		id_valid.reset(reg);
++		ids[reg] = {};
++	}
++
+ 	void Join(const State& other) {
++		for (uint32_t r = 0; r < 256; ++r)
++			if (id_valid.test(r) && (!other.id_valid.test(r) || ids[r] != other.ids[r])) ClearId(r);
++		exec_full = exec_full && other.exec_full;
++		full_exec &= other.full_exec;
+ 		mask |= other.mask;
+ 		covers &= other.covers;
+ 		within &= other.within;
+@@ -318,8 +413,9 @@ using Syms = std::array<Sym, 128>;
+ 
+ class Analysis {
+ public:
+-	Analysis(const Decoder::Program& program, const CFG::Graph& cfg, bool uniform_load_rule = false)
+-	    : m_program(program), m_cfg(cfg), m_uniform_load_rule(uniform_load_rule) {}
++	Analysis(const Decoder::Program& program, const CFG::Graph& cfg, const LaneLocalWorkgroup* workgroup,
++	         bool uniform_load_rule = false)
++	    : m_program(program), m_cfg(cfg), m_workgroup(workgroup), m_uniform_load_rule(uniform_load_rule) {}
+ 
+ 	bool Run(std::string* reason) {
+ 		const auto& blocks = m_cfg.blocks;
+@@ -331,6 +427,17 @@ public:
+ 		if (const auto found = m_index_of.find(m_cfg.entry_block); found != m_index_of.end()) entry = found->second;
+ 		in[entry].mask.set(ExecLo).set(ExecHi);
+ 		in[entry].uniform_load_rule = m_uniform_load_rule;
++		if (m_workgroup != nullptr) {
++			// v0-v2: the local thread ID's x, y, z (as many as the program receives).
++			for (uint32_t i = 0; i < std::min(m_workgroup->thread_ids, 3u); ++i) {
++				IdForm form;
++				(i == 0 ? form.a : i == 1 ? form.b : form.c) = 1;
++				if (const auto bounded = Bounded({form.a, form.b, form.c, 0})) {
++					in[entry].ids[i] = *bounded;
++					in[entry].id_valid.set(i);
++				}
++			}
++		}
+ 		reached[entry] = true;
+ 		// The masks a block may receive (union) and the facts it surely receives (intersection), to a fixpoint.
+ 		std::deque<size_t> work {entry};
+@@ -377,6 +484,7 @@ public:
+ 			}
+ 			out[block] = state;
+ 		}
++		if (!LanePrivate(reason)) return false;
+ 		return WaveBranches(out, reached, reason);
+ 	}
+ 
+@@ -386,6 +494,193 @@ private:
+ 		return false;
+ 	}
+ 
++	// The workgroup's size per dimension (1 without one).
++	uint64_t Threads(uint32_t i) const { return m_workgroup != nullptr ? std::max(m_workgroup->threads[i], 1u) : 1u; }
++
++	// A thread-ID form from terms (each under 2^62), when exact: every term and its value for each thread of the
++	// workgroup under 2^31. A dimension of one thread drops its term.
++	struct IdTerms {
++		uint64_t a, b, c, k;
++	};
++	std::optional<IdForm> Bounded(IdTerms t) const {
++		constexpr uint64_t Limit = 0x7fffffffu;
++		if (Threads(0) == 1) t.a = 0;
++		if (Threads(1) == 1) t.b = 0;
++		if (Threads(2) == 1) t.c = 0;
++		if (t.a > Limit || t.b > Limit || t.c > Limit || t.k > Limit) return std::nullopt;
++		if (t.a * (Threads(0) - 1) + t.b * (Threads(1) - 1) + t.c * (Threads(2) - 1) + t.k > Limit) return std::nullopt;
++		return IdForm {static_cast<uint32_t>(t.a), static_cast<uint32_t>(t.b), static_cast<uint32_t>(t.c),
++		               static_cast<uint32_t>(t.k)};
++	}
++
++	uint64_t MaxValue(const IdForm& f) const {
++		return uint64_t {f.a} * (Threads(0) - 1) + uint64_t {f.b} * (Threads(1) - 1) + uint64_t {f.c} * (Threads(2) - 1) +
++		       f.k;
++	}
++
++	// The thread-ID form a VALU instruction writes to its VGPR, if any: moves, adds, shifts left and multiplies by
++	// constants of forms (constants included), on whole registers without modifiers.
++	std::optional<IdForm> IdResult(const Instruction& inst, const State& before) const {
++		const auto& dst = inst.dst;
++		if (dst.kind != OperandKind::Vgpr || dst.sdwa_sel != 6u || dst.clamp || dst.omod != 0u || dst.op_sel) return std::nullopt;
++		const auto operand = [&](uint32_t s) -> std::optional<IdForm> {
++			if (s >= inst.src_count) return std::nullopt;
++			const auto& src = *Source(inst, s);
++			if (src.dpp || src.dpp8 || src.sdwa_sel != 6u || src.sdwa_sext || src.negate || src.absolute || src.op_sel)
++				return std::nullopt;
++			switch (src.kind) {
++				case OperandKind::Vgpr:
++					if (src.reg < 256 && before.id_valid.test(src.reg)) return before.ids[src.reg];
++					return std::nullopt;
++				case OperandKind::IntegerInlineConstant:
++				case OperandKind::LiteralConstant: return Bounded({0, 0, 0, src.value});
++				default: return std::nullopt;
++			}
++		};
++		const auto constant = [](const std::optional<IdForm>& f) { return f && f->a == 0 && f->b == 0 && f->c == 0; };
++		const auto add      = [&](const std::optional<IdForm>& x, const std::optional<IdForm>& y) -> std::optional<IdForm> {
++            if (!x || !y) return std::nullopt;
++            return Bounded({uint64_t {x->a} + y->a, uint64_t {x->b} + y->b, uint64_t {x->c} + y->c, uint64_t {x->k} + y->k});
++		};
++		// x times a constant (24-bit: both operands under 2^24 in every thread).
++		const auto mul = [&](const std::optional<IdForm>& x, const std::optional<IdForm>& y, bool u24) -> std::optional<IdForm> {
++			if (!x || !y || (!constant(x) && !constant(y))) return std::nullopt;
++			if (u24 && (MaxValue(*x) >= (1u << 24u) || MaxValue(*y) >= (1u << 24u))) return std::nullopt;
++			const auto& form   = constant(x) ? *y : *x;
++			const uint64_t factor = constant(x) ? x->k : y->k;
++			return Bounded({form.a * factor, form.b * factor, form.c * factor, form.k * factor});
++		};
++		const auto shift = [&](const std::optional<IdForm>& x, const std::optional<IdForm>& amount) -> std::optional<IdForm> {
++			if (!constant(amount) || amount->k >= 31u) return std::nullopt;
++			return mul(x, IdForm {0, 0, 0, 1u << amount->k}, false);
++		};
++		switch (inst.opcode) {
++			case Opcode::V_MOV_B32: return operand(0);
++			case Opcode::V_ADD_NC_U32: return add(operand(0), operand(1));
++			case Opcode::V_ADD3_U32: return add(add(operand(0), operand(1)), operand(2));
++			case Opcode::V_LSHLREV_B32: return shift(operand(1), operand(0));
++			case Opcode::V_MUL_U32_U24: return mul(operand(0), operand(1), true);
++			case Opcode::V_MUL_LO_U32: return mul(operand(0), operand(1), false);
++			case Opcode::V_MAD_U32_U24: return add(mul(operand(0), operand(1), true), operand(2));
++			case Opcode::V_LSHL_ADD_U32: return add(shift(operand(0), operand(1)), operand(2));
++			case Opcode::V_ADD_LSHL_U32: return shift(add(operand(0), operand(1)), operand(2));
++			default: return std::nullopt;
++		}
++	}
++
++	// Whether EXEC holds every lane of the workgroup's after an instruction that writes it: EXEC | ~EXEC, -1, a saved
++	// full EXEC, or an OR with one.
++	static bool FullExec(const Instruction& inst, const State& before) {
++		const auto full = [&](const Operand& operand) {
++			if (operand.kind == OperandKind::IntegerInlineConstant) return operand.signed_val == -1;
++			const int reg = ScalarIndex(operand);
++			if (reg == ExecLo) return before.exec_full;
++			return PairBase(reg) && before.full_exec.test(static_cast<size_t>(reg)) &&
++			       before.full_exec.test(static_cast<size_t>(reg) + 1);
++		};
++		const bool to_exec = ScalarIndex(inst.dst) == ExecLo;
++		switch (inst.opcode) {
++			case Opcode::S_ORN2_SAVEEXEC_B64: return ScalarIndex(inst.src0) == ExecLo || full(inst.src0);
++			case Opcode::S_MOV_B64: return to_exec && full(inst.src0);
++			case Opcode::S_OR_B64: return to_exec && (full(inst.src0) || full(inst.src1));
++			default: return false;
++		}
++	}
++
++	// The thread-ID forms and EXEC facts after the instruction. A VGPR written under a partial EXEC keeps the lanes'
++	// old values elsewhere: it holds the form only if it held the same before.
++	void UpdateIds(const Instruction& inst, const State& before, State& state) const {
++		uint32_t first = 0, count = 0;
++		switch (inst.family) {
++			case Family::VOP1:
++			case Family::VOP2:
++			case Family::VOP3:
++			case Family::VOP3P:
++				if (inst.dst.kind == OperandKind::Vgpr) {
++					first = inst.dst.reg;
++					count = NameHas64(inst.opcode) ? 2u : 1u;
++				}
++				break;
++			case Family::MUBUF:
++			case Family::MTBUF:
++			case Family::FLAT:
++			case Family::MIMG:
++			case Family::DS:
++				if (inst.dst.kind == OperandKind::Vgpr) {
++					first = inst.dst.reg;
++					count = LoadedVgprs(inst);
++				}
++				break;
++			default:
++				// (Any other VGPR write: up to a quad.)
++				if (inst.dst.kind == OperandKind::Vgpr) {
++					first = inst.dst.reg;
++					count = 4;
++				}
++				break;
++		}
++		if (count > 0) {
++			const auto value = count == 1 ? IdResult(inst, before) : std::nullopt;
++			for (uint32_t k = 0; k < count; ++k) state.ClearId(first + k);
++			if (value && first < 256 &&
++			    (before.exec_full || (before.id_valid.test(first) && before.ids[first] == *value))) {
++				state.ids[first] = *value;
++				state.id_valid.set(first);
++			}
++		}
++		Scalars written;
++		ScalarDefs(inst, false, written);
++		if (written.test(ExecLo) || written.test(ExecHi)) state.exec_full = FullExec(inst, before);
++		state.full_exec &= ~written;
++		const int dst = ScalarIndex(inst.dst);
++		const int src = ScalarIndex(inst.src0);
++		const bool saved =
++		    SaveExec(inst.opcode) ? before.exec_full
++		    : inst.opcode == Opcode::S_MOV_B64
++		        ? (src == ExecLo ? before.exec_full
++		                         : PairBase(src) && before.full_exec.test(static_cast<size_t>(src)) &&
++		                               before.full_exec.test(static_cast<size_t>(src) + 1))
++		        : false;
++		if (saved && PairBase(dst) && dst != ExecLo) SetPair(state.full_exec, dst, true);
++	}
++
++	// An LDS read or write at slots of the lane's own (checked with the others in LanePrivate), or why not.
++	const char* LdsCheck(const Instruction& inst, const State& state) const {
++		if (m_workgroup == nullptr) return "LDS";
++		const auto bytes = LdsAccessBytes(inst.opcode);
++		if (inst.gds || bytes == 0) return "an LDS operation other than a read or write";
++		if (inst.src0.kind != OperandKind::Vgpr || inst.src0.reg >= 256 || !state.id_valid.test(inst.src0.reg))
++			return "an LDS address not made from the thread ID";
++		const auto add = [&](uint32_t offset) {
++			const LdsAccess access {state.ids[inst.src0.reg], offset, bytes};
++			if (std::ranges::find(m_lds, access) == m_lds.end()) m_lds.push_back(access);
++		};
++		add(inst.offset);
++		if (LdsTwoAddresses(inst.opcode)) add(inst.secondary_offset);
++		return nullptr;
++	}
++
++	// No LDS byte the program reads or writes is touched by two threads of the workgroup, all within its allocation.
++	bool LanePrivate(std::string* reason) const {
++		if (m_lds.empty()) return true;
++		const uint32_t        size = m_workgroup->lds_bytes;
++		std::vector<int32_t>  owner(size, -1);
++		int32_t               lane = 0;
++		for (uint64_t z = 0; z < Threads(2); ++z)
++			for (uint64_t y = 0; y < Threads(1); ++y)
++				for (uint64_t x = 0; x < Threads(0); ++x, ++lane)
++					for (const auto& access: m_lds) {
++						const auto& f     = access.address;
++						const auto  start = f.a * x + f.b * y + f.c * z + f.k + access.offset;
++						if (start + access.bytes > size) return Refuse(reason, "LDS beyond the workgroup's allocation");
++						for (uint64_t byte = start; byte < start + access.bytes; ++byte) {
++							if (owner[byte] >= 0 && owner[byte] != lane) return Refuse(reason, "LDS shared between threads");
++							owner[byte] = lane;
++						}
++					}
++		return true;
++	}
++
+ 	static void ReadScalar(const Instruction& inst, const Operand& operand, const State& state, bool& mask) {
+ 		const auto index = ScalarIndex(operand);
+ 		if (index < 0) return;
+@@ -598,9 +893,10 @@ private:
+ 		return writes_exec && narrowing;
+ 	}
+ 
+-	static void Transfer(const Instruction& inst, State& state) {
++	void Transfer(const Instruction& inst, State& state) const {
+ 		const State before   = state;
+ 		const bool  narrowed = UpdateMaskFacts(inst, before, state);
++		if (m_workgroup != nullptr) UpdateIds(inst, before, state);
+ 		// A write to EXEC that may add lanes: the writes under the old EXEC skipped them.
+ 		if (WritesExec(inst) && !narrowed) state.uniform.reset();
+ 		{
+@@ -678,11 +974,7 @@ private:
+ 			case Family::MIMG:
+ 			case Family::DS:
+ 				if (inst.dst.kind == OperandKind::Vgpr) {
+-					// (The VGPRs a load writes: its dwords, components, enabled channels; an image one more, its
+-					// texture-fail status.)
+-					const auto written = std::max({inst.data_dwords, inst.data_components,
+-					                               static_cast<uint32_t>(std::popcount(inst.dmask)), 1u}) +
+-					                     (inst.family == Family::MIMG ? 1u : 0u);
++					const auto written = LoadedVgprs(inst);
+ 					const bool uniform = UniformLoad(inst, before);
+ 					for (uint32_t k = 0; k < written && inst.dst.reg + k < 256; ++k) state.uniform.set(inst.dst.reg + k, uniform);
+ 				}
+@@ -779,6 +1071,9 @@ private:
+ 				for (uint32_t s = 0; s < 4; ++s)
+ 					if (MaskIn(*Source(inst, s), SourceWidth(inst, s), state)) return "a lane mask used as an address or resource";
+ 				break;
++			case Family::DS:
++				if (const char* refused = LdsCheck(inst, state)) return refused;
++				break;
+ 			case Family::VOP1:
+ 			case Family::VOP2:
+ 			case Family::VOP3:
+@@ -1118,7 +1413,9 @@ private:
+ 
+ 	const Decoder::Program&              m_program;
+ 	const CFG::Graph&                    m_cfg;
++	const LaneLocalWorkgroup*            m_workgroup         = nullptr;
+ 	bool                                 m_uniform_load_rule = false;
++	mutable std::vector<LdsAccess>       m_lds; // (the LDS accesses Check passed)
+ 	std::unordered_map<uint32_t, size_t> m_index_of;
+ };
+ 
+@@ -1136,12 +1433,13 @@ bool UniformLoadsEnabled() {
+ 
+ } // namespace
+ 
+-bool IsWaveLaneLocal(const Decoder::Program& program, std::string* reason, bool* uniform_loads) {
++bool IsWaveLaneLocal(const Decoder::Program& program, std::string* reason, bool* uniform_loads,
++                     const LaneLocalWorkgroup* workgroup) {
+ 	// (On the program's own branches: the structured graph routes some through variables, scalar state of its own.)
+ 	const auto cfg = CFG::BuildGraph(program);
+ 	if (uniform_loads != nullptr) *uniform_loads = false;
+-	if (Analysis(program, cfg).Run(reason)) return true;
+-	if (!UniformLoadsEnabled() || !Analysis(program, cfg, true).Run(reason)) return false;
++	if (Analysis(program, cfg, workgroup).Run(reason)) return true;
++	if (!UniformLoadsEnabled() || !Analysis(program, cfg, workgroup, true).Run(reason)) return false;
+ 	if (uniform_loads != nullptr) *uniform_loads = true;
+ 	return true;
+ }
 diff --git a/src/graphics/shader/recompiler/frontend/translate/Translate.cpp b/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
-index 731fcc20..5e80025a 100644
+index 731fcc20..1cb9ed1d 100644
 --- a/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
 +++ b/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
-@@ -1149,6 +1149,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+@@ -1111,7 +1111,12 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ 		static const bool log = std::getenv("KYTY_LANE_LOCAL_LOG") != nullptr;
+ 		std::string       reason;
+ 		bool              uniform_loads = false;
+-		result.lane_local = IsWaveLaneLocal(decoded, log ? &reason : nullptr, &uniform_loads) &&
++		const auto*       cs            = options.input_info.compute;
++		LaneLocalWorkgroup workgroup;
++		for (uint32_t i = 0; i < 3; ++i) workgroup.threads[i] = std::max(cs->threads_num[i], 1u);
++		workgroup.thread_ids = cs->thread_ids_num > 0 ? std::min<uint32_t>(cs->thread_ids_num, 3u) : 0u;
++		workgroup.lds_bytes  = cs->lds_size_dwords * 4u;
++		result.lane_local    = IsWaveLaneLocal(decoded, log ? &reason : nullptr, &uniform_loads, &workgroup) &&
+ 		                    !uniform_loads;
+ 		if (log) {
+ 			std::printf("LaneLocal CS %016llx: %s\n",
+@@ -1149,6 +1154,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
  	}
  
  	uint32_t vector_limit = 1u;
@@ -13062,7 +13507,7 @@ index 731fcc20..5e80025a 100644
  	for (const auto& cfg_block: cfg.blocks) {
  		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
  			if (index >= decoded.instructions.size()) {
-@@ -1160,6 +1162,22 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+@@ -1160,6 +1167,22 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
  				continue;
  			}
  			IncludeInstructionVectorRegisters(instruction, vector_limit);
@@ -13085,7 +13530,7 @@ index 731fcc20..5e80025a 100644
  		}
  	}
  
-@@ -1203,7 +1221,10 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+@@ -1203,7 +1226,10 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
  	}
  	{
  		result.blocks.front()->AddBranch(result.blocks.at(block_indices.at(cfg.blocks.front().id)));
@@ -13097,7 +13542,7 @@ index 731fcc20..5e80025a 100644
  		const auto    builtin = [&](IR::StageInputKind kind, uint32_t component = 0u) {
  			return IR::U32(
  			    entry_ir.Emit(IR::ValueOpcode::GetBuiltin,
-@@ -1495,6 +1516,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+@@ -1495,6 +1521,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
  				    static_cast<IR::ScalarReg>(options.input_info.vertex->start_instance_sgpr), base_instance);
  			}
  		}
@@ -13105,7 +13550,7 @@ index 731fcc20..5e80025a 100644
  	}
  	const bool flush_f32_inputs = options.stage == ShaderType::Compute &&
  	                             (options.input_info.compute->float_mode & 0x10u) == 0;
-@@ -1529,6 +1551,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+@@ -1529,6 +1556,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
  			translator.TranslateInstruction(instruction);
  		}
  		translator.AddBranchCondition(cfg_block, result.block_info[typed_index]);
@@ -13114,7 +13559,7 @@ index 731fcc20..5e80025a 100644
  	}
  	if (IR::ValidationEnabled()) {
 diff --git a/src/graphics/shader/recompiler/frontend/translate/Translate.h b/src/graphics/shader/recompiler/frontend/translate/Translate.h
-index 7bc12960..22115a0b 100644
+index 7bc12960..7f407f86 100644
 --- a/src/graphics/shader/recompiler/frontend/translate/Translate.h
 +++ b/src/graphics/shader/recompiler/frontend/translate/Translate.h
 @@ -30,6 +30,7 @@ struct TranslateOptions {
@@ -13125,6 +13570,23 @@ index 7bc12960..22115a0b 100644
  };
  
  IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& cfg,
+@@ -39,8 +40,14 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ // results in each lane depend on no lane outside its 32-lane half. On a host with 32-wide subgroups it
+ // runs one guest lane per invocation instead of two. reason: why not. uniform_loads: proven only with
+ // KYTY_LANE_LOCAL_UNIFORM_LOADS=1 (buffer loads taken as uniform; not used here: such a program keeps
+-// two lanes per invocation).
++// two lanes per invocation). workgroup: the compute workgroup, for LDS slots private to each lane
++// (addresses made from the local thread ID, no byte touched by two threads); without it LDS is refused.
++struct LaneLocalWorkgroup {
++	uint32_t threads[3] = {1, 1, 1};
++	uint32_t thread_ids = 0; // v0-v2 hold the local thread ID's x, y, z (ShaderComputeInputInfo::thread_ids_num)
++	uint32_t lds_bytes  = 0;
++};
+ bool IsWaveLaneLocal(const Decoder::Program& program, std::string* reason = nullptr,
+-                     bool* uniform_loads = nullptr);
++                     bool* uniform_loads = nullptr, const LaneLocalWorkgroup* workgroup = nullptr);
+ 
+ } // namespace Libs::Graphics::ShaderRecompiler::Frontend
 diff --git a/src/graphics/shader/recompiler/frontend/translate/Translator.h b/src/graphics/shader/recompiler/frontend/translate/Translator.h
 index 8ed4ea41..629ba92d 100644
 --- a/src/graphics/shader/recompiler/frontend/translate/Translator.h
@@ -16273,6 +16735,67 @@ index 8d1d2756..d3bf3879 100644
  	TestSnapshotRing();
  	if (g_failures != 0) {
  		std::printf("cp sequencer tests: %d failure(s)\n", g_failures);
+diff --git a/tests/LaneLocalTests.cpp b/tests/LaneLocalTests.cpp
+index 1a7a7892..74f764df 100644
+--- a/tests/LaneLocalTests.cpp
++++ b/tests/LaneLocalTests.cpp
+@@ -42,18 +42,23 @@ namespace {
+ 
+ using namespace Libs::Graphics::ShaderRecompiler;
+ 
+-// "yes" or the reason.
+-std::string Classify(std::span<const uint32_t> code) {
++// "yes" or the reason (with a workgroup of 64 threads, v0 their ID, 256 bytes of LDS).
++std::string Classify(std::span<const uint32_t> code, bool workgroup = false) {
+ 	Decoder::Program decoded;
+ 	Decoder::DecodeProgram(code, decoded);
+-	std::string reason;
+-	return Frontend::IsWaveLaneLocal(decoded, &reason) ? "yes" : reason;
++	std::string                  reason;
++	Frontend::LaneLocalWorkgroup group;
++	group.threads[0] = 64;
++	group.thread_ids = 1;
++	group.lds_bytes  = 256;
++	return Frontend::IsWaveLaneLocal(decoded, &reason, nullptr, workgroup ? &group : nullptr) ? "yes" : reason;
+ }
+ 
+ struct Case {
+ 	const char*           name;
+ 	const char*           refusal; // (empty: lane-local)
+ 	std::vector<uint32_t> code;
++	bool                  workgroup = false;
+ };
+ 
+ // EXEC narrowed first by v_cmpx_ne_u32 exec, 0, v0 unless said otherwise; L: the branch target.
+@@ -112,6 +117,19 @@ const Case Cases[] = {
+     {"half16", "V_READFIRSTLANE of a lane value", {0x7e020300, 0x7e040205, 0x64020404, 0x7e0c0501, 0xbf810000}},
+     // the same with v_add_f32
+     {"half32", "", {0x7e020300, 0x7e040205, 0x06020404, 0x7e0c0501, 0xbf810000}},
++    // (Without v_cmpx; LDS cases with the workgroup.) v_lshlrev_b32 v1, 2, v0; ds_write_b32 v1, v2;
++    // ds_read_b32 v3, v1 (a slot per thread)
++    {"lds_private", "", {0x34020082, 0xd8340000, 0x00000201, 0xd8d80000, 0x03000001, 0xbf810000}, true},
++    // the same without the workgroup
++    {"lds_unknown", "LDS", {0x34020082, 0xd8340000, 0x00000201, 0xd8d80000, 0x03000001, 0xbf810000}},
++    // the same reading offset:4 (the next thread's slot)
++    {"lds_neighbour", "LDS shared between threads", {0x34020082, 0xd8340000, 0x00000201, 0xd8d80004, 0x03000001, 0xbf810000}, true},
++    // ds_write_b32 v1, v2 offset:4 (the last thread's beyond 256 bytes)
++    {"lds_beyond", "LDS beyond", {0x34020082, 0xd8340004, 0x00000201, 0xbf810000}, true},
++    // v_cmpx_ne_u32 exec, 0, v0; v_lshlrev_b32 v1, 2, v0 (thread 0 keeps its old v1); ds_write_b32 v1, v2
++    {"lds_partial", "an LDS address not made", {0x7daa0080, 0x34020082, 0xd8340000, 0x00000201, 0xbf810000}, true},
++    // s_mov_b64 s[8:9], exec; the same; s_mov_b64 exec, s[8:9]; v_lshlrev_b32 v1, 2, v0; ds_write_b32 v1, v2
++    {"lds_restored", "", {0xbe88047e, 0x7daa0080, 0xbefe0408, 0x34020082, 0xd8340000, 0x00000201, 0xbf810000}, true},
+ };
+ 
+ } // namespace
+@@ -120,7 +138,7 @@ int main(int argc, char** argv) {
+ 	if (argc < 2) {
+ 		int failed = 0;
+ 		for (const auto& test: Cases) {
+-			const auto verdict = Classify(test.code);
++			const auto verdict = Classify(test.code, test.workgroup);
+ 			const bool pass    = *test.refusal == '\0' ? verdict == "yes" : verdict.find(test.refusal) != std::string::npos;
+ 			if (!pass) {
+ 				std::printf("FAIL %s: %s\n", test.name, verdict.c_str());
 diff --git a/tests/MemoryTrackerTests.cpp b/tests/MemoryTrackerTests.cpp
 index ba21e8cc..f3da2156 100644
 --- a/tests/MemoryTrackerTests.cpp
@@ -16556,7 +17079,7 @@ index aec59314..cc074e98 100644
                   [](CodegenOptions &o) { o.uniform_lane_reads = !o.uniform_lane_reads; });
    options_differ("short_f32_helpers",
 diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
-index 70000059..43189533 100644
+index 70000059..09183700 100644
 --- a/tests/ShaderRecompilerComputeTests.cpp
 +++ b/tests/ShaderRecompilerComputeTests.cpp
 @@ -2501,6 +2501,8 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
@@ -16568,7 +17091,19 @@ index 70000059..43189533 100644
      options.stage = ShaderType::Compute;
      compute.threads_num[0] = 64;
      compute.threads_num[1] = 1;
-@@ -59242,6 +59244,21 @@ int main(int argc, char **argv) {
+@@ -2530,6 +2532,11 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
+     }
+     options.input_info.compute = &compute;
+     options.wave_size = 64;
++    // KYTY_CORPUS_SUBGROUPS32=1: a host whose compute subgroups are 32 wide (NVIDIA), where
++    // KYTY_LANE_LOCAL and KYTY_WAVE64_WARPS apply.
++    if (const char *fixed = std::getenv("KYTY_CORPUS_SUBGROUPS32"); fixed != nullptr && *fixed == '1') {
++      ShaderRecompiler::SetHostComputeSubgroups32(true);
++    }
+     // KYTY_CORPUS_DUMP_IR=1: the IR before resource tracking goes to stdout (with KYTY_DUMP_STDOUT=1),
+     // also for a shader the tracker then rejects.
+     if (const char *dump = std::getenv("KYTY_CORPUS_DUMP_IR"); dump != nullptr && *dump == '1') {
+@@ -59242,6 +59249,21 @@ int main(int argc, char **argv) {
      BdaWriteTests::RunAll(&vulkan);
      return 0;
    }

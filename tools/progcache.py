@@ -89,11 +89,24 @@ def records(path):
         c.pos = start + HEADER + size
 
 
+def spirv_instructions(spirv):
+    words = struct.unpack("<%dI" % (len(spirv) // 4), spirv)
+    i, count = 5, 0
+    while i < len(words) and words[i] >> 16:
+        count += 1
+        i += words[i] >> 16
+    return count
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cache", default="run-hybrid/_PipelineCache/PPSA30630.programs.bin")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list")
+    # find-lines N [N ...]: programs whose SPIR-V has about N instructions (a GPU Trace's SPIR-V line
+    # count is the instruction count plus a few header lines), to name a trace's shaders.
+    fl = sub.add_parser("find-lines")
+    fl.add_argument("lines", type=int, nargs="+")
     ex = sub.add_parser("extract")
     ex.add_argument("hash")
     ex.add_argument("outdir")
@@ -111,6 +124,18 @@ def main():
             words = perms.get(s["digest"], [])
             print(f"{k['hash']:016x} stage {k['stage']} code {len(k['code']) // 4} words, "
                   f"{len(words)} permutations, SPIR-V words {words}")
+        return
+    if args.cmd == "find-lines":
+        names = {s["digest"]: s["key"] for s in sources}
+        for r in recs:
+            if r["kind"] != PERMUTATION or r["digest"] not in names:
+                continue
+            count = spirv_instructions(r["spirv"])
+            for want in args.lines:
+                if abs(count - want) <= 12:
+                    k = names[r["digest"]]
+                    print(f"{want} lines: {k['hash']:016x} stage {k['stage']} cursor {r['cursor']}, "
+                          f"{count} instructions, {len(r['spirv']) // 4} words")
         return
     want = int(args.hash, 16)
     out = Path(args.outdir)

@@ -127,6 +127,13 @@ rem hybrid-run248): ~222k written spans per 10 s compared with the normal path, 
 rem alternating, last 60 s (ab-group-r1/r2): 57.4/58.6 -> 59.1/59.4 fps, game frame p95 20.6/19.8 -> 19.5/19.2
 rem ms, frames over one vblank 155/83 -> 56/37. Set KYTY_DISPATCH_GROUP=0 to turn it off.
 if not defined KYTY_DISPATCH_GROUP set "KYTY_DISPATCH_GROUP=1"
+rem Lane-local compute (chenxiao07's KYTY_LANE_LOCAL, in Kyty; FastballX added LDS slots private to each lane to
+rem its proof): a wave64 program proven not to read other lanes runs one guest lane per host thread, any
+rem workgroup size. 63 of 89 compute programs to the menu (hybrid-run255). The substitution screen's light
+rem shader cs:0x3883335b (384-thread groups, spills to per-lane LDS) went 3.45 -> 2.56 ms a dispatch, that
+rem screen's GPU frame 32.5 -> 26.8 ms (cap-194357 -> cap-213650, different sessions). Changes the shader cache
+rem key: the first start after switching recompiles every shader. Set KYTY_LANE_LOCAL=0 to turn it off.
+if not defined KYTY_LANE_LOCAL set "KYTY_LANE_LOCAL=1"
 
 if exist "%~dp0kyty-preset.cmd" (
     call "%~dp0kyty-preset.cmd"
