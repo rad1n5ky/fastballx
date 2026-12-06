@@ -2,6 +2,44 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-05 – Which slow scenes are GPU-bound, and what a draw's commit costs (A2 sizing)
+
+**Per capture** (hybrid-run252-user and run250-user, F12 captures; medians from pace.csv and cp-frames.csv):
+
+| Capture | Frame (med / p95) | GPU busy | CP busy | CP idle | Bound by |
+|---|---|---|---|---|---|
+| 193501 | 17.0 / 33.6 ms | 9.9 ms | 23.0 ms | 0.1 ms | CP |
+| 193630 | 16.7 / 33.3 | 13.7 | 16.6 | 0.3 | CP, near 60 fps |
+| 193715 | 33.3 / 34.1 | 14.7 | 30.2 | 0.1 | CP (draws 13.3 ms, dispatches 11.2 ms) |
+| 194248 | 16.8 / 33.6 | 21.9 | 21.5 | 0.3 | both; plus 12.5 ms/frame in fault handlers |
+| 194357 (wide shot) | 33.4 / 33.7 | **32.5** | 23.9 | 9.3 | **GPU** |
+| 194658 (substitute screen) | 16.7 / 33.5 | 18.0 | 14.2 | 5.1 | faults: 59.7 ms/frame in fault handlers |
+
+**The wide shot is GPU-bound.** Its GPU profile (6 pass-stamped frames every 2 s) is 21.2 ms of compute
+segments and 11.6 ms of render passes a frame. `cs:0x3883335bdf871ce5` alone takes **6.9 ms**: 2 dispatches a
+frame at 3.4 ms each, 17.7 % of GPU time, the same in every measured frame. Then `6aff9a78` 3.6 ms (112
+dispatches), `17052baf` 2.0 ms, `f7c13e41` 2.0 ms. `3883335b` is 1,980 guest dwords and 69,129 SPIR-V words
+(13.7k instructions: 4.6k bitcasts, 1.6k phis, 950 selects, 876 extended math, 374 ballots), with no `OpSwitch`
+(`tools/spv_ops.py`). So it is not the indexed-register ladder of `17052baf` (324 switches). Why it takes
+3.4 ms needs a shader profile of the wide shot (Nsight GPU Trace, with the player).
+
+**What a draw's commit costs** (hybrid-run254, menu, diagnostics build, `KYTY_CP_COMMIT_STATS=steps`,
+`KYTY_CP_GAP_STATS=1`; ~1,200 draws a frame; diagnostics add about 0.7 µs a draw):
+- 81 % of draws start a draw run, so `KYTY_DRAW_RUN` continues only 16 %. Why they start: the pipeline changed
+  58 %, the structure 28 %, the rendering instance 12 %. 390k of 523k draws per 10 s are runs of one.
+- A starting draw costs 11.2 µs, a continuation 4.5 µs. Phases of a starting draw, in µs: buffers 2.01
+  (read-binding misses 1.08, hits 0.48), prepare bindings 1.69 (textures 1.40), commit bindings 1.68, emit 1.26
+  (draw-run record 0.70), programs 0.95, images 0.84 (views 0.80), vertex/index 0.73, targets 0.46, attachment
+  acquisition 0.44, FindBuffers 0.43, setup 0.31, post 0.25, pipeline 0.17.
+- The part a second thread could take without touching the caches is the descriptor list, push constants and
+  the descriptor push or set (`cbbuild` + `cbpushconst` + `cbdescriptors`, 1.3 µs of a 13.4 µs pipeline start),
+  plus the small emit steps: about 10-15 % of draw time. Everything else is the buffer cache, texture cache,
+  tracker and memos that the draw-prep workers deliberately leave to the CP (`bindingPlan.h`): the workers
+  already do every pure part (P4b). Parallel recording of whole draws needs those caches to be safe across
+  threads.
+- The threads have room: in the wide shot the CP recorder thread spends ~20 % of its time in the driver and
+  the rest spinning or waiting; DrawPrep#1/#2 mostly spin.
+
 ## 2026-12-05 – Dispatch grouping built and on (`KYTY_DISPATCH_GROUP=1`)
 
 Design and findings: [dispatch-batching.md](dispatch-batching.md), section "As built".
@@ -42,8 +80,9 @@ atomics now get exact dword spans. This also narrows what the normal path marks 
   - The player could not reproduce it (hybrid-run252-user). `tools/hang_dump.sh <out>` attaches cdb
     non-invasively and prints every thread's stack, for the next freeze; it was tested on a live menu run.
 
-**Wide shot** (cap-194357, hybrid-run252-user): 30.1 fps, CP-bound. `tools/cp_frames_compare.py` gives the
-median per CP frame, against the morning's wide shot without grouping (cap-164129):
+**Wide shot** (cap-194357, hybrid-run252-user): 30.1 fps, **GPU-bound** (corrected in the entry above; this
+entry first said CP-bound). `tools/cp_frames_compare.py` gives the median per CP frame, against the morning's
+wide shot without grouping (cap-164129):
 
 | | before | after |
 |---|---|---|
@@ -53,13 +92,14 @@ median per CP frame, against the morning's wide shot without grouping (cap-16412
 | disp.emit | 1.07 ms | 0.68 ms |
 | commit (draws) | 12.9 ms | 11.7 ms |
 
-- GPU busy is 13.1 ms median, so the GPU is not the limit.
+- ~~GPU busy is 13.1 ms median, so the GPU is not the limit.~~ Wrong: the capture's pace.csv gives GPU busy
+  32.5 ms median, and the CP is idle 9.3 ms a frame (entry above).
 - CP split: draws about 70 % (~2,270 draws a frame, about 7 µs each), dispatches about 28 %; the grouping's own
   append and flush are 5.4 %.
 - Gameplay coverage per 10 s: about 165k dispatches grouped; not grouped: 138k from address-memory (BDA)
   programs and 77k with images.
 - Even with dispatches at zero cost, the draws alone (~16.6 ms) fill the 16.7 ms budget. So 60 fps in the wide
-  shot needs the draw side: A2 (parallel recording), since A1 is blocked (entry below).
+  shot needs the draw side too, once the GPU is under 16.7 ms.
 
 ## 2026-12-05 – A1 and dispatch batching measured (nothing built)
 
