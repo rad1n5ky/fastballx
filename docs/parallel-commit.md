@@ -1,6 +1,7 @@
 # Parallel commit (A2, full version): taking the cache work off the command thread
 
-Status 2026-12-05: investigation and design, nothing built. Evidence: the player's captures cap-20261205-213620
+Status 2026-12-07: stage 0 (measurement) and stage 1 (worker-readable binding memo and tracker, with a verify
+mode) built; see their sections. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
 (wide shot) and cap-20261205-213650 (substitution screen) of hybrid-run256-user, CP sampler profile
 (`tools/cp_profile.py`), menu commit steps of hybrid-run254 (`KYTY_CP_COMMIT_STATS=steps`).
 
@@ -222,6 +223,63 @@ are cheap (0.8 % of draws, 1.9 % of draw time). On the GPU, uploads, buffer copi
 the frame (gpuops, 6 frames). The host-side copy, `wait.ReadMemory` 65 ms per second, also costs. The obvious
 question is whether these images really change every frame, or whether GPU-rendered targets are being taken for
 CPU-dirty ones. That is a separate fix from parallel commit.
+
+## Stage 1 (built, 2026-12-07): the binding memo and the tracker are readable from workers
+
+What changed (Kyty, `cache/bindingProbe.h`, switch `KYTY_BINDING_PROBE`, off by default):
+
+- **Tracker:** `MemoryTracker::ProbeDirty` reads a range's dirty bits from any thread as one consistent snapshot,
+  together with the signature it describes. Tracker regions are never freed, so reading them was already safe.
+  What was missing is consistency: a transition takes the region lock, advances the serial, changes the bits and
+  republishes the mirrors before it unlocks. So the probe reads the mirrors between two equal signatures and only
+  while no lock of the range is held (`TrackingSpinLock::IsLocked`).
+- **Binding memo:** each slot has a sequence word in its two spare bytes, so the table stays at 64 bytes a slot.
+  The CP's writes (`PublishBindingMemo`, plus the in-place epoch and clean updates) store every field atomically
+  between an odd and an even sequence value. A reader never takes a half-written slot.
+- **`BufferCache::ProbeReadBinding`** (any thread, changes nothing) answers what the CP's read binding would do
+  now:
+  - a cache-buffer hit (buffer, offset), a stream-copy hit of this tick, a stream-copy decision for a miss, or a
+    miss the CP must resolve;
+  - with a certificate: the tracker signature, the sync epoch, and the buffer-structure epoch or scheduler tick.
+  The shared-buffer test (`IsShared`) was already lock-free.
+- **Verify mode** (`KYTY_BINDING_PROBE=verify|exit`):
+  - the draw-prep workers probe every plain read binding of the draws they prepare (`StagePlan::probes`);
+  - the CP checks each certificate at the binding and compares the probe with its own lookup;
+  - a disagreement while a guest write fault dirtied the range during the CP's own lookup counts as a race, as in
+    the memo verify modes.
+  Results are unchanged; nothing uses a probe yet. The buffer registry (`FindBuffer`) and deferred reclamation are
+  not needed yet: a probe passes the buffer pointer along without reading it. They come with the stages that read
+  buffers on workers.
+
+Evidence:
+- Unit test `--binding-epoch-memo-only` passes with probe predictions and agreements at every step (stream hit,
+  racing stream hit, stream decision after an epoch and after a tick, cache-buffer hit, cross-epoch hit, misses
+  after a GPU write, a write fault, a join and a hot page). It passes with the memo on, in its verify mode, with
+  cross-epoch off, with the memo off, and with the hot tier live.
+- Menu, hybrid-run261 (`KYTY_BINDING_PROBE=verify`, ~100 s): **49.5 million held probes agreed, 0 mismatches,
+  0 races.** The first run (hybrid-run260, before the race rule) had 2 disagreements in ~30 million. Both were
+  cache-buffer hits on small per-frame ranges that the CP turned into stream copies, which is the guest-fault race
+  the rule now classifies.
+- Cost with the switch off (hybrid-run262 against hybrid-run257, menu, `KYTY_RUN_STATS=1`): draw commit 8.6-8.8 µs
+  against 9.2-9.5 µs before, 1,205 draws a frame in both. No cost is visible (session noise).
+
+What the workers could already answer, a steady menu window:
+
+| | Share |
+|---|---|
+| CP memo hits answered by a probe whose certificate still held | 86-88 % |
+| CP stream copies answered (a stream decision whose certificate held) | 97 % |
+| Probes by kind: stream decision / stream hit / cache-buffer hit / miss / abstain | 49 % / 34 % / 17 % / 0.8 % / 0.2 % |
+| Certificates still holding at the binding: stream decisions / cache-buffer hits / stream hits | 99.7 % / 88 % / 78 % |
+
+Stream hits lose their certificate most often because the tick moves between preparation and commit (a
+submission). That does not matter for stage 2: a worker making its own stream copy needs only the decision, which
+holds 99.7 % of the time. Abstentions: 0.2 % (small ranges in shared buffers, a held region lock, a slot being
+rewritten).
+
+Next: stage 2, the stream copies on the workers. Per-worker stream-ring segments, a deferred host copy logged by
+the worker, and the CP checking the decision's certificate (the tracker signature) instead of deciding. The
+draw-prep workers then also need probes for dispatches, which they do not prepare plans for yet.
 
 ## Alternative kept in view
 

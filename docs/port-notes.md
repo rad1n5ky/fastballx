@@ -2,6 +2,20 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-07 – Parallel commit stages 0 and 1: run statistics, worker-readable binding memo (`KYTY_BINDING_PROBE`)
+
+Details and numbers: [parallel-commit.md](parallel-commit.md).
+- **Stage 0** (`KYTY_RUN_STATS=1`, player run hybrid-run259-user). Wide shot: 23.8 ms of draw and dispatch commit
+  a frame, 89 % of it in runs of 16+ ops between hard ordering points. Substitution screen: 18.8 ms and 82 %.
+  ~94 % of draws make stream copies, and almost none is a pure cache hit.
+- **Side finding:** the substitution screen re-uploads ~88 MB of images a frame (3.4 GB/s, 2.2 GB/s through the
+  tiler), costing ~1.7 ms of GPU a frame. Not looked into yet.
+- **Stage 1**: the draw-prep workers can read the binding memo (a per-slot sequence word) and the tracker
+  (`MemoryTracker::ProbeDirty`, a consistent lock-free snapshot) without locks. `KYTY_BINDING_PROBE=verify`
+  compares their answers with the CP's. Menu (hybrid-run261): 49.5 million agreements, 0 mismatches. The
+  workers answered 86-88 % of the CP's memo hits and 97 % of its stream copies. No cost with the switch off
+  (hybrid-run262).
+
 ## 2026-12-05 – Nsight traces of both slow scenes; lane-local compute with per-lane LDS (`KYTY_LANE_LOCAL=1`, on)
 
 **Nsight GPU Trace** (launched through the Nsight MCP server with `work/scratch/nsight-env.json`; traces in
