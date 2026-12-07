@@ -168,6 +168,61 @@ New order:
 
 The wide shot with the player decides the numbers.
 
+## Stage 0 results: wide shot and substitution screen (hybrid-run259-user, 2026-12-07)
+
+The player stayed on each scene and pressed F12 there (substitution screen: cap-20261207-114150, RunStats windows
+11:41:57-11:42:17; wide shot: cap-20261207-114246, windows 11:42:57-11:43:07). One 10-s window of each:
+
+| | Menu | Substitution | Wide shot |
+|---|---|---|---|
+| Frames in 10 s | 573 | 379 | 377 |
+| Draw + dispatch time a frame (CP thread) | - | 18.8 ms (draws 13.4, dispatches 5.5) | 23.8 ms (draws 15.0, dispatches 8.8) |
+| Draws a frame, time each | 1,206, 9.2 µs | 1,678, 8.0 µs | 2,028, 7.4 µs |
+| Dispatches a frame, time each | 2,091, 1.9 µs | 3,299, 1.7 µs | 7,088, 1.2 µs |
+| Hard points a frame (`WaitRegMem` + `WriteData`) | 177 + 78 | 296 + 248 | 184 + 115 |
+| Time in runs of 256+ ops between hard points | 71.9 % | 61.8 % | 75.7 % |
+| Time in runs of 16+ ops between hard points | 87.5 % | 81.6 % | 89.0 % |
+| Draws with a memo miss / a stream copy | 95 % / 94 % | 95 % / 94 % (4.1 / 3.8 each) | 95 % / 93 % (3.8 / 3.5 each) |
+| Draws with a buffer sync (share of draw time) | 26 % | 23 % (31 %) | 24 % (37 %) |
+| Draws with an image lookup / layout change | 5.7 % / 4.6 % | 8.5 % / 6.8 % | 6.2 % / 4.4 % |
+| Pure-hit draws (share of draw time) | 2.8 % (0.4 %) | 2.9 % (0.5 %) | 3.4 % (0.6 %) |
+| Pure-hit dispatches (share of dispatch time) | 76 % (26 %) | 81 % (33 %) | 86 % (37.5 %) |
+| Buffer syncs per syncing dispatch | 5.5 | 5.4 | 5.9 |
+
+What it says:
+
+- **The gameplay scenes look like the menu, only more so.** Runs are long: 82-89 % of the draw and dispatch
+  time sits in runs of 16 or more ops between hard ordering points, most of it in runs of 256+. Chunks of 32-64 ops
+  fit. The substitution screen has twice the hard points of the wide shot (545 a frame) and many runs of 4-7 ops
+  (10 % of its time), probably one per player portrait. Those stay serial.
+- **Almost every draw makes stream copies and misses the memo, in every scene.** So the stream copy on the
+  workers (stage 2 of the new order) is still what opens draws to parallel commit. Hits alone (stage 3) would move
+  only dispatches.
+- **Pure-hit dispatches are a third of dispatch time:** 1.8 ms a frame on the substitution screen and 3.3 ms in
+  the wide shot.
+- **"Buffer sync" counts calls, not uploads.** `RunStats` notes it at the top of `BufferCache::SynchronizeBuffer`,
+  before its early returns: shared buffers, `RelaxedNothingToUpload`, the written-sync skip and range-memo clean
+  hits. The capture counters show what actually moved: 3.2 MB of buffer uploads a frame on the substitution screen
+  and 4.9 MB in the wide shot, against ~6,300 sync calls a frame in the wide shot (the dispatches' 5.9 per
+  syncing dispatch). Most calls end in those checks, and the checks only read tracker state. A worker can run them
+  from stage 1's readable tracker. Only a real upload is an ordered effect that stops a chunk.
+- **What each stage reaches (wide shot, lower bounds).** Draws with no buffer sync, image lookup, image upload or
+  layout change hold at least 44 % of draw time (6.6 ms). Pure-hit dispatches hold 3.3 ms. Stages 1-3 therefore
+  open about 10 ms of the 23.8 ms, and the substitution screen about 7.6 of 18.8 ms. With 3 workers that saves
+  roughly 5-7 ms of CP time a frame, before chunking overhead. The read-only sync checks (above) push the reach up
+  to most of the remaining dispatch time. The rest (real uploads, image lookups, layout changes) needs stage 4.
+
+The order stands: (1) worker-readable caches, tracker included; (2) stream copies and their memo misses on the
+workers; (3) hits plus the read-only buffer-sync checks; (4) real uploads, image lookups and layouts; then
+fragments and scheduling.
+
+**Side finding: the substitution screen re-uploads 88 MB of images a frame.** `ImageUploadBytes` runs at a steady
+3.4 GB/s on that screen (2.2 GB/s through the tiler), against 0.64 GB/s in the wide shot. On the CP the uploads
+are cheap (0.8 % of draws, 1.9 % of draw time). On the GPU, uploads, buffer copies and detiling cost ~1.7 ms of
+the frame (gpuops, 6 frames). The host-side copy, `wait.ReadMemory` 65 ms per second, also costs. The obvious
+question is whether these images really change every frame, or whether GPU-rendered targets are being taken for
+CPU-dirty ones. That is a separate fix from parallel commit.
+
 ## Alternative kept in view
 
 The mirror bindings of A1 (big-gains-plan.md) would delete most of the buffer-cache work instead of spreading it.
