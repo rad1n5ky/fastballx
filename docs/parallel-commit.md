@@ -290,9 +290,11 @@ draw-prep workers then also need probes for dispatches, which they do not prepar
 without its own public symbol gets the name of the function placed before it. In the CP sampler and the F12
 captures, `PageManager::Impl::UpdateRegionWatchers<0,1,0>` between `ExecuteOp` and `DispatchDirect` is really the
 dispatch handler, not page protection (it looked like 15-20 % of the CP). The wide-shot capture
-cap-20261207-114150, read correctly: draws (`DrawPrep::Engine::Commit`) 53 % of the CP's busy samples, dispatches
-22.5 %, the whole read-binding path (`ObtainReadBindingMemo`) 7.5 %, the stream ring itself 0.2 %. So moving the
-stream copies saves little CP time on its own. What it does is remove the side effect that 94 % of draws had.
+cap-20261207-114246, read correctly: the CP is busy 99.6 % of the time; draws (`DrawPrep::Engine::Commit`) 49 % of
+it, dispatches 29.5 %, the whole read-binding path (`ObtainReadBindingMemo`) 8.5 %. The substitution screen
+(cap-20261207-114150): draws 53 %, dispatches 22.5 %, read bindings 7.5 %, the stream ring itself 0.2 %. So moving
+the stream copies saves little CP time on its own. What it does is remove the side effect that 94 % of draws had.
+`KYTY_DEBUG_LINES=ON` (below) builds a DLL whose samples are named correctly.
 
 What changed (Kyty, `cache/workerStream.h`, switch `KYTY_WORKER_STREAM=1|verify`, off by default):
 

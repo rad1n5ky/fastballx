@@ -7,6 +7,10 @@ rem Variants in use:
 rem   opt     -DKYTY_MARCH=x86-64-v3 -DKYTY_EMULATOR_IPO=ON
 rem   pgogen  the same + -DKYTY_PGO_GENERATE=ON (instrumented; run with KYTY_PGO_FILE=<file.profraw>)
 rem   pgo     the same as opt + -DKYTY_PGO_USE=<file.profdata>
+rem   prof    the release options (opt + -DKYTY_PGO_USE=C:/fbx/work/pgo/kyty.profdata) + -DKYTY_DEBUG_LINES=ON:
+rem           line tables, so CP samplers and F12 captures name internal and inlined functions (the release
+rem           PDB has public symbols only and credits them to a neighbour). Copy its kyty_gpu.dll/.pdb into
+rem           run-hybrid for a profiling run; py -3 -I tools/make_run_hybrid.py puts the release DLL back.
 rem PGO profiles match functions by name, and clang-cl names functions in anonymous namespaces after the
 rem source path, so every variant configures from the same path (C:/fbx/refs/kyty-int21, KYTY_PGO_SOURCE_DIR).
 rem The options are compile options, not CMAKE_CXX_FLAGS: Kyty's codegen version (shader cache key) stays.

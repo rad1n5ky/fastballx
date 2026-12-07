@@ -1,8 +1,29 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 699a5ab8..e338649d 100644
+index 699a5ab8..ed8b4893 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -502,6 +502,23 @@ add_custom_command(
+@@ -284,6 +284,20 @@ elseif(KYTY_PGO_USE)
+ 	message(STATUS "PGO: optimizing with ${KYTY_PGO_USE}")
+ endif()
+ 
++# KYTY_DEBUG_LINES (FastballX profiling builds, tools/build_kyty_variant.cmd): line tables and function
++# records for Kyty's own targets, so samplers name every function, internal and inlined ones too.
++# Without them the PDB holds only public symbols, and a sampled frame in an internal function takes the
++# name of the public one placed before it. A compile option (codegen version unchanged); like /Z7 it renames
++# some lambdas for PGO, so those lose their profile data in such a build. Off for releases.
++option(KYTY_DEBUG_LINES "Line tables for profiling builds (clang)" OFF)
++if(KYTY_DEBUG_LINES)
++	if(NOT CLANG)
++		message(FATAL_ERROR "KYTY_DEBUG_LINES needs clang or clang-cl")
++	endif()
++	add_compile_options(-gline-tables-only)
++	message(STATUS "Debug line tables: on (profiling build)")
++endif()
++
+ add_subdirectory("${KYTY_SOURCE_DIR}/common" "${CMAKE_CURRENT_BINARY_DIR}/common")
+ 
+ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
+@@ -502,6 +516,23 @@ add_custom_command(
  )
  list(APPEND kyty_emulator_src "${gpu_mesh_indirect_header}")
  
