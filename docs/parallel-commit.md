@@ -260,6 +260,9 @@ Evidence:
   0 races.** The first run (hybrid-run260, before the race rule) had 2 disagreements in ~30 million. Both were
   cache-buffer hits on small per-frame ranges that the CP turned into stream copies, which is the guest-fault race
   the rule now classifies.
+- Gameplay, the player's run hybrid-run263-user (`KYTY_BINDING_PROBE=verify`, menu and ~70 s of the tutorial
+  pitch): **86 million held probes agreed, 0 mismatches, 0 races.** In gameplay the workers answered 82-85 % of
+  the CP's memo hits and 96-97 % of its stream copies. Stream decisions held 98-99 % of the time.
 - Cost with the switch off (hybrid-run262 against hybrid-run257, menu, `KYTY_RUN_STATS=1`): draw commit 8.6-8.8 µs
   against 9.2-9.5 µs before, 1,205 draws a frame in both. No cost is visible (session noise).
 
