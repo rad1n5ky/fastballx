@@ -124,6 +124,50 @@ Each stage is a Kyty patch-queue change with an on/off switch and a verify mode.
 (no player needed) and in the wide shot with the player. Stages 1-2 take days each. Stages 3-5 are the bulk
 (weeks), and stage 4 (layouts) has the most new logic.
 
+## Stage 0 results: menu (hybrid-run257, `KYTY_RUN_STATS=1`)
+
+`KYTY_RUN_STATS=1` (Kyty `drawPrep/runStats.h`, off by default, one branch per hook when off) prints a block
+every 10 s on the GPU thread. Menu, steady 10-s window, 573 frames (the timers add ~1 µs per op):
+
+- **Runs are long.** Hard ordering points per frame: `WaitRegMem` 177, `WriteData` 78, `Flip` 1. Between them,
+  31 work ops per run on average. Share of draw and dispatch time by run length:
+
+  | Run length | 1-15 | 16-63 | 64-255 | 256+ |
+  |---|---|---|---|---|
+  | between hard points | 12.5 % | 7.6 % | 8.1 % | **71.9 %** |
+  | between soft points too | 21.7 % | 7.8 % | 46.6 % | 23.8 % |
+
+  Soft points (310 partial flushes, 240 RELEASE_MEM, 179 cache writebacks a frame) are GPU-timeline barriers. A
+  chunk can carry them as barriers in its fragment, so the hard points are the ones that matter: chunks of 16-64
+  ops cover ~80 % of the time.
+- **Draws (1,206 a frame, 9.2 µs each with timers): nearly every draw changes shared state.**
+  - 95 % miss the binding memo (4.4 misses each).
+  - 94 % make stream copies of CPU-written ranges (4.0 each). These are per-draw constants the game writes every
+    frame.
+  - 26 % synchronize a cache buffer, 5.7 % do a full image lookup, 4.6 % change an image layout.
+  - Only 2.8 % of draws (0.4 % of draw time) are pure cache hits.
+- **Dispatches (2,091 a frame, 1.85 µs each):** 76 % are pure hits (26 % of dispatch time). The other 24 % carry
+  74 % of dispatch time: memo misses, stream copies (2.9 each), buffer syncs (5.5 each). 2.3 % write buffers.
+
+**What this changes in the plan.**
+- Stage 2 as written (hits on the workers) would gain almost nothing for draws, because draws have no hit-only
+  path.
+- The dominant side effect is the stream copy. It is also the easiest one to move:
+  - it reserves ring space, records a memo that is only valid for the current tick, and queues a host copy that
+    the recorder already performs (`KYTY_STREAM_COPY_DEFER`);
+  - it leaves the tracker as it was (the pages stay CPU-dirty and unprotected).
+- With a stream-ring segment per worker and a worker-side "is this range CPU-dirty" query (the tracker's
+  lock-free mirror), a worker can take a draw's stream copies itself.
+
+New order:
+1. Worker-readable caches (stage 1, unchanged).
+2. Per-worker stream copies and the memo misses they come from (formerly part of stage 3).
+3. Hits (formerly stage 2).
+4. Buffer syncs and the rest of stage 3.
+5. Then stages 4-5.
+
+The wide shot with the player decides the numbers.
+
 ## Alternative kept in view
 
 The mirror bindings of A1 (big-gains-plan.md) would delete most of the buffer-cache work instead of spreading it.

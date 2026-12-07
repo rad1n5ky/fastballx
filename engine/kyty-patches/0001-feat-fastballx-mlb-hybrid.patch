@@ -1091,7 +1091,7 @@ index 4babcd5f..c6db13eb 100644
  // Every record starts with the ring's header; ring.op is always CommandStream::Op::Count ("not a
  // recorder packet": the op ring reuses the CP recorder's ring and its Wrap records).
 diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
-index 3b0cb99a..0c6f1e2a 100644
+index 3b0cb99a..bb0cdf52 100644
 --- a/src/graphics/guest_gpu/graphicsRun.cpp
 +++ b/src/graphics/guest_gpu/graphicsRun.cpp
 @@ -25,6 +25,7 @@
@@ -1102,15 +1102,18 @@ index 3b0cb99a..0c6f1e2a 100644
  #include "graphics/host_gpu/renderer/cpCommit.h"
  #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
  #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
-@@ -34,6 +35,7 @@
+@@ -32,8 +33,10 @@
+ #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+ #include "graphics/host_gpu/renderer/drawPrep/packetClass.h"
  #include "graphics/host_gpu/renderer/drawPrep/repeatTrace.h"
++#include "graphics/host_gpu/renderer/drawPrep/runStats.h"
  #include "graphics/host_gpu/renderer/eopTimestamps.h"
  #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
 +#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
  #include "graphics/host_gpu/renderer/render.h"
  #include "graphics/host_gpu/renderer/renderContext.h"
  #include "graphics/host_gpu/renderer/sync.h"
-@@ -123,6 +125,21 @@ static bool NativeIndirectEnabled() {
+@@ -123,6 +126,21 @@ static bool NativeIndirectEnabled() {
  	return enabled;
  }
  
@@ -1132,7 +1135,7 @@ index 3b0cb99a..0c6f1e2a 100644
  // KYTY_INDIRECT_DRAW_INDEX (default on; =0 off): DRAW_(INDEX_)INDIRECT_MULTI with DRAW_INDEX_ENABLE
  // has the CP write each record's index into the user SGPR at DRAW_INDEX_LOC before that record
  // draws. Kyty ignored it, so every record saw the SGPR's previous value: Wolverine's title mesh
-@@ -510,12 +527,45 @@ bool GuestGpu::DeferredLabelSuperseded(uint64_t address, uint64_t tick) {
+@@ -510,12 +528,45 @@ bool GuestGpu::DeferredLabelSuperseded(uint64_t address, uint64_t tick) {
  	Common::LockGuard lock(m_queue_mutex);
  	for (const auto& label: m_deferred_labels) {
  		if (label.address == address && label.tick == tick) {
@@ -1179,7 +1182,7 @@ index 3b0cb99a..0c6f1e2a 100644
  void GuestGpu::DropCpVisibleLabels(uint64_t address, uint64_t size) {
  	if (!m_cp_visible_labels.load(std::memory_order_relaxed) || !HasDeferredLabels()) {
  		return;
-@@ -1728,6 +1778,10 @@ void GuestGpu::ThreadRun(void* data) {
+@@ -1728,6 +1779,10 @@ void GuestGpu::ThreadRun(void* data) {
  			const CpGaps::Scope gap(CpGaps::Cat::Slice);
  			complete = gpu->Process(submission);
  		}
@@ -1190,7 +1193,7 @@ index 3b0cb99a..0c6f1e2a 100644
  		HangWatchdog::NoteQueue(
  		    submission.queue_id, submission.sequence,
  		    complete ? "complete"
-@@ -1802,6 +1856,7 @@ bool GuestGpu::Process(Submission& submission) {
+@@ -1802,6 +1857,7 @@ bool GuestGpu::Process(Submission& submission) {
  		CommitStats::OnFrameBoundary();
  		CpGaps::NoteFrame();
  		Common::PrepPhases::NoteFrame();
@@ -1198,7 +1201,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	}
  	if (first_slice && RepeatTrace::Enabled()) {
  		// KYTY_CP_REPEAT_TRACE: a guest frame starts with the processor reset after
-@@ -1932,6 +1987,7 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
+@@ -1932,6 +1988,7 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
  			CommitStats::OnFrameBoundary();
  			CpGaps::NoteFrame();
  			Common::PrepPhases::NoteFrame();
@@ -1206,7 +1209,7 @@ index 3b0cb99a..0c6f1e2a 100644
  		}
  	}
  	cp.BufferInit();
-@@ -2223,13 +2279,18 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
+@@ -2223,13 +2280,18 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
  		if (SyncEpoch::Enabled() &&
  		    DrawPrep::AdvancesSyncEpoch(packet_header & ~1u, packet + 1, remaining_dw)) {
  			m_epoch_pending = true;
@@ -1226,7 +1229,7 @@ index 3b0cb99a..0c6f1e2a 100644
  		}
  		if (m_packet_hook) [[unlikely]] {
  			// Window fences commit every pending draw before their handler runs.
-@@ -2666,9 +2727,15 @@ void CommandProcessor::ValidateIndirectSource(const DrawIndirectSource& source)
+@@ -2666,9 +2728,15 @@ void CommandProcessor::ValidateIndirectSource(const DrawIndirectSource& source)
  	}
  }
  
@@ -1243,7 +1246,7 @@ index 3b0cb99a..0c6f1e2a 100644
  bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
  	if (!NativeIndirectEnabled() || !GuestRange {source.args_addr, source.ArgsSize()}.Valid() ||
  	    (source.count_addr != 0 && !GuestRange {source.count_addr, sizeof(uint32_t)}.Valid())) {
-@@ -2681,7 +2748,20 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
+@@ -2681,7 +2749,20 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
  	};
  	if (!gpu_owned(source.args_addr, source.ArgsSize()) &&
  	    (source.count_addr == 0 || !gpu_owned(source.count_addr, sizeof(uint32_t)))) {
@@ -1265,7 +1268,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	}
  	if (!source.indexed) {
  		source.index_base_addr     = 0;
-@@ -2709,6 +2789,7 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
+@@ -2709,6 +2790,7 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
  
  	if (!m_renderer.GetRenderExecutor().DrawIndirectNative(m_submit_id, CurrentBuffer(), source)) {
  		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawIndirectFallback);
@@ -1273,7 +1276,7 @@ index 3b0cb99a..0c6f1e2a 100644
  		return false;
  	}
  	if (source.count_addr == 0) {
-@@ -2916,7 +2997,71 @@ static void WriteDrawIndexSgpr(HW::Shader* shaders, uint32_t encoded_sgpr, uint3
+@@ -2916,7 +2998,71 @@ static void WriteDrawIndexSgpr(HW::Shader* shaders, uint32_t encoded_sgpr, uint3
  	}
  }
  
@@ -1345,7 +1348,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	if ((op.flags & CpSeq::IndirectFlagSetInstances) != 0) {
  		m_num_instances = op.num_instances;
  		m_pending_num_instances.clear();
-@@ -2947,7 +3092,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2947,7 +3093,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  
  	// The renderer rejects strides shorter than a record; the CPU path below reports them.
  	const auto args_base = op.args_base + op.data_offset;
@@ -1356,7 +1359,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	    TryDrawIndirectNative({.args_addr           = args_base,
  	                           .stride              = stride_in_bytes,
  	                           .max_count           = max_count_or_count,
-@@ -2956,8 +3103,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2956,8 +3104,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  	                           .index_base_addr     = op.index_base_addr,
  	                           .index_buffer_size   = op.index_buffer_size,
  	                           .index_type_and_size = op.index_type_and_size})) {
@@ -1372,7 +1375,7 @@ index 3b0cb99a..0c6f1e2a 100644
  
  	uint32_t draw_count = max_count_or_count;
  	if (count_addr != 0) {
-@@ -2968,6 +3122,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2968,6 +3123,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  	}
  
  	if (draw_count == 0) {
@@ -1382,7 +1385,7 @@ index 3b0cb99a..0c6f1e2a 100644
  		return;
  	}
  	const auto args_size = indexed ? sizeof(DrawIndexedIndirectArgs) : sizeof(DrawIndirectArgs);
-@@ -2983,6 +3140,7 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2983,6 +3141,7 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  
  		if (!indexed) {
  			const auto args = ReadGuestForCp<DrawIndirectArgs>(args_addr);
@@ -1390,7 +1393,7 @@ index 3b0cb99a..0c6f1e2a 100644
  			m_num_instances = args.instance_count;
  			ExecDrawAuto(CpuIndirectAutoDraw(args.vertex_count_per_instance, args.instance_count,
  			                                 args.start_vertex_location,
-@@ -3008,11 +3166,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -3008,11 +3167,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  			}
  		}
  
@@ -1406,7 +1409,7 @@ index 3b0cb99a..0c6f1e2a 100644
  }
  
  void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
-@@ -3096,9 +3258,13 @@ void CommandProcessor::ExecDispatchDirect(const CpSeq::DispatchDirectOp& op) {
+@@ -3096,9 +3259,13 @@ void CommandProcessor::ExecDispatchDirect(const CpSeq::DispatchDirectOp& op) {
  			RepeatTrace::OnDispatch(static_cast<uint32_t>(m_interrupt_event_id), shaders.GetCs(),
  			                        thread_group_x, thread_group_y, thread_group_z, mode);
  		}
@@ -1421,7 +1424,7 @@ index 3b0cb99a..0c6f1e2a 100644
  		MaybeFlushIdleGpu();
  	}
  }
-@@ -3393,6 +3559,10 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
+@@ -3393,6 +3560,10 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
  	if (!proxy && !all && !selected && !ordered) {
  		return false;
  	}
@@ -1432,7 +1435,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	m_defer_next_label = false;
  	auto&      scheduler = GetScheduler();
  	const auto tick      = scheduler.CurrentTick();
-@@ -3400,6 +3570,18 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
+@@ -3400,6 +3571,18 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
  	HangWatchdog::NoteEvent(address, "deferred-label", tick, INT16_MIN, false, value, size);
  	TraceCpLabel(proxy ? "label-defer-proxy" : (ordered ? "label-defer-ordered" : "label-defer"),
  	             dst, value, size);
@@ -1451,7 +1454,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	const int64_t trace_queue =
  	    m_interrupt_event_id == 0 ? 0 : static_cast<int64_t>(m_interrupt_event_id) - 0x20 + 1;
  	Profiler::CountFrameEvent(Profiler::FrameEvent::LabelWritesDeferred);
-@@ -3474,6 +3656,141 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
+@@ -3474,6 +3657,141 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
  	return true;
  }
  
@@ -1593,7 +1596,7 @@ index 3b0cb99a..0c6f1e2a 100644
  // KYTY_EOP_DROPPED_LABELS: "write" (default) also writes the data of end-of-pipe events whose
  // interrupt selector made Kyty skip it (graphics INT_SEL=1, RELEASE_MEM INT_SEL=4 with a data
  // selection); "count" only counts them, as before.
-@@ -4310,6 +4627,21 @@ bool CommandProcessor::DeferFlipLabel(void* dst, uint32_t value, bool interrupt)
+@@ -4310,6 +4628,21 @@ bool CommandProcessor::DeferFlipLabel(void* dst, uint32_t value, bool interrupt)
  
  void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
  	g_gpu_timestamp_anchor.store(Sync::ReadReferenceClock(), std::memory_order_relaxed);
@@ -1615,7 +1618,46 @@ index 3b0cb99a..0c6f1e2a 100644
  	const FlipInfo flip {.handle    = op.handle,
  	                     .index     = op.index,
  	                     .flip_mode = op.flip_mode,
-@@ -4646,8 +4978,21 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
+@@ -4609,6 +4942,38 @@ static CpGaps::Cat OpGapCat(CpSeq::OpKind kind) {
+ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payload,
+                                           const void* data) {
+ 	using CpSeq::OpKind;
++	// KYTY_RUN_STATS (drawPrep/runStats.h): the op's class for chunked commit, and its side effects.
++	struct RunStatsScope {
++		uint64_t           token = RunStats::BeginOp();
++		RunStats::OpClass  op_class {};
++		bool               draw = false;
++		const char*        name = "";
++		~RunStatsScope() { RunStats::EndOp(token, op_class, draw, name); }
++	} run_stats;
++	if (run_stats.token != 0) [[unlikely]] {
++		using RunStats::OpClass;
++		switch (kind) {
++			case OpKind::DrawIndex:
++			case OpKind::DrawAuto:
++			case OpKind::DrawIndirect:
++			case OpKind::DrawIndirectMulti:
++				run_stats.op_class = OpClass::Work;
++				run_stats.draw     = true;
++				break;
++			case OpKind::DispatchDirect:
++			case OpKind::DispatchIndirect: run_stats.op_class = OpClass::Work; break;
++			case OpKind::EndOfPipe:
++			case OpKind::ReleaseMem:
++			case OpKind::EventWrite:
++			case OpKind::ReferenceClock:
++			case OpKind::LodStats: run_stats.op_class = OpClass::Soft; break;
++			case OpKind::ReadCheck: run_stats.op_class = OpClass::Ignore; break;
++			default: run_stats.op_class = OpClass::Hard; break;
++		}
++		run_stats.name = kind == OpKind::EventWrite
++		                     ? EventWriteActivityName(static_cast<const CpSeq::EventWriteOp*>(payload)->event_type)
++		                     : CpSeq::OpKindName(kind);
++	}
+ 	std::optional<CpOpTimer> op_timer;
+ 	const CpGaps::Scope      gap(OpGapCat(kind));
+ 	if (CpOpStatsEnabled()) [[unlikely]] {
+@@ -4646,8 +5011,21 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
  	}
  	// KYTY_DISPATCH_OVERLAP (render.h): any operation but a direct dispatch (and the verifier's read
  	// checks) may order the dispatches around it: draws, synchronization, labels, waits, flips.
@@ -1639,7 +1681,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	}
  	CommitStats::StepMark(CommitStats::Step::GapOpHead);
  	switch (kind) {
-@@ -4989,7 +5334,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
+@@ -4989,7 +5367,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
  	uint16_t   flags     = 0;
  	if (m_epoch_pending) {
  		flags |= CpSeq::FlagAdvanceEpoch;
@@ -1652,7 +1694,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	}
  	uint64_t begin = 0;
  	uint64_t end   = 0;
-@@ -5120,6 +5469,24 @@ bool CommandProcessor::AwaitPendingWrites(uint64_t begin, uint64_t end) {
+@@ -5120,6 +5502,24 @@ bool CommandProcessor::AwaitPendingWrites(uint64_t begin, uint64_t end) {
  	return true;
  }
  
@@ -1677,7 +1719,7 @@ index 3b0cb99a..0c6f1e2a 100644
  bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void* dst) {
  	if (size == 0) {
  		return true;
-@@ -5127,14 +5494,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
+@@ -5127,14 +5527,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
  	if (!AwaitPendingWrites(address, address + size)) {
  		return false;
  	}
@@ -1694,7 +1736,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	CpSeq::LockstepReadOp op;
  	op.address     = address;
  	op.size        = size;
-@@ -5145,6 +5510,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
+@@ -5145,6 +5543,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
  
  CpSeq::Result CommandProcessor::ExecLockstepRead(const CpSeq::LockstepReadOp& op) {
  	ReadGuestForCp(op.address, op.size, reinterpret_cast<void*>(op.destination));
@@ -1707,7 +1749,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	return {};
  }
  
-@@ -5158,7 +5529,8 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
+@@ -5158,7 +5562,8 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
  	if (!AwaitPendingWrites(rest_begin, rest_end)) {
  		return false;
  	}
@@ -1717,7 +1759,7 @@ index 3b0cb99a..0c6f1e2a 100644
  		cursor.checked_epoch = m_barrier_epoch;
  		return true;
  	}
-@@ -5171,6 +5543,7 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
+@@ -5171,6 +5576,7 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
  	// GPU-touched command bytes (or a copy a CP write made stale): the resolver copies the rest
  	// of the buffer at this point of the stream.
  	Profiler::CountFrameEvent(Profiler::FrameEvent::CpSeqLockstepBuffers);
@@ -1725,7 +1767,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	auto copy = std::make_shared<std::vector<uint32_t>>(rest_dw);
  	CpSeq::LockstepReadOp op;
  	op.address     = rest_begin;
-@@ -5601,7 +5974,7 @@ bool CommandProcessor::CheckCommandBytesPrefetch(Pm4Execution::BufferCursor& cur
+@@ -5601,7 +6007,7 @@ bool CommandProcessor::CheckCommandBytesPrefetch(Pm4Execution::BufferCursor& cur
  	const bool readable =
  	    !PrefetchOverlaps(rest_begin, rest_end) &&
  	    (cursor.copy != nullptr ? cursor.checked_epoch != 0
@@ -1734,7 +1776,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	if (!readable) {
  		// A pending CP write over the rest, GPU-touched bytes (the real parse reads them in
  		// lockstep), or a copy a CP write made stale.
-@@ -5616,12 +5989,10 @@ bool CommandProcessor::ReadGuestForPrefetch(uint64_t address, uint64_t size, voi
+@@ -5616,12 +6022,10 @@ bool CommandProcessor::ReadGuestForPrefetch(uint64_t address, uint64_t size, voi
  	if (size == 0) {
  		return true;
  	}
@@ -1748,7 +1790,7 @@ index 3b0cb99a..0c6f1e2a 100644
  	return true;
  }
  
-@@ -5804,6 +6175,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5804,6 +6208,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  				if (elapsed < CpSeq::ResolverSpinNs()) {
  					continue;
  				}
@@ -1760,7 +1802,7 @@ index 3b0cb99a..0c6f1e2a 100644
  				if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
  					break;
  				}
-@@ -5846,6 +6222,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5846,6 +6255,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  			sequencer.NoteExecuted(sequence + 1u);
  			continue;
  		}
@@ -1772,7 +1814,7 @@ index 3b0cb99a..0c6f1e2a 100644
  		if (kind == CpSeq::OpKind::StreamEnd) {
  			EXIT_IF(view.As<CpSeq::StreamEndOp>().submission != submission);
  			if (m_verifier != nullptr && m_verifier->Follows(submission)) {
-@@ -5879,7 +6260,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5879,7 +6293,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  		}
  		// The back's per-packet work of the packets parsed since the previous op.
  		if ((header.flags & CpSeq::FlagAdvanceEpoch) != 0) {
@@ -3484,10 +3526,18 @@ index 36331355..b01ff367 100644
  		}
  		for (const auto [first, last]: normal) {
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-index b8b4737a..133aa622 100644
+index b8b4737a..808881c1 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-@@ -411,6 +411,137 @@ void ReportReadFaultPublished(uint32_t frame) {
+@@ -26,6 +26,7 @@
+ #include "graphics/host_gpu/renderer/cpCommit.h"
+ #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
++#include "graphics/host_gpu/renderer/drawPrep/runStats.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+@@ -411,6 +412,137 @@ void ReportReadFaultPublished(uint32_t frame) {
  	            take(state.verify_different));
  }
  
@@ -3625,7 +3675,7 @@ index b8b4737a..133aa622 100644
  // The number of regions copies (source ascending) give when a copy starting at most `gap` bytes
  // after the previous region's source end joins it.
  uint64_t CountMergedRegions(std::span<const vk::BufferCopy> copies, uint64_t gap) {
-@@ -558,6 +689,11 @@ uint64_t ParseEnvU64(const char* name, uint64_t fallback) {
+@@ -558,6 +690,11 @@ uint64_t ParseEnvU64(const char* name, uint64_t fallback) {
  	return end == value || *end != '\0' ? fallback : parsed;
  }
  
@@ -3637,7 +3687,7 @@ index b8b4737a..133aa622 100644
  // Guest write-fault policy of the buffer tracker (RegionManager::MarkWriteFault):
  //   KYTY_FAULT_AHEAD_KB   aligned window made CPU-dirty around a write-faulting page: a power of
  //                         two, 8..256 KiB (default 32); 0 or 4 disables fault-ahead.
-@@ -627,6 +763,52 @@ void StreamCopyProbeAdd(uint64_t size, uint64_t cycles, uint64_t vaddr) {
+@@ -627,6 +764,52 @@ void StreamCopyProbeAdd(uint64_t size, uint64_t cycles, uint64_t vaddr) {
  	static uint64_t count = 0, bytes = 0, total = 0, large = 0, start = 0, dup = 0, dup_bytes = 0;
  	static uint64_t hist[8] = {};
  	static std::unordered_map<uint64_t, uint64_t> last;
@@ -3690,7 +3740,7 @@ index b8b4737a..133aa622 100644
  	{
  		const auto key = vaddr ^ (size << 44u);
  		const auto t   = __rdtsc();
-@@ -650,6 +832,13 @@ void StreamCopyProbeAdd(uint64_t size, uint64_t cycles, uint64_t vaddr) {
+@@ -650,6 +833,13 @@ void StreamCopyProbeAdd(uint64_t size, uint64_t cycles, uint64_t vaddr) {
  	}
  	if (now - start >= 42'000'000'000ull) {
  		std::printf("StreamCopy 10s: dup8ms %" PRIu64 " dupbytes %" PRIu64 " keys %zu ", dup, dup_bytes, last.size());
@@ -3704,7 +3754,7 @@ index b8b4737a..133aa622 100644
  		dup = dup_bytes = 0;
  		last.clear();
  		std::printf("copies %" PRIu64 " bytes %" PRIu64 " cycles %" PRIu64
-@@ -750,8 +939,16 @@ bool WrittenSyncSkipEnabled() {
+@@ -750,8 +940,16 @@ bool WrittenSyncSkipEnabled() {
  
  // KYTY_FALSE_SHARING_WRITES (default off; =1 on): write faults on GPU-owned pages at bytes the GPU
  // never wrote release the page without draining the GPU (BufferCache::TryFalseSharingWrite).
@@ -3722,7 +3772,7 @@ index b8b4737a..133aa622 100644
  }
  
  // KYTY_BDA_SYNC_EPOCH_VERIFY=1|exit: every skipped BDA pass runs anyway and counts the pages the
-@@ -1255,6 +1452,12 @@ void BufferCache::DeleteBuffer(BufferId id) {
+@@ -1255,6 +1453,12 @@ void BufferCache::DeleteBuffer(BufferId id) {
  	if (IsBufferInvalid(id)) {
  		return;
  	}
@@ -3735,7 +3785,7 @@ index b8b4737a..133aa622 100644
  	{
  		// A pending side copy reads this buffer outside the scheduler's timeline; the deferred
  		// erase below is not ordered after it.
-@@ -1289,7 +1492,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+@@ -1289,7 +1493,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
  		    });
  		    // Ownership moves to the backing publication registered below (which bumps again).
  		    CleanVerdict::Invalidate(address, bytes, Coherence::Source::BufferDirtySubtract);
@@ -3744,7 +3794,7 @@ index b8b4737a..133aa622 100644
  		    m_gpu_modified_ranges.Subtract(address, bytes);
  	    });
  	if (copies.empty()) {
-@@ -1357,7 +1560,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+@@ -1357,7 +1561,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
  		// The pages are released before this publication lands: remember its bytes (uploads skip
  		// them meanwhile) and, verifying, their guest contents now.
  		early->ranges = publication_ranges;
@@ -3753,7 +3803,7 @@ index b8b4737a..133aa622 100644
  			for (const auto& range: early->ranges) {
  				const auto at = early->snapshot.size();
  				early->snapshot.resize(at + range.size);
-@@ -1371,12 +1574,16 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+@@ -1371,12 +1575,16 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
  	                                    early, copies = std::move(copies),
  	                                    owner = std::move(temporary)] {
  		(owner ? *owner : m_download_buffer).Invalidate(offset, total_size);
@@ -3776,7 +3826,7 @@ index b8b4737a..133aa622 100644
  		}
  		EndBackingPublication(publication);
  		if (early != nullptr) {
-@@ -1420,9 +1627,78 @@ void BufferCache::VerifyEarlyRelease(const EarlyReleasedDownload& early) {
+@@ -1420,9 +1628,78 @@ void BufferCache::VerifyEarlyRelease(const EarlyReleasedDownload& early) {
  	}
  }
  
@@ -3857,7 +3907,7 @@ index b8b4737a..133aa622 100644
  	});
  }
  
-@@ -1542,10 +1818,33 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+@@ -1542,10 +1819,33 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
  	m_written_epoch_mode = CommitEpochFastPathMode();
  	if (m_written_epoch_mode != 0 && m_written_sync_skip) {
  		m_written_epoch = std::make_unique<WrittenEpochMemo[]>(WrittenEpochSlots);
@@ -3891,7 +3941,7 @@ index b8b4737a..133aa622 100644
  	}
  	if (m_bda_pagetable_buffer.IsSparse()) {
  		m_bda_sparse = std::make_unique<SparsePageTable>(m_graphics, m_bda_pagetable_buffer.Handle(),
-@@ -1626,6 +1925,11 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
+@@ -1626,6 +1926,11 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
  	if (!GuestRange {vaddr, size}.Valid()) {
  		EXIT("BufferCache: invalid memory-invalidation range\n");
  	}
@@ -3903,7 +3953,7 @@ index b8b4737a..133aa622 100644
  	ForgetKnownFills(vaddr, size);
  	const auto flush = [this, vaddr, size] { ReadMemory(vaddr, size, true); };
  	if (!write_fault) {
-@@ -1810,6 +2114,8 @@ void BufferCache::CollectHotPages(Buffer& buffer, std::span<const GuestRange> ho
+@@ -1810,6 +2115,8 @@ void BufferCache::CollectHotPages(Buffer& buffer, std::span<const GuestRange> ho
  	}
  	MemoryStats::Count(MemoryStats::Counter::HotUploadPages, visited);
  	MemoryStats::Count(MemoryStats::Counter::HotUploadSkipped, skipped);
@@ -3912,7 +3962,7 @@ index b8b4737a..133aa622 100644
  	if (settled != 0) {
  		Profiler::CountFrameEvent(Profiler::FrameEvent::HotPageCheckSettles, settled);
  		m_range_memo_totals.settles += settled;
-@@ -1912,6 +2218,11 @@ private:
+@@ -1912,6 +2219,11 @@ private:
  } // namespace
  
  void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool retried_write) {
@@ -3924,7 +3974,7 @@ index b8b4737a..133aa622 100644
  	std::optional<ReadFaultDiagScope> diag;
  	if (ReadFaultDiag::Covers(vaddr, size) && !is_write && !GuestGpu::IsGpuThread()) {
  		diag.emplace(vaddr, m_scheduler.GetMasterSemaphore());
-@@ -2006,6 +2317,60 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+@@ -2006,6 +2318,60 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
  			state.other.fetch_add(1, std::memory_order_relaxed);
  		}
  	}
@@ -3985,7 +4035,7 @@ index b8b4737a..133aa622 100644
  	const auto diag_path = [&diag](const char* path) {
  		if (diag) {
  			diag->SetPath(path);
-@@ -2081,14 +2446,21 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+@@ -2081,14 +2447,21 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
  			return;
  		}
  	}
@@ -4007,7 +4057,7 @@ index b8b4737a..133aa622 100644
  		});
  		record(std::nullopt);
  		return;
-@@ -2130,6 +2502,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+@@ -2130,6 +2503,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
  	auto                          result    = SideIssueResult::Other;
  	const auto                    sync_mark = diag ? ReadFaultDiag::NowNs() : 0;
  	gpu.SendCommandSync([&, this, vaddr, size, is_write] {
@@ -4015,7 +4065,7 @@ index b8b4737a..133aa622 100644
  		if (!is_write || g_readback_eager_writes.On()) {
  			NoteEagerRead(vaddr, size, false);
  		}
-@@ -2154,7 +2527,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+@@ -2154,7 +2528,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
  			             : result == SideIssueResult::CurrentWriter ? CpGaps::Event::DrainCurrentWriter
  			             : result == SideIssueResult::Unbounded     ? CpGaps::Event::DrainUnbounded
  			                                                        : CpGaps::Event::DrainOther);
@@ -4025,7 +4075,7 @@ index b8b4737a..133aa622 100644
  		}
  	});
  	if (diag) {
-@@ -2254,6 +2629,17 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
+@@ -2254,6 +2630,17 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
  	if (m_gpu_modified_ranges.Intersects(vaddr, size) || OverlapsUnpublished(vaddr, size)) {
  		return false;
  	}
@@ -4043,7 +4093,7 @@ index b8b4737a..133aa622 100644
  	// ...and no address-writing shader may still be writing bytes nobody tracks.
  	if (m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick)) {
  		return false;
-@@ -2284,6 +2670,7 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
+@@ -2284,6 +2671,7 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
  	}
  	auto early    = std::make_shared<EarlyReleasedDownload>();
  	early->verify = m_false_sharing_verify != 0;
@@ -4051,7 +4101,7 @@ index b8b4737a..133aa622 100644
  	if (!DownloadBufferMemory(buffer, page_begin, page_end - page_begin, early)) {
  		return false;
  	}
-@@ -2311,6 +2698,160 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
+@@ -2311,6 +2699,160 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
  	return true;
  }
  
@@ -4212,7 +4262,7 @@ index b8b4737a..133aa622 100644
  BufferCache::SideIssueResult BufferCache::TryIssueSideReadback(
      uint64_t vaddr, uint64_t size, std::shared_ptr<SideReadback>& issued) {
  	EXIT_IF(!GuestGpu::IsGpuThread() || m_side == nullptr);
-@@ -2439,7 +2980,7 @@ BufferCache::SideIssueResult BufferCache::TryIssueSideReadback(
+@@ -2439,7 +2981,7 @@ BufferCache::SideIssueResult BufferCache::TryIssueSideReadback(
  		CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtySubtract);
  	}
  	for (const auto& range: dirty) {
@@ -4221,7 +4271,7 @@ index b8b4737a..133aa622 100644
  		m_gpu_modified_ranges.Subtract(range.address, range.size);
  	}
  	m_memory_tracker.MarkReadbackPending(chosen->begin, chosen->end - chosen->begin);
-@@ -2786,6 +3327,23 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
+@@ -2786,6 +3328,23 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
  	m_write_ticks.Assign(vaddr, size, m_scheduler.CurrentTick());
  	ReadFaultDiag::NoteGpuWrite(vaddr, size, m_scheduler.CurrentTick(),
  	                            reinterpret_cast<uint64_t>(__builtin_return_address(0)));
@@ -4245,7 +4295,7 @@ index b8b4737a..133aa622 100644
  	if (m_write_ticks.Size() >= m_write_tick_prune_size) {
  		// Completed writers need no entry: their ranges read back as the prune floor.
  		const auto completed = m_scheduler.GetMasterSemaphore().KnownGpuTick();
-@@ -2801,6 +3359,290 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
+@@ -2801,6 +3360,290 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
  	}
  }
  
@@ -4536,7 +4586,7 @@ index b8b4737a..133aa622 100644
  bool BufferCache::ShaderWriteRetickEnabled() {
  	return g_shader_write_retick.On();
  }
-@@ -2958,7 +3800,7 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
+@@ -2958,7 +3801,7 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
  		CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtySubtract);
  	}
  	for (const auto& range: dirty) {
@@ -4545,7 +4595,11 @@ index b8b4737a..133aa622 100644
  		m_gpu_modified_ranges.Subtract(range.address, range.size);
  	}
  	m_memory_tracker.MarkReadbackPending(page, TRACKER_PAGE_SIZE);
-@@ -3082,6 +3924,21 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+@@ -3079,9 +3922,25 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
+ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+ 	EXIT_IF(m_scheduler.Current().IsInvalid());
+ 	const BufferLookupStats::PartScope stats_scope(BufferLookupStats::Part::CreateBuffer);
++	RunStats::Note(RunStats::Event::BufferCreate);
  	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
  	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
  	size               = end - vaddr;
@@ -4567,10 +4621,11 @@ index b8b4737a..133aa622 100644
  	const auto overlap = ResolveOverlaps(vaddr, size);
  
  	const auto id = m_slot_buffers.insert(
-@@ -3107,6 +3964,11 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+@@ -3107,6 +3966,12 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
  bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                      bool is_texel_buffer, BdaSyncStats* stats,
                                      const char* upload_reason) {
++	RunStats::Note(RunStats::Event::BufferSync);
 +	// KYTY_SHARED_BUFFERS: the buffer is the guest memory: nothing to upload, nothing GPU-owned.
 +	if (buffer.IsShared()) {
 +		SettleSharedPages(vaddr, size);
@@ -4579,7 +4634,7 @@ index b8b4737a..133aa622 100644
  	KYTY_GPU_OP_SITE("buffercache.upload");
  	// KYTY_TRACKER_RELAXED_QUERIES: a read-only synchronization of a range without a CPU-dirty
  	// page (hot pages are CPU-dirty too) collects and uploads nothing. Texel reads also download
-@@ -3179,17 +4041,33 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+@@ -3179,17 +4044,33 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
  			Profiler::CountFrameEvent(Profiler::FrameEvent::FalseSharingUploadSplits);
  		}
  	};
@@ -4621,7 +4676,7 @@ index b8b4737a..133aa622 100644
  	}
  	// Hot pages (MemoryTracker) stay CPU-dirty: they are reported separately and copied only when
  	// they differ from the shadow of the last copy this buffer received (CollectHotPages).
-@@ -3252,13 +4130,16 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+@@ -3252,13 +4133,16 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
  		}
  		if (reserved != nullptr && total_size <= reserved_size && guest_copies == copies.size()) {
  			for (auto& copy: copies) {
@@ -4641,7 +4696,7 @@ index b8b4737a..133aa622 100644
  			reserved             = nullptr;
  			// KYTY_DEFER_PROTECTS=all: an upload with deferred protections goes to the worker
  			// whatever its size.
-@@ -3274,7 +4155,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+@@ -3274,7 +4158,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
  			                      host_base, defer_host ? &host_copies : nullptr);
  		}
  	};
@@ -4651,7 +4706,7 @@ index b8b4737a..133aa622 100644
  		m_memory_tracker.ForEachWrittenUploadRange(
  		    vaddr, size,
  		    [&](uint64_t address, uint64_t bytes) noexcept { collect(address, bytes, false); },
-@@ -3294,7 +4176,18 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+@@ -3294,7 +4179,18 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
  			    late_source = UploadCopies(buffer, late_copies, late_size);
  		    });
  	} else {
@@ -4671,7 +4726,7 @@ index b8b4737a..133aa622 100644
  	}
  	if (written_skip_verify) {
  		// Nothing a CPU access could have changed since the check: it waits for this thread.
-@@ -3728,10 +4621,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
+@@ -3728,10 +4624,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
  	const uint64_t key  = narrowed ? WrittenRangesKey(written) : 0;
  	const auto     hash = (vaddr >> 4u) * 0x9e3779b97f4a7c15ull ^ size * 0xc2b2ae3d27d4eb4full ^
  	                  key * 0xff51afd7ed558ccdull;
@@ -4684,7 +4739,7 @@ index b8b4737a..133aa622 100644
  	const bool key_match = slot.valid && slot.vaddr == vaddr && slot.size == size &&
  	                       slot.ranges == key && slot.narrowed == narrowed && slot.caller == id;
  	if (key_match && structure != UINT64_MAX && slot.structure == structure &&
-@@ -3741,6 +4634,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
+@@ -3741,6 +4637,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
  		    m_slot_buffers[slot.id].IsInBounds(vaddr, size)) {
  			totals.hits++;
  			if (m_written_epoch_mode == 1) {
@@ -4692,7 +4747,7 @@ index b8b4737a..133aa622 100644
  				return ApplyWrittenEpochHit(slot.id, vaddr, size, written, narrowed);
  			}
  			// verify / exit: the full path decides; the accepted binding must equal it.
-@@ -3801,6 +4695,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
+@@ -3801,6 +4698,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
  			                   written);
  			return fresh;
  		}
@@ -4708,7 +4763,7 @@ index b8b4737a..133aa622 100644
  	}
  	BufferId   obtained {};
  	const auto result = full(&obtained);
-@@ -3836,18 +4739,22 @@ void BufferCache::RecordWrittenEpoch(WrittenEpochMemo& slot, uint64_t vaddr, uin
+@@ -3836,18 +4742,22 @@ void BufferCache::RecordWrittenEpoch(WrittenEpochMemo& slot, uint64_t vaddr, uin
                                       BufferId obtained, uint64_t structure, uint64_t removals,
                                       std::span<const GuestRange> written) {
  	slot.valid = false;
@@ -4731,7 +4786,7 @@ index b8b4737a..133aa622 100644
  		return;
  	}
  	const auto owned = [&](uint64_t address, uint64_t bytes) {
-@@ -3857,13 +4764,16 @@ void BufferCache::RecordWrittenEpoch(WrittenEpochMemo& slot, uint64_t vaddr, uin
+@@ -3857,13 +4767,16 @@ void BufferCache::RecordWrittenEpoch(WrittenEpochMemo& slot, uint64_t vaddr, uin
  	if (narrowed) {
  		for (const auto& range: written) {
  			if (!owned(range.address, range.size)) {
@@ -4748,7 +4803,7 @@ index b8b4737a..133aa622 100644
  		return;
  	}
  	slot.vaddr     = vaddr;
-@@ -3906,6 +4816,17 @@ void BufferCache::PrintWrittenEpochSummary() {
+@@ -3906,6 +4819,17 @@ void BufferCache::PrintWrittenEpochSummary() {
  	            static_cast<unsigned long long>(totals.read_verify_checks),
  	            static_cast<unsigned long long>(totals.read_verify_mismatches),
  	            static_cast<unsigned long long>(totals.read_verify_races));
@@ -4766,7 +4821,7 @@ index b8b4737a..133aa622 100644
  	std::fflush(stdout);
  	totals            = {};
  	totals.printed_ns = now;
-@@ -3979,6 +4900,73 @@ void PrintBindingMemoStats() {
+@@ -3979,6 +4903,73 @@ void PrintBindingMemoStats() {
  }
  } // namespace
  
@@ -4840,7 +4895,15 @@ index b8b4737a..133aa622 100644
  // KYTY_CP_COMMIT_STATS=steps: the memo lookup's time by outcome (diagnostic only).
  std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(uint64_t vaddr, uint64_t size,
                                                              BufferId id) {
-@@ -4186,6 +5174,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4172,6 +5163,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 			return hit;
+ 		}
+ 	}
++	RunStats::Note(RunStats::Event::MemoMiss);
+ 	if (std::pair<Buffer*, uint64_t> lean {};
+ 	    g_binding_lean_miss.On() && TryLeanReadMiss(vaddr, size, epoch, before, id, lean)) {
+ 		return lean;
+@@ -4186,6 +5178,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  	}
  	BufferLookupStats::SetOutcome(result.first == &m_stream_buffer ? LookupOutcome::MissStream
  	                                                               : LookupOutcome::MissCached);
@@ -4850,7 +4913,7 @@ index b8b4737a..133aa622 100644
  	const BufferLookupStats::PartScope record_scope(BufferLookupStats::Part::ReadRecord);
  	RecordBinding(vaddr, size, epoch, before, result, obtained);
  	return result;
-@@ -4480,7 +5471,10 @@ void StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size) {
+@@ -4480,7 +5475,10 @@ void StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size) {
  std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64_t size,
                                                            bool is_written, bool is_texel_buffer,
                                                            BufferId id, BufferId* obtained) {
@@ -4862,7 +4925,7 @@ index b8b4737a..133aa622 100644
  		// A small read of a CPU-dirty range that is not GPU-dirty is copied into the stream buffer.
  		// KYTY_BUFFER_RANGE_MEMO: the decision depends only on the range's tracker bits, so a
  		// Stream or Clean fact recorded under the current signature decides it without the two
-@@ -4555,6 +5549,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+@@ -4555,6 +5553,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
  				read = true;
  			} else if (mapped != nullptr && TryDeferStreamCopy(mapped, vaddr, size)) {
  				read = true; // KYTY_STREAM_COPY_DEFER: the recorder copies the bytes
@@ -4872,7 +4935,15 @@ index b8b4737a..133aa622 100644
  			} else if (mapped != nullptr) {
  				// KYTY_CP_COMMIT=streamread: the reservation is committed only after a successful
  				// read, so the direct read may leave partial bytes in it when it fails.
-@@ -4590,7 +5587,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+@@ -4568,6 +5569,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+ 			}
+ 			if (read) {
+ 				m_stream_buffer.Commit();
++				RunStats::Note(RunStats::Event::StreamCopy);
+ 				return {&m_stream_buffer, offset};
+ 			}
+ 		}
+@@ -4590,7 +5592,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
  		// dirty bytes are never cached clean. The tracker GPU bits that SynchronizeBuffer just
  		// set are only ever set together with this Add; clean-read verdicts never read them.
  		// A range already contained is left as it is (the Add would change nothing).
@@ -4882,7 +4953,15 @@ index b8b4737a..133aa622 100644
  			CleanVerdict::Invalidate(vaddr, size, Coherence::Source::BufferDirtyAdd);
  			m_gpu_modified_ranges.Add(vaddr, size);
  		}
-@@ -4642,7 +5640,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr,
+@@ -4604,6 +5607,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBuffer(uint64_t vaddr, uint64_t size,
+                                                               std::span<const GuestRange> written,
+                                                               BufferId                    id) {
++	RunStats::Note(RunStats::Event::WrittenBinding);
+ 	auto& command = m_scheduler.Current();
+ 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
+ 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
+@@ -4642,7 +5646,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr,
  		(void)SynchronizeBuffer(buffer, range.address, range.size, true, false, nullptr,
  		                        "written-binding");
  		PreserveImagesForGpuWrite(id, range.address, range.size);
@@ -4891,7 +4970,7 @@ index b8b4737a..133aa622 100644
  			CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtyAdd);
  			m_gpu_modified_ranges.Add(range.address, range.size);
  		}
-@@ -4959,10 +5957,12 @@ void BufferCache::CommitImageBytes(Buffer& buffer, const RangeSet& ranges) {
+@@ -4959,10 +5963,12 @@ void BufferCache::CommitImageBytes(Buffer& buffer, const RangeSet& ranges) {
  	buffer.MarkContentWritten();
  	ranges.ForEach([&](uint64_t begin, uint64_t end) {
  		const auto size = end - begin;
@@ -4907,7 +4986,7 @@ index b8b4737a..133aa622 100644
  		NoteBufferContentWrite(begin, size);
  		ForgetKnownFills(begin, size);
  		HangTrace::NoteGpuWrite(begin, size);
-@@ -5257,7 +6257,9 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
+@@ -5257,7 +6263,9 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
  	size_t scanned = 0;
  	m_lru_cache.ForEachItemBelow(limit_tick, [&](BufferId id) {
  		const auto& buffer = m_slot_buffers[id];
@@ -4918,7 +4997,7 @@ index b8b4737a..133aa622 100644
  			candidates[candidate_count++] = id;
  		}
  		return ++scanned >= 4096 || candidate_count >= candidates.size();
-@@ -5285,6 +6287,7 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
+@@ -5285,6 +6293,7 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
  }
  
  void BufferCache::RunGarbageCollector() {
@@ -4926,7 +5005,7 @@ index b8b4737a..133aa622 100644
  	MaintainHotPages();
  	const auto tick = m_gc_tick++;
  	if (m_graphics.CanReportMemoryUsage()) {
-@@ -6130,10 +7133,12 @@ void BufferCache::SettleBdaWrittenRange(uint64_t vaddr, uint64_t size, uint64_t
+@@ -6130,10 +7139,12 @@ void BufferCache::SettleBdaWrittenRange(uint64_t vaddr, uint64_t size, uint64_t
  		auto& buffer = m_slot_buffers[id];
  		(void)SynchronizeBuffer(buffer, start, bytes, true, false, nullptr, "bda-write");
  		buffer.MarkContentWritten();
@@ -5362,10 +5441,26 @@ index 689fcd79..ce8c5ae8 100644
  	bool                          m_coherent = false;
  	bool                          m_sparse   = false;
 diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
-index ecf5f09d..7c264721 100644
+index ecf5f09d..ccd73424 100644
 --- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
-@@ -1120,6 +1120,7 @@ void TextureCache::UnregisterImage(ImageId id) {
+@@ -21,6 +21,7 @@
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+ #include "graphics/host_gpu/renderer/cpCommit.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
++#include "graphics/host_gpu/renderer/drawPrep/runStats.h"
+ #include "graphics/host_gpu/renderer/image/dccClear.h"
+ #include "graphics/host_gpu/renderer/image/imageClearRange.h"
+ #include "graphics/host_gpu/renderer/image/imageView.h"
+@@ -742,6 +743,7 @@ bool TextureCache::SafeToSyncIntoBuffer(const Image& image) {
+ 
+ ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t resident_first,
+                                   uint64_t resident_prefix) {
++	RunStats::Note(RunStats::Event::ImageCreate);
+ 	if (resident_first != 0 && resident_prefix == 0) {
+ 		resident_prefix = ResidentPrefixSize(info, resident_first);
+ 	}
+@@ -1120,6 +1122,7 @@ void TextureCache::UnregisterImage(ImageId id) {
  	m_registered_image_memory -= accounted;
  	image.registered = false;
  	NoteImageStateChange();
@@ -5373,7 +5468,7 @@ index ecf5f09d..7c264721 100644
  }
  
  void TextureCache::DeleteImage(ImageId id) {
-@@ -2057,6 +2058,39 @@ const char* TextureCache::TryDirectReinterpret(Image& destination, Image& source
+@@ -2057,6 +2060,39 @@ const char* TextureCache::TryDirectReinterpret(Image& destination, Image& source
  	return nullptr;
  }
  
@@ -5413,7 +5508,7 @@ index ecf5f09d..7c264721 100644
  bool TextureCache::CopyImage(ImageId destination_id, ImageId source_id, const char* context) {
  	RefreshCopySource(source_id);
  	// Levels the copy does not write must stay valid, and the result is GPU-owned.
-@@ -2105,6 +2139,19 @@ bool TextureCache::CopyImage(ImageId destination_id, ImageId source_id, const ch
+@@ -2105,6 +2141,19 @@ bool TextureCache::CopyImage(ImageId destination_id, ImageId source_id, const ch
  		Profiler::CountFrameEvent(Profiler::FrameEvent::ImageCopyD16);
  		lossless = false;
  		path     = "d16-convert";
@@ -5433,7 +5528,7 @@ index ecf5f09d..7c264721 100644
  	} else {
  		if (source.backing.samples != 1 || destination.backing.samples != 1) {
  			EXIT("TextureCache: cross-format multisample image copy is unsupported\n");
-@@ -2250,6 +2297,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
+@@ -2250,6 +2299,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
  				cached.binding.needs_rebind = true;
  				NoteImageStateChange();
  			}
@@ -5442,7 +5537,7 @@ index ecf5f09d..7c264721 100644
  			return other_id;
  		}
  	}
-@@ -2258,6 +2307,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
+@@ -2258,6 +2309,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
  	const auto replacement_id = InsertImage(info);
  	auto&      replacement    = m_slot_images[replacement_id];
  	replacement.usage         = cached.usage;
@@ -5450,7 +5545,7 @@ index ecf5f09d..7c264721 100644
  	if (cached.binding.is_bound || cached.binding.is_target) {
  		cached.binding.needs_rebind = true;
  		NoteImageStateChange();
-@@ -2463,6 +2513,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
+@@ -2463,6 +2515,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
  	if (!info.IsBlock() || source.info.IsBlock()) {
  		expanded.usage = source.usage;
  	}
@@ -5458,7 +5553,7 @@ index ecf5f09d..7c264721 100644
  	if (source.binding.is_bound || source.binding.is_target) {
  		source.binding.needs_rebind = true;
  		NoteImageStateChange();
-@@ -2585,7 +2636,92 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
+@@ -2585,7 +2638,93 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
  	return transfer;
  }
  
@@ -5545,13 +5640,14 @@ index ecf5f09d..7c264721 100644
 +} // namespace
 +
  void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
++	RunStats::Note(RunStats::Event::ImageUpload);
 +	if (TextureUploadStatsEnabled()) [[unlikely]] {
 +		NoteTextureUpload(image);
 +	}
  	// Scratch buffers from the tiler stay alive until this operation's last tick (tiler.h).
  	const TileManager::ScratchHold scratch_hold(m_tiler);
  	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
-@@ -4113,6 +4249,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
+@@ -4113,11 +4252,13 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
  	record.depth_id             = depth_id;
  	record.stencil_subresources = depth.stencil_subresources;
  	NoteImageStateChange();
@@ -5559,7 +5655,13 @@ index ecf5f09d..7c264721 100644
  	return association;
  }
  
-@@ -4811,13 +4948,18 @@ void TextureCache::SyncAliasFromOwner(ImageId id) {
+ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup* record) {
+ 	KYTY_PROFILER_DETAIL_FUNCTION();
++	RunStats::Note(RunStats::Event::ImageFind);
+ 	if (record != nullptr) {
+ 		*record = {};
+ 	}
+@@ -4811,13 +4952,18 @@ void TextureCache::SyncAliasFromOwner(ImageId id) {
  			                          static_cast<uint32_t>(image.backing.format),
  			                          image.info.extent.width, image.info.extent.height, bytes, 0);
  		};
@@ -7849,6 +7951,341 @@ index e207ee4e..63d7536a 100644
  }
  
  bool SamePrep(const PipelineCache::StagePrep& a, const PipelineCache::StagePrep& b) {
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/runStats.cpp b/src/graphics/host_gpu/renderer/drawPrep/runStats.cpp
+new file mode 100644
+index 00000000..97dc1767
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/drawPrep/runStats.cpp
+@@ -0,0 +1,256 @@
++#include "graphics/host_gpu/renderer/drawPrep/runStats.h"
++
++#include "graphics/guest_gpu/graphicsRun.h"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <map>
++#include <string>
++#include <string_view>
++
++namespace Libs::Graphics::RunStats {
++
++namespace Detail {
++
++bool g_enabled = [] {
++	const char* value = std::getenv("KYTY_RUN_STATS");
++	return value != nullptr && value[0] == '1';
++}();
++
++namespace {
++
++// The op being executed on the GPU thread collects its events here.
++thread_local bool                                                   t_in_op = false;
++thread_local std::array<uint32_t, static_cast<size_t>(Event::Count)> t_events {};
++
++} // namespace
++
++void Note(Event event) {
++	if (t_in_op) {
++		t_events[static_cast<size_t>(event)]++;
++	}
++}
++
++} // namespace Detail
++
++namespace {
++
++constexpr size_t   Buckets     = 9; // 1, 2-3, 4-7, ... 128-255, 256+
++constexpr size_t   EventCount  = static_cast<size_t>(Event::Count);
++constexpr uint64_t WindowNs    = 10'000'000'000ull;
++constexpr const char* EventNames[EventCount] = {"memo miss",     "stream copy",  "buffer sync",
++                                                "written",       "buffer create", "image find",
++                                                "image create",  "image upload", "layout change"};
++// Events a worker could not do from shared read-only state alone (misses and creations), as
++// opposed to the ordered effects a chunk can log (GPU-write marks, layout changes).
++constexpr uint32_t MissMask = (1u << static_cast<uint32_t>(Event::MemoMiss)) |
++                              (1u << static_cast<uint32_t>(Event::StreamCopy)) |
++                              (1u << static_cast<uint32_t>(Event::BufferSync)) |
++                              (1u << static_cast<uint32_t>(Event::BufferCreate)) |
++                              (1u << static_cast<uint32_t>(Event::ImageFind)) |
++                              (1u << static_cast<uint32_t>(Event::ImageCreate)) |
++                              (1u << static_cast<uint32_t>(Event::ImageUpload));
++
++uint64_t NowNs() {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                 std::chrono::steady_clock::now().time_since_epoch())
++	                                 .count());
++}
++
++size_t Bucket(uint64_t ops) {
++	return std::min<size_t>(static_cast<size_t>(std::bit_width(ops)) - 1u, Buckets - 1u);
++}
++
++struct Runs {
++	uint64_t ops = 0; // the open run
++	uint64_t ns  = 0;
++	std::array<uint64_t, Buckets> count {};
++	std::array<uint64_t, Buckets> bucket_ops {};
++	std::array<uint64_t, Buckets> bucket_ns {};
++
++	void Add(uint64_t op_ns) {
++		ops++;
++		ns += op_ns;
++	}
++	void Close() {
++		if (ops == 0) return;
++		const auto b = Bucket(ops);
++		count[b]++;
++		bucket_ops[b] += ops;
++		bucket_ns[b] += ns;
++		ops = ns = 0;
++	}
++	void Reset() {
++		count.fill(0);
++		bucket_ops.fill(0);
++		bucket_ns.fill(0);
++	}
++};
++
++struct Work {
++	uint64_t ops = 0;
++	uint64_t ns  = 0;
++	uint64_t clean_ops = 0; // no miss or creation
++	uint64_t clean_ns  = 0;
++	uint64_t pure_ops  = 0; // no event at all
++	uint64_t pure_ns   = 0;
++	std::array<uint64_t, EventCount> with {};   // ops with the event
++	std::array<uint64_t, EventCount> events {}; // events
++	std::array<uint64_t, EventCount> with_ns {}; // time of the ops with the event
++};
++
++struct Window {
++	uint64_t start_ns = 0;
++	Work     draws, dispatches;
++	Runs     hard, soft;
++	uint64_t frames = 0;
++	std::map<std::string, uint64_t> hard_points, soft_points;
++};
++
++Window g_window;
++
++void PrintRuns(const char* label, const Runs& runs, uint64_t work_ns) {
++	static constexpr const char* Names[Buckets] = {"1", "2-3", "4-7", "8-15", "16-31", "32-63",
++	                                               "64-127", "128-255", "256+"};
++	uint64_t total_runs = 0, total_ops = 0;
++	for (size_t b = 0; b < Buckets; ++b) {
++		total_runs += runs.count[b];
++		total_ops += runs.bucket_ops[b];
++	}
++	std::printf("RunStats   %s runs %llu, ops per run %.1f; by length: runs / ops / share of work time\n", label,
++	            static_cast<unsigned long long>(total_runs),
++	            total_runs != 0 ? static_cast<double>(total_ops) / static_cast<double>(total_runs) : 0.0);
++	for (size_t b = 0; b < Buckets; ++b) {
++		if (runs.count[b] == 0) continue;
++		std::printf("RunStats     %-8s %8llu %9llu %5.1f%%\n", Names[b],
++		            static_cast<unsigned long long>(runs.count[b]),
++		            static_cast<unsigned long long>(runs.bucket_ops[b]),
++		            work_ns != 0 ? 100.0 * static_cast<double>(runs.bucket_ns[b]) / static_cast<double>(work_ns)
++		                         : 0.0);
++	}
++}
++
++void PrintWork(const char* label, const Work& work, uint64_t frames) {
++	if (work.ops == 0) return;
++	const auto pct = [](uint64_t a, uint64_t b) {
++		return b != 0 ? 100.0 * static_cast<double>(a) / static_cast<double>(b) : 0.0;
++	};
++	std::printf("RunStats   %s: %llu (%.0f a frame), %.2f us each; no event %.1f%% of ops (%.1f%% of "
++	            "time), no miss or creation %.1f%% (%.1f%%)\n",
++	            label, static_cast<unsigned long long>(work.ops),
++	            frames != 0 ? static_cast<double>(work.ops) / static_cast<double>(frames) : 0.0,
++	            static_cast<double>(work.ns) / 1000.0 / static_cast<double>(work.ops), pct(work.pure_ops, work.ops),
++	            pct(work.pure_ns, work.ns), pct(work.clean_ops, work.ops), pct(work.clean_ns, work.ns));
++	for (size_t e = 0; e < EventCount; ++e) {
++		if (work.with[e] == 0) continue;
++		std::printf("RunStats     %-14s in %5.1f%% of ops (%.1f%% of time), %.2f per such op\n", EventNames[e],
++		            pct(work.with[e], work.ops), pct(work.with_ns[e], work.ns),
++		            static_cast<double>(work.events[e]) / static_cast<double>(work.with[e]));
++	}
++}
++
++void PrintPoints(const char* label, const std::map<std::string, uint64_t>& points, uint64_t frames) {
++	std::string line;
++	for (const auto& [name, count]: points) {
++		char text[96];
++		std::snprintf(text, sizeof(text), " %s %.1f", name.c_str(),
++		              frames != 0 ? static_cast<double>(count) / static_cast<double>(frames)
++		                          : static_cast<double>(count));
++		line += text;
++	}
++	std::printf("RunStats   %s points a frame:%s\n", label, line.c_str());
++}
++
++void Report(uint64_t now) {
++	auto&      w       = g_window;
++	const auto seconds = static_cast<double>(now - w.start_ns) / 1e9;
++	const auto time    = std::time(nullptr);
++	std::tm    local {};
++	localtime_s(&local, &time);
++	const auto work_ns = w.draws.ns + w.dispatches.ns;
++	std::printf("RunStats %02d:%02d:%02d, %.1f s, %llu frames: work ops %.2f ms a frame (draws %.2f, "
++	            "dispatches %.2f)\n",
++	            local.tm_hour, local.tm_min, local.tm_sec, seconds, static_cast<unsigned long long>(w.frames),
++	            w.frames != 0 ? static_cast<double>(work_ns) / 1e6 / static_cast<double>(w.frames) : 0.0,
++	            w.frames != 0 ? static_cast<double>(w.draws.ns) / 1e6 / static_cast<double>(w.frames) : 0.0,
++	            w.frames != 0 ? static_cast<double>(w.dispatches.ns) / 1e6 / static_cast<double>(w.frames) : 0.0);
++	PrintRuns("hard", w.hard, work_ns);
++	PrintRuns("soft", w.soft, work_ns);
++	PrintPoints("hard", w.hard_points, w.frames);
++	PrintPoints("soft", w.soft_points, w.frames);
++	PrintWork("draws", w.draws, w.frames);
++	PrintWork("dispatches", w.dispatches, w.frames);
++	std::fflush(stdout);
++	// (Open runs continue into the next window.)
++	w.draws      = {};
++	w.dispatches = {};
++	w.hard.Reset();
++	w.soft.Reset();
++	w.hard_points.clear();
++	w.soft_points.clear();
++	w.frames   = 0;
++	w.start_ns = now;
++}
++
++} // namespace
++
++uint64_t Detail::BeginOp() {
++	if (!GuestGpu::IsGpuThread()) return 0;
++	t_events.fill(0);
++	t_in_op = true;
++	return NowNs();
++}
++
++void Detail::EndOp(uint64_t token, OpClass op_class, bool draw, const char* name) {
++	t_in_op = false;
++	const auto now = NowNs();
++	auto&      w   = g_window;
++	if (w.start_ns == 0) w.start_ns = token;
++	switch (op_class) {
++		case OpClass::Work: {
++			const auto op_ns = now - token;
++			auto&      work  = draw ? w.draws : w.dispatches;
++			uint32_t   mask  = 0;
++			work.ops++;
++			work.ns += op_ns;
++			for (size_t e = 0; e < EventCount; ++e) {
++				const auto n = Detail::t_events[e];
++				if (n == 0) continue;
++				mask |= 1u << e;
++				work.with[e]++;
++				work.events[e] += n;
++				work.with_ns[e] += op_ns;
++			}
++			if (mask == 0) {
++				work.pure_ops++;
++				work.pure_ns += op_ns;
++			}
++			if ((mask & MissMask) == 0) {
++				work.clean_ops++;
++				work.clean_ns += op_ns;
++			}
++			w.hard.Add(op_ns);
++			w.soft.Add(op_ns);
++			break;
++		}
++		case OpClass::Hard:
++			w.hard.Close();
++			w.soft.Close();
++			w.hard_points[name]++;
++			if (std::string_view(name) == "Flip") w.frames++;
++			break;
++		case OpClass::Soft:
++			w.soft.Close();
++			w.soft_points[name]++;
++			break;
++		case OpClass::Ignore: break;
++	}
++	if (now - w.start_ns >= WindowNs) Report(now);
++}
++
++} // namespace Libs::Graphics::RunStats
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/runStats.h b/src/graphics/host_gpu/renderer/drawPrep/runStats.h
+new file mode 100644
+index 00000000..faa6e124
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/drawPrep/runStats.h
+@@ -0,0 +1,67 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_RUNSTATS_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_RUNSTATS_H_
++
++#include <cstdint>
++
++// KYTY_RUN_STATS=1 (default off; diagnostics, FastballX docs/parallel-commit.md stage 0): what a
++// chunked parallel commit would meet, measured on the GPU thread's ops (CommandProcessor::ExecuteOp).
++//  - Runs: the draws and dispatches ("work ops") between two ordering points, as counts and as their
++//    share of the GPU thread's time in work ops, by length (1, 2-3, 4-7, ... 256+). Hard ordering
++//    points are the ops whose execution on the command processor writes guest memory, waits, or
++//    decides control flow (WRITE_DATA, DMA_DATA, DUMP_CONST_RAM, waits, flips, predication,
++//    COND_EXEC, branches, lockstep reads); soft ones also cut runs at GPU-timeline events
++//    (EVENT_WRITE, RELEASE_MEM, end-of-pipe writes, clock copies, LOD statistics).
++//  - Per work op: which side effects on shared state its commit had (RunStats::Event), counted where
++//    the caches make them, on the GPU thread inside the op.
++// Every 10 s the GPU thread prints a "RunStats" block to stdout and starts a new window. Off: each
++// hook is one predictable branch on a global flag.
++namespace Libs::Graphics::RunStats {
++
++enum class Event : uint8_t {
++	MemoMiss,       // a read binding missed the binding memo (BufferCache::ObtainReadBindingMemo)
++	StreamCopy,     // a CPU-dirty read copied into the stream ring (ObtainBufferNow)
++	BufferSync,     // a cache buffer synchronized with guest memory (SynchronizeBuffer)
++	WrittenBinding, // a GPU-written buffer binding (ObtainWrittenBuffer: GPU-write marks)
++	BufferCreate,   // a cache buffer created or joined (CreateBuffer, JoinOverlap)
++	ImageFind,      // a full texture-cache lookup (TextureCache::FindImage)
++	ImageCreate,    // an image inserted (TextureCache::InsertImage)
++	ImageUpload,    // an image uploaded from guest memory (TextureCache::UploadImage)
++	LayoutChange,   // an image transition that records barriers (Image::Transit)
++	Count,
++};
++
++// How an op orders the work around it (see above).
++enum class OpClass : uint8_t { Work, Soft, Hard, Ignore };
++
++namespace Detail {
++extern bool g_enabled;
++void        Note(Event event);
++uint64_t    BeginOp();
++void        EndOp(uint64_t token, OpClass op_class, bool draw, const char* name);
++} // namespace Detail
++
++[[nodiscard]] inline bool Enabled() {
++	return Detail::g_enabled;
++}
++
++inline void Note(Event event) {
++	if (Detail::g_enabled) [[unlikely]] {
++		Detail::Note(event);
++	}
++}
++
++// The GPU thread around one op (CommandProcessor::ExecuteOp): `draw` for a draw among the work ops,
++// `name` the op's name (for the ordering points). Begin returns a token for End (0 when off or on
++// another thread).
++[[nodiscard]] inline uint64_t BeginOp() {
++	return Detail::g_enabled ? Detail::BeginOp() : 0;
++}
++inline void EndOp(uint64_t token, OpClass op_class, bool draw, const char* name) {
++	if (token != 0) [[unlikely]] {
++		Detail::EndOp(token, op_class, draw, name);
++	}
++}
++
++} // namespace Libs::Graphics::RunStats
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_RUNSTATS_H_
 diff --git a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp b/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
 index 232ec096..52429245 100644
 --- a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
@@ -8257,10 +8694,18 @@ index 3e110315..708f7e15 100644
  // steady_clock nanoseconds, the CPU domain of every sample and of the calibration mapping.
  [[nodiscard]] uint64_t NowNs() noexcept;
 diff --git a/src/graphics/host_gpu/renderer/image/image.cpp b/src/graphics/host_gpu/renderer/image/image.cpp
-index 06af0896..0f69d638 100644
+index 06af0896..8d283902 100644
 --- a/src/graphics/host_gpu/renderer/image/image.cpp
 +++ b/src/graphics/host_gpu/renderer/image/image.cpp
-@@ -319,6 +319,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
+@@ -10,6 +10,7 @@
+ #include "graphics/host_gpu/renderer/renderTarget.h"
+ #include "kernel/memory.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
++#include "graphics/host_gpu/renderer/drawPrep/runStats.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -319,6 +320,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
  	Barriers barriers;
  	if (partial || has_subresource_states) {
  		NoteImageStateChange();
@@ -8268,7 +8713,7 @@ index 06af0896..0f69d638 100644
  		if (!has_subresource_states) {
  			subresource_states.resize(info.resources.levels * info.resources.layers, state);
  		}
-@@ -396,6 +397,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
+@@ -396,6 +398,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
  
  	state = {destination_stage, destination_access, destination_layout, guest};
  	NoteImageStateChange();
@@ -8276,6 +8721,14 @@ index 06af0896..0f69d638 100644
  	return barriers;
  }
  
+@@ -475,6 +478,7 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
+ 		return;
+ 	}
+ 	g_recorded_transitions.fetch_add(1, std::memory_order_relaxed);
++	RunStats::Note(RunStats::Event::LayoutChange);
+ 	// Barrier batcher (render.h): merged with pending requests, recorded now or (deferrable) at
+ 	// the next flush point, ending an active rendering instance only when recorded.
+ 	if (m_scheduler.Active() && m_scheduler.Current().BatchImageBarriers(barriers, command_buffer,
 diff --git a/src/graphics/host_gpu/renderer/image/image.h b/src/graphics/host_gpu/renderer/image/image.h
 index 5194b4bf..3ef1d9c4 100644
 --- a/src/graphics/host_gpu/renderer/image/image.h
