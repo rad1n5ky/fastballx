@@ -1,7 +1,7 @@
 # Parallel commit (A2, full version): taking the cache work off the command thread
 
-Status 2026-12-07: stage 0 (measurement) and stage 1 (worker-readable binding memo and tracker, with a verify
-mode) built; see their sections. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
+Status 2026-12-07: stage 0 (measurement), stage 1 (worker-readable binding memo and tracker, with a verify
+mode) and stage 2 (stream copies on the workers, `KYTY_WORKER_STREAM`, off by default) built; see their sections. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
 (wide shot) and cap-20261205-213650 (substitution screen) of hybrid-run256-user, CP sampler profile
 (`tools/cp_profile.py`), menu commit steps of hybrid-run254 (`KYTY_CP_COMMIT_STATS=steps`).
 
@@ -283,6 +283,68 @@ rewritten).
 Next: stage 2, the stream copies on the workers. Per-worker stream-ring segments, a deferred host copy logged by
 the worker, and the CP checking the decision's certificate (the tracker signature) instead of deciding. The
 draw-prep workers then also need probes for dispatches, which they do not prepare plans for yet.
+
+## Stage 2 (built, 2026-12-07): the stream copies on the workers
+
+**First, a correction to the profiles.** The release build has no debug information, so a frame of a function
+without its own public symbol gets the name of the function placed before it. In the CP sampler and the F12
+captures, `PageManager::Impl::UpdateRegionWatchers<0,1,0>` between `ExecuteOp` and `DispatchDirect` is really the
+dispatch handler, not page protection (it looked like 15-20 % of the CP). The wide-shot capture
+cap-20261207-114150, read correctly: draws (`DrawPrep::Engine::Commit`) 53 % of the CP's busy samples, dispatches
+22.5 %, the whole read-binding path (`ObtainReadBindingMemo`) 7.5 %, the stream ring itself 0.2 %. So moving the
+stream copies saves little CP time on its own. What it does is remove the side effect that 94 % of draws had.
+
+What changed (Kyty, `cache/workerStream.h`, switch `KYTY_WORKER_STREAM=1|verify`, off by default):
+
+- **Worker ring:** a second stream ring (64 MiB, `KYTY_WORKER_STREAM_MB`) split into 16 segments, one per
+  draw-prep thread. A worker that probes a read binding as a stream decision (stage 1) copies the bytes into its
+  segment right away (`PlanProbes`): through `TryReadBackingDirect` into cached memory, then into the ring, with
+  their XXH3-64 digest. The segment is written in order. The CP notes, per tick, the end of the last copy it saw,
+  and releases the space once the GPU finished that tick. A copy older than one already seen is refused, and a
+  full segment makes no copy.
+- **Certificate at the binding** (the CP, `CheckWorkerCopy`):
+  - the range's tracker signature is the probe's (no transition since);
+  - the range is not in a shared buffer;
+  - no ordering point passed since the copy started (`SyncEpoch::CurrentExceptDispatches`), or the guest bytes
+    now have the copy's digest.
+  A certified copy is bound and recorded in the binding memo for the tick, as the CP's own copies are. Otherwise
+  the CP copies as before.
+- **Why the digest:** in sequencer mode the parser publishes a draw (and a worker copies) before the CP has
+  executed the packets before it. In about 30 % of the copies an ordering point (a wait on a label, a cache
+  invalidation) passes before the binding. The copy could then miss a guest write ordered by that point, so the
+  CP compares. In the menu the bytes were the same every time.
+- **The ring is slow to read back.** It is GPU-visible memory. A first version compared the bytes against the ring
+  with `memcmp` and the draw time went from 9 to 30 µs (CP sampler: 61 % in `memcmp`). The digest avoids reading
+  it. `GuestBackingAlias` takes the address-space lock on every call, so the guest bytes are read through
+  `TryReadBackingDirect` (a per-thread mapping record).
+
+Evidence (menu, `KYTY_RUN_STATS=1` on and off runs, steady 10-s windows):
+
+| | On (hybrid-run275, 277) | Off (hybrid-run276) |
+|---|---|---|
+| Draws with no shared-state side effect | 43-44 % | 2.8 % |
+| Draws with a CP stream copy | 34 % (2.5 each) | 94 % (4.05 each) |
+| Draw commit on the CP | 8.8-9.1 µs | 9.1-9.25 µs |
+| Work ops a frame | 14.3-14.8 ms | 14.65-15.0 ms |
+| Worker copies certified and bound | 99.7 % (30 % of them by digest) | - |
+
+- Verify (hybrid-run278, `KYTY_WORKER_STREAM=verify`): ~3 million certified copies per 10 s, **0 whose guest bytes
+  changed**, and the CP made a stream copy of every one too. The earlier verify run hybrid-run265 (before the
+  digest rule) also had 0 differences in 4.3 million.
+- No segment filled and no read failed (~150 MB of copies per 10 s).
+- Speed: within run-to-run noise, perhaps 2-3 % less draw commit. As expected from the corrected profile.
+- Unit tests: `--worker-stream-ring-only` (positions, alignment, wrap, a full segment, release after the GPU tick,
+  out-of-order refusal, read failure, a second thread's segment) and `--binding-epoch-memo-only` with
+  `KYTY_WORKER_STREAM=1` / `verify` (bound, recorded for the tick, kept over a dispatch's epoch advance,
+  certified by digest after an ordering point, refused after one when the bytes changed, refused when older than
+  a seen copy, refused after a GPU write).
+
+What is left of the draws' stream copies (34 % of draws) comes from draws without a worker plan (serial
+preparation) or bindings without a probe. Dispatches still make their own copies (no worker plans).
+
+Next, in the plan's order: stage 3 (hits plus the read-only buffer-sync checks on the workers). Like this stage,
+it mostly moves work and makes draws free of side effects. The frame-rate gain comes with stages 4-5 (fragments
+and chunked commit), when the CP stops doing the per-draw work at all.
 
 ## Alternative kept in view
 

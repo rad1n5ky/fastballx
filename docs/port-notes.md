@@ -2,6 +2,19 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-07 – Parallel commit stage 2: stream copies on the workers (`KYTY_WORKER_STREAM`, off by default)
+
+Details: [parallel-commit.md](parallel-commit.md), section "Stage 2".
+- **Profile correction:** release builds have no debug info, so `UpdateRegionWatchers<0,1,0>` in CP profiles is
+  the dispatch handler mislabelled, not page protection. Wide shot (cap-20261207-114150): draws 53 % of the CP's
+  busy samples, dispatches 22.5 %, read bindings 7.5 %.
+- Workers copy each stream range while preparing the draw, into their own segment of a second ring, with an
+  XXH3 digest. The CP binds the copy when its certificate holds. Menu: 43 % of draws now have no shared-state side
+  effect (was 2.8 %); 99.7 % of worker copies bound. Verify: 0 changed bytes in ~3 million copies per 10 s.
+  No measurable speed change by itself (hybrid-run275-278).
+- Pitfalls found: the GPU-visible ring is very slow to read from the CPU (a `memcmp` against it tripled the draw
+  time), and `GuestBackingAlias` takes the mapping lock on every call.
+
 ## 2026-12-07 – Parallel commit stages 0 and 1: run statistics, worker-readable binding memo (`KYTY_BINDING_PROBE`)
 
 Details and numbers: [parallel-commit.md](parallel-commit.md).
