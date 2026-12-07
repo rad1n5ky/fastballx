@@ -2,6 +2,28 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-07 – Profiles of both slow scenes with correct names; write-tick map without allocations
+
+The player's F12 captures with the `KYTY_DEBUG_LINES` DLL (cap-20261207-134931 substitution screen,
+cap-20261207-135037 wide shot). `work/scratch/cp_lines.py` expands inlined frames to file:line.
+- **Both scenes are CP-bound at 30 fps.** Wide shot: CP busy 99 %, ~24 ms a frame, GPU 11 ms. Substitution
+  screen: CP 21.5 ms, GPU 17 ms. The CP time is spread out: no function above ~2.5 % self once inlined
+  frames are named. Draws 53 % of the CP, dispatches 32 % (wide shot). So no single CP fix gives the frame
+  rate; the parallel-commit stages remain the path.
+- **The substitution screen's image traffic** (hybrid-run280, `KYTY_TEXTURE_UPLOAD_STATS=1`, the player on
+  that screen): every frame, images in one reused 20 MB block at `0x1388420000` hand their bytes back and forth.
+  The 16.7 MB 1920x1080 image (format 71) is copied into a buffer 3 times a frame (tiler downloads) and
+  uploaded 3 times; the 8.8 MB one (format 22) 3 times; five smaller ones 1-2 times. All "buffer-written", none
+  CPU-written: ~3.2 GB/s. Costs the GPU ~1.7 ms a frame, the CP little. Why the images re-read each other's
+  bytes needs a trace of that range on that screen (`KYTY_HANG_TRACE=1`, `KYTY_HANG_TRACE_CP_WATCH`).
+- **`WriteTickMap::Assign`** (each written buffer binding) was 2.9 % of the wide shot's CP, mostly `std::map`
+  node allocation. A range written again by a later recording now updates its entry in place, and erased nodes
+  are reused. Benchmark (`work/scratch/wtm_bench`, 2.4 million assigns of a binding-like pattern): 160 to
+  95 ns an assign, identical results; about 0.3 ms a frame in the wide shot. `memory_tracker_tests` (its
+  per-byte model test now also rewrites exact ranges) passes; it had stopped linking (missing
+  `gpuTouchedPages.cpp`), fixed. Menu A/B/A (hybrid-run281-283): within noise, as expected (few written
+  buffers there).
+
 ## 2026-12-07 – Parallel commit stage 2: stream copies on the workers (`KYTY_WORKER_STREAM`, off by default)
 
 Details: [parallel-commit.md](parallel-commit.md), section "Stage 2".
