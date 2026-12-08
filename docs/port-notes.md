@@ -2,6 +2,29 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-08 – Shaders stored in the game executable no longer fall back to the serial preparation
+
+- Some of the game's shaders (header and code) live in its executable's data segment (`0x343c000`, the `.bss`
+  of `eboot.elf`), which Kyty neither owns nor tracks. The serial path reads and hashes them in place when the
+  clean backing read fails; a draw-prep worker failed the whole preparation instead ("backing"), so every draw and
+  dispatch using them was prepared again on the command thread.
+- New: `KYTY_DRAW_PREP_UNOWNED_READS` (default on, `0` off). A worker reads such a range (outside every range the
+  address space owns, every page committed and readable) from the guest mapping, as the serial path does, and
+  records it apart from the certificate (`ReadSet::RecordUnowned`, `RecordUnownedDigest` for hashed code). No
+  tracker or coherence log covers those bytes, so the commit compares every one of them again (code by its XXH3),
+  whatever the certificate mode.
+- Menu (hybrid-run297): backing fallbacks 4,100 draws and 19,400 dispatches per 10 s to 0. Player runs before
+  both fixes had, per 10 s, 13,500 mismatch + 2,700 backing draws and 26,000 backing dispatches in the wide shot
+  (hybrid-run259-user), 25,000 + 16,000 draws and 17,000 dispatches on the substitution screen (hybrid-run280):
+  roughly 55 draws + 90 dispatches (wide shot) and 140 draws + 60 dispatches (substitution) a frame no longer
+  prepared on the CP. Menu A/B (hybrid-run299 on, 300 off): within noise (few such draws there).
+- `KYTY_DRAW_PREP_VERIFY=exit` (hybrid-run298): ~355,000 draws and ~543,000 dispatches per 10 s compared with the
+  serial preparation over the whole menu run, no difference. `draw_prep_tests` (new `TestReadSetUnowned`) pass;
+  the target links again (it lacked `gpuTouchedPages.cpp` and `common`).
+- Diagnostics: with `KYTY_HANG_TRACE=1`, `unclean.csv` lists the ranges a worker cannot read
+  (`backing-worker-owned` / `backing-worker-unowned`), and host callers inside `kyty_gpu.dll` print as
+  `kyty+0x<rva>` (resolve with `llvm-symbolizer --obj=work/kyty-gpu/kyty_gpu.dll --relative-address`).
+
 ## 2026-12-08 – Alpha-to-mask draws no longer fall back to the serial preparation
 
 - The command processor counts a pixel shader as active when alpha to mask is on (a coverage side effect);

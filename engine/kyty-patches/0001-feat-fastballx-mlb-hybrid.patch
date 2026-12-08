@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 699a5ab8..4b83850a 100644
+index 699a5ab8..60b4685e 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -284,6 +284,20 @@ elseif(KYTY_PGO_USE)
@@ -55,6 +55,21 @@ index 699a5ab8..4b83850a 100644
  )
  target_link_libraries(memory_tracker_tests fmt::fmt common)
  target_include_directories(memory_tracker_tests PRIVATE ${inc_headers})
+@@ -1063,10 +1095,12 @@ endif()
+ 
+ add_executable(draw_prep_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/DrawPrepTests.cpp"
++	"${KYTY_SOURCE_DIR}/graphics/host_gpu/gpuTouchedPages.cpp"
+ )
+ target_include_directories(draw_prep_tests PRIVATE ${inc_headers})
+-# ReadSet digest certificates hash with XXH3.
+-target_link_libraries(draw_prep_tests xxhash)
++# ReadSet digest certificates hash with XXH3; the coherence log's header marks GPU-touched pages
++# (gpuTouchedPages.cpp) and reads the capture switch (common: perfCapture.cpp).
++target_link_libraries(draw_prep_tests xxhash fmt::fmt common)
+ if(LINUX)
+ 	target_link_libraries(draw_prep_tests Threads::Threads)
+ endif()
 diff --git a/src/common/guestLoad.h b/src/common/guestLoad.h
 index 858cb3fe..b24c6afb 100644
 --- a/src/common/guestLoad.h
@@ -96,6 +111,38 @@ index 858cb3fe..b24c6afb 100644
  } // namespace GuestLoad
  
  #endif // EMULATOR_SRC_COMMON_GUESTLOAD_H_
+diff --git a/src/common/hangTrace.cpp b/src/common/hangTrace.cpp
+index caf4afb7..1c171763 100644
+--- a/src/common/hangTrace.cpp
++++ b/src/common/hangTrace.cpp
+@@ -618,13 +618,23 @@ std::string FormatAddress(uint64_t address) {
+ 	return fmt::format("0x{:x}", address);
+ }
+ 
+-// A host code address as "exe+0x<rva>" when it lies in the emulator's image (resolve with its
+-// PDB), else absolute.
++// A host code address as "exe+0x<rva>" when it lies in the emulator's image, or "kyty+0x<rva>"
++// when the emulator is a DLL (the hybrid's kyty_gpu.dll; resolve with its PDB), else absolute.
+ std::string FormatHostAddress(uint64_t address) {
+ #ifdef _WIN32
+-	static const auto base = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
++	static const auto image = [] {
++		HMODULE module = nullptr;
++		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++		                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++		                       reinterpret_cast<LPCWSTR>(&FormatHostAddress), &module) == 0) {
++			module = GetModuleHandleW(nullptr);
++		}
++		return std::pair {reinterpret_cast<uint64_t>(module),
++		                  module == GetModuleHandleW(nullptr) ? "exe" : "kyty"};
++	}();
++	const auto [base, label] = image;
+ 	if (base != 0 && address >= base && address - base < 0x40000000u) {
+-		return fmt::format("exe+0x{:x}", address - base);
++		return fmt::format("{}+0x{:x}", label, address - base);
+ 	}
+ #endif
+ 	return fmt::format("0x{:x}", address);
 diff --git a/src/common/paceLog.cpp b/src/common/paceLog.cpp
 index 536d005d..49d1d46d 100644
 --- a/src/common/paceLog.cpp
@@ -9445,7 +9492,7 @@ index a761344d..79de96d7 100644
  #if defined(_M_X64) || defined(__x86_64__)
  	return __rdtsc();
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
-index e207ee4e..b2d209cd 100644
+index e207ee4e..4c298095 100644
 --- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
 +++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
 @@ -89,16 +89,7 @@ Failure FromReadFailure(ReadFailure failure) {
@@ -9485,7 +9532,26 @@ index e207ee4e..b2d209cd 100644
  Totals& GetTotals() {
  	return g_totals;
  }
-@@ -871,7 +874,7 @@ bool SameSnapshot(const ShaderRecompiler::IR::ResourceSnapshot& a,
+@@ -788,6 +791,18 @@ static bool CertificateHolds(PreparedDraw& prepared, Failure& failure) {
+ 			case ValidateResult::Changed: return fail(Failure::CertChanged);
+ 		}
+ 	}
++	// KYTY_DRAW_PREP_UNOWNED_READS: bytes read from memory the address space does not own (no
++	// tracker, no coherence log) are compared now, as the serial path would read them now.
++	if (prepared.reads.UnownedCount() != 0 &&
++	    !prepared.reads.UnownedUnchanged(
++	        [](uint64_t address, void* data, uint64_t size) {
++		        return LibKernel::Memory::ReadUnownedGuestMemory(address, data, size, false);
++	        },
++	        [](uint64_t address, uint64_t size, uint64_t& digest) {
++		        return LibKernel::Memory::HashUnownedGuestMemory(address, size, digest, false);
++	        })) {
++		return fail(Failure::CertChanged);
++	}
+ 	return true;
+ }
+ 
+@@ -871,7 +886,7 @@ bool SameSnapshot(const ShaderRecompiler::IR::ResourceSnapshot& a,
                    const ShaderRecompiler::IR::ResourceSnapshot& b) {
  	return a.buffers == b.buffers && a.images == b.images && a.samplers == b.samplers &&
  	       a.flattened_srt == b.flattened_srt && a.user_data == b.user_data &&
@@ -9494,7 +9560,7 @@ index e207ee4e..b2d209cd 100644
  }
  
  bool SamePrep(const PipelineCache::StagePrep& a, const PipelineCache::StagePrep& b) {
-@@ -1085,9 +1088,10 @@ void PrepareSlot(PipelineCache& pipeline_cache, Engine::Slot& slot, bool exact)
+@@ -1085,9 +1100,10 @@ void PrepareSlot(PipelineCache& pipeline_cache, Engine::Slot& slot, bool exact)
  }
  
  BindingPlanContext MakeBindingPlanContext(RenderContext& renderer) {
@@ -9525,6 +9591,108 @@ index d34b4520..71ae8812 100644
  // GPU thread, at the point where the serial path would prepare the programs: whether the
  // prepared outputs equal what the serial preparation would produce now. Counts the committed
  // draw or the fallback reason.
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/readSet.h b/src/graphics/host_gpu/renderer/drawPrep/readSet.h
+index a42bbd05..effc1172 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/readSet.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/readSet.h
+@@ -4,6 +4,7 @@
+ #include "graphics/host_gpu/coherenceLog.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdint>
+ #include <cstring>
+ #include <numeric>
+@@ -67,10 +68,79 @@ public:
+ 		m_merged.clear();
+ 		m_digests.clear();
+ 		m_digest_ranges.clear();
++		m_unowned.clear();
++		m_unowned_bytes.clear();
++		m_unowned_digests.clear();
+ 		m_failure  = ReadFailure::None;
+ 		m_finished = false;
+ 	}
+ 
++	// KYTY_DRAW_PREP_UNOWNED_READS (kernel/memory.h ReadUnownedGuestMemory): `size` bytes read at
++	// `address` straight from guest memory the address space does not own (the hybrid: the game's
++	// executable image). Neither the tracker nor the coherence log covers those bytes, so the commit
++	// compares every one of them (UnownedUnchanged) whatever the certificate mode. False (and a
++	// failure) when over the limits.
++	static constexpr uint32_t MaxUnowned      = 64;
++	static constexpr uint32_t MaxUnownedBytes = 4096;
++	bool RecordUnowned(uint64_t address, const void* data, uint64_t size) {
++		if (m_failure != ReadFailure::None) {
++			return false;
++		}
++		if (size == 0) {
++			return true;
++		}
++		if (m_unowned.size() >= MaxUnowned || size > MaxUnownedBytes - m_unowned_bytes.size()) {
++			Fail(ReadFailure::Overflow);
++			return false;
++		}
++		const auto offset = static_cast<uint32_t>(m_unowned_bytes.size());
++		m_unowned_bytes.resize(m_unowned_bytes.size() + size);
++		std::memcpy(m_unowned_bytes.data() + offset, data, size);
++		m_unowned.push_back({address, static_cast<uint32_t>(size), offset});
++		return true;
++	}
++	// The same for bytes the preparation only hashes (headerless shader code in the executable
++	// image), certified by their XXH3-64 as RecordDigest's are.
++	bool RecordUnownedDigest(uint64_t address, uint64_t size, uint64_t digest) {
++		if (m_failure != ReadFailure::None) {
++			return false;
++		}
++		if (size == 0) {
++			return true;
++		}
++		if (m_unowned_digests.size() >= MaxDigests || address > UINT64_MAX - size) {
++			Fail(ReadFailure::Overflow);
++			return false;
++		}
++		m_unowned_digests.push_back({address, size, digest});
++		return true;
++	}
++	[[nodiscard]] size_t UnownedCount() const noexcept {
++		return m_unowned.size() + m_unowned_digests.size();
++	}
++	// read(address, destination, size) -> bool and hash(address, size, digest) -> bool: the
++	// commit's read and hash of the same guest bytes. True when every unowned read can be read
++	// again and holds the recorded bytes, and every unowned digest range hashes to its digest.
++	template <typename Read, typename Hash>
++	[[nodiscard]] bool UnownedUnchanged(Read&& read, Hash&& hash) const {
++		static_assert(std::is_invocable_r_v<bool, Read&, uint64_t, void*, uint64_t>);
++		static_assert(std::is_invocable_r_v<bool, Hash&, uint64_t, uint64_t, uint64_t&>);
++		std::array<uint8_t, 256> scratch {};
++		for (const auto& entry: m_unowned) {
++			if (entry.size > scratch.size() || !read(entry.address, scratch.data(), entry.size) ||
++			    std::memcmp(scratch.data(), m_unowned_bytes.data() + entry.offset, entry.size) != 0) {
++				return false;
++			}
++		}
++		for (const auto& entry: m_unowned_digests) {
++			uint64_t value = 0;
++			if (!hash(entry.address, entry.size, value) || value != entry.digest) {
++				return false;
++			}
++		}
++		return true;
++	}
++
+ 	// Records that the `size` bytes read at `address` have the XXH3-64 digest `digest` (see the
+ 	// header comment). False (and a failure) when over the limits.
+ 	bool RecordDigest(uint64_t address, uint64_t size, uint64_t digest) {
+@@ -354,6 +424,9 @@ private:
+ 	std::vector<uint8_t>          m_merged;
+ 	std::vector<Digest>           m_digests;
+ 	std::vector<Coherence::Range> m_digest_ranges;
++	std::vector<Read>             m_unowned;
++	std::vector<uint8_t>          m_unowned_bytes;
++	std::vector<Digest>           m_unowned_digests;
+ 	ReadFailure                   m_failure  = ReadFailure::None;
+ 	bool                          m_finished = false;
+ 	bool                          m_coalesce = false;
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/runStats.cpp b/src/graphics/host_gpu/renderer/drawPrep/runStats.cpp
 new file mode 100644
 index 00000000..97dc1767
@@ -17478,7 +17646,7 @@ index 45dc881a..0ebcd414 100644
 +    "rVjRvHJ0X6c"=kyty_gpu_nid_290
 +    "vSMAm3cxYTY"=kyty_gpu_nid_291
 diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
-index 6ea7c176..1a99ecfc 100644
+index 6ea7c176..c6a60f02 100644
 --- a/src/kernel/memory.cpp
 +++ b/src/kernel/memory.cpp
 @@ -27,6 +27,7 @@
@@ -17489,7 +17657,74 @@ index 6ea7c176..1a99ecfc 100644
  #include <cinttypes>
  #include <cstddef>
  #include <cstdio>
-@@ -1172,6 +1173,21 @@ static bool IsGpuRangeCleanForBackingRead(uint64_t vaddr, uint64_t size) {
+@@ -1151,6 +1152,66 @@ const void* GuestBackingAlias(uint64_t vaddr, uint64_t size) {
+ 	                                        : nullptr;
+ }
+ 
++// ReadUnownedGuestMemory / HashUnownedGuestMemory: the range lies outside every range this address
++// space owns and (with `check_readable`) every page of it is committed, readable and not a guard
++// page. Only on Windows, where guest addresses are host addresses in the hybrid.
++static bool UnownedGuestRangeUsable(uint64_t vaddr, uint64_t size, uint64_t max_bytes,
++                                    bool check_readable) {
++	if (g_guest_address_space == nullptr || vaddr == 0 || size == 0 || size > max_bytes ||
++	    UINT64_MAX - vaddr < size || g_guest_address_space->OverlapsOwned(vaddr, size)) {
++		return false;
++	}
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	if (check_readable) {
++		constexpr DWORD Readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
++		                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++		for (auto address = vaddr; address < vaddr + size;) {
++			MEMORY_BASIC_INFORMATION info {};
++			if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0 ||
++			    info.State != MEM_COMMIT || (info.Protect & Readable) == 0 ||
++			    (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
++				return false;
++			}
++			const auto region_end =
++			    reinterpret_cast<uint64_t>(info.BaseAddress) + static_cast<uint64_t>(info.RegionSize);
++			if (region_end <= address) {
++				return false;
++			}
++			address = region_end;
++		}
++	}
++	return true;
++#else
++	(void)check_readable;
++	return false;
++#endif
++}
++
++bool ReadUnownedGuestMemory(uint64_t vaddr, void* data, uint64_t size, bool check_readable) {
++	if (data == nullptr || !UnownedGuestRangeUsable(vaddr, size, 256, check_readable)) {
++		return false;
++	}
++	std::memcpy(data, reinterpret_cast<const void*>(vaddr), static_cast<size_t>(size));
++	return true;
++}
++
++bool HashUnownedGuestMemory(uint64_t vaddr, uint64_t size, uint64_t& digest, bool check_readable) {
++	if (!UnownedGuestRangeUsable(vaddr, size, 1u << 20u, check_readable)) {
++		return false;
++	}
++	digest = XXH3_64bits(reinterpret_cast<const void*>(vaddr), static_cast<size_t>(size));
++	return true;
++}
++
++// KYTY_DRAW_PREP_UNOWNED_READS (memory.h): default on.
++static bool DrawPrepUnownedReadsEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_DRAW_PREP_UNOWNED_READS");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	return enabled;
++}
++
+ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
+ 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
+ 		if (!Graphics::GuestGpu::IsGpuThread()) {
+@@ -1172,6 +1233,21 @@ static bool IsGpuRangeCleanForBackingRead(uint64_t vaddr, uint64_t size) {
  	       !resources.GetTextureCache().IsRegionGpuModified(vaddr, size);
  }
  
@@ -17511,11 +17746,102 @@ index 6ea7c176..1a99ecfc 100644
  // KYTY_CLEAN_UNTOUCHED (drawPrep.cpp): no page of the range was ever touched by a GPU-side
  // transition (the sticky pages of gpuTouchedPages.h, maintained with KYTY_CP_SEQ=1). Such a range
  // is clean for a backing read: every source that can make the exact predicates below refuse it
+@@ -1422,6 +1498,16 @@ static Graphics::DrawPrep::ReadFailure DrawPrepBackingFailure(
+     const Graphics::DrawPrep::Recorder& recorder, uint64_t vaddr, uint64_t size, uint64_t caller) {
+ 	using Graphics::DrawPrep::ReadFailure;
+ 	if (!recorder.exact) {
++		// Which guest ranges a worker cannot read (KYTY_HANG_TRACE unclean.csv): in memory this
++		// address space owns, or outside it (then KYTY_DRAW_PREP_UNOWNED_READS refused it: off, or
++		// an unreadable page).
++		if (HangTrace::Enabled()) {
++			const bool owned = g_guest_address_space != nullptr &&
++			                   g_guest_address_space->OverlapsOwned(vaddr, size);
++			HangTrace::RecordUncleanRead(vaddr, size,
++			                             owned ? "backing-worker-owned" : "backing-worker-unowned",
++			                             Graphics::DrawPrep::ReadPurpose(), caller);
++		}
+ 		return ReadFailure::Backing;
+ 	}
+ 	NoteDrawPrepUnclean(Profiler::FrameEvent::DrawPrepUncleanBacking, "backing", vaddr, size,
+@@ -1430,9 +1516,11 @@ static Graphics::DrawPrep::ReadFailure DrawPrepBackingFailure(
+ }
+ 
+ // The gated read of TryReadForDrawPrep, without recording it. False (and a failed read set) when
+-// it cannot be served.
++// it cannot be served. `unowned` (optional): a worker read of memory this address space does not
++// own was served from the guest mapping (KYTY_DRAW_PREP_UNOWNED_READS); the caller records it with
++// RecordUnowned, which the commit compares byte for byte.
+ static bool ReadForDrawPrep(Graphics::DrawPrep::Recorder& recorder, uint64_t vaddr, void* data,
+-                            uint64_t size, uint64_t caller) {
++                            uint64_t size, uint64_t caller, bool* unowned = nullptr) {
+ 	using Graphics::DrawPrep::ReadFailure;
+ 	auto& reads = *recorder.reads;
+ 	if (reads.Failed()) {
+@@ -1444,6 +1532,11 @@ static bool ReadForDrawPrep(Graphics::DrawPrep::Recorder& recorder, uint64_t vad
+ 		return false;
+ 	}
+ 	if (!TryReadBacking(vaddr, data, size)) {
++		if (unowned != nullptr && !recorder.exact && DrawPrepUnownedReadsEnabled() &&
++		    ReadUnownedGuestMemory(vaddr, data, size, true)) {
++			*unowned = true;
++			return true;
++		}
+ 		reads.Fail(DrawPrepBackingFailure(recorder, vaddr, size, caller));
+ 		return false;
+ 	}
+@@ -1519,9 +1612,13 @@ static bool TryReadForDrawPrep(Graphics::DrawPrep::Recorder& recorder, uint64_t
+ 		}
+ 		recorder.direct_page = UINT64_MAX; // the backing map changed: find the page again
+ 	}
+-	if (!ReadForDrawPrep(recorder, vaddr, data, size, caller)) {
++	bool unowned = false;
++	if (!ReadForDrawPrep(recorder, vaddr, data, size, caller, &unowned)) {
+ 		return false;
+ 	}
++	if (unowned) {
++		return recorder.reads->RecordUnowned(vaddr, data, size);
++	}
+ 	if (direct && (vaddr & PageMask) + size <= 4096u && (vaddr >> 12u) != recorder.direct_page) {
+ 		const auto page       = vaddr & ~PageMask;
+ 		uint64_t   generation = 0;
+@@ -1598,6 +1695,12 @@ bool HashGpuCleanBacking(uint64_t vaddr, uint64_t size, uint64_t& digest, InPlac
+ 		return false;
+ 	}
+ 	if (!TryInspectBacking(vaddr, size, hash, stats)) {
++		// KYTY_DRAW_PREP_UNOWNED_READS: code outside this address space (the serial path hashes it
++		// in place, HashShaderCode), certified by its digest, which the commit takes again.
++		if (!recorder->exact && DrawPrepUnownedReadsEnabled() &&
++		    HashUnownedGuestMemory(vaddr, size, digest, true)) {
++			return reads.RecordUnownedDigest(vaddr, size, digest);
++		}
+ 		reads.Fail(DrawPrepBackingFailure(*recorder, vaddr, size, caller));
+ 		return false;
+ 	}
 diff --git a/src/kernel/memory.h b/src/kernel/memory.h
-index d22ef90a..a280ef97 100644
+index d22ef90a..f8e810d4 100644
 --- a/src/kernel/memory.h
 +++ b/src/kernel/memory.h
-@@ -169,6 +169,9 @@ bool HashGpuCleanBacking(uint64_t vaddr, uint64_t size, uint64_t& digest,
+@@ -143,6 +143,19 @@ bool                   TryReadBackingDirect(uint64_t vaddr, void* data, uint64_t
+ // the process lifetime: reading it never faults, whatever the guest view's protection, and after
+ // the guest unmaps the range it shows whatever that backing then holds. Any thread.
+ [[nodiscard]] const void* GuestBackingAlias(uint64_t vaddr, uint64_t size);
++// Guest memory this address space does not own (the hybrid: the game executable's image and other
++// memory AnyPS5 maps itself, which Kyty neither backs nor tracks): copies [vaddr, vaddr + size)
++// straight from the guest mapping, as the serial shader-metadata reads do when the clean backing
++// read fails. False when any byte is owned, the range is larger than 256 bytes, or (with
++// `check_readable`) a page is not committed and readable. Any thread.
++// KYTY_DRAW_PREP_UNOWNED_READS (default 1; 0 off): draw-prep workers read such ranges this way
++// (DrawPrep::ReadSet::RecordUnowned) instead of failing the preparation ("backing").
++[[nodiscard]] bool ReadUnownedGuestMemory(uint64_t vaddr, void* data, uint64_t size,
++                                          bool check_readable);
++// The XXH3-64 of such a range (at most 1 MiB), taken in place: headerless shader code in the
++// executable image, which the serial path hashes in place too (shader.cpp HashShaderCode).
++[[nodiscard]] bool HashUnownedGuestMemory(uint64_t vaddr, uint64_t size, uint64_t& digest,
++                                          bool check_readable);
+ bool                   TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size);
+ // TryReadGpuCleanBacking that also returns the XXH3-64 digest of the bytes read. Inside a
+ // draw-prep preparation the read is certified by that digest instead of its bytes
+@@ -169,6 +182,9 @@ bool HashGpuCleanBacking(uint64_t vaddr, uint64_t size, uint64_t& digest,
  // The clean verdict of TryReadGpuCleanBacking without reading bytes (GPU thread; true for
  // ranges outside GPU memory).
  [[nodiscard]] bool     IsGpuCleanForRead(uint64_t vaddr, uint64_t size);
@@ -17526,9 +17852,18 @@ index d22ef90a..a280ef97 100644
  // KYTY_DRAW_PREP_CLEAN_SINCE): IsGpuCleanForRead with page verdicts kept since `since`.
  [[nodiscard]] bool     IsGpuCleanForReadSince(uint64_t vaddr, uint64_t size, uint64_t since);
 diff --git a/src/kernel/memoryAddressSpace.inc b/src/kernel/memoryAddressSpace.inc
-index 24f538d2..e25b54ec 100644
+index 24f538d2..d76ce023 100644
 --- a/src/kernel/memoryAddressSpace.inc
 +++ b/src/kernel/memoryAddressSpace.inc
+@@ -1260,7 +1260,7 @@ public:
+ 		if (size == 0 || UINT64_MAX - vaddr < size) {
+ 			return false;
+ 		}
+-		std::lock_guard lock(m_mutex);
++		std::shared_lock lock(m_mutex); // read-only, as Owns (draw-prep workers call it)
+ 		return std::any_of(m_owned.begin(), m_owned.end(), [vaddr, size](const auto& range) {
+ 			return VirtualRangesOverlap(vaddr, size, range.first, range.second);
+ 		});
 @@ -1352,7 +1352,38 @@ public:
  			return false;
  		}
@@ -19004,6 +19339,82 @@ index 8d1d2756..d3bf3879 100644
  	TestSnapshotRing();
  	if (g_failures != 0) {
  		std::printf("cp sequencer tests: %d failure(s)\n", g_failures);
+diff --git a/tests/DrawPrepTests.cpp b/tests/DrawPrepTests.cpp
+index f15ca8cc..0311f6f8 100644
+--- a/tests/DrawPrepTests.cpp
++++ b/tests/DrawPrepTests.cpp
+@@ -576,6 +576,63 @@ void TestReadSetDigests() {
+ 	      "one digest over the limit is refused");
+ }
+ 
++// Unowned reads (KYTY_DRAW_PREP_UNOWNED_READS): bytes and digests of memory outside the address
++// space, kept apart from the certificate ranges and compared at commit byte for byte (or by
++// digest), whatever the certificate mode.
++void TestReadSetUnowned() {
++	FakeMemory memory;
++	for (size_t i = 0; i < memory.bytes.size(); i++) {
++		memory.bytes[i] = static_cast<uint8_t>(i * 7u + 3u);
++	}
++	const auto digest_of = [&](uint64_t address, uint64_t size) {
++		return XXH3_64bits(memory.bytes.data() + (address - memory.base), size);
++	};
++	const auto read = [&](uint64_t address, void* data, uint64_t size) {
++		return memory.Read(address, data, size);
++	};
++	const auto hash = [&](uint64_t address, uint64_t size, uint64_t& digest) {
++		std::vector<uint8_t> tmp(size);
++		if (!memory.Read(address, tmp.data(), size)) {
++			return false;
++		}
++		digest = XXH3_64bits(tmp.data(), size);
++		return true;
++	};
++	DrawPrep::ReadSet set;
++	std::array<uint8_t, 8> head {};
++	Check(memory.Read(0x10300, head.data(), head.size()) &&
++	          set.RecordUnowned(0x10300, head.data(), head.size()),
++	      "record an unowned read");
++	Check(set.RecordUnowned(0x10300, head.data(), 0), "an empty unowned read is ignored");
++	Check(set.RecordUnownedDigest(0x10400, 0x200, digest_of(0x10400, 0x200)),
++	      "record an unowned digest");
++	RecordFrom(set, memory, 0x10000, 16); // an ordinary read beside them
++	Check(set.Finish(), "unowned and byte reads finish");
++	Check(set.UnownedCount() == 2 && set.Ranges().size() == 1 && set.DigestRanges().empty() &&
++	          set.ByteCount() == 16,
++	      "unowned reads stay out of the certificate ranges");
++	Check(set.UnownedUnchanged(read, hash), "unchanged unowned memory holds");
++	memory.bytes[0x304] ^= 0x10u;
++	Check(!set.UnownedUnchanged(read, hash), "a changed unowned byte is refused");
++	memory.bytes[0x304] ^= 0x10u;
++	memory.bytes[0x5ff] ^= 0x01u; // the last byte of the digest range
++	Check(!set.UnownedUnchanged(read, hash), "a change inside an unowned digest is refused");
++	memory.bytes[0x5ff] ^= 0x01u;
++	Check(set.UnownedUnchanged(read, hash), "restored unowned memory holds");
++	Check(!set.UnownedUnchanged([](uint64_t, void*, uint64_t) { return false; }, hash),
++	      "an unowned read that cannot be read again is refused");
++
++	set.Reset();
++	Check(set.UnownedCount() == 0, "reset clears unowned reads");
++	for (uint32_t i = 0; i < DrawPrep::ReadSet::MaxUnowned; i++) {
++		Check(set.RecordUnowned(0x10000 + uint64_t {i} * 8u, head.data(), head.size()),
++		      "unowned count within limit");
++	}
++	Check(!set.RecordUnowned(0x11000, head.data(), head.size()) &&
++	          set.Failure() == DrawPrep::ReadFailure::Overflow,
++	      "one unowned read over the limit is refused");
++}
++
+ // The commit-time certificate-range function of drawPrep.cpp (CertificateRanges, before
+ // KYTY_DRAW_PREP_CERT_RANGES), reproduced as the reference for ReadSet::BuildCertificate.
+ std::vector<Coherence::Range> ReferenceCertificateRanges(const DrawPrep::ReadSet& reads) {
+@@ -2048,6 +2105,7 @@ int main(int argc, char** argv) {
+ 	TestReadSetInconsistent();
+ 	TestReadSetLimits();
+ 	TestReadSetDigests();
++	TestReadSetUnowned();
+ 	TestReadSetCertificate();
+ 	TestReadSetValidateInPlace();
+ 	TestRecordScopeNests();
 diff --git a/tests/LaneLocalTests.cpp b/tests/LaneLocalTests.cpp
 index 1a7a7892..74f764df 100644
 --- a/tests/LaneLocalTests.cpp
