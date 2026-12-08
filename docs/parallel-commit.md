@@ -3,7 +3,7 @@
 Status 2026-12-08: stage 0 (measurement), stage 1 (worker-readable binding memo and tracker, with a verify
 mode), stage 2 (stream copies on the workers, `KYTY_WORKER_STREAM`) and the first part of stage 3 (memo hits,
 `KYTY_WORKER_HITS`) built, off by default; see their sections. The concrete plan for stages 4-5 is in "Stages 4-5:
-the concrete plan"; 4a (fragments) is in progress. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
+the concrete plan"; 4a (fragments) and 4b (chunk edges, `KYTY_CP_FRAGMENT_OPS`) built, off by default. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
 (wide shot) and cap-20261205-213650 (substitution screen) of hybrid-run256-user, CP sampler profile
 (`tools/cp_profile.py`), menu commit steps of hybrid-run254 (`KYTY_CP_COMMIT_STATS=steps`).
 
@@ -420,7 +420,9 @@ The pieces, each with a switch, a verify mode and a measurement:
   owns. A fragment begins outside rendering with empty shadows. At the splice the recorder drops an
   `EndRendering` + `BeginRendering` pair when the next fragment begins the same instance (same attachments,
   load-op LOAD), so chunk edges do not cost the GPU a render-pass break. Verify: CP-side fragments per N ops
-  (N = 32) against the normal stream, same native commands apart from the rebinds.
+  (N = 32) against the normal stream, same native commands apart from the rebinds. (Measured in "Stage 4b"
+  below: the render-pass break costs nothing measurable; the pending barrier batch and the dispatch-overlap
+  chain must be carried across the edge instead of flushed.)
 - **4c. Layout logs.** A worker's commit records, per image it binds or targets, the layout it assumed at the
   chunk start and the one it leaves. The CP applies the logs in chunk order: when an image's real layout differs
   from the assumed one, it emits the transition into the ring before splicing that fragment. A chunk whose
@@ -470,6 +472,62 @@ Evidence:
 
 Next: 4b (emission state per fragment), so that a fragment can be filled without the CP's `CommandBuffer`
 state.
+
+## Stage 4b (built, 2026-12-08): chunk edges
+
+What changed (Kyty, `KYTY_CP_FRAGMENT_OPS=<N>` with `KYTY_CP_FRAGMENTS=1`, off by default):
+
+- The CP cuts its ops into chunks, the units a commit worker will take in stage 5. A chunk is one fragment: it
+  opens at the first draw, dispatch or soft op (end-of-pipe, release-mem, event-write, reference clock, LOD
+  stats) and closes after N draws and dispatches, at any hard op (everything else: `WaitRegMem`, `WriteData`,
+  flips, DMA, ...), when the CP starves, and when `ResolveSubmission` returns (an open chunk must not hold back
+  work a wait depends on). Only in the threaded front (`FrontMode::Thread`). `CommandProcessor::ChunkBeforeOp`,
+  `ChunkAfterOp`, `CloseChunk` (graphicsRun.cpp); a draw's or dispatch's own fragment scope does nothing inside an open chunk.
+- A deferred stream copy inside a fragment no longer refuses: the open fragment is spliced first, then the copy
+  goes into the ring at a known position (`CommandSink::HostCopyAfterFragment`).
+- At both ends of a chunk, `RenderExecutor::FragmentEdge` puts the emission state into the **edge state**, the
+  state a worker can assume without knowing what came before: batched dispatches flushed, rendering ended, bound
+  state and dynamic-state shadows forgotten, draw and dispatch runs ended. The **pending barrier batch and the
+  dispatch-overlap chain are carried** across the edge, not reset (below). `KYTY_CP_FRAGMENT_EDGE=<mask>`
+  (diagnostic) picks the parts: 1 batched dispatches, 2 rendering, 4 pending barriers, 8 shadows, 16 runs,
+  32 overlap chain; default 27.
+
+Attribution (menu, N = 32, `KYTY_GPU_TIMING=1`, GPU busy median over the second half of each run, ~2,500
+frames): a full edge (flush everything) cost the GPU ~1 ms a frame; ending rendering and forgetting shadows cost
+nothing measurable. The cost was the barrier flush (barriers recorded before the work they could otherwise sink
+past, plus the render-pass break that comes with them) and the closed overlap chain (dependent dispatches
+serialized).
+
+| Run | Edge parts left out | GPU busy median | p95 |
+|---|---|---|---|
+| hybrid-run310 / 312 | fragments off | 10.40 / 10.40 ms | 13.0 / 14.8 ms |
+| hybrid-run309 / 311 | none (full edge) | 11.40 / 11.18 ms | 14.9 / 16.1 ms |
+| hybrid-run315 | rendering end | 11.27 ms | 16.1 ms |
+| hybrid-run316 | runs and overlap chain | 11.24 ms | 15.3 ms |
+| hybrid-run317 | shadows | 11.11 ms | 13.8 ms |
+| hybrid-run318 | barrier flush | 10.75 ms | 15.0 ms |
+| hybrid-run319 | barrier flush, runs and overlap chain | 10.40 ms | 15.1 ms |
+| hybrid-run320 | all (empty edge) | 10.40 ms | 15.6 ms |
+
+Edge counts: ~610 a frame at N = 32, ~450 of them at hard points (each frame has ~183 `WaitRegMem` and ~78
+`WriteData`); N = 8 doubled the full edge's GPU cost (hybrid-run314, 12.27 ms), N = 65536 (hard points only)
+cost +0.4 ms (hybrid-run313).
+
+Evidence with the carried state (default mask 27):
+- Verify, hybrid-run321 (`KYTY_CP_RECORDER_VERIFY=1`): ~1,016,000 fragments per 10 s, ~343,000 chunk edges,
+  **0 recorder mismatches**, 0 refused. 84 % of the edges carry pending barriers, 20 % an open overlap chain.
+- A/B/A/B (hybrid-run322 on, 323 off, 324 on, 325 off; `KYTY_GPU_TIMING=1 KYTY_RUN_STATS=1`): GPU busy median
+  10.39 / 10.31 / 10.40 / 10.33 ms; CP work ops a frame (10-s windows) 14.63-15.18 / 14.36-14.98 / 14.25-14.72 /
+  14.35-14.92 ms. No cost outside the spread.
+
+What this means for stage 5: the pending barrier batch is non-empty at almost every edge, so it is part of the
+edge state handed from chunk k to chunk k+1, not something to flush. A worker commits chunk k+1 with an empty
+batch of its own and leaves its first flush point open; the CP, splicing in order, knows chunk k's leftover batch
+and merges it into that first flush (or records it before the fragment when the fragment's first command needs
+it). The overlap chain is handed over the same way (a flag and the LDS bit). Rendering and the shadows need no
+handover.
+
+Next: 4c (layout logs).
 
 ## Alternative kept in view
 

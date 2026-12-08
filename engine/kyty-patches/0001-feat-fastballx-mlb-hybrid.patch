@@ -1095,7 +1095,7 @@ index 4ca62c08..f1a51801 100644
  // command processor). KYTY_CP_PRIORITY: 0 = leave unchanged, 1 = above normal (default),
  // 2 = highest. Also opts the thread out of Windows power throttling (EcoQoS). No-op elsewhere.
 diff --git a/src/graphics/guest_gpu/command_processor/commandProcessor.h b/src/graphics/guest_gpu/command_processor/commandProcessor.h
-index 6dab6f50..297aa215 100644
+index 6dab6f50..487eda5e 100644
 --- a/src/graphics/guest_gpu/command_processor/commandProcessor.h
 +++ b/src/graphics/guest_gpu/command_processor/commandProcessor.h
 @@ -261,6 +261,9 @@ public:
@@ -1152,6 +1152,23 @@ index 6dab6f50..297aa215 100644
  	uint64_t m_barrier_epoch = 1;
  	struct PendingWrite {
  		uint64_t begin = 0;
+@@ -579,6 +605,16 @@ private:
+ 	uint64_t       m_retry_op         = 0;
+ 	// Process(): the draw-prep packet hook runs for this slice's packets (decided per slice).
+ 	bool m_packet_hook = false;
++	// KYTY_CP_FRAGMENT_OPS (parallel commit stage 4b): the open chunk (a recorder fragment of the
++	// current command buffer) and its work ops so far. A chunk ends after n work ops, before a hard
++	// op, and whenever the command processor stops for input or leaves a submission (an open chunk
++	// would hold back its label writes).
++	void     ChunkBeforeOp(CpSeq::OpKind kind);
++	void     ChunkAfterOp(CpSeq::OpKind kind);
++	void     CloseChunk();
++	bool                 m_chunk_open   = false;
++	uint32_t             m_chunk_work   = 0;
++	const CommandBuffer* m_chunk_buffer = nullptr;
+ };
+ 
+ } // namespace Libs::Graphics
 diff --git a/src/graphics/guest_gpu/command_processor/cpOps.h b/src/graphics/guest_gpu/command_processor/cpOps.h
 index 4babcd5f..c6db13eb 100644
 --- a/src/graphics/guest_gpu/command_processor/cpOps.h
@@ -1167,18 +1184,19 @@ index 4babcd5f..c6db13eb 100644
  // Every record starts with the ring's header; ring.op is always CommandStream::Op::Count ("not a
  // recorder packet": the op ring reuses the CP recorder's ring and its Wrap records).
 diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
-index 3b0cb99a..bb0cdf52 100644
+index 3b0cb99a..f634fbda 100644
 --- a/src/graphics/guest_gpu/graphicsRun.cpp
 +++ b/src/graphics/guest_gpu/graphicsRun.cpp
-@@ -25,6 +25,7 @@
+@@ -25,6 +25,8 @@
  #include "graphics/host_gpu/gpuTouchedPages.h"
  #include "graphics/host_gpu/pageManager.h"
  #include "graphics/host_gpu/readFaultDiag.h"
++#include "graphics/host_gpu/renderer/commandRecorder.h"
 +#include "graphics/host_gpu/renderer/commandStream.h"
  #include "graphics/host_gpu/renderer/cpCommit.h"
  #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
  #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
-@@ -32,8 +33,10 @@
+@@ -32,8 +34,10 @@
  #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
  #include "graphics/host_gpu/renderer/drawPrep/packetClass.h"
  #include "graphics/host_gpu/renderer/drawPrep/repeatTrace.h"
@@ -1189,7 +1207,7 @@ index 3b0cb99a..bb0cdf52 100644
  #include "graphics/host_gpu/renderer/render.h"
  #include "graphics/host_gpu/renderer/renderContext.h"
  #include "graphics/host_gpu/renderer/sync.h"
-@@ -123,6 +126,21 @@ static bool NativeIndirectEnabled() {
+@@ -123,6 +127,21 @@ static bool NativeIndirectEnabled() {
  	return enabled;
  }
  
@@ -1211,7 +1229,7 @@ index 3b0cb99a..bb0cdf52 100644
  // KYTY_INDIRECT_DRAW_INDEX (default on; =0 off): DRAW_(INDEX_)INDIRECT_MULTI with DRAW_INDEX_ENABLE
  // has the CP write each record's index into the user SGPR at DRAW_INDEX_LOC before that record
  // draws. Kyty ignored it, so every record saw the SGPR's previous value: Wolverine's title mesh
-@@ -510,12 +528,45 @@ bool GuestGpu::DeferredLabelSuperseded(uint64_t address, uint64_t tick) {
+@@ -510,12 +529,45 @@ bool GuestGpu::DeferredLabelSuperseded(uint64_t address, uint64_t tick) {
  	Common::LockGuard lock(m_queue_mutex);
  	for (const auto& label: m_deferred_labels) {
  		if (label.address == address && label.tick == tick) {
@@ -1258,7 +1276,7 @@ index 3b0cb99a..bb0cdf52 100644
  void GuestGpu::DropCpVisibleLabels(uint64_t address, uint64_t size) {
  	if (!m_cp_visible_labels.load(std::memory_order_relaxed) || !HasDeferredLabels()) {
  		return;
-@@ -1728,6 +1779,10 @@ void GuestGpu::ThreadRun(void* data) {
+@@ -1728,6 +1780,10 @@ void GuestGpu::ThreadRun(void* data) {
  			const CpGaps::Scope gap(CpGaps::Cat::Slice);
  			complete = gpu->Process(submission);
  		}
@@ -1269,7 +1287,7 @@ index 3b0cb99a..bb0cdf52 100644
  		HangWatchdog::NoteQueue(
  		    submission.queue_id, submission.sequence,
  		    complete ? "complete"
-@@ -1802,6 +1857,7 @@ bool GuestGpu::Process(Submission& submission) {
+@@ -1802,6 +1858,7 @@ bool GuestGpu::Process(Submission& submission) {
  		CommitStats::OnFrameBoundary();
  		CpGaps::NoteFrame();
  		Common::PrepPhases::NoteFrame();
@@ -1277,7 +1295,7 @@ index 3b0cb99a..bb0cdf52 100644
  	}
  	if (first_slice && RepeatTrace::Enabled()) {
  		// KYTY_CP_REPEAT_TRACE: a guest frame starts with the processor reset after
-@@ -1932,6 +1988,7 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
+@@ -1932,6 +1989,7 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
  			CommitStats::OnFrameBoundary();
  			CpGaps::NoteFrame();
  			Common::PrepPhases::NoteFrame();
@@ -1285,7 +1303,7 @@ index 3b0cb99a..bb0cdf52 100644
  		}
  	}
  	cp.BufferInit();
-@@ -2223,13 +2280,18 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
+@@ -2223,13 +2281,18 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
  		if (SyncEpoch::Enabled() &&
  		    DrawPrep::AdvancesSyncEpoch(packet_header & ~1u, packet + 1, remaining_dw)) {
  			m_epoch_pending = true;
@@ -1305,7 +1323,7 @@ index 3b0cb99a..bb0cdf52 100644
  		}
  		if (m_packet_hook) [[unlikely]] {
  			// Window fences commit every pending draw before their handler runs.
-@@ -2666,9 +2728,15 @@ void CommandProcessor::ValidateIndirectSource(const DrawIndirectSource& source)
+@@ -2666,9 +2729,15 @@ void CommandProcessor::ValidateIndirectSource(const DrawIndirectSource& source)
  	}
  }
  
@@ -1322,7 +1340,7 @@ index 3b0cb99a..bb0cdf52 100644
  bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
  	if (!NativeIndirectEnabled() || !GuestRange {source.args_addr, source.ArgsSize()}.Valid() ||
  	    (source.count_addr != 0 && !GuestRange {source.count_addr, sizeof(uint32_t)}.Valid())) {
-@@ -2681,7 +2749,20 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
+@@ -2681,7 +2750,20 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
  	};
  	if (!gpu_owned(source.args_addr, source.ArgsSize()) &&
  	    (source.count_addr == 0 || !gpu_owned(source.count_addr, sizeof(uint32_t)))) {
@@ -1344,7 +1362,7 @@ index 3b0cb99a..bb0cdf52 100644
  	}
  	if (!source.indexed) {
  		source.index_base_addr     = 0;
-@@ -2709,6 +2790,7 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
+@@ -2709,6 +2791,7 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
  
  	if (!m_renderer.GetRenderExecutor().DrawIndirectNative(m_submit_id, CurrentBuffer(), source)) {
  		Profiler::CountFrameEvent(Profiler::FrameEvent::DrawIndirectFallback);
@@ -1352,7 +1370,7 @@ index 3b0cb99a..bb0cdf52 100644
  		return false;
  	}
  	if (source.count_addr == 0) {
-@@ -2916,7 +2998,71 @@ static void WriteDrawIndexSgpr(HW::Shader* shaders, uint32_t encoded_sgpr, uint3
+@@ -2916,7 +2999,71 @@ static void WriteDrawIndexSgpr(HW::Shader* shaders, uint32_t encoded_sgpr, uint3
  	}
  }
  
@@ -1424,7 +1442,7 @@ index 3b0cb99a..bb0cdf52 100644
  	if ((op.flags & CpSeq::IndirectFlagSetInstances) != 0) {
  		m_num_instances = op.num_instances;
  		m_pending_num_instances.clear();
-@@ -2947,7 +3093,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2947,7 +3094,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  
  	// The renderer rejects strides shorter than a record; the CPU path below reports them.
  	const auto args_base = op.args_base + op.data_offset;
@@ -1435,7 +1453,7 @@ index 3b0cb99a..bb0cdf52 100644
  	    TryDrawIndirectNative({.args_addr           = args_base,
  	                           .stride              = stride_in_bytes,
  	                           .max_count           = max_count_or_count,
-@@ -2956,8 +3104,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2956,8 +3105,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  	                           .index_base_addr     = op.index_base_addr,
  	                           .index_buffer_size   = op.index_buffer_size,
  	                           .index_type_and_size = op.index_type_and_size})) {
@@ -1451,7 +1469,7 @@ index 3b0cb99a..bb0cdf52 100644
  
  	uint32_t draw_count = max_count_or_count;
  	if (count_addr != 0) {
-@@ -2968,6 +3123,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2968,6 +3124,9 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  	}
  
  	if (draw_count == 0) {
@@ -1461,7 +1479,7 @@ index 3b0cb99a..bb0cdf52 100644
  		return;
  	}
  	const auto args_size = indexed ? sizeof(DrawIndexedIndirectArgs) : sizeof(DrawIndirectArgs);
-@@ -2983,6 +3141,7 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -2983,6 +3142,7 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  
  		if (!indexed) {
  			const auto args = ReadGuestForCp<DrawIndirectArgs>(args_addr);
@@ -1469,7 +1487,7 @@ index 3b0cb99a..bb0cdf52 100644
  			m_num_instances = args.instance_count;
  			ExecDrawAuto(CpuIndirectAutoDraw(args.vertex_count_per_instance, args.instance_count,
  			                                 args.start_vertex_location,
-@@ -3008,11 +3167,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
+@@ -3008,11 +3168,15 @@ void CommandProcessor::ExecDrawIndirectMulti(const CpSeq::DrawIndirectOp& op) {
  			}
  		}
  
@@ -1485,7 +1503,7 @@ index 3b0cb99a..bb0cdf52 100644
  }
  
  void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
-@@ -3096,9 +3259,13 @@ void CommandProcessor::ExecDispatchDirect(const CpSeq::DispatchDirectOp& op) {
+@@ -3096,9 +3260,13 @@ void CommandProcessor::ExecDispatchDirect(const CpSeq::DispatchDirectOp& op) {
  			RepeatTrace::OnDispatch(static_cast<uint32_t>(m_interrupt_event_id), shaders.GetCs(),
  			                        thread_group_x, thread_group_y, thread_group_z, mode);
  		}
@@ -1500,7 +1518,7 @@ index 3b0cb99a..bb0cdf52 100644
  		MaybeFlushIdleGpu();
  	}
  }
-@@ -3393,6 +3560,10 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
+@@ -3393,6 +3561,10 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
  	if (!proxy && !all && !selected && !ordered) {
  		return false;
  	}
@@ -1511,7 +1529,7 @@ index 3b0cb99a..bb0cdf52 100644
  	m_defer_next_label = false;
  	auto&      scheduler = GetScheduler();
  	const auto tick      = scheduler.CurrentTick();
-@@ -3400,6 +3571,18 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
+@@ -3400,6 +3572,18 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
  	HangWatchdog::NoteEvent(address, "deferred-label", tick, INT16_MIN, false, value, size);
  	TraceCpLabel(proxy ? "label-defer-proxy" : (ordered ? "label-defer-ordered" : "label-defer"),
  	             dst, value, size);
@@ -1530,7 +1548,7 @@ index 3b0cb99a..bb0cdf52 100644
  	const int64_t trace_queue =
  	    m_interrupt_event_id == 0 ? 0 : static_cast<int64_t>(m_interrupt_event_id) - 0x20 + 1;
  	Profiler::CountFrameEvent(Profiler::FrameEvent::LabelWritesDeferred);
-@@ -3474,6 +3657,141 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
+@@ -3474,6 +3658,141 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
  	return true;
  }
  
@@ -1672,7 +1690,7 @@ index 3b0cb99a..bb0cdf52 100644
  // KYTY_EOP_DROPPED_LABELS: "write" (default) also writes the data of end-of-pipe events whose
  // interrupt selector made Kyty skip it (graphics INT_SEL=1, RELEASE_MEM INT_SEL=4 with a data
  // selection); "count" only counts them, as before.
-@@ -4310,6 +4628,21 @@ bool CommandProcessor::DeferFlipLabel(void* dst, uint32_t value, bool interrupt)
+@@ -4310,6 +4629,21 @@ bool CommandProcessor::DeferFlipLabel(void* dst, uint32_t value, bool interrupt)
  
  void CommandProcessor::ExecFlip(const CpSeq::FlipOp& op) {
  	g_gpu_timestamp_anchor.store(Sync::ReadReferenceClock(), std::memory_order_relaxed);
@@ -1694,7 +1712,84 @@ index 3b0cb99a..bb0cdf52 100644
  	const FlipInfo flip {.handle    = op.handle,
  	                     .index     = op.index,
  	                     .flip_mode = op.flip_mode,
-@@ -4609,6 +4942,38 @@ static CpGaps::Cat OpGapCat(CpSeq::OpKind kind) {
+@@ -4606,9 +4940,115 @@ static CpGaps::Cat OpGapCat(CpSeq::OpKind kind) {
+ 	}
+ }
+ 
++// KYTY_CP_FRAGMENT_OPS (parallel commit stage 4b): the op classes of KYTY_RUN_STATS. Work and soft
++// ops (GPU-timeline barriers and label writes) go into a chunk; a hard op (a wait, a CPU write, DMA,
++// a flip, anything else) ends it; the verifier's read checks are neither.
++enum class ChunkClass : uint8_t { Work, Soft, Hard, Ignore };
++
++static ChunkClass OpChunkClass(CpSeq::OpKind kind) {
++	using CpSeq::OpKind;
++	switch (kind) {
++		case OpKind::DrawIndex:
++		case OpKind::DrawAuto:
++		case OpKind::DrawIndirect:
++		case OpKind::DrawIndirectMulti:
++		case OpKind::DispatchDirect:
++		case OpKind::DispatchIndirect: return ChunkClass::Work;
++		case OpKind::EndOfPipe:
++		case OpKind::ReleaseMem:
++		case OpKind::EventWrite:
++		case OpKind::ReferenceClock:
++		case OpKind::LodStats: return ChunkClass::Soft;
++		case OpKind::ReadCheck: return ChunkClass::Ignore;
++		default: return ChunkClass::Hard;
++	}
++}
++
++void CommandProcessor::CloseChunk() {
++	if (!m_chunk_open) {
++		return;
++	}
++	m_chunk_open = false;
++	m_chunk_work = 0;
++	// The edge is recorded into the chunk's fragment (FragmentEdge does nothing between command
++	// buffers), then the fragment is spliced. The scheduler's command buffer object stays the
++	// same across submissions, and so does its open fragment.
++	m_renderer.GetRenderExecutor().FragmentEdge();
++	if (m_chunk_buffer != nullptr && m_chunk_buffer->FragmentOpen()) {
++		m_chunk_buffer->CloseFragment();
++	}
++	m_chunk_buffer = nullptr;
++}
++
++void CommandProcessor::ChunkBeforeOp(CpSeq::OpKind kind) {
++	if (m_front_mode != FrontMode::Thread) {
++		return; // only ResolveSubmission closes chunks when the command processor stops
++	}
++	const auto op_class = OpChunkClass(kind);
++	if (op_class == ChunkClass::Hard) {
++		CloseChunk();
++		return;
++	}
++	if (op_class == ChunkClass::Ignore || m_chunk_open) {
++		return;
++	}
++	auto& scheduler = GetScheduler();
++	if (!scheduler.Active() || scheduler.Current().IsInvalid()) {
++		return;
++	}
++	// A chunk starts from the edge state too: it assumes nothing recorded before it.
++	m_renderer.GetRenderExecutor().FragmentEdge();
++	auto& buffer = scheduler.Current();
++	m_chunk_open = buffer.OpenFragment();
++	m_chunk_buffer = m_chunk_open ? &buffer : nullptr;
++	m_chunk_work = 0;
++}
++
++void CommandProcessor::ChunkAfterOp(CpSeq::OpKind kind) {
++	if (!m_chunk_open) {
++		return;
++	}
++	if (OpChunkClass(kind) == ChunkClass::Work &&
++	    ++m_chunk_work >= CommandRecorder::FragmentChunkOps()) {
++		CloseChunk();
++	}
++}
++
  CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payload,
                                            const void* data) {
  	using CpSeq::OpKind;
@@ -1733,7 +1828,7 @@ index 3b0cb99a..bb0cdf52 100644
  	std::optional<CpOpTimer> op_timer;
  	const CpGaps::Scope      gap(OpGapCat(kind));
  	if (CpOpStatsEnabled()) [[unlikely]] {
-@@ -4646,8 +5011,21 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
+@@ -4646,8 +5086,36 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
  	}
  	// KYTY_DISPATCH_OVERLAP (render.h): any operation but a direct dispatch (and the verifier's read
  	// checks) may order the dispatches around it: draws, synchronization, labels, waits, flips.
@@ -1754,10 +1849,25 @@ index 3b0cb99a..bb0cdf52 100644
 +		if (GetScheduler().Active()) {
 +			GetScheduler().Current().BreakDispatchOverlap();
 +		}
++	}
++	// KYTY_CP_FRAGMENT_OPS (stage 4b): chunk edges before and after this op.
++	struct ChunkScope {
++		CommandProcessor* processor = nullptr;
++		CpSeq::OpKind     kind {};
++		~ChunkScope() {
++			if (processor != nullptr) {
++				processor->ChunkAfterOp(kind);
++			}
++		}
++	} chunk_scope;
++	if (CommandRecorder::FragmentChunkOps() != 0) [[unlikely]] {
++		ChunkBeforeOp(kind);
++		chunk_scope.processor = this;
++		chunk_scope.kind      = kind;
  	}
  	CommitStats::StepMark(CommitStats::Step::GapOpHead);
  	switch (kind) {
-@@ -4989,7 +5367,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
+@@ -4989,7 +5457,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
  	uint16_t   flags     = 0;
  	if (m_epoch_pending) {
  		flags |= CpSeq::FlagAdvanceEpoch;
@@ -1770,7 +1880,7 @@ index 3b0cb99a..bb0cdf52 100644
  	}
  	uint64_t begin = 0;
  	uint64_t end   = 0;
-@@ -5120,6 +5502,24 @@ bool CommandProcessor::AwaitPendingWrites(uint64_t begin, uint64_t end) {
+@@ -5120,6 +5592,24 @@ bool CommandProcessor::AwaitPendingWrites(uint64_t begin, uint64_t end) {
  	return true;
  }
  
@@ -1795,7 +1905,7 @@ index 3b0cb99a..bb0cdf52 100644
  bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void* dst) {
  	if (size == 0) {
  		return true;
-@@ -5127,14 +5527,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
+@@ -5127,14 +5617,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
  	if (!AwaitPendingWrites(address, address + size)) {
  		return false;
  	}
@@ -1812,7 +1922,7 @@ index 3b0cb99a..bb0cdf52 100644
  	CpSeq::LockstepReadOp op;
  	op.address     = address;
  	op.size        = size;
-@@ -5145,6 +5543,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
+@@ -5145,6 +5633,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
  
  CpSeq::Result CommandProcessor::ExecLockstepRead(const CpSeq::LockstepReadOp& op) {
  	ReadGuestForCp(op.address, op.size, reinterpret_cast<void*>(op.destination));
@@ -1825,7 +1935,7 @@ index 3b0cb99a..bb0cdf52 100644
  	return {};
  }
  
-@@ -5158,7 +5562,8 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
+@@ -5158,7 +5652,8 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
  	if (!AwaitPendingWrites(rest_begin, rest_end)) {
  		return false;
  	}
@@ -1835,7 +1945,7 @@ index 3b0cb99a..bb0cdf52 100644
  		cursor.checked_epoch = m_barrier_epoch;
  		return true;
  	}
-@@ -5171,6 +5576,7 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
+@@ -5171,6 +5666,7 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
  	// GPU-touched command bytes (or a copy a CP write made stale): the resolver copies the rest
  	// of the buffer at this point of the stream.
  	Profiler::CountFrameEvent(Profiler::FrameEvent::CpSeqLockstepBuffers);
@@ -1843,7 +1953,7 @@ index 3b0cb99a..bb0cdf52 100644
  	auto copy = std::make_shared<std::vector<uint32_t>>(rest_dw);
  	CpSeq::LockstepReadOp op;
  	op.address     = rest_begin;
-@@ -5601,7 +6007,7 @@ bool CommandProcessor::CheckCommandBytesPrefetch(Pm4Execution::BufferCursor& cur
+@@ -5601,7 +6097,7 @@ bool CommandProcessor::CheckCommandBytesPrefetch(Pm4Execution::BufferCursor& cur
  	const bool readable =
  	    !PrefetchOverlaps(rest_begin, rest_end) &&
  	    (cursor.copy != nullptr ? cursor.checked_epoch != 0
@@ -1852,7 +1962,7 @@ index 3b0cb99a..bb0cdf52 100644
  	if (!readable) {
  		// A pending CP write over the rest, GPU-touched bytes (the real parse reads them in
  		// lockstep), or a copy a CP write made stale.
-@@ -5616,12 +6022,10 @@ bool CommandProcessor::ReadGuestForPrefetch(uint64_t address, uint64_t size, voi
+@@ -5616,12 +6112,10 @@ bool CommandProcessor::ReadGuestForPrefetch(uint64_t address, uint64_t size, voi
  	if (size == 0) {
  		return true;
  	}
@@ -1866,7 +1976,29 @@ index 3b0cb99a..bb0cdf52 100644
  	return true;
  }
  
-@@ -5804,6 +6208,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5772,6 +6266,12 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+ 		CommandProcessor* previous_processor;
+ 		Pm4Execution*     previous_execution;
+ 	} scope(*this, execution);
++	// KYTY_CP_FRAGMENT_OPS: no chunk stays open while the command processor is away (its label
++	// writes would not reach the GPU).
++	struct ChunkExit {
++		CommandProcessor& processor;
++		~ChunkExit() { processor.CloseChunk(); }
++	} chunk_exit {*this};
+ 	auto& sequencer = *m_sequencer;
+ 	for (;;) {
+ 		CommitStats::StepMark(CommitStats::Step::GapOpExit);
+@@ -5782,6 +6282,8 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+ 		}
+ 		CpSeq::OpView view;
+ 		if (!m_ops->Peek(view)) {
++			// KYTY_CP_FRAGMENT_OPS: the recorder gets the open chunk now, not after the wait.
++			CloseChunk();
+ 			// The sequencer has not produced the next op yet: spin briefly, then let other queues
+ 			// and services run while it parses.
+ 			Profiler::ScopedFrameWait starved(Profiler::FrameWait::CpSeqResolverStarved);
+@@ -5804,6 +6306,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  				if (elapsed < CpSeq::ResolverSpinNs()) {
  					continue;
  				}
@@ -1878,7 +2010,7 @@ index 3b0cb99a..bb0cdf52 100644
  				if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
  					break;
  				}
-@@ -5846,6 +6255,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5846,6 +6353,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  			sequencer.NoteExecuted(sequence + 1u);
  			continue;
  		}
@@ -1890,7 +2022,7 @@ index 3b0cb99a..bb0cdf52 100644
  		if (kind == CpSeq::OpKind::StreamEnd) {
  			EXIT_IF(view.As<CpSeq::StreamEndOp>().submission != submission);
  			if (m_verifier != nullptr && m_verifier->Follows(submission)) {
-@@ -5879,7 +6293,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5879,7 +6391,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  		}
  		// The back's per-packet work of the packets parsed since the previous op.
  		if ((header.flags & CpSeq::FlagAdvanceEpoch) != 0) {
@@ -7132,7 +7264,7 @@ index 00000000..c6737943
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_WORKERSTREAM_H_
 diff --git a/src/graphics/host_gpu/renderer/commandRecorder.cpp b/src/graphics/host_gpu/renderer/commandRecorder.cpp
-index a441c6b8..93554d71 100644
+index a441c6b8..4511bd64 100644
 --- a/src/graphics/host_gpu/renderer/commandRecorder.cpp
 +++ b/src/graphics/host_gpu/renderer/commandRecorder.cpp
 @@ -293,7 +293,7 @@ struct CommandRecorder::NativeExecutor {
@@ -7154,13 +7286,18 @@ index a441c6b8..93554d71 100644
  	EXIT_IF(mode == Mode::Off);
  	m_idle_policy.spin_ns  = EnvUnsigned("KYTY_CP_RECORDER_SPIN_US", 30, 1000000) * 1000u;
  	m_drain_policy.spin_ns = EnvUnsigned("KYTY_CP_RECORDER_DRAIN_SPIN_US", 2000, 10000000) * 1000u;
-@@ -646,17 +647,125 @@ void CommandRecorder::AfterCommit() {
+@@ -646,17 +647,133 @@ void CommandRecorder::AfterCommit() {
  	t_replaying = previous;
  }
  
 +bool CommandRecorder::FragmentsEnabled() {
 +	static const bool enabled = EnvUnsigned("KYTY_CP_FRAGMENTS", 0, 1) != 0;
 +	return enabled;
++}
++
++uint32_t CommandRecorder::FragmentChunkOps() {
++	static const auto ops = static_cast<uint32_t>(EnvUnsigned("KYTY_CP_FRAGMENT_OPS", 0, 65536));
++	return ops;
 +}
 +
 +CommandStream::Fragment* CommandRecorder::AcquireFragment(bool force) {
@@ -7245,11 +7382,14 @@ index a441c6b8..93554d71 100644
 +		free = m_free_fragments.size();
 +	}
 +	std::printf("CpFragments 10s: spliced %" PRIu64 " (%.1f packets, %.0f bytes each), interrupted %" PRIu64
-+	            ", refused %" PRIu64 ", pool %zu (%zu free)\n",
++	            ", refused %" PRIu64 ", chunk edges %" PRIu64 " (carried barriers %" PRIu64
++	            ", overlap %" PRIu64 "), pool %zu (%zu free)\n",
 +	            spliced,
 +	            spliced != 0 ? static_cast<double>(s.packets - p.packets) / static_cast<double>(spliced) : 0.0,
 +	            spliced != 0 ? static_cast<double>(s.bytes - p.bytes) / static_cast<double>(spliced) : 0.0,
-+	            s.interrupted - p.interrupted, s.refused - p.refused, m_fragments.size(), free);
++	            s.interrupted - p.interrupted, s.refused - p.refused, s.edges - p.edges,
++	            s.carried_barriers - p.carried_barriers, s.carried_overlap - p.carried_overlap,
++	            m_fragments.size(), free);
 +	std::fflush(stdout);
 +	m_fragment_printed = s;
 +}
@@ -7268,7 +7408,7 @@ index a441c6b8..93554d71 100644
  	m_cp_processor.store(CurrentLogicalProcessor(), std::memory_order_relaxed);
  	m_encoder.Submit(submit);
  	PublishCounters();
-+	if (FragmentsEnabled()) {
++	if (FragmentsEnabled() || FragmentChunkOps() != 0) {
 +		PrintFragmentStats();
 +	}
  }
@@ -7280,7 +7420,7 @@ index a441c6b8..93554d71 100644
  	const CpGaps::Scope gap(CpGaps::Cat::RecorderWait);
  	HangWatchdog::Scope wait("recorder-drain", reinterpret_cast<uint64_t>(this),
  	                         HangWatchdog::Enabled() ? m_ring.WritePosition() : 0,
-@@ -734,6 +843,9 @@ void CommandRecorder::Stop() {
+@@ -734,6 +851,9 @@ void CommandRecorder::Stop() {
  		return;
  	}
  	m_stopped = true;
@@ -7290,7 +7430,7 @@ index a441c6b8..93554d71 100644
  	m_test_stall.store(false, std::memory_order_release);
  	if (m_mode == Mode::Thread) {
  		m_ring.WaitConsumed(m_ring.WritePosition(), m_drain_policy, m_drain_stats);
-@@ -824,7 +936,8 @@ void CommandRecorder::OnMismatch(void* self, uint32_t kind, Op op, uint64_t sequ
+@@ -824,7 +944,8 @@ void CommandRecorder::OnMismatch(void* self, uint32_t kind, Op op, uint64_t sequ
  	auto*       recorder = static_cast<CommandRecorder*>(self);
  	const char* what     = kind == 0   ? "argument hash"
  	                       : kind == 1 ? "sequence"
@@ -7301,10 +7441,10 @@ index a441c6b8..93554d71 100644
  	std::printf("CP recorder verify: %s mismatch at %s packet %" PRIu64 ": producer 0x%016" PRIx64
  	            ", recorder 0x%016" PRIx64 " (mode %s)\n",
 diff --git a/src/graphics/host_gpu/renderer/commandRecorder.h b/src/graphics/host_gpu/renderer/commandRecorder.h
-index d3b2a776..f206ec5b 100644
+index d3b2a776..feee44ea 100644
 --- a/src/graphics/host_gpu/renderer/commandRecorder.h
 +++ b/src/graphics/host_gpu/renderer/commandRecorder.h
-@@ -83,6 +83,18 @@ public:
+@@ -83,6 +83,36 @@ public:
  	// Drains and stops the recorder thread (scheduler shutdown). Idempotent.
  	void Stop();
  
@@ -7315,15 +7455,33 @@ index d3b2a776..f206ec5b 100644
 +	// takes the rest of the scope). The recorder thread replays a spliced fragment in place and
 +	// returns it to the pool. Producer (CP thread) only.
 +	[[nodiscard]] static bool FragmentsEnabled();
++	// KYTY_CP_FRAGMENT_OPS=<n> (default 0, off; stage 4b): the command processor commits chunks of
++	// up to n work ops (draws, dispatches) and the soft ops between them into one fragment each,
++	// with the emission state at its edge state at both ends (RenderExecutor::FragmentEdge).
++	[[nodiscard]] static uint32_t FragmentChunkOps();
 +	// False (nothing opened) when too many fragments are in flight or a scope is already open.
 +	[[nodiscard]] bool OpenFragmentScope();
 +	void               CloseFragmentScope();
++	// Inside a scope: splices what it holds now (the scope continues in a new fragment), so that
++	// the next packet encoded directly follows it in the ring.
++	void SpliceFragmentNow() {
++		if (m_fragment_scope) {
++			SpliceOpenFragment(true);
++		}
++	}
++	// Stage 4b: a chunk edge (counted in the CpFragments line), and whether it carried pending
++	// batched barriers or an open dispatch-overlap chain into the next fragment.
++	void NoteFragmentEdge(bool carried_barriers, bool carried_overlap) noexcept {
++		m_fragment_stats.edges++;
++		m_fragment_stats.carried_barriers += carried_barriers ? 1u : 0u;
++		m_fragment_stats.carried_overlap += carried_overlap ? 1u : 0u;
++	}
 +	[[nodiscard]] CommandStream::Encoder& FragmentEncoder() noexcept { return m_fragment_encoder; }
 +
  	// Verify hooks: installed once after the dispatcher is initialized (and after the GpuOpProfiler
  	// hooks, which they wrap). No-op unless verify mode is on.
  	static void InstallVerifyHooks();
-@@ -128,6 +140,12 @@ private:
+@@ -128,6 +158,12 @@ private:
  	                       uint64_t expected, uint64_t actual);
  	void        PublishCounters();
  	void        PublishConsumerCounters();
@@ -7336,7 +7494,7 @@ index d3b2a776..f206ec5b 100644
  	void        SamplePlacement();
  	void        PrintDrainLog();
  
-@@ -138,6 +156,7 @@ private:
+@@ -138,6 +174,7 @@ private:
  	Mode                            m_mode    = Mode::Off;
  	CommandStream::Ring             m_ring;
  	CommandStream::Encoder          m_encoder;
@@ -7344,7 +7502,7 @@ index d3b2a776..f206ec5b 100644
  	CommandStream::ReplayState      m_replay;
  	CommandStream::WaitPolicy       m_drain_policy;
  	CommandStream::WaitPolicy       m_idle_policy;
-@@ -194,6 +213,23 @@ private:
+@@ -194,6 +231,26 @@ private:
  	std::unordered_map<DrainKey, DrainStats, DrainKeyHash> m_drain_log;
  	uint64_t                                               m_drain_log_printed_ns = 0;
  
@@ -7360,6 +7518,9 @@ index d3b2a776..f206ec5b 100644
 +		uint64_t packets     = 0; // their packets
 +		uint64_t interrupted = 0; // spliced early (Begin, Submit, a drain) inside a scope
 +		uint64_t refused     = 0; // scopes not opened (too many in flight)
++		uint64_t edges       = 0; // chunk edges (KYTY_CP_FRAGMENT_OPS)
++		uint64_t carried_barriers = 0; // edges that left batched barriers pending
++		uint64_t carried_overlap  = 0; // edges that left a dispatch-overlap chain open
 +	};
 +	FragmentStats m_fragment_stats;
 +	FragmentStats m_fragment_printed;
@@ -7727,37 +7888,51 @@ index f508e87b..7f0da9c9 100644
  	if (site != nullptr) {
  		exec.LeaveSite();
 diff --git a/src/graphics/host_gpu/renderer/context.cpp b/src/graphics/host_gpu/renderer/context.cpp
-index cb883de2..7525d29d 100644
+index cb883de2..bfc4e2cb 100644
 --- a/src/graphics/host_gpu/renderer/context.cpp
 +++ b/src/graphics/host_gpu/renderer/context.cpp
-@@ -321,6 +321,26 @@ void CommandBuffer::OpenDirectWindow(const void* caller) const {
+@@ -321,6 +321,40 @@ void CommandBuffer::OpenDirectWindow(const void* caller) const {
  	m_recorder->SetWindowOpen(true);
  }
  
-+CommandBuffer::FragmentScope::FragmentScope(const CommandBuffer& buffer): m_buffer(buffer) {
-+	auto* recorder = buffer.m_recorder;
-+	if (recorder == nullptr || buffer.m_fragment_open || !CommandRecorder::FragmentsEnabled() ||
-+	    buffer.m_encoder != &recorder->Encoder() || !recorder->OpenFragmentScope()) {
-+		return;
++bool CommandBuffer::OpenFragment() const {
++	auto* recorder = m_recorder;
++	if (recorder == nullptr || m_fragment_open || m_direct_window ||
++	    m_encoder != &recorder->Encoder() || !recorder->OpenFragmentScope()) {
++		return false;
 +	}
-+	buffer.m_encoder       = &recorder->FragmentEncoder();
-+	buffer.m_fragment_open = true;
-+	m_open                 = true;
++	m_encoder       = &recorder->FragmentEncoder();
++	m_fragment_open = true;
++	return true;
++}
++
++void CommandBuffer::CloseFragment() const {
++	EXIT_IF(!m_fragment_open);
++	m_recorder->CloseFragmentScope();
++	m_encoder       = &m_recorder->Encoder();
++	m_fragment_open = false;
++}
++
++void CommandSink::HostCopyAfterFragment(void* destination, uint64_t source, uint64_t size) const {
++	auto* recorder = m_owner->m_recorder;
++	recorder->SpliceFragmentNow();
++	recorder->Encoder().hostCopy(destination, source, size);
++}
++
++CommandBuffer::FragmentScope::FragmentScope(const CommandBuffer& buffer): m_buffer(buffer) {
++	m_open = CommandRecorder::FragmentsEnabled() && buffer.OpenFragment();
 +}
 +
 +CommandBuffer::FragmentScope::~FragmentScope() {
-+	if (!m_open) {
-+		return;
++	if (m_open) {
++		m_buffer.CloseFragment();
 +	}
-+	m_buffer.m_recorder->CloseFragmentScope();
-+	m_buffer.m_encoder       = &m_buffer.m_recorder->Encoder();
-+	m_buffer.m_fragment_open = false;
 +}
 +
  void CommandBuffer::CloseDirectWindow() const {
  	if (m_direct_window) {
  		m_direct_window = false;
-@@ -789,6 +809,14 @@ void CommandBuffer::BindDescriptorSet(vk::PipelineBindPoint point, vk::PipelineL
+@@ -789,6 +823,14 @@ void CommandBuffer::BindDescriptorSet(vk::PipelineBindPoint point, vk::PipelineL
  	state.images.clear();
  }
  
@@ -12643,7 +12818,7 @@ index 00000000..351efed1
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_TEXTUREHEAP_H_
 diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
-index 616078de..3c900960 100644
+index 616078de..c63d9921 100644
 --- a/src/graphics/host_gpu/renderer/render.h
 +++ b/src/graphics/host_gpu/renderer/render.h
 @@ -12,6 +12,7 @@
@@ -12687,14 +12862,20 @@ index 616078de..3c900960 100644
  	// Whether anything is pending, and whether queued upload copies are (RequestUploadCopy).
  	[[nodiscard]] bool HasPendingBarriers() const noexcept { return !m_pending.Empty(); }
  	[[nodiscard]] bool HasPendingUploads() const noexcept { return !m_pending.uploads.empty(); }
-@@ -342,6 +355,22 @@ public:
+@@ -342,6 +355,28 @@ public:
  		const CommandBuffer& m_buffer;
  	};
  
-+	// KYTY_CP_FRAGMENTS (CommandRecorder::FragmentsEnabled, parallel commit stage 4a): while alive,
-+	// the sinks encode into a recorder fragment, spliced into the ring at its end (earlier at a
-+	// Begin, Submit or drain, see CommandRecorder). Nothing changes when the switch is off, the
-+	// recorder is off, or a scope is already open.
++	// Recorder fragments (parallel commit stages 4a-4b): while one is open, the sinks encode into
++	// it; it is spliced into the ring when closed (earlier at a Begin, Submit or drain, see
++	// CommandRecorder). OpenFragment: false (nothing opened) without the recorder, inside a direct
++	// window, with a fragment already open, or with the recorder's pool full.
++	[[nodiscard]] bool OpenFragment() const;
++	void               CloseFragment() const;
++	[[nodiscard]] bool FragmentOpen() const noexcept { return m_fragment_open; }
++
++	// KYTY_CP_FRAGMENTS (CommandRecorder::FragmentsEnabled, stage 4a): a fragment while alive, unless
++	// the switch is off or a fragment is already open (a KYTY_CP_FRAGMENT_OPS chunk).
 +	class FragmentScope {
 +	public:
 +		explicit FragmentScope(const CommandBuffer& buffer);
@@ -12710,7 +12891,7 @@ index 616078de..3c900960 100644
  	// Identifies the active rendering instance; 0 while no instance is active.
  	[[nodiscard]] uint64_t ActiveRenderingSerial() const {
  		return m_rendering ? m_rendering_serial : 0;
-@@ -383,6 +412,10 @@ public:
+@@ -383,6 +418,10 @@ public:
  	// descriptor update of set 0 at that bind point, both of which go through this class.
  	void BindDescriptorSet(vk::PipelineBindPoint point, vk::PipelineLayout layout,
  	                       vk::DescriptorSet set);
@@ -12721,7 +12902,7 @@ index 616078de..3c900960 100644
  	// Records vkCmdPushConstants(layout, stages, 0, size, data) unless the last update recorded
  	// in this command buffer was exactly this one and no other update can have been recorded
  	// since (KYTY_PUSH_CONSTANT_SHADOW). Other recorders reach the native handle only through
-@@ -527,9 +560,11 @@ private:
+@@ -527,9 +566,11 @@ private:
  
  	// KYTY_CP_RECORDER: the scheduler's recorder and its encoder (null when off), and whether a
  	// direct window is open (the CP records natively after a drain; see Sink()).
@@ -12736,18 +12917,27 @@ index 616078de..3c900960 100644
  	[[nodiscard]] bool      Encoding() const noexcept {
  		return m_encoder != nullptr && !m_direct_window;
  	}
-@@ -999,7 +1034,9 @@ public:
- 	// off or a direct window open): the caller then copies itself. Not a command: construct the
- 	// sink directly (CommandSink(buffer)); Sink() would also flush the barrier batch.
- 	[[nodiscard]] bool hostCopy(void* destination, uint64_t source, uint64_t size) const {
--		if (!m_owner->Encoding()) {
-+		// In a fragment (KYTY_CP_FRAGMENTS) the copy would reach the ring only at the splice, after
-+		// the ring position the caller records for it: the caller copies itself.
-+		if (!m_owner->Encoding() || m_owner->m_fragment_open) {
+@@ -1002,11 +1043,19 @@ public:
+ 		if (!m_owner->Encoding()) {
  			return false;
  		}
++		if (m_owner->m_fragment_open) {
++			// The caller records the ring position after the copy: the fragment so far is spliced
++			// and the copy goes into the ring itself (the fragment continues in a new one).
++			HostCopyAfterFragment(destination, source, size);
++			return true;
++		}
  		m_owner->m_encoder->hostCopy(destination, source, size);
-@@ -1060,11 +1097,19 @@ public:
+ 		return true;
+ 	}
+ 
+ private:
++	void HostCopyAfterFragment(void* destination, uint64_t source, uint64_t size) const;
++
+ 	const CommandBuffer* m_owner;
+ };
+ 
+@@ -1060,11 +1109,25 @@ public:
  	~RenderExecutor();
  	KYTY_CLASS_NO_COPY(RenderExecutor);
  
@@ -12765,10 +12955,16 @@ index 616078de..3c900960 100644
 +	// that also ends the group's run of dispatches.
 +	[[nodiscard]] bool HasDispatchBatch() const noexcept { return !m_batch.jobs.empty() || m_group_open; }
 +	void               FlushDispatchBatch();
++	// KYTY_CP_FRAGMENT_OPS (parallel commit stage 4b): brings the emission state of the current
++	// command buffer to the fragment edge state, the one a commit worker will start a chunk from
++	// and leave it in: batched dispatches recorded, no rendering instance, no pending barriers,
++	// nothing assumed bound (pipelines, descriptors, push constants, dynamic state), no draw or
++	// dispatch run to continue. Later commands then depend on nothing recorded before the edge.
++	void FragmentEdge();
  
  	// plan: the committed draw's binding plan for this stage (KYTY_DRAW_PREP_BINDINGS), or null.
  	// keep_images (KYTY_DRAW_RUN continuation): the stage's texture and sampler bindings are the
-@@ -1212,6 +1257,22 @@ private:
+@@ -1212,6 +1275,22 @@ private:
  	// fresh: the writes refer to an upload made for this command (KYTY_SET_REUSE_FRESH).
  	void CommitDescriptorSet(CommandBuffer& buffer, vk::PipelineBindPoint point,
  	                         const PipelineCache::Pipeline& pipeline, bool fresh);
@@ -12791,7 +12987,7 @@ index 616078de..3c900960 100644
  	// Records the metadata clears a dispatch's buffer writes establish; whether it recorded one
  	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
  	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
-@@ -1377,6 +1438,67 @@ private:
+@@ -1377,6 +1456,67 @@ private:
  	// KYTY_NATIVE_INDIRECT_MESH (meshIndirect.h): created by the first native indirect mesh draw.
  	std::unique_ptr<MeshIndirect::Converter> m_mesh_indirect;
  
@@ -12859,7 +13055,7 @@ index 616078de..3c900960 100644
  	// KYTY_DRAW_RUN (drawPrep/drawRun.h): the run the last recorded draw can seed and the committed
  	// draw's part in it (GPU thread; draws hold the render mutex).
  	struct DrawRunImage {
-@@ -1522,6 +1644,38 @@ private:
+@@ -1522,6 +1662,38 @@ private:
  	bool          m_run_prev_valid     = false; // m_run.valid when the committed draw began
  	bool          m_run_active         = false; // the draw takes the delta path
  	uint64_t      m_rebind_epoch       = 0;     // KYTY_REBIND_AFTER_JOIN: UnregisterEpoch at resolution
@@ -13623,10 +13819,18 @@ index 0adaebd0..fe476e47 100644
  	{
  		Common::LockGuard lock(m_interrupt_mutex);
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 3000169c..baab84dd 100644
+index 3000169c..ffed14ae 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
-@@ -34,6 +34,7 @@
+@@ -20,6 +20,7 @@
+ #include "graphics/guest_gpu/tile.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
++#include "graphics/host_gpu/renderer/commandRecorder.h"
+ #include "graphics/host_gpu/renderer/cpCommit.h"
+ #include "graphics/host_gpu/renderer/debug.h"
+ #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+@@ -34,6 +35,7 @@
  #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
  #include "graphics/host_gpu/renderer/image/textureCommon.h"
  #include "graphics/host_gpu/renderer/meshIndirect.h"
@@ -13634,7 +13838,7 @@ index 3000169c..baab84dd 100644
  #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
  #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
  #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
-@@ -824,12 +825,6 @@ static bool DrawHasValidVertexShader(const HW::Shader& sh_ctx) {
+@@ -824,12 +826,6 @@ static bool DrawHasValidVertexShader(const HW::Shader& sh_ctx) {
  	return vs.es_regs.data_addr != 0;
  }
  
@@ -13647,7 +13851,7 @@ index 3000169c..baab84dd 100644
  // One per RenderExecutor, reused by every draw instead of being value-initialised (tens of KB)
  // each time. Reset() returns it to the value-initialised state for every field a draw reads
  // before writing: the fields below `programs` are bookkeeping for that.
-@@ -1138,15 +1133,10 @@ void RenderExecutor::NoteDepthFeedback(const CommandBuffer& buffer) {
+@@ -1138,15 +1134,10 @@ void RenderExecutor::NoteDepthFeedback(const CommandBuffer& buffer) {
  	}
  }
  
@@ -13666,7 +13870,7 @@ index 3000169c..baab84dd 100644
  }
  
  enum class CbColorMode : uint8_t {
-@@ -1277,6 +1267,9 @@ struct PreparedIndirectBuffers {
+@@ -1277,6 +1268,9 @@ struct PreparedIndirectBuffers {
  	vk::DeviceSize args_offset  = 0;
  	vk::Buffer     count        = nullptr;
  	vk::DeviceSize count_offset = 0;
@@ -13676,7 +13880,7 @@ index 3000169c..baab84dd 100644
  };
  
  // Pure superset of the ConsumeMetadataColorOperation, DepthStencilCopy and ResolveColorTargets
-@@ -1328,10 +1321,31 @@ static std::optional<bool> ResolveNativePrimitiveRestart(const CommandBuffer& bu
+@@ -1328,10 +1322,31 @@ static std::optional<bool> ResolveNativePrimitiveRestart(const CommandBuffer& bu
  
  // Argument and count records stay in GPU memory. The stream-buffer path of ObtainBuffer only
  // applies to CPU-written ranges, whose snapshot is then equally current.
@@ -13709,7 +13913,7 @@ index 3000169c..baab84dd 100644
  	const auto [args, args_offset] = cache.ObtainBuffer(source.args_addr, source.ArgsSize(), false);
  	EXIT_IF(args == nullptr || (args_offset & 3u) != 0);
  	prepared.args        = args->Handle();
-@@ -1346,6 +1360,16 @@ static PreparedIndirectBuffers ObtainIndirectBuffers(CommandBuffer&            b
+@@ -1346,6 +1361,16 @@ static PreparedIndirectBuffers ObtainIndirectBuffers(CommandBuffer&            b
  	return prepared;
  }
  
@@ -13726,7 +13930,7 @@ index 3000169c..baab84dd 100644
  // Shader and transfer writes (compute culling, DMA, cache uploads) -> indirect command fetch.
  // Must be recorded outside a rendering instance.
  static void IndirectArgumentsBarrier(const CommandBuffer& buffer, const CommandSink& vk_buffer) {
-@@ -1899,24 +1923,9 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
+@@ -1899,24 +1924,9 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
  	}
  }
  
@@ -13753,7 +13957,7 @@ index 3000169c..baab84dd 100644
  }
  
  static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache::StagePrep& b) {
-@@ -1924,7 +1933,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
+@@ -1924,7 +1934,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
  	const auto& y = b.resources;
  	return x.buffers == y.buffers && x.images == y.images && x.samplers == y.samplers &&
  	       x.flattened_srt == y.flattened_srt && x.user_data == y.user_data &&
@@ -13763,7 +13967,7 @@ index 3000169c..baab84dd 100644
  	       a.permutation == b.permutation;
  }
  
-@@ -3992,7 +4002,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -3992,7 +4003,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		// first; acquiring them again after the bindings then finds the same or a merged,
  		// still covering, buffer and merges nothing. Mesh shaders read indices by address (the
  		// range registered above), not through an index buffer binding.
@@ -13772,7 +13976,7 @@ index 3000169c..baab84dd 100644
  		if (index_source.size != 0 && !mesh_active) {
  			(void)m_context.GetBufferCache().ObtainBuffer(index_source.address, index_source.size,
  			                                              false);
-@@ -4079,7 +4089,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4079,7 +4090,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		mesh_slot = m_mesh_indirect->Reserve();
  	}
  	if (indirect != nullptr) {
@@ -13781,7 +13985,7 @@ index 3000169c..baab84dd 100644
  	}
  	CommitStats::StepMark(CommitStats::Step::IndexPrepare);
  	CommitStats::Mark(CommitStats::Phase::VertexIndex);
-@@ -4093,8 +4103,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4093,8 +4104,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// bindings, which are made again after it (their reservations follow the image identities).
  	// KYTY_DRAW_RUN_INDIRECT: an indirect continuation also needs the argument barrier of this
  	// rendering instance (recording one ends rendering, which a continuation never does).
@@ -13792,7 +13996,7 @@ index 3000169c..baab84dd 100644
  	// KYTY_DRAW_RUN_TARGETS: kept targets whose attachments changed during the buffer work are
  	// resolved now, with the same repeated binding work as a continuation's fallback.
  	const bool targets_late = m_run_targets_kept &&
-@@ -4134,7 +4144,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4134,7 +4145,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		}
  		index_binding = PrepareIndexBuffer(buffer, index_source);
  		if (indirect != nullptr) {
@@ -13801,7 +14005,7 @@ index 3000169c..baab84dd 100644
  		}
  	}
  	// KYTY_REBIND_AFTER_JOIN: a buffer the bindings resolved was retired since (a later lookup of
-@@ -4163,7 +4173,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4163,7 +4174,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  				index_binding = PrepareIndexBuffer(buffer, index_source);
  			}
  			if (indirect != nullptr) {
@@ -13810,7 +14014,7 @@ index 3000169c..baab84dd 100644
  			}
  		}
  	}
-@@ -4398,6 +4408,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4398,6 +4409,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// Emission safe point (KYTY_CP_RECORDER): no native handle obtained during the preparation above
  	// is alive; from here the draw's commands go to the recorder (render.h, CommandBuffer::Sink).
  	const auto vk_buffer = buffer.EmissionSink();
@@ -13819,7 +14023,7 @@ index 3000169c..baab84dd 100644
  	SetDrawDebugPhase(buffer, submit_id, draw, emit, draw.IsIndexed() ? 0x100u : 0x200u);
  	CommitStats::StepMark(CommitStats::Step::DrawScope);
  	if (!mesh_active) {
-@@ -4501,7 +4513,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4501,7 +4514,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	if (!draw.IsIndexed()) {
  		SetDrawDebugPhase(buffer, submit_id, draw, emit, 0x400u);
  	}
@@ -13830,7 +14034,7 @@ index 3000169c..baab84dd 100644
  		// Pipeline barriers cannot be recorded inside dynamic rendering. Every buffer write is
  		// recorded outside rendering or ends it (ShaderWriteBarrier), so the rendering instance
  		// begun right after the previous barrier needs no new one while it remains active.
-@@ -4522,7 +4536,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4522,7 +4537,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	if (m_depth_feedback.valid) {
  		NoteDepthFeedback(buffer);
  	}
@@ -13839,6 +14043,71 @@ index 3000169c..baab84dd 100644
  		// A state change above only switched instances; no buffer write came in between.
  		m_indirect_barrier_rendering = buffer.ActiveRenderingSerial();
  	}
+@@ -4872,6 +4887,64 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	}
+ }
+ 
++// The state a fragment edge resets. The command processor still commits every chunk itself, so
++// any part may be left out; KYTY_CP_FRAGMENT_EDGE=<mask> (diagnostic) picks them, to attribute
++// their cost: 1 batched dispatches, 2 rendering instance, 4 pending barriers, 8 bound state and
++// dynamic-state shadows, 16 draw and dispatch runs, 32 the dispatch-overlap chain.
++// Default 27: the pending barrier batch and the overlap chain are carried into the next fragment
++// (part of the edge state handed over, docs/parallel-commit.md stage 4b). Flushing them at every
++// edge cost the GPU ~1 ms a frame in the menu at 32 ops a chunk (barriers issued before the work
++// they could sink past, render-pass breaks, dispatches serialized); ending rendering and
++// forgetting bound state cost nothing measurable.
++static uint32_t FragmentEdgeMask() {
++	static const uint32_t mask = [] {
++		const char* value = std::getenv("KYTY_CP_FRAGMENT_EDGE");
++		return value != nullptr && value[0] != '\0'
++		           ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) & 63u
++		           : 27u;
++	}();
++	return mask;
++}
++
++void RenderExecutor::FragmentEdge() {
++	const auto mask = FragmentEdgeMask();
++	// Batched dispatches first: recording them takes the render lock itself.
++	if ((mask & 1u) != 0 && HasDispatchBatch()) {
++		FlushDispatchBatch();
++	}
++	auto& scheduler = m_context.GetCommandScheduler();
++	if (!scheduler.Active()) {
++		return;
++	}
++	RenderLockGuard lock(m_context.GetMutex());
++	auto& buffer = scheduler.Current();
++	if (buffer.IsInvalid()) {
++		return;
++	}
++	if ((mask & 2u) != 0) {
++		scheduler.EndRendering();
++	}
++	if ((mask & 4u) != 0) {
++		buffer.FlushBarriers();
++	}
++	if ((mask & 8u) != 0) {
++		buffer.ForgetBoundState();
++		scheduler.GetDynamicState().Invalidate();
++		m_dynamic_state = {};
++	}
++	if ((mask & 16u) != 0) {
++		m_dispatch_run.valid = false;
++		// Ends the draw run as any other command-processor work does (checked by the next draw).
++		DrawRun::NoteForeignActivity("fragment-edge");
++	}
++	if ((mask & 32u) != 0) {
++		buffer.BreakDispatchOverlap();
++	}
++	if (auto* recorder = buffer.Recorder(); recorder != nullptr) {
++		recorder->NoteFragmentEdge(buffer.HasPendingBarriers(), buffer.DispatchOverlapOpen());
++	}
++}
++
+ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
+                                const DrawIndexArgs& args) {
+ 	KYTY_GPU_OP_SITE("draw.index");
 diff --git a/src/graphics/host_gpu/renderer/threadSampler.cpp b/src/graphics/host_gpu/renderer/threadSampler.cpp
 index 41a42226..73bdf46a 100644
 --- a/src/graphics/host_gpu/renderer/threadSampler.cpp

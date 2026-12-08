@@ -2,6 +2,20 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-08 – Parallel commit stage 4b: chunk edges, and what they must carry
+
+Kyty `KYTY_CP_FRAGMENT_OPS=<N>` (with `KYTY_CP_FRAGMENTS=1`, off by default) cuts the CP's ops into chunks of N
+draws and dispatches, one fragment each: the unit a commit worker will take in stage 5. At each edge the emission
+state returns to a state a worker can assume. The first version reset everything there and cost the GPU ~1 ms a
+frame in the menu (GPU busy 11.2-11.4 against 10.4 ms, hybrid-run309-312). Leaving out one part at a time
+(hybrid-run315-320) put the whole cost on two parts: flushing the pending barrier batch, and closing the
+dispatch-overlap chain. Ending rendering and forgetting bound state cost nothing measurable, so the planned
+End/Begin render-pass elision is not needed. The edge now carries both over (`KYTY_CP_FRAGMENT_EDGE`, default
+27). Verify run hybrid-run321: 0 recorder mismatches, ~343,000 edges per 10 s, 84 % of them with barriers still
+pending. A/B/A/B hybrid-run322-325: GPU busy 10.39 / 10.31 / 10.40 / 10.33 ms, CP work ops inside the spread.
+Stage 5 has to hand the pending batch from one chunk to the next and merge it into the next chunk's first flush;
+details in `docs/parallel-commit.md`, "Stage 4b".
+
 ## 2026-12-08 – Parallel commit stages 4-5 planned; 4a (command fragments) built
 
 The wide shot's CP profile (cap-20261208-010442) is flat, with no function above ~6 % self, so the gain has to
