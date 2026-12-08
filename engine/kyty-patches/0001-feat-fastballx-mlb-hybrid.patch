@@ -11151,10 +11151,18 @@ index e6a21a25..f798a5dd 100644
  	return std::memcmp(this, &other, sizeof(*this)) == 0;
  }
 diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
-index 949057dc..44858130 100644
+index 949057dc..d23b89d3 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
 +++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
-@@ -131,6 +131,8 @@ public:
+@@ -21,6 +21,7 @@
+ #include <span>
+ #include <type_traits>
+ #include <unordered_map>
++#include <utility>
+ 
+ namespace Libs::Graphics {
+ 
+@@ -131,6 +132,8 @@ public:
  		vk::Pipeline            pipeline              = nullptr;
  		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
  		bool                    uses_push_descriptors = false;
@@ -11163,7 +11171,36 @@ index 949057dc..44858130 100644
  		// Built by the start-up compute prewarm and not used by a dispatch yet (statistics only).
  		bool                    prewarmed             = false;
  	};
-@@ -206,6 +208,19 @@ public:
+@@ -155,6 +158,28 @@ public:
+ 		const Permutation*                           permutation = nullptr;
+ 	};
+ 
++	// Exchanges two stage preparations member by member (vector swaps), what std::swap does with
++	// three moves and a temporary. The bindings name every member in declaration order, so a new
++	// member stops this compiling until it is swapped.
++	static void SwapStagePreps(StagePrep& a, StagePrep& b) noexcept {
++		auto& [a_resources, a_specialization, a_permutation] = a;
++		auto& [b_resources, b_specialization, b_permutation] = b;
++		auto& [a_buffers, a_images, a_samplers, a_srt, a_user_data, a_fill, a_heap] = a_resources;
++		auto& [b_buffers, b_images, b_samplers, b_srt, b_user_data, b_fill, b_heap] = b_resources;
++		auto& [a_spec_buffers, a_spec_images] = a_specialization;
++		auto& [b_spec_buffers, b_spec_images] = b_specialization;
++		a_buffers.swap(b_buffers);
++		a_images.swap(b_images);
++		a_samplers.swap(b_samplers);
++		a_srt.swap(b_srt);
++		a_user_data.swap(b_user_data);
++		std::swap(a_fill, b_fill);
++		std::swap(a_heap, b_heap);
++		a_spec_buffers.swap(b_spec_buffers);
++		a_spec_images.swap(b_spec_images);
++		std::swap(a_permutation, b_permutation);
++	}
++
+ 	struct GraphicsStagePreps {
+ 		std::array<StagePrep, 3> vertex;
+ 		StagePrep                pixel;
+@@ -206,6 +231,19 @@ public:
  	    const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh,
  	    ShaderComputeInputInfo& input_info, StagePrep& stage_prep, ShaderProgram& program,
  	    uint64_t* compile_ns = nullptr);
@@ -12249,7 +12286,7 @@ index 616078de..849bf68d 100644
  	uint64_t      m_run_key            = 0;     // the committed draw's structure key (the engine)
  	uint64_t      m_run_targets_key    = 0;     // and its registers' part (KYTY_DRAW_RUN_TARGETS)
 diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
-index 94444cce..73085661 100644
+index 94444cce..d6fbd01d 100644
 --- a/src/graphics/host_gpu/renderer/renderCompute.cpp
 +++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
 @@ -12,10 +12,13 @@
@@ -12705,6 +12742,15 @@ index 94444cce..73085661 100644
  	// KYTY_DRAW_RUN: a dispatch ends the run of the draws before it (drawPrep/drawRun.h).
  	BeginDrawRun();
  	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
+@@ -445,7 +849,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 			    cs_regs, sh_regs, serial_info, *serial_prep);
+ 			(void)DrawPrep::VerifyDispatch(*prepared, serial_program, serial_info, *serial_prep);
+ 		}
+-		std::swap(m_compute_prep, prepared->compute_prep);
++		PipelineCache::SwapStagePreps(m_compute_prep, prepared->compute_prep);
+ 		input_info                 = prepared->compute_info;
+ 		input_info.stage.resources = &m_compute_prep.resources;
+ 		compute_program            = prepared->compute_program;
 @@ -466,6 +870,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  
  	const auto& program   = *input_info.stage.program;
@@ -12873,6 +12919,15 @@ index 94444cce..73085661 100644
  	// A proven uniform buffer fill leaves a known value (e.g. DCC fast-clear codes). Recording
  	// it lets consumers skip reading the range back while nothing else writes it.
  	{
+@@ -779,7 +1306,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+ 			    cs_regs, buffer.GetRegisters().GetShaderRegisters(), serial_info, *serial_prep);
+ 			(void)DrawPrep::VerifyDispatch(*prepared, serial_program, serial_info, *serial_prep);
+ 		}
+-		std::swap(m_compute_prep, prepared->compute_prep);
++		PipelineCache::SwapStagePreps(m_compute_prep, prepared->compute_prep);
+ 		input_info                 = prepared->compute_info;
+ 		input_info.stage.resources = &m_compute_prep.resources;
+ 		compute_program            = prepared->compute_program;
 @@ -801,6 +1328,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
  	}
  	auto& pipeline = *pipeline_or_null;
@@ -12937,7 +12992,7 @@ index 0adaebd0..fe476e47 100644
  	{
  		Common::LockGuard lock(m_interrupt_mutex);
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 3000169c..b1a4eaf7 100644
+index 3000169c..e0d88c0c 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
 @@ -34,6 +34,7 @@
@@ -13040,26 +13095,34 @@ index 3000169c..b1a4eaf7 100644
  // Shader and transfer writes (compute culling, DMA, cache uploads) -> indirect command fetch.
  // Must be recorded outside a rendering instance.
  static void IndirectArgumentsBarrier(const CommandBuffer& buffer, const CommandSink& vk_buffer) {
-@@ -1904,8 +1928,8 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
+@@ -1899,24 +1923,9 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
+ 	}
+ }
+ 
+-// KYTY_RENDER_STATE_FAST swap: exchanges two stage preparations member by member. The bindings name
+-// every member in declaration order, so a new member stops this compiling until it is swapped.
++// KYTY_RENDER_STATE_FAST swap: exchanges two stage preparations member by member.
  static void SwapStagePrepMembers(PipelineCache::StagePrep& a, PipelineCache::StagePrep& b) noexcept {
- 	auto& [a_resources, a_specialization, a_permutation] = a;
- 	auto& [b_resources, b_specialization, b_permutation] = b;
+-	auto& [a_resources, a_specialization, a_permutation] = a;
+-	auto& [b_resources, b_specialization, b_permutation] = b;
 -	auto& [a_buffers, a_images, a_samplers, a_srt, a_user_data, a_fill] = a_resources;
 -	auto& [b_buffers, b_images, b_samplers, b_srt, b_user_data, b_fill] = b_resources;
-+	auto& [a_buffers, a_images, a_samplers, a_srt, a_user_data, a_fill, a_heap] = a_resources;
-+	auto& [b_buffers, b_images, b_samplers, b_srt, b_user_data, b_fill, b_heap] = b_resources;
- 	auto& [a_spec_buffers, a_spec_images] = a_specialization;
- 	auto& [b_spec_buffers, b_spec_images] = b_specialization;
- 	a_buffers.swap(b_buffers);
-@@ -1914,6 +1938,7 @@ static void SwapStagePrepMembers(PipelineCache::StagePrep& a, PipelineCache::Sta
- 	a_srt.swap(b_srt);
- 	a_user_data.swap(b_user_data);
- 	std::swap(a_fill, b_fill);
-+	std::swap(a_heap, b_heap);
- 	a_spec_buffers.swap(b_spec_buffers);
- 	a_spec_images.swap(b_spec_images);
- 	std::swap(a_permutation, b_permutation);
-@@ -1924,7 +1949,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
+-	auto& [a_spec_buffers, a_spec_images] = a_specialization;
+-	auto& [b_spec_buffers, b_spec_images] = b_specialization;
+-	a_buffers.swap(b_buffers);
+-	a_images.swap(b_images);
+-	a_samplers.swap(b_samplers);
+-	a_srt.swap(b_srt);
+-	a_user_data.swap(b_user_data);
+-	std::swap(a_fill, b_fill);
+-	a_spec_buffers.swap(b_spec_buffers);
+-	a_spec_images.swap(b_spec_images);
+-	std::swap(a_permutation, b_permutation);
++	PipelineCache::SwapStagePreps(a, b);
+ }
+ 
+ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache::StagePrep& b) {
+@@ -1924,7 +1933,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
  	const auto& y = b.resources;
  	return x.buffers == y.buffers && x.images == y.images && x.samplers == y.samplers &&
  	       x.flattened_srt == y.flattened_srt && x.user_data == y.user_data &&
@@ -13069,7 +13132,7 @@ index 3000169c..b1a4eaf7 100644
  	       a.permutation == b.permutation;
  }
  
-@@ -3992,7 +4018,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -3992,7 +4002,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		// first; acquiring them again after the bindings then finds the same or a merged,
  		// still covering, buffer and merges nothing. Mesh shaders read indices by address (the
  		// range registered above), not through an index buffer binding.
@@ -13078,7 +13141,7 @@ index 3000169c..b1a4eaf7 100644
  		if (index_source.size != 0 && !mesh_active) {
  			(void)m_context.GetBufferCache().ObtainBuffer(index_source.address, index_source.size,
  			                                              false);
-@@ -4079,7 +4105,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4079,7 +4089,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		mesh_slot = m_mesh_indirect->Reserve();
  	}
  	if (indirect != nullptr) {
@@ -13087,7 +13150,7 @@ index 3000169c..b1a4eaf7 100644
  	}
  	CommitStats::StepMark(CommitStats::Step::IndexPrepare);
  	CommitStats::Mark(CommitStats::Phase::VertexIndex);
-@@ -4093,8 +4119,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4093,8 +4103,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// bindings, which are made again after it (their reservations follow the image identities).
  	// KYTY_DRAW_RUN_INDIRECT: an indirect continuation also needs the argument barrier of this
  	// rendering instance (recording one ends rendering, which a continuation never does).
@@ -13098,7 +13161,7 @@ index 3000169c..b1a4eaf7 100644
  	// KYTY_DRAW_RUN_TARGETS: kept targets whose attachments changed during the buffer work are
  	// resolved now, with the same repeated binding work as a continuation's fallback.
  	const bool targets_late = m_run_targets_kept &&
-@@ -4134,7 +4160,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4134,7 +4144,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		}
  		index_binding = PrepareIndexBuffer(buffer, index_source);
  		if (indirect != nullptr) {
@@ -13107,7 +13170,7 @@ index 3000169c..b1a4eaf7 100644
  		}
  	}
  	// KYTY_REBIND_AFTER_JOIN: a buffer the bindings resolved was retired since (a later lookup of
-@@ -4163,7 +4189,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4163,7 +4173,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  				index_binding = PrepareIndexBuffer(buffer, index_source);
  			}
  			if (indirect != nullptr) {
@@ -13116,7 +13179,7 @@ index 3000169c..b1a4eaf7 100644
  			}
  		}
  	}
-@@ -4501,7 +4527,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4501,7 +4511,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	if (!draw.IsIndexed()) {
  		SetDrawDebugPhase(buffer, submit_id, draw, emit, 0x400u);
  	}
@@ -13127,7 +13190,7 @@ index 3000169c..b1a4eaf7 100644
  		// Pipeline barriers cannot be recorded inside dynamic rendering. Every buffer write is
  		// recorded outside rendering or ends it (ShaderWriteBarrier), so the rendering instance
  		// begun right after the previous barrier needs no new one while it remains active.
-@@ -4522,7 +4550,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4522,7 +4534,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	if (m_depth_feedback.valid) {
  		NoteDepthFeedback(buffer);
  	}
