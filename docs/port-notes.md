@@ -2,6 +2,19 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-08 – Alpha-to-mask draws no longer fall back to the serial preparation
+
+- The command processor counts a pixel shader as active when alpha to mask is on (a coverage side effect);
+  the draw-prep workers' copy of that rule lacked it. Every such draw without a color output was refused at
+  commit ("mismatch") and its programs were prepared again on the CP. Both sides now call one function,
+  `DrawPrep::PixelShaderActive`.
+- Menu (hybrid-run289 before, 290 after, same switches): mismatch fallbacks 34,000 to 0 per 10 s; draws
+  falling back to the serial path 6.4 % to 1.6 %; draw commit 9.1-9.3 to 8.7-8.9 µs (at the edge of the
+  run-to-run spread). Player captures before the fix had 75 such draws a frame on the substitution screen and
+  27 in the wide shot (each ~6 µs of program preparation on the CP: ~0.5 ms and ~0.2 ms a frame).
+- `KYTY_DRAW_PREP_VERIFY=exit` (hybrid-run292): ~350,000 prepared draws per 10 s compared with the serial
+  preparation over the whole menu run, no difference.
+
 ## 2026-12-08 – Parallel commit stage 3, first part: the CP binds the workers' memo hits (`KYTY_WORKER_HITS`, off)
 
 Details: [parallel-commit.md](parallel-commit.md), section "Stage 3, first part".

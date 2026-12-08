@@ -9445,10 +9445,47 @@ index a761344d..79de96d7 100644
  #if defined(_M_X64) || defined(__x86_64__)
  	return __rdtsc();
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
-index e207ee4e..4baa8c90 100644
+index e207ee4e..b2d209cd 100644
 --- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
 +++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
-@@ -871,7 +871,7 @@ bool SameSnapshot(const ShaderRecompiler::IR::ResourceSnapshot& a,
+@@ -89,16 +89,7 @@ Failure FromReadFailure(ReadFailure failure) {
+ // The same decisions RenderExecutor makes from the command buffer's registers
+ // (DrawHasActivePixelShader, RefreshShaders); the commit compares both.
+ bool HasActivePixelShader(const RegisterSnapshot& registers) {
+-	const auto& ctx     = registers.context;
+-	const auto& sh_regs = ctx.GetShaderRegisters();
+-	const auto& db      = sh_regs.db_shader_control;
+-	const bool  has_color_output = SkipInactivePixelShadersEnabled()
+-	                                   ? DrawColorOutputFilter(ctx) != 0
+-	                                   : (ctx.GetRenderTargetMask() & sh_regs.m_cbShaderMask) != 0;
+-	const bool  side_effects = db.shader_kill_enable || db.shader_z_export_enable ||
+-	                          db.shader_mask_export_enable || db.shader_dual_export_enable ||
+-	                          db.shader_execute_on_noop;
+-	return registers.shaders.GetPs().ps_regs.data_addr != 0 && (has_color_output || side_effects);
++	return PixelShaderActive(registers.context, registers.shaders.GetPs().ps_regs.data_addr);
+ }
+ 
+ void TargetExportMapping(const HW::Context&                              ctx,
+@@ -154,6 +145,18 @@ Totals g_totals;
+ 
+ } // namespace
+ 
++bool PixelShaderActive(const HW::Context& ctx, uint64_t ps_data_addr) {
++	const auto& sh_regs = ctx.GetShaderRegisters();
++	const auto& db      = sh_regs.db_shader_control;
++	const bool  has_color_output = SkipInactivePixelShadersEnabled()
++	                                   ? DrawColorOutputFilter(ctx) != 0
++	                                   : (ctx.GetRenderTargetMask() & sh_regs.m_cbShaderMask) != 0;
++	const bool  side_effects = db.shader_kill_enable || db.shader_z_export_enable ||
++	                          db.shader_mask_export_enable || db.shader_dual_export_enable ||
++	                          db.shader_execute_on_noop || sh_regs.AlphaToMask();
++	return ps_data_addr != 0 && (has_color_output || side_effects);
++}
++
+ Totals& GetTotals() {
+ 	return g_totals;
+ }
+@@ -871,7 +874,7 @@ bool SameSnapshot(const ShaderRecompiler::IR::ResourceSnapshot& a,
                    const ShaderRecompiler::IR::ResourceSnapshot& b) {
  	return a.buffers == b.buffers && a.images == b.images && a.samplers == b.samplers &&
  	       a.flattened_srt == b.flattened_srt && a.user_data == b.user_data &&
@@ -9457,7 +9494,7 @@ index e207ee4e..4baa8c90 100644
  }
  
  bool SamePrep(const PipelineCache::StagePrep& a, const PipelineCache::StagePrep& b) {
-@@ -1085,9 +1085,10 @@ void PrepareSlot(PipelineCache& pipeline_cache, Engine::Slot& slot, bool exact)
+@@ -1085,9 +1088,10 @@ void PrepareSlot(PipelineCache& pipeline_cache, Engine::Slot& slot, bool exact)
  }
  
  BindingPlanContext MakeBindingPlanContext(RenderContext& renderer) {
@@ -9470,6 +9507,24 @@ index e207ee4e..4baa8c90 100644
  }
  
  // The DrawPrep#k thread's number k (0 on other threads): its busy time is FrameWait
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
+index d34b4520..71ae8812 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
+@@ -224,6 +224,13 @@ bool VerifyDispatch(const PreparedDraw& prepared, const ShaderProgram& program,
+ void Prepare(PipelineCache& pipeline_cache, const RegisterSnapshot& registers, bool eligible,
+              bool exact, PreparedDraw& prepared);
+ 
++// Whether a draw runs its pixel shader: one with a color output (KYTY_SKIP_INACTIVE_PS: a nonzero
++// export format), or with a depth, mask or coverage side effect (kill, Z/mask/dual export,
++// execute-on-noop, alpha to mask). The one rule for the preparing threads (from the draw's
++// register snapshot) and the command processor (DrawHasActivePixelShader): Validate refuses a
++// preparation whose answer differs.
++[[nodiscard]] bool PixelShaderActive(const HW::Context& ctx, uint64_t ps_data_addr);
++
+ // GPU thread, at the point where the serial path would prepare the programs: whether the
+ // prepared outputs equal what the serial preparation would produce now. Counts the committed
+ // draw or the fallback reason.
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/runStats.cpp b/src/graphics/host_gpu/renderer/drawPrep/runStats.cpp
 new file mode 100644
 index 00000000..97dc1767
@@ -12714,7 +12769,7 @@ index 0adaebd0..fe476e47 100644
  	{
  		Common::LockGuard lock(m_interrupt_mutex);
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 3000169c..e981589c 100644
+index 3000169c..b1a4eaf7 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
 @@ -34,6 +34,7 @@
@@ -12725,7 +12780,39 @@ index 3000169c..e981589c 100644
  #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
  #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
  #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
-@@ -1277,6 +1278,9 @@ struct PreparedIndirectBuffers {
+@@ -824,12 +825,6 @@ static bool DrawHasValidVertexShader(const HW::Shader& sh_ctx) {
+ 	return vs.es_regs.data_addr != 0;
+ }
+ 
+-static bool PixelShaderHasDepthOrCoverageSideEffects(const HW::ShaderRegisters& sh_regs) {
+-	const auto& db = sh_regs.db_shader_control;
+-	return db.shader_kill_enable || db.shader_z_export_enable || db.shader_mask_export_enable ||
+-	       db.shader_dual_export_enable || db.shader_execute_on_noop || sh_regs.AlphaToMask();
+-}
+-
+ // One per RenderExecutor, reused by every draw instead of being value-initialised (tens of KB)
+ // each time. Reset() returns it to the value-initialised state for every field a draw reads
+ // before writing: the fields below `programs` are bookkeeping for that.
+@@ -1138,15 +1133,10 @@ void RenderExecutor::NoteDepthFeedback(const CommandBuffer& buffer) {
+ 	}
+ }
+ 
++// The preparing threads decide with the same function (a different answer refuses the preparation).
+ static bool DrawHasActivePixelShader(const CommandBuffer& buffer) {
+-	const auto& ctx     = buffer.GetRegisters();
+-	const auto& sh_regs = ctx.GetShaderRegisters();
+-	// KYTY_SKIP_INACTIVE_PS also requires a nonzero export format (DrawColorOutputFilter).
+-	const bool has_color_output = SkipInactivePixelShadersEnabled()
+-	                                  ? DrawColorOutputFilter(ctx) != 0
+-	                                  : (ctx.GetRenderTargetMask() & sh_regs.m_cbShaderMask) != 0;
+-	return buffer.GetShaders().GetPs().ps_regs.data_addr != 0 &&
+-	       (has_color_output || PixelShaderHasDepthOrCoverageSideEffects(sh_regs));
++	return DrawPrep::PixelShaderActive(buffer.GetRegisters(),
++	                                   buffer.GetShaders().GetPs().ps_regs.data_addr);
+ }
+ 
+ enum class CbColorMode : uint8_t {
+@@ -1277,6 +1267,9 @@ struct PreparedIndirectBuffers {
  	vk::DeviceSize args_offset  = 0;
  	vk::Buffer     count        = nullptr;
  	vk::DeviceSize count_offset = 0;
@@ -12735,7 +12822,7 @@ index 3000169c..e981589c 100644
  };
  
  // Pure superset of the ConsumeMetadataColorOperation, DepthStencilCopy and ResolveColorTargets
-@@ -1328,10 +1332,31 @@ static std::optional<bool> ResolveNativePrimitiveRestart(const CommandBuffer& bu
+@@ -1328,10 +1321,31 @@ static std::optional<bool> ResolveNativePrimitiveRestart(const CommandBuffer& bu
  
  // Argument and count records stay in GPU memory. The stream-buffer path of ObtainBuffer only
  // applies to CPU-written ranges, whose snapshot is then equally current.
@@ -12768,7 +12855,7 @@ index 3000169c..e981589c 100644
  	const auto [args, args_offset] = cache.ObtainBuffer(source.args_addr, source.ArgsSize(), false);
  	EXIT_IF(args == nullptr || (args_offset & 3u) != 0);
  	prepared.args        = args->Handle();
-@@ -1346,6 +1371,16 @@ static PreparedIndirectBuffers ObtainIndirectBuffers(CommandBuffer&            b
+@@ -1346,6 +1360,16 @@ static PreparedIndirectBuffers ObtainIndirectBuffers(CommandBuffer&            b
  	return prepared;
  }
  
@@ -12785,7 +12872,7 @@ index 3000169c..e981589c 100644
  // Shader and transfer writes (compute culling, DMA, cache uploads) -> indirect command fetch.
  // Must be recorded outside a rendering instance.
  static void IndirectArgumentsBarrier(const CommandBuffer& buffer, const CommandSink& vk_buffer) {
-@@ -1904,8 +1939,8 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
+@@ -1904,8 +1928,8 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
  static void SwapStagePrepMembers(PipelineCache::StagePrep& a, PipelineCache::StagePrep& b) noexcept {
  	auto& [a_resources, a_specialization, a_permutation] = a;
  	auto& [b_resources, b_specialization, b_permutation] = b;
@@ -12796,7 +12883,7 @@ index 3000169c..e981589c 100644
  	auto& [a_spec_buffers, a_spec_images] = a_specialization;
  	auto& [b_spec_buffers, b_spec_images] = b_specialization;
  	a_buffers.swap(b_buffers);
-@@ -1914,6 +1949,7 @@ static void SwapStagePrepMembers(PipelineCache::StagePrep& a, PipelineCache::Sta
+@@ -1914,6 +1938,7 @@ static void SwapStagePrepMembers(PipelineCache::StagePrep& a, PipelineCache::Sta
  	a_srt.swap(b_srt);
  	a_user_data.swap(b_user_data);
  	std::swap(a_fill, b_fill);
@@ -12804,7 +12891,7 @@ index 3000169c..e981589c 100644
  	a_spec_buffers.swap(b_spec_buffers);
  	a_spec_images.swap(b_spec_images);
  	std::swap(a_permutation, b_permutation);
-@@ -1924,7 +1960,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
+@@ -1924,7 +1949,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
  	const auto& y = b.resources;
  	return x.buffers == y.buffers && x.images == y.images && x.samplers == y.samplers &&
  	       x.flattened_srt == y.flattened_srt && x.user_data == y.user_data &&
@@ -12814,7 +12901,7 @@ index 3000169c..e981589c 100644
  	       a.permutation == b.permutation;
  }
  
-@@ -3992,7 +4029,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -3992,7 +4018,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		// first; acquiring them again after the bindings then finds the same or a merged,
  		// still covering, buffer and merges nothing. Mesh shaders read indices by address (the
  		// range registered above), not through an index buffer binding.
@@ -12823,7 +12910,7 @@ index 3000169c..e981589c 100644
  		if (index_source.size != 0 && !mesh_active) {
  			(void)m_context.GetBufferCache().ObtainBuffer(index_source.address, index_source.size,
  			                                              false);
-@@ -4079,7 +4116,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4079,7 +4105,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		mesh_slot = m_mesh_indirect->Reserve();
  	}
  	if (indirect != nullptr) {
@@ -12832,7 +12919,7 @@ index 3000169c..e981589c 100644
  	}
  	CommitStats::StepMark(CommitStats::Step::IndexPrepare);
  	CommitStats::Mark(CommitStats::Phase::VertexIndex);
-@@ -4093,8 +4130,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4093,8 +4119,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// bindings, which are made again after it (their reservations follow the image identities).
  	// KYTY_DRAW_RUN_INDIRECT: an indirect continuation also needs the argument barrier of this
  	// rendering instance (recording one ends rendering, which a continuation never does).
@@ -12843,7 +12930,7 @@ index 3000169c..e981589c 100644
  	// KYTY_DRAW_RUN_TARGETS: kept targets whose attachments changed during the buffer work are
  	// resolved now, with the same repeated binding work as a continuation's fallback.
  	const bool targets_late = m_run_targets_kept &&
-@@ -4134,7 +4171,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4134,7 +4160,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		}
  		index_binding = PrepareIndexBuffer(buffer, index_source);
  		if (indirect != nullptr) {
@@ -12852,7 +12939,7 @@ index 3000169c..e981589c 100644
  		}
  	}
  	// KYTY_REBIND_AFTER_JOIN: a buffer the bindings resolved was retired since (a later lookup of
-@@ -4163,7 +4200,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4163,7 +4189,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  				index_binding = PrepareIndexBuffer(buffer, index_source);
  			}
  			if (indirect != nullptr) {
@@ -12861,7 +12948,7 @@ index 3000169c..e981589c 100644
  			}
  		}
  	}
-@@ -4501,7 +4538,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4501,7 +4527,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	if (!draw.IsIndexed()) {
  		SetDrawDebugPhase(buffer, submit_id, draw, emit, 0x400u);
  	}
@@ -12872,7 +12959,7 @@ index 3000169c..e981589c 100644
  		// Pipeline barriers cannot be recorded inside dynamic rendering. Every buffer write is
  		// recorded outside rendering or ends it (ShaderWriteBarrier), so the rendering instance
  		// begun right after the previous barrier needs no new one while it remains active.
-@@ -4522,7 +4561,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4522,7 +4550,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	if (m_depth_feedback.valid) {
  		NoteDepthFeedback(buffer);
  	}
