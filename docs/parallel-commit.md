@@ -1,7 +1,9 @@
 # Parallel commit (A2, full version): taking the cache work off the command thread
 
-Status 2026-12-07: stage 0 (measurement), stage 1 (worker-readable binding memo and tracker, with a verify
-mode) and stage 2 (stream copies on the workers, `KYTY_WORKER_STREAM`, off by default) built; see their sections. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
+Status 2026-12-08: stage 0 (measurement), stage 1 (worker-readable binding memo and tracker, with a verify
+mode), stage 2 (stream copies on the workers, `KYTY_WORKER_STREAM`) and the first part of stage 3 (memo hits,
+`KYTY_WORKER_HITS`) built, off by default; see their sections. The concrete plan for stages 4-5 is in "Stages 4-5:
+the concrete plan"; 4a (fragments) is in progress. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
 (wide shot) and cap-20261205-213650 (substitution screen) of hybrid-run256-user, CP sampler profile
 (`tools/cp_profile.py`), menu commit steps of hybrid-run254 (`KYTY_CP_COMMIT_STATS=steps`).
 
@@ -387,6 +389,87 @@ Evidence (menu, `KYTY_WORKER_STREAM=1`, steady 10-s windows):
 
 Next: probes and worker stream copies for dispatches (they have no worker plans yet, and are 30 % of the CP in the
 wide shot), then the read-only buffer-sync checks on the workers.
+
+## Stages 4-5: the concrete plan (2026-12-08)
+
+Where the CP stands after the stage 3 fixes (player capture cap-20261208-010442, wide shot): CP ~27 ms a frame,
+GPU starved ~16 ms. Its profile is flat: the top self entries are 2-6 % each (texture memo runs, descriptor
+build, image byte ownership, buffer write marks), so no local fix gives a step. The step is to run the commit
+itself on more threads. Stages 1-3 made a draw's bindings answerable off the CP. What still ties the commit to
+one thread is shared emission state, not the caches:
+
+| Emission state | Where | What a worker-run commit needs |
+|---|---|---|
+| The packet ring (`CommandStream::Ring`, SPSC) | `CommandRecorder` | its own packet buffer, spliced in order |
+| Barrier batcher, rendering instance, push-constant / push-descriptor / dynamic-state shadows | `CommandBuffer` (render.h) | a per-fragment copy that starts empty (first draw rebinds) |
+| Scratch (`m_graphics_bindings`, `m_descriptor_*`, draw-run and dispatch-run records) | `RenderExecutor` | an executor per worker; continuations end at a chunk edge |
+| Image layouts (`Image::Transit`) | texture cache | a per-chunk log; the CP applies logs in chunk order and emits the transitions |
+| Descriptor sets beyond push limits (`DescriptorHeap::Commit`) | descriptor heap | a heap block per worker |
+
+The pieces, each with a switch, a verify mode and a measurement:
+
+- **4a. Fragments** (infrastructure, no speed change). `CommandStream::Fragment`: a packet buffer in the ring's
+  format, filled by an `Encoder` that targets it instead of the ring, from any thread. The CP splices it with one
+  `Op::Fragment` packet (pointer, size, packet count, digest); the recorder replays its packets in place and
+  returns the buffer to a pool. Verify: the fragment's own sequence numbers and per-packet hashes, and its digest
+  checked against the one the splice packet carries. Switch `KYTY_CP_FRAGMENTS=1`: the CP encodes each draw's
+  and dispatch's emission tail (after the safe point) into a fragment and splices it, so the whole path runs in
+  the game with nothing else changed. Unit tests in `CpRecorderTests`. Proof: verify runs clean; the per-draw
+  cost of the extra packet within noise.
+- **4b. Emission state per fragment.** The `CommandBuffer` state above split into an `EmitState` the fragment
+  owns. A fragment begins outside rendering with empty shadows. At the splice the recorder drops an
+  `EndRendering` + `BeginRendering` pair when the next fragment begins the same instance (same attachments,
+  load-op LOAD), so chunk edges do not cost the GPU a render-pass break. Verify: CP-side fragments per N ops
+  (N = 32) against the normal stream, same native commands apart from the rebinds.
+- **4c. Layout logs.** A worker's commit records, per image it binds or targets, the layout it assumed at the
+  chunk start and the one it leaves. The CP applies the logs in chunk order: when an image's real layout differs
+  from the assumed one, it emits the transition into the ring before splicing that fragment. A chunk whose
+  assumption cannot be met by a transition (an upload, a metadata decision) is redone serially.
+- **5a. Commit workers for pure ops.** A `RenderExecutor` per draw-prep thread, committing a chunk of
+  consecutive draws and dispatches that need no ordered effect: probes certified (stage 3), worker stream copies
+  (stage 2), texture memo hits, no upload, no buffer creation or join, no GPU-write mark (or a logged one, 5b).
+  The worker stops its chunk at the first op that needs an ordered effect; the CP commits that op and the rest of
+  the run itself. The draw-prep threads already spin waiting for work; they become the commit workers (no new
+  threads).
+- **5b. Logged side effects.** GPU-write marks, LRU touches and memo records as per-chunk logs applied in chunk
+  order. A later chunk that read a range an earlier chunk marked is redone (the same check as the certificates).
+
+Expected (wide shot): stage 0 put at least 44 % of draw time (6.6 ms) and 3.3 ms of pure-hit dispatches in ops
+with no ordered effect; 5a with 3 workers takes ~2/3 of that off the CP, ~6 ms a frame, before chunk overhead.
+5b raises the reachable share. 4a-4c alone change nothing measurable; they are the base.
+
+## Stage 4a (built, 2026-12-08): fragments
+
+What changed (Kyty, switch `KYTY_CP_FRAGMENTS=1`, off by default):
+
+- `CommandStream::Fragment` (commandStream.h): a growing packet buffer in the ring's format. An `Encoder` built
+  without a ring writes into the fragment it is `Retarget`ed to, from any thread; its verify sequence and digest
+  restart in every fragment. `Encoder::fragment()` splices a filled fragment into a ring with one `Op::Fragment`
+  packet (pointer, bytes, packets, digest, release callback). `Replay` walks the fragment's packets in place
+  (only commands and host copies; no Begin, Submit, drain marker or nested fragment), checks their sequence and
+  digest against the splice packet (a new mismatch kind, "fragment digest"), then calls the release callback.
+- `CommandRecorder` keeps a pool of fragments (a scope opens only with fewer than 1,024 in flight; the recorder
+  thread returns them after replay) and a fragment encoder for the CP. `CommandBuffer::FragmentScope` points the
+  sinks at it. A Begin, Submit or drain inside a scope first splices what the scope encoded so far and continues
+  in a new fragment, so the ring order is the encoding order. A deferred stream copy (`hostCopy`) is refused
+  inside a scope (the caller copies at once), because its ring position is only known at the splice.
+- With the switch on, the emission tail of every draw (from `EmissionSink`) and every direct and indirect
+  dispatch (from `BeginEmission`) goes through a fragment. Nothing else changes: this proves the path in the
+  game before workers fill fragments.
+
+Evidence:
+- Unit tests (`cp_recorder_tests`): random commands encoded into fragments (filled on the same thread and on
+  another one, most of them growing) and spliced between packets encoded directly replay in splice order with
+  their arguments; every fragment is released once; verify finds a corrupted argument inside a fragment (argument
+  and fragment digest) without touching the outer sequence and digest; a reused fragment verifies again.
+- Menu, hybrid-run303 (`KYTY_CP_FRAGMENTS=1 KYTY_CP_RECORDER_VERIFY=1`): ~950,000 fragments per 10 s (5.9 packets,
+  ~1.4 KB each), **0 verify mismatches**, 0 interrupted, 0 refused; the pool settles at 88 fragments.
+- Cost, menu A/B/A/B (`KYTY_RUN_STATS=1`, steady 10-s windows, ~590 frames each): work ops a frame 14.30-14.79 /
+  13.87-14.32 / 14.12-14.34 / 14.09-14.36 ms (hybrid-run304 on, 305 off, 306 on, 307 off). At most ~0.1-0.2 ms a
+  frame for ~1,640 fragments, under 0.1 µs each, inside the run-to-run spread.
+
+Next: 4b (emission state per fragment), so that a fragment can be filled without the CP's `CommandBuffer`
+state.
 
 ## Alternative kept in view
 

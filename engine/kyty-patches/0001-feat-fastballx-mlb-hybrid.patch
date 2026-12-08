@@ -7132,7 +7132,7 @@ index 00000000..c6737943
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_WORKERSTREAM_H_
 diff --git a/src/graphics/host_gpu/renderer/commandRecorder.cpp b/src/graphics/host_gpu/renderer/commandRecorder.cpp
-index a441c6b8..5d2ab559 100644
+index a441c6b8..93554d71 100644
 --- a/src/graphics/host_gpu/renderer/commandRecorder.cpp
 +++ b/src/graphics/host_gpu/renderer/commandRecorder.cpp
 @@ -293,7 +293,7 @@ struct CommandRecorder::NativeExecutor {
@@ -7144,6 +7144,230 @@ index a441c6b8..5d2ab559 100644
  		}
  	}
  
+@@ -617,7 +617,8 @@ CommandStream::Encoder::Options MakeOptions(CommandRecorder::Mode mode, void* se
+ CommandRecorder::CommandRecorder(GraphicContext& graphics, MasterSemaphore& master,
+                                  GpuTimestampRing* timing, bool gpu_ops, Mode mode)
+     : m_graphics(graphics), m_master(master), m_timing(timing), m_gpu_ops(gpu_ops), m_mode(mode),
+-      m_ring(RingBytes()), m_encoder(m_ring, MakeOptions(mode, this, &AfterCommitThunk)) {
++      m_ring(RingBytes()), m_encoder(m_ring, MakeOptions(mode, this, &AfterCommitThunk)),
++      m_fragment_encoder(m_encoder.GetOptions()) {
+ 	EXIT_IF(mode == Mode::Off);
+ 	m_idle_policy.spin_ns  = EnvUnsigned("KYTY_CP_RECORDER_SPIN_US", 30, 1000000) * 1000u;
+ 	m_drain_policy.spin_ns = EnvUnsigned("KYTY_CP_RECORDER_DRAIN_SPIN_US", 2000, 10000000) * 1000u;
+@@ -646,17 +647,125 @@ void CommandRecorder::AfterCommit() {
+ 	t_replaying = previous;
+ }
+ 
++bool CommandRecorder::FragmentsEnabled() {
++	static const bool enabled = EnvUnsigned("KYTY_CP_FRAGMENTS", 0, 1) != 0;
++	return enabled;
++}
++
++CommandStream::Fragment* CommandRecorder::AcquireFragment(bool force) {
++	// In flight: spliced and not yet replayed. A scope only opens below the limit; a scope that
++	// continues after an early splice always gets one.
++	constexpr size_t MaxInFlight = 1024;
++	{
++		std::lock_guard lock(m_fragment_mutex);
++		if (!m_free_fragments.empty()) {
++			auto* fragment = m_free_fragments.back();
++			m_free_fragments.pop_back();
++			return fragment;
++		}
++	}
++	if (!force && m_fragments.size() >= MaxInFlight) {
++		return nullptr;
++	}
++	m_fragments.push_back(std::make_unique<CommandStream::Fragment>());
++	return m_fragments.back().get();
++}
++
++void CommandRecorder::ReleaseFragment(void* self, CommandStream::Fragment* fragment) {
++	auto* recorder = static_cast<CommandRecorder*>(self);
++	std::lock_guard lock(recorder->m_fragment_mutex);
++	recorder->m_free_fragments.push_back(fragment);
++}
++
++bool CommandRecorder::OpenFragmentScope() {
++	if (m_fragment_scope) {
++		return false;
++	}
++	auto* fragment = AcquireFragment(false);
++	if (fragment == nullptr) {
++		m_fragment_stats.refused++;
++		return false;
++	}
++	m_fragment_encoder.Retarget(fragment);
++	m_fragment_scope = true;
++	return true;
++}
++
++void CommandRecorder::CloseFragmentScope() {
++	EXIT_IF(!m_fragment_scope);
++	SpliceOpenFragment(false);
++	m_fragment_scope = false;
++}
++
++void CommandRecorder::SpliceOpenFragment(bool reopen) {
++	auto* fragment = m_fragment_encoder.Target();
++	EXIT_IF(fragment == nullptr);
++	if (fragment->Bytes() == 0) {
++		if (!reopen) {
++			// Unused: straight back to the pool.
++			m_fragment_encoder.Retarget(nullptr);
++			std::lock_guard lock(m_fragment_mutex);
++			m_free_fragments.push_back(fragment);
++		}
++		return;
++	}
++	m_fragment_stats.spliced++;
++	m_fragment_stats.bytes += fragment->Bytes();
++	m_fragment_stats.packets += fragment->Packets();
++	if (reopen) {
++		m_fragment_stats.interrupted++;
++	}
++	m_encoder.fragment(*fragment, &ReleaseFragment, this);
++	m_fragment_encoder.Retarget(reopen ? AcquireFragment(true) : nullptr);
++}
++
++void CommandRecorder::PrintFragmentStats() {
++	const auto now = NowNs();
++	if (now - m_fragment_print_ns < 10'000'000'000ull) {
++		return;
++	}
++	m_fragment_print_ns = now;
++	const auto& s       = m_fragment_stats;
++	const auto& p       = m_fragment_printed;
++	const auto  spliced = s.spliced - p.spliced;
++	size_t      free    = 0;
++	{
++		std::lock_guard lock(m_fragment_mutex);
++		free = m_free_fragments.size();
++	}
++	std::printf("CpFragments 10s: spliced %" PRIu64 " (%.1f packets, %.0f bytes each), interrupted %" PRIu64
++	            ", refused %" PRIu64 ", pool %zu (%zu free)\n",
++	            spliced,
++	            spliced != 0 ? static_cast<double>(s.packets - p.packets) / static_cast<double>(spliced) : 0.0,
++	            spliced != 0 ? static_cast<double>(s.bytes - p.bytes) / static_cast<double>(spliced) : 0.0,
++	            s.interrupted - p.interrupted, s.refused - p.refused, m_fragments.size(), free);
++	std::fflush(stdout);
++	m_fragment_printed = s;
++}
++
+ void CommandRecorder::Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns) {
++	if (m_fragment_scope) {
++		SpliceOpenFragment(true);
++	}
+ 	m_encoder.Begin(command, tick, record_ns);
+ }
+ 
+ void CommandRecorder::Submit(const CommandStream::SubmitPacket& submit) {
++	if (m_fragment_scope) {
++		SpliceOpenFragment(true);
++	}
+ 	m_cp_processor.store(CurrentLogicalProcessor(), std::memory_order_relaxed);
+ 	m_encoder.Submit(submit);
+ 	PublishCounters();
++	if (FragmentsEnabled()) {
++		PrintFragmentStats();
++	}
+ }
+ 
+ void CommandRecorder::Drain(const void* site_key, bool is_site) {
++	if (m_fragment_scope) {
++		SpliceOpenFragment(true);
++	}
+ 	const CpGaps::Scope gap(CpGaps::Cat::RecorderWait);
+ 	HangWatchdog::Scope wait("recorder-drain", reinterpret_cast<uint64_t>(this),
+ 	                         HangWatchdog::Enabled() ? m_ring.WritePosition() : 0,
+@@ -734,6 +843,9 @@ void CommandRecorder::Stop() {
+ 		return;
+ 	}
+ 	m_stopped = true;
++	if (m_fragment_scope) {
++		CloseFragmentScope();
++	}
+ 	m_test_stall.store(false, std::memory_order_release);
+ 	if (m_mode == Mode::Thread) {
+ 		m_ring.WaitConsumed(m_ring.WritePosition(), m_drain_policy, m_drain_stats);
+@@ -824,7 +936,8 @@ void CommandRecorder::OnMismatch(void* self, uint32_t kind, Op op, uint64_t sequ
+ 	auto*       recorder = static_cast<CommandRecorder*>(self);
+ 	const char* what     = kind == 0   ? "argument hash"
+ 	                       : kind == 1 ? "sequence"
+-	                                   : "command-buffer digest";
++	                       : kind == 2 ? "command-buffer digest"
++	                                   : "fragment digest";
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::CpRecorderVerifyMismatches);
+ 	std::printf("CP recorder verify: %s mismatch at %s packet %" PRIu64 ": producer 0x%016" PRIx64
+ 	            ", recorder 0x%016" PRIx64 " (mode %s)\n",
+diff --git a/src/graphics/host_gpu/renderer/commandRecorder.h b/src/graphics/host_gpu/renderer/commandRecorder.h
+index d3b2a776..f206ec5b 100644
+--- a/src/graphics/host_gpu/renderer/commandRecorder.h
++++ b/src/graphics/host_gpu/renderer/commandRecorder.h
+@@ -83,6 +83,18 @@ public:
+ 	// Drains and stops the recorder thread (scheduler shutdown). Idempotent.
+ 	void Stop();
+ 
++	// ---- Fragments (KYTY_CP_FRAGMENTS=1, default off; parallel commit stage 4a) ----
++	// While a fragment scope is open, the CP's commands go through FragmentEncoder() into a
++	// fragment from this recorder's pool, spliced into the ring at the scope's end, and before
++	// anything that must follow them in the ring (Begin, Submit, a drain: a new fragment then
++	// takes the rest of the scope). The recorder thread replays a spliced fragment in place and
++	// returns it to the pool. Producer (CP thread) only.
++	[[nodiscard]] static bool FragmentsEnabled();
++	// False (nothing opened) when too many fragments are in flight or a scope is already open.
++	[[nodiscard]] bool OpenFragmentScope();
++	void               CloseFragmentScope();
++	[[nodiscard]] CommandStream::Encoder& FragmentEncoder() noexcept { return m_fragment_encoder; }
++
+ 	// Verify hooks: installed once after the dispatcher is initialized (and after the GpuOpProfiler
+ 	// hooks, which they wrap). No-op unless verify mode is on.
+ 	static void InstallVerifyHooks();
+@@ -128,6 +140,12 @@ private:
+ 	                       uint64_t expected, uint64_t actual);
+ 	void        PublishCounters();
+ 	void        PublishConsumerCounters();
++	// Fragments: splices the open scope's fragment when it holds packets; with `reopen` the scope
++	// continues in a new fragment.
++	void                         SpliceOpenFragment(bool reopen);
++	[[nodiscard]] CommandStream::Fragment* AcquireFragment(bool force);
++	static void                  ReleaseFragment(void* self, CommandStream::Fragment* fragment);
++	void                         PrintFragmentStats();
+ 	void        SamplePlacement();
+ 	void        PrintDrainLog();
+ 
+@@ -138,6 +156,7 @@ private:
+ 	Mode                            m_mode    = Mode::Off;
+ 	CommandStream::Ring             m_ring;
+ 	CommandStream::Encoder          m_encoder;
++	CommandStream::Encoder          m_fragment_encoder; // after m_encoder (copies its options)
+ 	CommandStream::ReplayState      m_replay;
+ 	CommandStream::WaitPolicy       m_drain_policy;
+ 	CommandStream::WaitPolicy       m_idle_policy;
+@@ -194,6 +213,23 @@ private:
+ 	std::unordered_map<DrainKey, DrainStats, DrainKeyHash> m_drain_log;
+ 	uint64_t                                               m_drain_log_printed_ns = 0;
+ 
++	// Fragments: every fragment ever made (owned here) and the free ones (the recorder thread
++	// returns them, under the mutex). Counters are the CP's.
++	std::vector<std::unique_ptr<CommandStream::Fragment>> m_fragments;
++	std::vector<CommandStream::Fragment*>                 m_free_fragments;
++	std::mutex                                            m_fragment_mutex;
++	bool                                                  m_fragment_scope = false;
++	struct FragmentStats {
++		uint64_t spliced     = 0; // fragments spliced
++		uint64_t bytes       = 0; // their bytes
++		uint64_t packets     = 0; // their packets
++		uint64_t interrupted = 0; // spliced early (Begin, Submit, a drain) inside a scope
++		uint64_t refused     = 0; // scopes not opened (too many in flight)
++	};
++	FragmentStats m_fragment_stats;
++	FragmentStats m_fragment_printed;
++	uint64_t      m_fragment_print_ns = 0;
++
+ 	// Placement sampling (recorder thread): the CP's last processor, published at Submit.
+ 	std::atomic<uint32_t> m_cp_processor {UINT32_MAX};
+ 	uint64_t              m_placement_batches = 0;
 diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
 index f86d3b5c..420a5df8 100644
 --- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
@@ -7159,10 +7383,88 @@ index f86d3b5c..420a5df8 100644
  	return m_command;
  }
 diff --git a/src/graphics/host_gpu/renderer/commandStream.cpp b/src/graphics/host_gpu/renderer/commandStream.cpp
-index a92aa20d..2ee4b3b2 100644
+index a92aa20d..e228e316 100644
 --- a/src/graphics/host_gpu/renderer/commandStream.cpp
 +++ b/src/graphics/host_gpu/renderer/commandStream.cpp
-@@ -874,7 +874,7 @@ void Encoder::Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns
+@@ -236,6 +236,7 @@ const char* OpName(Op op) noexcept {
+ 	    "ClearColorImage",
+ 	    "ClearDepthStencilImage",
+ 	    "HostCopy",
++	    "Fragment",
+ 	};
+ 	static_assert(std::size(names) == static_cast<size_t>(Op::Count));
+ 	const auto index = static_cast<size_t>(op);
+@@ -817,15 +818,23 @@ void Ring::WakeConsumer() noexcept {
+ // Encoder
+ 
+ Encoder::Writer Encoder::Open(Op op, uint64_t payload, bool barrier) {
+-	const bool     site   = m_options.all_sites || (barrier && m_options.barrier_sites);
++	// A Fragment packet carries no site: its packets carry their own, and sites do not nest.
++	const bool     site   = op != Op::Fragment && (m_options.all_sites || (barrier && m_options.barrier_sites));
+ 	const bool     verify = m_options.verify;
+ 	const uint64_t bytes  = sizeof(Header) + (site ? sizeof(SiteBlock) : 0u) +
+ 	                        (verify ? sizeof(VerifyBlock) : 0u) + Align8(payload);
+-	if (bytes > m_ring.MaxPacket()) {
+-		EXIT("CommandStream: %s packet of %" PRIu64 " bytes exceeds the ring's packet limit %u\n",
+-		     OpName(op), bytes, m_ring.MaxPacket());
++	const uint32_t limit  = m_ring != nullptr ? m_ring->MaxPacket() : Fragment::MaxPacket;
++	if (bytes > limit) {
++		EXIT("CommandStream: %s packet of %" PRIu64 " bytes exceeds the packet limit %u\n",
++		     OpName(op), bytes, limit);
++	}
++	uint8_t* base = nullptr;
++	if (m_ring != nullptr) {
++		base = m_ring->Reserve(static_cast<uint32_t>(bytes), m_options.policy, m_stats);
++	} else {
++		EXIT_IF(m_fragment == nullptr || !FragmentOp(op));
++		base = m_fragment->Reserve(static_cast<uint32_t>(bytes));
+ 	}
+-	auto* base      = m_ring.Reserve(static_cast<uint32_t>(bytes), m_options.policy, m_stats);
+ 	auto* header    = reinterpret_cast<Header*>(base);
+ 	header->op      = op;
+ 	header->flags   = static_cast<uint16_t>((site ? FlagSite : 0u) | (verify ? FlagVerify : 0u));
+@@ -855,26 +864,45 @@ void Encoder::Close(Writer& writer, uint64_t hash) {
+ 		verify->sequence = ++m_sequence;
+ 		m_cb_digest      = FoldDigest(m_cb_digest, writer.GetHeader()->op, hash);
+ 		m_cb_packets++;
++		if (m_fragment != nullptr) {
++			m_fragment->NoteVerified(m_cb_digest);
++		}
+ 	}
+ 	m_packets++;
+ 	m_bytes += writer.Size();
+ 	const auto op = writer.GetHeader()->op;
+-	m_ring.Commit(writer.Size());
++	if (m_ring == nullptr) {
++		m_fragment->Commit(writer.Size());
++		return;
++	}
++	m_ring->Commit(writer.Size());
+ 	if (KicksConsumer(op)) {
+-		m_ring.Kick(m_stats);
++		m_ring->Kick(m_stats);
+ 	}
+ 	if (m_options.after_commit != nullptr) {
+ 		// Inline replay reads only published packets.
+-		m_ring.Publish();
++		m_ring->Publish();
+ 		m_options.after_commit(m_options.after_commit_context);
+ 	}
+ }
+ 
++void Encoder::fragment(Fragment& fragment, FragmentRelease release, void* context) {
++	EXIT_IF(m_ring == nullptr || fragment.Bytes() == 0);
++	const FragmentPacket packet {&fragment,          fragment.Data(),     fragment.Bytes(),
++	                             fragment.Packets(), fragment.Digest(),   fragment.Verified(),
++	                             release,            context};
++	auto w = Open(Op::Fragment, Sz<FragmentPacket>(), false);
++	w.Put(packet);
++	Close(w, m_options.verify ? VerifyHash::Value(Op::Fragment, packet.bytes, packet.packets,
++	                                              packet.digest, packet.verified)
++	                          : 0);
++}
++
+ void Encoder::Begin(vk::CommandBuffer command, uint64_t tick, uint64_t record_ns) {
  	m_cb_digest  = 0;
  	m_cb_packets = 0;
  	auto w       = Open(Op::Begin, Sz<BeginPacket>(), false);
@@ -7171,11 +7473,37 @@ index a92aa20d..2ee4b3b2 100644
  	Close(w, m_options.verify ? VerifyHash::Begin(command, tick) : 0);
  }
  
+@@ -891,7 +919,7 @@ uint64_t Encoder::DrainMarker(uint64_t serial) {
+ 	auto w = Open(Op::DrainMarker, Sz<DrainMarkerPacket>(), false);
+ 	w.Put(DrainMarkerPacket {serial});
+ 	Close(w, m_options.verify ? VerifyHash::DrainMarker(serial) : 0);
+-	return m_ring.WritePosition();
++	return GetRing().WritePosition();
+ }
+ 
+ void Encoder::beginRendering(const vk::RenderingInfo& info) {
 diff --git a/src/graphics/host_gpu/renderer/commandStream.h b/src/graphics/host_gpu/renderer/commandStream.h
-index 6569e510..93f5ae7f 100644
+index 6569e510..ff019447 100644
 --- a/src/graphics/host_gpu/renderer/commandStream.h
 +++ b/src/graphics/host_gpu/renderer/commandStream.h
-@@ -143,7 +143,13 @@ struct BeginPacket {
+@@ -24,6 +24,7 @@
+ #include "graphics/host_gpu/queueSubmission.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <bit>
+@@ -102,6 +103,8 @@ enum class Op : uint16_t {
+ 	// A host memcpy of guest bytes into mapped memory (KYTY_STREAM_COPY_DEFER, BufferCache): not a
+ 	// command; replayed in stream order, so before the Submit of the commands that read it.
+ 	HostCopy,
++	// A Fragment's packets, replayed in place (KYTY_CP_FRAGMENTS): only in a ring, never nested.
++	Fragment,
+ 	Count,
+ };
+ 
+@@ -143,7 +146,13 @@ struct BeginPacket {
  	vk::CommandBuffer command   = nullptr;
  	uint64_t          tick      = 0;
  	uint64_t          record_ns = 0;
@@ -7189,11 +7517,247 @@ index 6569e510..93f5ae7f 100644
  struct SubmitPacket {
  	SubmitInfo submit;
  	uint64_t   tick                = 0;
+@@ -388,6 +397,29 @@ struct ClearImagePacket {
+ 	uint32_t        value[4] {};
+ };
+ 
++class Fragment;
++// Called by the replayer once a spliced fragment's packets were replayed (the fragment may then be
++// reused or freed).
++using FragmentRelease = void (*)(void* context, Fragment* fragment);
++// The packets of `fragment` (`bytes` from `data`), replayed in place. Verify: `digest` folds the
++// fragment's `verified` packets (each with its own sequence, from 1 in every fragment).
++struct FragmentPacket {
++	Fragment*       fragment = nullptr;
++	const uint8_t*  data     = nullptr;
++	uint64_t        bytes    = 0;
++	uint64_t        packets  = 0;
++	uint64_t        digest   = 0;
++	uint64_t        verified = 0;
++	FragmentRelease release  = nullptr;
++	void*           context  = nullptr;
++};
++
++// Ops a fragment may hold: commands and host copies, not the ring's own structure.
++[[nodiscard]] constexpr bool FragmentOp(Op op) noexcept {
++	return op != Op::Wrap && op != Op::DrainMarker && op != Op::Begin && op != Op::Submit &&
++	       op != Op::Fragment && op < Op::Count;
++}
++
+ // ------------------------------------------------------------------------------------------------
+ // Verify hashes: one function per native command over its complete argument values (arrays and
+ // structures field by field; pNext chains must be empty). Encoder and Replay call the same
+@@ -603,6 +635,64 @@ private:
+ 	uint64_t m_published_cache  = 0;
+ };
+ 
++// ------------------------------------------------------------------------------------------------
++// Fragment (KYTY_CP_FRAGMENTS, docs: parallel commit stage 4a)
++
++// A linear packet buffer in the ring's packet format (no Wrap packets), filled by one Encoder at a
++// time from any thread, then spliced into a ring by Encoder::fragment() and replayed in place by
++// the ring's consumer. The filling thread must not touch it between the splice and the release.
++class Fragment {
++public:
++	// Largest packet a fragment takes (a ring of the default 16 MiB takes 4 MiB).
++	static constexpr uint32_t MaxPacket = 4u << 20u;
++
++	explicit Fragment(uint64_t capacity = 16u << 10u) { m_words.resize(capacity / 8u); }
++	KYTY_CLASS_NO_COPY(Fragment);
++
++	// A region of `bytes` (8-byte multiple) at the end; grows the buffer, which may move the
++	// packets committed so far (nothing may point into them while filling).
++	[[nodiscard]] uint8_t* Reserve(uint32_t bytes) {
++		EXIT_IF(bytes == 0 || (bytes & 7u) != 0 || bytes > MaxPacket);
++		const auto need = (m_bytes + bytes) / 8u;
++		if (need > m_words.size()) {
++			m_words.resize(std::max<size_t>(need, m_words.size() * 2u));
++		}
++		return reinterpret_cast<uint8_t*>(m_words.data()) + m_bytes;
++	}
++	void Commit(uint32_t bytes) noexcept {
++		m_bytes += bytes;
++		m_packets++;
++	}
++	// Empties the fragment (keeps its capacity).
++	void Reset() noexcept {
++		m_bytes    = 0;
++		m_packets  = 0;
++		m_digest   = 0;
++		m_verified = 0;
++	}
++	// Verify: the fold of the verified packets so far (Encoder::Close).
++	void NoteVerified(uint64_t digest) noexcept {
++		m_digest = digest;
++		m_verified++;
++	}
++
++	[[nodiscard]] const uint8_t* Data() const noexcept {
++		return reinterpret_cast<const uint8_t*>(m_words.data());
++	}
++	[[nodiscard]] uint64_t Bytes() const noexcept { return m_bytes; }
++	[[nodiscard]] uint64_t Packets() const noexcept { return m_packets; }
++	[[nodiscard]] uint64_t Digest() const noexcept { return m_digest; }
++	[[nodiscard]] uint64_t Verified() const noexcept { return m_verified; }
++	[[nodiscard]] uint64_t Capacity() const noexcept { return m_words.size() * 8u; }
++
++private:
++	std::vector<uint64_t> m_words; // 8-byte aligned storage
++	uint64_t              m_bytes    = 0;
++	uint64_t              m_packets  = 0;
++	uint64_t              m_digest   = 0;
++	uint64_t              m_verified = 0;
++};
++
+ // ------------------------------------------------------------------------------------------------
+ // Encoder (producer side)
+ 
+@@ -641,14 +731,40 @@ public:
+ 			case Op::DrawIndexedIndirectCount:
+ 			case Op::Dispatch:
+ 			case Op::DispatchIndirect:
+-			case Op::DispatchBase: return true;
++			case Op::DispatchBase:
++			case Op::Fragment: return true;
+ 			default: return false;
+ 		}
+ 	}
+ 
+-	Encoder(Ring& ring, const Options& options): m_ring(ring), m_options(options) {}
++	Encoder(Ring& ring, const Options& options): m_ring(&ring), m_options(options) {}
++	// A fragment encoder (KYTY_CP_FRAGMENTS): packets go into a Fragment (none until Retarget);
++	// options.after_commit is ignored (fragment packets reach a ring only through a splice).
++	explicit Encoder(const Options& options): m_options(options) {
++		m_options.after_commit         = nullptr;
++		m_options.after_commit_context = nullptr;
++	}
+ 
+-	[[nodiscard]] Ring&            GetRing() noexcept { return m_ring; }
++	[[nodiscard]] Ring& GetRing() noexcept {
++		EXIT_IF(m_ring == nullptr);
++		return *m_ring;
++	}
++	// Fragment encoders: targets `fragment` (emptied) or nothing (nullptr); restarts the verify
++	// sequence and digest, which are per fragment.
++	void Retarget(Fragment* fragment) noexcept {
++		EXIT_IF(m_ring != nullptr);
++		m_fragment = fragment;
++		if (fragment != nullptr) {
++			fragment->Reset();
++		}
++		m_sequence   = 0;
++		m_cb_digest  = 0;
++		m_cb_packets = 0;
++	}
++	[[nodiscard]] Fragment* Target() const noexcept { return m_fragment; }
++	// Ring encoders: splices `fragment` (a Fragment packet). `release` (may be null) is called by
++	// the replayer once its packets were replayed.
++	void fragment(Fragment& fragment, FragmentRelease release, void* context);
+ 	[[nodiscard]] WaitStats&       Stats() noexcept { return m_stats; }
+ 	[[nodiscard]] const WaitStats& Stats() const noexcept { return m_stats; }
+ 	[[nodiscard]] const Options&   GetOptions() const noexcept { return m_options; }
+@@ -767,7 +883,8 @@ private:
+ 	static void     PutDescriptorWrites(Writer& writer, uint32_t count,
+ 	                                    const vk::WriteDescriptorSet* writes, uint64_t infos);
+ 
+-	Ring&     m_ring;
++	Ring*     m_ring     = nullptr; // ring encoders
++	Fragment* m_fragment = nullptr; // fragment encoders
+ 	Options   m_options;
+ 	WaitStats m_stats;
+ 	uint64_t  m_sequence   = 0;
+@@ -861,7 +978,8 @@ struct ReplayState {
+ 	std::vector<vk::WriteDescriptorSet> writes;
+ };
+ 
+-// Called on a verify mismatch: kind 0 = argument hash, 1 = sequence, 2 = command-buffer digest.
++// Called on a verify mismatch: kind 0 = argument hash, 1 = sequence, 2 = command-buffer digest,
++// 3 = fragment digest.
+ using MismatchHandler = void (*)(void* context, uint32_t kind, Op op, uint64_t sequence,
+                                  uint64_t expected, uint64_t actual);
+ 
+diff --git a/src/graphics/host_gpu/renderer/commandStreamReplay.inl b/src/graphics/host_gpu/renderer/commandStreamReplay.inl
+index f508e87b..7f0da9c9 100644
+--- a/src/graphics/host_gpu/renderer/commandStreamReplay.inl
++++ b/src/graphics/host_gpu/renderer/commandStreamReplay.inl
+@@ -557,6 +557,45 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			exec.clearDepthStencilImage(p.image, p.layout, &value, p.count, ranges);
+ 			break;
+ 		}
++		case Op::Fragment: {
++			// The fragment's packets in place. Verify: they carry their own sequence (from 1) and fold
++			// into their own digest, which the splice packet carries; the splice packet itself folds
++			// into this stream's digest.
++			const auto     p              = reader.Get<FragmentPacket>();
++			const auto     outer_sequence = state.sequence;
++			const auto     outer_digest   = state.cb_digest;
++			const auto     outer_packets  = state.cb_packets;
++			state.sequence                = 0;
++			state.cb_digest               = 0;
++			state.cb_packets              = 0;
++			uint64_t       offset         = 0;
++			uint64_t       packets        = 0;
++			while (offset < p.bytes) {
++				const auto* inner = reinterpret_cast<const Header*>(p.data + offset);
++				EXIT_IF(inner->size < sizeof(Header) || (inner->size & 7u) != 0 ||
++				        inner->size > p.bytes - offset || !FragmentOp(inner->op));
++				Replay(*inner, exec, state, on_mismatch, mismatch_context);
++				offset += inner->size;
++				packets++;
++			}
++			EXIT_IF(offset != p.bytes || packets != p.packets);
++			const auto inner_digest  = state.cb_digest;
++			const auto inner_packets = state.cb_packets;
++			state.sequence           = outer_sequence;
++			state.cb_digest          = outer_digest;
++			state.cb_packets         = outer_packets;
++			if (verify != nullptr && (inner_digest != p.digest || inner_packets != p.verified)) {
++				state.mismatches++;
++				if (on_mismatch != nullptr) {
++					on_mismatch(mismatch_context, 3, op, verify->sequence, p.digest, inner_digest);
++				}
++			}
++			check(VerifyHash::Value(op, p.bytes, p.packets, p.digest, p.verified));
++			if (p.release != nullptr) {
++				p.release(p.context, p.fragment);
++			}
++			break;
++		}
+ 	}
+ 	if (site != nullptr) {
+ 		exec.LeaveSite();
 diff --git a/src/graphics/host_gpu/renderer/context.cpp b/src/graphics/host_gpu/renderer/context.cpp
-index cb883de2..61e37f0c 100644
+index cb883de2..7525d29d 100644
 --- a/src/graphics/host_gpu/renderer/context.cpp
 +++ b/src/graphics/host_gpu/renderer/context.cpp
-@@ -789,6 +789,14 @@ void CommandBuffer::BindDescriptorSet(vk::PipelineBindPoint point, vk::PipelineL
+@@ -321,6 +321,26 @@ void CommandBuffer::OpenDirectWindow(const void* caller) const {
+ 	m_recorder->SetWindowOpen(true);
+ }
+ 
++CommandBuffer::FragmentScope::FragmentScope(const CommandBuffer& buffer): m_buffer(buffer) {
++	auto* recorder = buffer.m_recorder;
++	if (recorder == nullptr || buffer.m_fragment_open || !CommandRecorder::FragmentsEnabled() ||
++	    buffer.m_encoder != &recorder->Encoder() || !recorder->OpenFragmentScope()) {
++		return;
++	}
++	buffer.m_encoder       = &recorder->FragmentEncoder();
++	buffer.m_fragment_open = true;
++	m_open                 = true;
++}
++
++CommandBuffer::FragmentScope::~FragmentScope() {
++	if (!m_open) {
++		return;
++	}
++	m_buffer.m_recorder->CloseFragmentScope();
++	m_buffer.m_encoder       = &m_buffer.m_recorder->Encoder();
++	m_buffer.m_fragment_open = false;
++}
++
+ void CommandBuffer::CloseDirectWindow() const {
+ 	if (m_direct_window) {
+ 		m_direct_window = false;
+@@ -789,6 +809,14 @@ void CommandBuffer::BindDescriptorSet(vk::PipelineBindPoint point, vk::PipelineL
  	state.images.clear();
  }
  
@@ -12079,7 +12643,7 @@ index 00000000..351efed1
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_TEXTUREHEAP_H_
 diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
-index 616078de..849bf68d 100644
+index 616078de..3c900960 100644
 --- a/src/graphics/host_gpu/renderer/render.h
 +++ b/src/graphics/host_gpu/renderer/render.h
 @@ -12,6 +12,7 @@
@@ -12123,7 +12687,30 @@ index 616078de..849bf68d 100644
  	// Whether anything is pending, and whether queued upload copies are (RequestUploadCopy).
  	[[nodiscard]] bool HasPendingBarriers() const noexcept { return !m_pending.Empty(); }
  	[[nodiscard]] bool HasPendingUploads() const noexcept { return !m_pending.uploads.empty(); }
-@@ -383,6 +396,10 @@ public:
+@@ -342,6 +355,22 @@ public:
+ 		const CommandBuffer& m_buffer;
+ 	};
+ 
++	// KYTY_CP_FRAGMENTS (CommandRecorder::FragmentsEnabled, parallel commit stage 4a): while alive,
++	// the sinks encode into a recorder fragment, spliced into the ring at its end (earlier at a
++	// Begin, Submit or drain, see CommandRecorder). Nothing changes when the switch is off, the
++	// recorder is off, or a scope is already open.
++	class FragmentScope {
++	public:
++		explicit FragmentScope(const CommandBuffer& buffer);
++		~FragmentScope();
++		FragmentScope(const FragmentScope&)            = delete;
++		FragmentScope& operator=(const FragmentScope&) = delete;
++
++	private:
++		const CommandBuffer& m_buffer;
++		bool                 m_open = false;
++	};
++
+ 	// Identifies the active rendering instance; 0 while no instance is active.
+ 	[[nodiscard]] uint64_t ActiveRenderingSerial() const {
+ 		return m_rendering ? m_rendering_serial : 0;
+@@ -383,6 +412,10 @@ public:
  	// descriptor update of set 0 at that bind point, both of which go through this class.
  	void BindDescriptorSet(vk::PipelineBindPoint point, vk::PipelineLayout layout,
  	                       vk::DescriptorSet set);
@@ -12134,7 +12721,33 @@ index 616078de..849bf68d 100644
  	// Records vkCmdPushConstants(layout, stages, 0, size, data) unless the last update recorded
  	// in this command buffer was exactly this one and no other update can have been recorded
  	// since (KYTY_PUSH_CONSTANT_SHADOW). Other recorders reach the native handle only through
-@@ -1060,11 +1077,19 @@ public:
+@@ -527,9 +560,11 @@ private:
+ 
+ 	// KYTY_CP_RECORDER: the scheduler's recorder and its encoder (null when off), and whether a
+ 	// direct window is open (the CP records natively after a drain; see Sink()).
+-	CommandRecorder*        m_recorder      = nullptr;
+-	CommandStream::Encoder* m_encoder       = nullptr;
+-	mutable bool            m_direct_window = false;
++	CommandRecorder*                m_recorder      = nullptr;
++	mutable CommandStream::Encoder* m_encoder       = nullptr;
++	mutable bool                    m_direct_window = false;
++	// KYTY_CP_FRAGMENTS: a FragmentScope is open (m_encoder is the recorder's fragment encoder).
++	mutable bool m_fragment_open = false;
+ 	[[nodiscard]] bool      Encoding() const noexcept {
+ 		return m_encoder != nullptr && !m_direct_window;
+ 	}
+@@ -999,7 +1034,9 @@ public:
+ 	// off or a direct window open): the caller then copies itself. Not a command: construct the
+ 	// sink directly (CommandSink(buffer)); Sink() would also flush the barrier batch.
+ 	[[nodiscard]] bool hostCopy(void* destination, uint64_t source, uint64_t size) const {
+-		if (!m_owner->Encoding()) {
++		// In a fragment (KYTY_CP_FRAGMENTS) the copy would reach the ring only at the splice, after
++		// the ring position the caller records for it: the caller copies itself.
++		if (!m_owner->Encoding() || m_owner->m_fragment_open) {
+ 			return false;
+ 		}
+ 		m_owner->m_encoder->hostCopy(destination, source, size);
+@@ -1060,11 +1097,19 @@ public:
  	~RenderExecutor();
  	KYTY_CLASS_NO_COPY(RenderExecutor);
  
@@ -12155,7 +12768,7 @@ index 616078de..849bf68d 100644
  
  	// plan: the committed draw's binding plan for this stage (KYTY_DRAW_PREP_BINDINGS), or null.
  	// keep_images (KYTY_DRAW_RUN continuation): the stage's texture and sampler bindings are the
-@@ -1212,6 +1237,22 @@ private:
+@@ -1212,6 +1257,22 @@ private:
  	// fresh: the writes refer to an upload made for this command (KYTY_SET_REUSE_FRESH).
  	void CommitDescriptorSet(CommandBuffer& buffer, vk::PipelineBindPoint point,
  	                         const PipelineCache::Pipeline& pipeline, bool fresh);
@@ -12178,7 +12791,7 @@ index 616078de..849bf68d 100644
  	// Records the metadata clears a dispatch's buffer writes establish; whether it recorded one
  	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
  	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
-@@ -1377,6 +1418,67 @@ private:
+@@ -1377,6 +1438,67 @@ private:
  	// KYTY_NATIVE_INDIRECT_MESH (meshIndirect.h): created by the first native indirect mesh draw.
  	std::unique_ptr<MeshIndirect::Converter> m_mesh_indirect;
  
@@ -12246,7 +12859,7 @@ index 616078de..849bf68d 100644
  	// KYTY_DRAW_RUN (drawPrep/drawRun.h): the run the last recorded draw can seed and the committed
  	// draw's part in it (GPU thread; draws hold the render mutex).
  	struct DrawRunImage {
-@@ -1522,6 +1624,38 @@ private:
+@@ -1522,6 +1644,38 @@ private:
  	bool          m_run_prev_valid     = false; // m_run.valid when the committed draw began
  	bool          m_run_active         = false; // the draw takes the delta path
  	uint64_t      m_rebind_epoch       = 0;     // KYTY_REBIND_AFTER_JOIN: UnregisterEpoch at resolution
@@ -12286,7 +12899,7 @@ index 616078de..849bf68d 100644
  	uint64_t      m_run_key            = 0;     // the committed draw's structure key (the engine)
  	uint64_t      m_run_targets_key    = 0;     // and its registers' part (KYTY_DRAW_RUN_TARGETS)
 diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
-index 94444cce..d6fbd01d 100644
+index 94444cce..0fdbb0ae 100644
 --- a/src/graphics/host_gpu/renderer/renderCompute.cpp
 +++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
 @@ -12,10 +12,13 @@
@@ -12891,7 +13504,16 @@ index 94444cce..d6fbd01d 100644
  	// KYTY_REBIND_AFTER_JOIN: a later binding's lookup joined a buffer an earlier one resolved.
  	if (RebindAfterJoinEnabled()) {
  		auto& cache = m_context.GetBufferCache();
-@@ -579,6 +1095,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -560,6 +1076,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	// transitions and dependencies are batched); the dispatch goes through Sink(), which records
+ 	// them first as one barrier, exactly as Handle() did.
+ 	buffer.BeginEmission();
++	// KYTY_CP_FRAGMENTS (stage 4a): the emission tail goes through a recorder fragment.
++	const CommandBuffer::FragmentScope fragment_scope(buffer);
+ 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+ 	               std::span {&descriptor_stage, 1u});
+ 	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
+@@ -579,6 +1097,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	const bool overlap_enabled = DispatchOverlapEnabled();
  	const bool overlap         = buffer.TakeDispatchOverlap(no_overlap, overlap_enabled);
  	CountDispatchOverlap(overlap, overlap_enabled);
@@ -12902,7 +13524,7 @@ index 94444cce..d6fbd01d 100644
  	if (has_storage_writes && !(overlap && overlap_enabled)) {
  		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
  		// while allowing the queue to execute asynchronously.
-@@ -676,9 +1196,16 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -676,9 +1198,16 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	// The removed host fence also ordered read-only dispatches before later writers.
  	ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
  	buffer.NoteGuestDispatch(no_overlap);
@@ -12919,7 +13541,7 @@ index 94444cce..d6fbd01d 100644
  	// A proven uniform buffer fill leaves a known value (e.g. DCC fast-clear codes). Recording
  	// it lets consumers skip reading the range back while nothing else writes it.
  	{
-@@ -779,7 +1306,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -779,7 +1308,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
  			    cs_regs, buffer.GetRegisters().GetShaderRegisters(), serial_info, *serial_prep);
  			(void)DrawPrep::VerifyDispatch(*prepared, serial_program, serial_info, *serial_prep);
  		}
@@ -12928,7 +13550,7 @@ index 94444cce..d6fbd01d 100644
  		input_info                 = prepared->compute_info;
  		input_info.stage.resources = &m_compute_prep.resources;
  		compute_program            = prepared->compute_program;
-@@ -801,6 +1328,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -801,6 +1330,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
  	}
  	auto& pipeline = *pipeline_or_null;
  	auto& bindings = m_compute_bindings;
@@ -12938,6 +13560,15 @@ index 94444cce..d6fbd01d 100644
  	CpGaps::Phase(CpGaps::Cat::DispatchBind);
  	PrepareBindings(input_info.stage, bindings);
  	// GPU-produced dispatch arguments: workgroup ids stay unbounded for write-range proofs.
+@@ -849,6 +1381,8 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	PreparedBindings* descriptor_stage = &bindings;
+ 	// Emission safe point (see DispatchDirect).
+ 	buffer.BeginEmission();
++	// KYTY_CP_FRAGMENTS (stage 4a): the emission tail goes through a recorder fragment.
++	const CommandBuffer::FragmentScope fragment_scope(buffer);
+ 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+ 	               std::span {&descriptor_stage, 1u});
+ 	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
 diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
 index 0adaebd0..fe476e47 100644
 --- a/src/graphics/host_gpu/renderer/renderContext.cpp
@@ -12992,7 +13623,7 @@ index 0adaebd0..fe476e47 100644
  	{
  		Common::LockGuard lock(m_interrupt_mutex);
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 3000169c..e0d88c0c 100644
+index 3000169c..baab84dd 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
 @@ -34,6 +34,7 @@
@@ -13179,7 +13810,16 @@ index 3000169c..e0d88c0c 100644
  			}
  		}
  	}
-@@ -4501,7 +4511,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4398,6 +4408,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	// Emission safe point (KYTY_CP_RECORDER): no native handle obtained during the preparation above
+ 	// is alive; from here the draw's commands go to the recorder (render.h, CommandBuffer::Sink).
+ 	const auto vk_buffer = buffer.EmissionSink();
++	// KYTY_CP_FRAGMENTS (stage 4a): the emission tail goes through a recorder fragment.
++	const CommandBuffer::FragmentScope fragment_scope(buffer);
+ 	SetDrawDebugPhase(buffer, submit_id, draw, emit, draw.IsIndexed() ? 0x100u : 0x200u);
+ 	CommitStats::StepMark(CommitStats::Step::DrawScope);
+ 	if (!mesh_active) {
+@@ -4501,7 +4513,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	if (!draw.IsIndexed()) {
  		SetDrawDebugPhase(buffer, submit_id, draw, emit, 0x400u);
  	}
@@ -13190,7 +13830,7 @@ index 3000169c..e0d88c0c 100644
  		// Pipeline barriers cannot be recorded inside dynamic rendering. Every buffer write is
  		// recorded outside rendering or ends it (ShaderWriteBarrier), so the rendering instance
  		// begun right after the previous barrier needs no new one while it remains active.
-@@ -4522,7 +4534,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4522,7 +4536,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	if (m_depth_feedback.valid) {
  		NoteDepthFeedback(buffer);
  	}
@@ -19248,6 +19888,198 @@ index 68938810..d1ccfce7 100644
  
  // The host CPU's CPUID vendor string ("AuthenticAMD", "GenuineIntel", ...), and whether it names an
  // AMD design. --amd-cpu defaults to on for every other vendor (main.cpp).
+diff --git a/tests/CpRecorderTests.cpp b/tests/CpRecorderTests.cpp
+index b23b0c73..49be1209 100644
+--- a/tests/CpRecorderTests.cpp
++++ b/tests/CpRecorderTests.cpp
+@@ -17,6 +17,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <memory>
+ #include <random>
+ #include <thread>
+ #include <vector>
+@@ -1151,6 +1152,168 @@ void TestSites() {
+ 	Check(exec.sites == 1, "sites: only barrier packets carry the producer's site");
+ }
+ 
++// A random command (not Begin/Submit/DrainMarker/Fragment).
++Op RandomCommand(Generator& gen) {
++	for (;;) {
++		const auto op = static_cast<Op>(static_cast<uint32_t>(kFirstCommand) +
++		                                gen.Below(static_cast<uint32_t>(Op::Count) -
++		                                          static_cast<uint32_t>(kFirstCommand)));
++		if (op != Op::Fragment) {
++			return op;
++		}
++	}
++}
++
++struct ReleaseLog {
++	std::vector<Fragment*> released;
++};
++
++void RecordRelease(void* context, Fragment* fragment) {
++	static_cast<ReleaseLog*>(context)->released.push_back(fragment);
++}
++
++// KYTY_CP_FRAGMENTS (stage 4a): packets encoded into fragments, on this thread or another one,
++// and spliced into the ring between packets encoded directly, replay in splice order with their
++// arguments, verify sequences and digests, and release every fragment once.
++void TestFragments(bool verify, bool threaded) {
++	Ring             ring(1u << 20u);
++	Encoder::Options options;
++	options.verify = verify;
++	Encoder           encoder(ring, options);
++	Encoder           fragment_encoder(options);
++	Generator         gen(verify ? 21u : 23u);
++	Generator         worker_gen(verify ? 31u : 33u);
++	LogExecutor       exec;
++	ReplayState       state;
++	MismatchLog       mismatches;
++	ReleaseLog        releases;
++	WaitStats         stats;
++	std::vector<Call> expected;
++	state.verify = verify;
++	// Small fragments: most of them grow while being filled.
++	std::vector<std::unique_ptr<Fragment>> fragments;
++	uint64_t                               tick    = 1;
++	uint64_t                               spliced = 0;
++	for (uint32_t round = 0; round < 60; round++) {
++		gen.EmitBegin(encoder, tick);
++		expected.insert(expected.end(), gen.expected.begin(), gen.expected.end());
++		gen.expected.clear();
++		const auto pieces = 1 + gen.Below(6);
++		for (uint32_t piece = 0; piece < pieces; piece++) {
++			if (gen.Below(3) == 0) {
++				gen.Emit(encoder, RandomCommand(gen), 8);
++				expected.insert(expected.end(), gen.expected.begin(), gen.expected.end());
++				gen.expected.clear();
++				continue;
++			}
++			fragments.push_back(std::make_unique<Fragment>(64));
++			auto&      fragment = *fragments.back();
++			const auto commands = 1 + gen.Below(30);
++			const auto fill     = [&] {
++                fragment_encoder.Retarget(&fragment);
++                for (uint32_t i = 0; i < commands; i++) {
++                    worker_gen.Emit(fragment_encoder, RandomCommand(worker_gen), 8);
++                }
++                fragment_encoder.Retarget(nullptr);
++			};
++			if (threaded) {
++				std::thread worker(fill);
++				worker.join();
++			} else {
++				fill();
++			}
++			expected.insert(expected.end(), worker_gen.expected.begin(), worker_gen.expected.end());
++			worker_gen.expected.clear();
++			if (fragment.Bytes() == 0) {
++				continue; // every chosen op emitted nothing
++			}
++			encoder.fragment(fragment, &RecordRelease, &releases);
++			spliced++;
++		}
++		gen.EmitSubmit(encoder, tick++);
++		expected.insert(expected.end(), gen.expected.begin(), gen.expected.end());
++		gen.expected.clear();
++		ConsumeAll(ring, exec, state, mismatches, stats);
++	}
++	const char* name = threaded ? "fragments (threaded)" : verify ? "fragments (verify)" : "fragments";
++	bool equal = exec.calls.size() == expected.size();
++	for (size_t i = 0; equal && i < exec.calls.size(); i++) {
++		if (!(exec.calls[i] == expected[i])) {
++			std::printf("  %s: first difference at call %zu: %s\n", name, i, OpName(expected[i].op));
++			equal = false;
++		}
++	}
++	Check(equal, "fragments: the executor received every packet in splice order with its arguments");
++	Check(mismatches.entries.empty(), "fragments: no verify mismatch");
++	Check(releases.released.size() == spliced, "fragments: every spliced fragment released once");
++	bool grown = false;
++	for (const auto& fragment: fragments) {
++		grown |= fragment->Capacity() > 64;
++	}
++	Check(grown, "fragments: a fragment grew while being filled");
++	if (verify) {
++		// Each fragment packet, the packets inside and the Begin/Submit/direct packets.
++		Check(state.checks == expected.size() + spliced, "fragments: every packet verified");
++	}
++	Check(ring.Consumed() == ring.WritePosition(), "fragments: everything consumed");
++}
++
++void TestFragmentVerify() {
++	Ring             ring(1u << 20u);
++	Encoder::Options options;
++	options.verify = true;
++	Encoder     encoder(ring, options);
++	Encoder     fragment_encoder(options);
++	LogExecutor exec;
++	ReplayState state;
++	state.verify = true;
++	MismatchLog mismatches;
++	ReleaseLog  releases;
++	WaitStats   stats;
++	Fragment    fragment;
++
++	encoder.Begin(MakeHandle<vk::CommandBuffer>(0x1000), 1, 0);
++	fragment_encoder.Retarget(&fragment);
++	fragment_encoder.draw(3, 1, 0, 0);
++	fragment_encoder.draw(4, 1, 0, 0);
++	// Flip one bit of the second draw's vertex count in the fragment.
++	{
++		const auto* first   = reinterpret_cast<const Header*>(fragment.Data());
++		auto*       second  = const_cast<uint8_t*>(fragment.Data()) + first->size;
++		auto*       payload = second + sizeof(Header) + sizeof(VerifyBlock);
++		payload[0] ^= 0x40;
++	}
++	encoder.fragment(fragment, &RecordRelease, &releases);
++	encoder.draw(5, 1, 0, 0);
++	SubmitPacket submit;
++	submit.tick = 1;
++	encoder.Submit(submit);
++	ConsumeAll(ring, exec, state, mismatches, stats);
++	bool argument = false;
++	bool digest   = false;
++	bool other    = false;
++	for (const auto& entry: mismatches.entries) {
++		argument |= entry[0] == 0 && entry[1] == static_cast<uint64_t>(Op::Draw);
++		digest |= entry[0] == 3;
++		other |= entry[0] == 1 || entry[0] == 2;
++	}
++	Check(argument, "fragment verify: a corrupted argument is detected at its packet");
++	Check(digest, "fragment verify: the corrupted fragment's digest disagrees");
++	Check(!other, "fragment verify: the outer sequence and command-buffer digest are intact");
++	Check(releases.released.size() == 1, "fragment verify: the fragment was released");
++
++	// The fragment's sequence restarts for every fragment: a reused fragment verifies again.
++	mismatches.entries.clear();
++	encoder.Begin(MakeHandle<vk::CommandBuffer>(0x2000), 2, 0);
++	fragment_encoder.Retarget(&fragment);
++	fragment_encoder.draw(6, 1, 0, 0);
++	encoder.fragment(fragment, &RecordRelease, &releases);
++	submit.tick = 2;
++	encoder.Submit(submit);
++	ConsumeAll(ring, exec, state, mismatches, stats);
++	Check(mismatches.entries.empty(), "fragment verify: a reused fragment verifies");
++}
++
+ void Bench(uint64_t publish_batch) {
+ 	// Producer cost of a typical Sky Garden draw (U52: ~8 packets, ~1 KB) with a consumer thread
+ 	// replaying into a null executor.
+@@ -1243,6 +1406,10 @@ int main(int argc, char** argv) {
+ 	TestThreadedStream();
+ 	TestVerifyDetectsCorruption();
+ 	TestSites();
++	TestFragments(false, false);
++	TestFragments(true, false);
++	TestFragments(true, true);
++	TestFragmentVerify();
+ 	if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+ 		for (uint32_t round = 0; round < 3; round++) {
+ 			Bench(0);
 diff --git a/tests/CpSequencerTests.cpp b/tests/CpSequencerTests.cpp
 index 8d1d2756..d3bf3879 100644
 --- a/tests/CpSequencerTests.cpp

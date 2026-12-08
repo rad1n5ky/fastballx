@@ -2,6 +2,18 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-08 – Parallel commit stages 4-5 planned; 4a (command fragments) built
+
+The wide shot's CP profile (cap-20261208-010442) is flat, with no function above ~6 % self, so the gain has to
+come from committing on more threads. `docs/parallel-commit.md`, section "Stages 4-5: the concrete plan", lists
+what still ties the commit to the CP: the emission state, not the caches. The pieces are 4a fragments, 4b
+emission state per fragment, 4c layout logs, 5a commit workers for ops without ordered effects, and 5b logged side
+effects. Expected after 5a: ~6 ms of CP off a wide-shot frame.
+
+4a is built (Kyty `KYTY_CP_FRAGMENTS=1`, off by default): packet buffers filled by any thread and spliced into the
+recorder ring with one packet. Menu verify run hybrid-run303: ~950,000 fragments per 10 s, 0 mismatches. A/B
+hybrid-run304-307: no cost outside the run-to-run spread. No speed change is expected from 4a alone.
+
 ## 2026-12-08 – Player captures after the two fallback fixes: fallbacks gone, still 30 fps
 
 The player's F12 captures with commit 962047f (cap-20261208-010311 substitution screen, cap-20261208-010442 wide
