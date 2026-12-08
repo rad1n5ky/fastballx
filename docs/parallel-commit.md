@@ -348,6 +348,46 @@ Next, in the plan's order: stage 3 (hits plus the read-only buffer-sync checks o
 it mostly moves work and makes draws free of side effects. The frame-rate gain comes with stages 4-5 (fragments
 and chunked commit), when the CP stops doing the per-draw work at all.
 
+## Stage 3, first part (built, 2026-12-07): the CP binds the workers' memo hits
+
+What changed (Kyty, switch `KYTY_WORKER_HITS=1|verify`, off by default; `cache/bindingProbe.h`):
+
+- A worker's probe that found a memo hit (a cache buffer, or this tick's stream copy) is armed for its binding.
+  The CP checks the probe's certificate (`BufferCache::CheckProbeHit`) and binds the probe's answer without its own
+  memo lookup. The certificate is the one stage 1's verify called "held":
+  - same range, no memo verify mode on;
+  - the range's tracker signature is the probe's;
+  - cache buffer: the buffer-structure epoch is unchanged (no buffer created, joined or deleted). The sync epoch is
+    unchanged too, or the probe was "cross": no page of the range was CPU-dirty, so with
+    `KYTY_BINDING_MEMO_CROSS_EPOCH` the same signature means the same bytes in the buffer, in any epoch;
+  - stream copy: the same sync epoch and the same scheduler tick (the ring space is kept until that tick's GPU work
+    ends).
+  A refused probe goes to the CP's normal lookup. `verify` checks the certificate, does the lookup anyway and
+  compares the two bindings.
+- First verify runs showed 13 % of the probes refused for "epoch": a same-epoch cache-buffer hit with an ordering
+  point before its binding. Such a hit is as valid as a cross-epoch one when no page was CPU-dirty, so the probe now
+  marks it cross. Cache-buffer epoch refusals went from ~350,000 to ~3,500 per 10 s.
+
+Evidence (menu, `KYTY_WORKER_STREAM=1`, steady 10-s windows):
+
+- Verify (hybrid-run285, `KYTY_WORKER_HITS=verify`): ~3.1 million hits certified and compared per 10 s, **0
+  mismatches**, 0 races (an earlier run, hybrid-run284, before the cross rule: 1 race, 0 mismatches).
+- On (hybrid-run286): ~3.5 million armed hits per 10 s, 3.06 million bound (1.09 million cache buffer, 1.97
+  million stream copy). Refused: ~340,000 stream copies across an ordering point (the CP's lookup cannot reuse
+  those either), ~90,000 of an earlier tick, ~2,500 for a signature change, ~3,500 cache buffers.
+- Speed, A/B/A/B (hybrid-run286 on, 287 off, 288 on, 289 off): draw commit 9.2-9.35 / 8.8-8.9 / 8.6-9.3 /
+  9.1-9.3 µs. **No measurable change**: the run-to-run spread (±0.3 µs a draw) is larger than what a hit saves.
+  That is expected: a memo lookup is tens of nanoseconds (hash, slot, signature), and the CP still reads the
+  signature to check the certificate. Its value is that these bindings no longer touch the memo on the CP. The
+  costs are the buffer syncs and stream copies (~71 % of draw time in the menu).
+- Unit tests (`--binding-epoch-memo-only`, section "worker hits", in on and verify modes, with and without
+  cross-epoch memo hits and the worker stream): a hit bound, across an ordering point (bound when cross, refused
+  without cross-epoch hits), after a write fault (signature), after a join (the grown buffer), a stream hit bound,
+  refused after an ordering point and after a new tick, no mismatch.
+
+Next: probes and worker stream copies for dispatches (they have no worker plans yet, and are 30 % of the CP in the
+wide shot), then the read-only buffer-sync checks on the workers.
+
 ## Alternative kept in view
 
 The mirror bindings of A1 (big-gains-plan.md) would delete most of the buffer-cache work instead of spreading it.

@@ -2,6 +2,16 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-08 – Parallel commit stage 3, first part: the CP binds the workers' memo hits (`KYTY_WORKER_HITS`, off)
+
+Details: [parallel-commit.md](parallel-commit.md), section "Stage 3, first part".
+- The CP binds a worker's memo-hit probe when its certificate holds (signature, structure epoch, sync epoch or
+  a clean cross-epoch hit, tick for stream copies), without its own memo lookup.
+- Menu verify (hybrid-run285): ~3.1 million hits compared per 10 s, 0 mismatches. On (hybrid-run286): 3.06
+  million of ~3.5 million bound per 10 s.
+- Speed: A/B/A/B in the menu (hybrid-run286-289) within run-to-run noise (±0.3 µs a draw). A memo lookup was
+  already cheap; the CP's draw time is in buffer syncs and stream copies, the next steps.
+
 ## 2026-12-07 – Profiles of both slow scenes with correct names; write-tick map without allocations
 
 The player's F12 captures with the `KYTY_DEBUG_LINES` DLL (cap-20261207-134931 substitution screen,
