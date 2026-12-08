@@ -1,0 +1,78 @@
+# FINDINGS.md — performance issues found on the side, with a proposed fix
+
+Issues an agent found while working on something else: each has evidence and a proposed fix that could improve
+performance, but fixing it was not the task at the time. They are kept here so they are not forgotten.
+
+Rules (also in AGENTS.md, section "Side findings"):
+
+- Add an entry when you find such an issue and do not fix it now. Give the evidence (run, capture, counter,
+  file:line) and the proposed fix, and what it could gain.
+- Newest entries go at the top of "Open". Keep each entry short; details go to `docs/port-notes.md` or a doc.
+- When a fix of an entry is built and proven (same rules as any fix: tests or a verify mode, before/after
+  evidence), edit its entry: change the status to **Fixed**, add the date, the commit and the evidence in one or two
+  lines, and move it to "Fixed". An entry that turns out wrong or not worth doing goes to "Dropped" with the reason.
+
+Entry format:
+
+```
+### <short title>
+Status: Open | Fixed (<date>, <commit>) | Dropped (<date>)
+Found: <date>, <where: run, capture, file:line>
+Issue: <what costs time, with numbers>
+Proposed fix: <what to change>
+Expected gain: <estimate, scene>
+```
+
+## Open
+
+### Substitution screen: the GPU is the limit (29 ms a frame)
+Status: Open
+Found: 2026-12-08, player captures cap-20261207-134931 and cap-20261208-010311 (`docs/port-notes.md`, same date)
+Issue: the GPU is busy 28.8-29.4 ms a frame with no idle time, while the CP idles ~4.7 ms a frame. So CP work
+cannot raise this screen's frame rate. The GPU time is spread out (`gpuops/gpuops-summary.csv`, section
+`pipeline`): compute shader `cs:0x3883335bdf871ce5`, one dispatch of ~2.9 ms a frame; `cs:0x6aff9a78726acbd9`,
+66 dispatches, 1.75 ms; `vs:0x57450dfb50aeb341|ps:0x3c65138b81c66f44`, 14 draws, 0.6-1.2 ms; the rest smaller.
+Proposed fix: (1) Nsight GPU Trace of that screen (Nsight MCP, `memory/nsight-mcp.md`) and the shader profiler on
+`0x3883335bdf871ce5`: compare its translated SPIR-V (`tools/progcache.py extract`) with what the guest code does
+(slow translation patterns, wrong workgroup size, extra barriers). (2) Check the render resolution and the passes
+the PS5 would not run at this size. (3) The image re-upload loop below.
+Expected gain: unknown until traced; this screen needs ~12 ms of GPU off for 60 fps.
+
+### Substitution screen: ~88 MB of images re-uploaded every frame
+Status: Open
+Found: 2026-12-07, hybrid-run280 (`KYTY_TEXTURE_UPLOAD_STATS=1`), `docs/port-notes.md` 2026-12-07
+Issue: images in one reused 20 MB block at `0x1388420000` hand their bytes back and forth every frame: the 16.7 MB
+1920x1080 image (format 71) is copied into a buffer 3 times a frame (tiler downloads) and uploaded 3 times, the
+8.8 MB one (format 22) 3 times, five smaller ones 1-2 times; all "buffer-written", ~3.2 GB/s, ~1.7 ms of GPU a
+frame.
+Proposed fix: trace who writes the range on that screen (a player run with `KYTY_HANG_TRACE=1` and
+`KYTY_HANG_TRACE_CP_WATCH=0x1388420000:0x1900000`), then keep the bytes in the image (alias the buffer view, or
+skip the download/upload round trip when the buffer write came from the image itself).
+Expected gain: ~1.7 ms of GPU a frame on the substitution screen.
+
+### Substitution screen: fault handler time 0.8 to 3.5 ms a CP frame
+Status: Open
+Found: 2026-12-08, cap-20261208-010311 vs cap-20261207-134931 (`cp-frames.csv`, `fault_handler_us` median)
+Issue: page-fault handler time on the CP rose from 0.84 to 3.48 ms a frame for about the same number of faults (18
+to 24). Harmless now (the CP idles on that screen), but it is CP time that will count once the GPU is faster.
+Proposed fix: `KYTY_FAULT_COST_LOG` / `KYTY_PROTECT_SLOW_US` on that screen to see whether the faults wait on a lock
+or on slow protection calls; compare with the old capture's ranges (`KYTY_FAULT_MAP=1`).
+Expected gain: up to ~2.6 ms of CP a frame there.
+
+### Draws refused at commit as "cert unclean" (~11 a frame)
+Status: Open
+Found: 2026-12-08, both player captures (`event.DrawPrepFallbackCertUnclean`, median 11-12 a frame)
+Issue: draws whose prepared reads became GPU-dirty (or are owned by a GPU-written image) before the commit fall back
+to the serial preparation on the CP (~6 µs each of program preparation).
+Proposed fix: find which reads (`KYTY_HANG_TRACE=1` unclean.csv, reasons and callers) and whether the serial path
+reads the same GPU-written bytes; if they are read-only resource descriptors written by the GPU once, a later
+re-preparation on a worker could replace the CP's.
+Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-prep work).
+
+## Fixed
+
+(none yet)
+
+## Dropped
+
+(none yet)

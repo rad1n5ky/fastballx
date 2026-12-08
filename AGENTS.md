@@ -34,6 +34,16 @@ do not.
   `open().write()`). Scripts passed through the shell turn `\n` inside C/C++ string literals into real newlines
   and break the build. Read the file first, then Edit; the Edit tool keeps the file's CRLF line endings.
 
+## Side findings ([FINDINGS.md](FINDINGS.md))
+
+- When you find a performance issue with a proposed fix that is not the current task, do not drop it and do not
+  switch to it: add an entry to `FINDINGS.md` (evidence, proposed fix, expected gain; format at the top of the
+  file), then go on with the task.
+- Read `FINDINGS.md` before choosing what to work on next; an open entry may be the next big gain.
+- When you finish a proven fix of an entry (built, tests or verify mode pass, before/after evidence), edit the file:
+  mark the entry **Fixed** with the date, commit and evidence, and move it to "Fixed". An entry that proves wrong or
+  not worth it goes to "Dropped" with the reason.
+
 ## Never break
 
 - **No game files in git or in a release:** no eboot, modules, unwrapped ELFs, relinked executables, shaders, assets,
