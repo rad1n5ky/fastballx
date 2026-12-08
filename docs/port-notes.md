@@ -2,6 +2,20 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-08 – Player captures after the two fallback fixes: fallbacks gone, still 30 fps
+
+The player's F12 captures with commit 962047f (cap-20261208-010311 substitution screen, cap-20261208-010442 wide
+shot), against cap-20261207-134931 / 135037. `work/scratch/cp_cmp.py` puts the CP categories side by side.
+- Mismatch and backing fallbacks are 0 in both scenes (were 75 + 41 and 27 + 7 draws a frame).
+- Frame time unchanged: 33 ms (two vblanks) in both.
+- **The substitution screen is GPU-bound, not CP-bound** (corrects the earlier "GPU 17 ms"): GPU busy 28.8-29.4 ms
+  a frame with no idle time, while the CP is idle ~4.7 ms a frame. Draw commit 11.4 to 10.7 ms there, which
+  cannot show. GPU time is spread out: the largest single item is compute shader `0x3883335bdf871ce5`, one
+  dispatch of ~2.9 ms a frame; next `0x6aff9a78726acbd9` (66 dispatches, 1.75 ms).
+- The wide shot stays CP-bound (GPU starved ~16 ms a frame), CP ~27 ms. This capture had more work than the old one
+  (draws 1,875 to 2,097 a frame, dispatch categories +21 %), so totals do not compare; draw commit per committed
+  draw 6.5 to 6.1 µs.
+
 ## 2026-12-08 – Shaders stored in the game executable no longer fall back to the serial preparation
 
 - Some of the game's shaders (header and code) live in its executable's data segment (`0x343c000`, the `.bss`
