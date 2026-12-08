@@ -3,7 +3,8 @@
 Status 2026-12-08: stage 0 (measurement), stage 1 (worker-readable binding memo and tracker, with a verify
 mode), stage 2 (stream copies on the workers, `KYTY_WORKER_STREAM`) and the first part of stage 3 (memo hits,
 `KYTY_WORKER_HITS`) built, off by default; see their sections. The concrete plan for stages 4-5 is in "Stages 4-5:
-the concrete plan"; 4a (fragments) and 4b (chunk edges, `KYTY_CP_FRAGMENT_OPS`) built, off by default. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
+the concrete plan"; 4a (fragments), 4b (chunk edges, `KYTY_CP_FRAGMENT_OPS`) and 4c (image-state logs,
+`KYTY_CP_IMAGE_LOG`) built, off by default. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
 (wide shot) and cap-20261205-213650 (substitution screen) of hybrid-run256-user, CP sampler profile
 (`tools/cp_profile.py`), menu commit steps of hybrid-run254 (`KYTY_CP_COMMIT_STATS=steps`).
 
@@ -426,7 +427,9 @@ The pieces, each with a switch, a verify mode and a measurement:
 - **4c. Layout logs.** A worker's commit records, per image it binds or targets, the layout it assumed at the
   chunk start and the one it leaves. The CP applies the logs in chunk order: when an image's real layout differs
   from the assumed one, it emits the transition into the ring before splicing that fragment. A chunk whose
-  assumption cannot be met by a transition (an upload, a metadata decision) is redone serially.
+  assumption cannot be met by a transition (an upload, a metadata decision) is redone serially. (Built as a
+  log with a verify mode; the measurement in "Stage 4c" below makes the transitions-before-the-fragment part
+  unnecessary: a worker stops at the first image-state change, and the CP only checks the logged assumptions.)
 - **5a. Commit workers for pure ops.** A `RenderExecutor` per draw-prep thread, committing a chunk of
   consecutive draws and dispatches that need no ordered effect: probes certified (stage 3), worker stream copies
   (stage 2), texture memo hits, no upload, no buffer creation or join, no GPU-write mark (or a logged one, 5b).
@@ -528,6 +531,48 @@ it). The overlap chain is handed over the same way (a flag and the LDS bit). Ren
 handover.
 
 Next: 4c (layout logs).
+
+## Stage 4c (built, 2026-12-08): image-state logs
+
+Image state in Kyty is a `VulkanImageState` (stage, access, layout, guest flag) per image, or per level and layer
+once part of an image was transitioned. It changes in two places only: `Image::GetBarriers` (every transition,
+uploads and helper passes included) and `Image::AdoptState`; a new image starts in its own state. A transition
+that is a no-op (`TransitIsNoOp`, Transit's skip) changes nothing.
+
+What changed (Kyty, `KYTY_CP_IMAGE_LOG=1|verify`, with chunks on; off by default):
+
+- `ImageLog` (image/imageLog.h): the log of one CP chunk. For every image the chunk transitions or relies on (a
+  skipped no-op transition), the state at the first touch (what a worker committing the chunk would have to
+  assume) and the state it leaves (what the CP would apply in chunk order). `GetBarriers`, the skip and
+  `AdoptState` report to the CP thread's current log (thread-local; one load when off); `~Image` drops its
+  entry. The CP opens the log with each chunk, after the opening edge, and closes it after the closing edge (the
+  batched dispatches that edge flushes belong to the chunk).
+- Verify: at every touch and at the chunk's end, the image's real state must be the one the log last recorded,
+  so no change escaped the log, on this thread or another.
+- Every 10 s an "ImageLog" line: chunks, the share that change image state, images and changes a chunk, and the
+  share of draws and dispatches that come before their chunk's first change.
+
+Evidence, menu verify run hybrid-run326 (N = 32, steady 10-s windows):
+- ~170,000 chunks per 10 s, ~8.7 million checks, **0 unlogged changes** (at a touch or at the end), 0 images
+  destroyed inside a chunk.
+- **83 % of chunks change no image state**; a chunk relies on ~12.8 images and changes ~0.34.
+- **92 % of draws and dispatches come before their chunk's first image-state change.** (A dispatch batch's
+  transitions are recorded at its flush, so this slightly overstates; still the bulk.)
+- Cost with the switch off (the hooks stay compiled in): hybrid-run327 / 328, everything off, CP work ops a frame
+  14.62-14.94 / 14.46-14.77 ms and GPU busy 10.45 / 10.41 ms, against 14.36-14.98 / 14.35-14.92 ms and
+  10.31 / 10.33 ms in the off runs of 4b (hybrid-run323 / 325): inside the spread.
+
+What this means for stage 5: transitions inside a worker chunk are rare enough that a worker treats the first
+image-state change as an ordered effect, like an upload: its chunk stops before that op, and the CP commits that
+op and the rest itself. A worker chunk then holds only assumptions; at the splice, in chunk order, the CP compares
+the ~13 assumed states with the real ones (`ImageLog::Snapshot`) and redoes the chunk serially on a difference.
+Emitting transitions ahead of a fragment (the original 4c plan) would add at most the ~8 % of work after a first
+change and is left out. Open point: code that reads image state without a transition (descriptor and
+texture-heap layouts, draw-run marks, `descriptors.cpp`, `textureHeap.cpp`, `renderDraw.cpp`) is not logged.
+Where it follows a transition of the same draw the assumption covers it; where it does not (a bindless heap
+entry), 5a has to log it too or check it against the CP's own commit in its verify mode.
+
+Next: 5a (commit workers for pure ops).
 
 ## Alternative kept in view
 

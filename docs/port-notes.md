@@ -2,6 +2,16 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-08 – Parallel commit stage 4c: image-state logs; workers stop at the first transition
+
+Kyty `KYTY_CP_IMAGE_LOG=1|verify` (with chunks on, off by default) logs per CP chunk the image states the chunk
+relied on and changed; image state changes only in `Image::GetBarriers` and `Image::AdoptState`, which report to
+the log. Menu verify run hybrid-run326: 0 unlogged changes in ~8.7 million checks per 10 s. 83 % of chunks change
+no image state, and 92 % of draws and dispatches come before their chunk's first change. So stage 5 needs no
+transitions emitted ahead of a fragment: a worker stops its chunk at the first image-state change and the CP
+checks the ~13 assumed states at the splice. Cost with the switch off inside the spread (hybrid-run327-328).
+Details in `docs/parallel-commit.md`, "Stage 4c".
+
 ## 2026-12-08 – Parallel commit stage 4b: chunk edges, and what they must carry
 
 Kyty `KYTY_CP_FRAGMENT_OPS=<N>` (with `KYTY_CP_FRAGMENTS=1`, off by default) cuts the CP's ops into chunks of N

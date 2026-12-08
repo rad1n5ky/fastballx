@@ -1095,10 +1095,18 @@ index 4ca62c08..f1a51801 100644
  // command processor). KYTY_CP_PRIORITY: 0 = leave unchanged, 1 = above normal (default),
  // 2 = highest. Also opts the thread out of Windows power throttling (EcoQoS). No-op elsewhere.
 diff --git a/src/graphics/guest_gpu/command_processor/commandProcessor.h b/src/graphics/guest_gpu/command_processor/commandProcessor.h
-index 6dab6f50..487eda5e 100644
+index 6dab6f50..cac7f312 100644
 --- a/src/graphics/guest_gpu/command_processor/commandProcessor.h
 +++ b/src/graphics/guest_gpu/command_processor/commandProcessor.h
-@@ -261,6 +261,9 @@ public:
+@@ -5,6 +5,7 @@
+ #include "common/profiler.h"
+ #include "graphics/guest_gpu/command_processor/cpOps.h"
+ #include "graphics/guest_gpu/hardwareContext.h"
++#include "graphics/host_gpu/renderer/image/imageLog.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ 
+@@ -261,6 +262,9 @@ public:
  	void             EndHandoff(uint64_t submission);
  	// Tests: back to Direct once the sequencer is stopped and its ops are executed.
  	void             DetachSequencer();
@@ -1108,7 +1116,7 @@ index 6dab6f50..487eda5e 100644
  
  private:
  	friend class CpSeq::Verifier;
-@@ -399,6 +402,13 @@ private:
+@@ -399,6 +403,13 @@ private:
  	                                 uint32_t timestamp_slot = UINT32_MAX);
  	// A flip's label in completion/split label mode (KYTY_LABEL_SPLIT_FLIPS). False: write it now.
  	[[nodiscard]] bool DeferFlipLabel(void* dst, uint32_t value, bool interrupt);
@@ -1122,7 +1130,7 @@ index 6dab6f50..487eda5e 100644
  	// KYTY_EOP_TIMESTAMPS=gpu, at an end-of-pipe clock write (a fence: the draw-prep window is
  	// empty): publishes the completed timestamps, then records a query at this point. Returns its
  	// slot, or UINT32_MAX in record mode or without a free slot.
-@@ -490,6 +500,20 @@ private:
+@@ -490,6 +501,20 @@ private:
  	uint32_t  m_packets_since_eop_request   = 0;
  	// A visibility-proxy end dump was recorded: defer the next end-of-pipe label (defer-label).
  	bool      m_defer_next_label            = false;
@@ -1143,7 +1151,7 @@ index 6dab6f50..487eda5e 100644
  	// The current WAIT_FLIP_DONE packet already flushed and suspended (retries skip the flush).
  	bool      m_flip_wait_suspended         = false;
  	// MaybeFlushIdleGpu: recording tick being counted and its draws/dispatches so far.
-@@ -531,6 +555,8 @@ private:
+@@ -531,6 +556,8 @@ private:
  	// barrier epoch (bumped after every lockstep wait, CheckCommandBytes); CP writes emitted but
  	// maybe not executed yet (range, op sequence).
  	bool     m_epoch_pending = false;
@@ -1152,7 +1160,7 @@ index 6dab6f50..487eda5e 100644
  	uint64_t m_barrier_epoch = 1;
  	struct PendingWrite {
  		uint64_t begin = 0;
-@@ -579,6 +605,16 @@ private:
+@@ -579,6 +606,19 @@ private:
  	uint64_t       m_retry_op         = 0;
  	// Process(): the draw-prep packet hook runs for this slice's packets (decided per slice).
  	bool m_packet_hook = false;
@@ -1166,6 +1174,9 @@ index 6dab6f50..487eda5e 100644
 +	bool                 m_chunk_open   = false;
 +	uint32_t             m_chunk_work   = 0;
 +	const CommandBuffer* m_chunk_buffer = nullptr;
++	// KYTY_CP_IMAGE_LOG (stage 4c): the open chunk's image-state log.
++	ImageLog m_chunk_image_log;
++	bool     m_chunk_image_log_open = false;
  };
  
  } // namespace Libs::Graphics
@@ -1184,7 +1195,7 @@ index 4babcd5f..c6db13eb 100644
  // Every record starts with the ring's header; ring.op is always CommandStream::Op::Count ("not a
  // recorder packet": the op ring reuses the CP recorder's ring and its Wrap records).
 diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
-index 3b0cb99a..f634fbda 100644
+index 3b0cb99a..df831c9c 100644
 --- a/src/graphics/guest_gpu/graphicsRun.cpp
 +++ b/src/graphics/guest_gpu/graphicsRun.cpp
 @@ -25,6 +25,8 @@
@@ -1712,7 +1723,7 @@ index 3b0cb99a..f634fbda 100644
  	const FlipInfo flip {.handle    = op.handle,
  	                     .index     = op.index,
  	                     .flip_mode = op.flip_mode,
-@@ -4606,9 +4940,115 @@ static CpGaps::Cat OpGapCat(CpSeq::OpKind kind) {
+@@ -4606,9 +4940,129 @@ static CpGaps::Cat OpGapCat(CpSeq::OpKind kind) {
  	}
  }
  
@@ -1754,6 +1765,11 @@ index 3b0cb99a..f634fbda 100644
 +		m_chunk_buffer->CloseFragment();
 +	}
 +	m_chunk_buffer = nullptr;
++	// After the edge: the batched dispatches it flushed belong to this chunk.
++	if (m_chunk_image_log_open) {
++		m_chunk_image_log_open = false;
++		m_chunk_image_log.Close();
++	}
 +}
 +
 +void CommandProcessor::ChunkBeforeOp(CpSeq::OpKind kind) {
@@ -1778,15 +1794,24 @@ index 3b0cb99a..f634fbda 100644
 +	m_chunk_open = buffer.OpenFragment();
 +	m_chunk_buffer = m_chunk_open ? &buffer : nullptr;
 +	m_chunk_work = 0;
++	// After the opening edge, whose batched dispatches belong to the chunk before.
++	if (m_chunk_open && ImageLog::ConfiguredMode() != ImageLog::Mode::Off) {
++		m_chunk_image_log.Open();
++		m_chunk_image_log_open = true;
++	}
 +}
 +
 +void CommandProcessor::ChunkAfterOp(CpSeq::OpKind kind) {
 +	if (!m_chunk_open) {
 +		return;
 +	}
-+	if (OpChunkClass(kind) == ChunkClass::Work &&
-+	    ++m_chunk_work >= CommandRecorder::FragmentChunkOps()) {
-+		CloseChunk();
++	if (OpChunkClass(kind) == ChunkClass::Work) {
++		if (m_chunk_image_log_open) {
++			m_chunk_image_log.NoteWorkOp();
++		}
++		if (++m_chunk_work >= CommandRecorder::FragmentChunkOps()) {
++			CloseChunk();
++		}
 +	}
 +}
 +
@@ -1828,7 +1853,7 @@ index 3b0cb99a..f634fbda 100644
  	std::optional<CpOpTimer> op_timer;
  	const CpGaps::Scope      gap(OpGapCat(kind));
  	if (CpOpStatsEnabled()) [[unlikely]] {
-@@ -4646,8 +5086,36 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
+@@ -4646,8 +5100,36 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
  	}
  	// KYTY_DISPATCH_OVERLAP (render.h): any operation but a direct dispatch (and the verifier's read
  	// checks) may order the dispatches around it: draws, synchronization, labels, waits, flips.
@@ -1867,7 +1892,7 @@ index 3b0cb99a..f634fbda 100644
  	}
  	CommitStats::StepMark(CommitStats::Step::GapOpHead);
  	switch (kind) {
-@@ -4989,7 +5457,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
+@@ -4989,7 +5471,11 @@ CpSeq::Result CommandProcessor::SubmitThread(CpSeq::OpKind kind, const void* pay
  	uint16_t   flags     = 0;
  	if (m_epoch_pending) {
  		flags |= CpSeq::FlagAdvanceEpoch;
@@ -1880,7 +1905,7 @@ index 3b0cb99a..f634fbda 100644
  	}
  	uint64_t begin = 0;
  	uint64_t end   = 0;
-@@ -5120,6 +5592,24 @@ bool CommandProcessor::AwaitPendingWrites(uint64_t begin, uint64_t end) {
+@@ -5120,6 +5606,24 @@ bool CommandProcessor::AwaitPendingWrites(uint64_t begin, uint64_t end) {
  	return true;
  }
  
@@ -1905,7 +1930,7 @@ index 3b0cb99a..f634fbda 100644
  bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void* dst) {
  	if (size == 0) {
  		return true;
-@@ -5127,14 +5617,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
+@@ -5127,14 +5631,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
  	if (!AwaitPendingWrites(address, address + size)) {
  		return false;
  	}
@@ -1922,7 +1947,7 @@ index 3b0cb99a..f634fbda 100644
  	CpSeq::LockstepReadOp op;
  	op.address     = address;
  	op.size        = size;
-@@ -5145,6 +5633,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
+@@ -5145,6 +5647,12 @@ bool CommandProcessor::ReadGuestForFront(uint64_t address, uint64_t size, void*
  
  CpSeq::Result CommandProcessor::ExecLockstepRead(const CpSeq::LockstepReadOp& op) {
  	ReadGuestForCp(op.address, op.size, reinterpret_cast<void*>(op.destination));
@@ -1935,7 +1960,7 @@ index 3b0cb99a..f634fbda 100644
  	return {};
  }
  
-@@ -5158,7 +5652,8 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
+@@ -5158,7 +5666,8 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
  	if (!AwaitPendingWrites(rest_begin, rest_end)) {
  		return false;
  	}
@@ -1945,7 +1970,7 @@ index 3b0cb99a..f634fbda 100644
  		cursor.checked_epoch = m_barrier_epoch;
  		return true;
  	}
-@@ -5171,6 +5666,7 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
+@@ -5171,6 +5680,7 @@ bool CommandProcessor::CheckCommandBytes(Pm4Execution::BufferCursor& cursor) {
  	// GPU-touched command bytes (or a copy a CP write made stale): the resolver copies the rest
  	// of the buffer at this point of the stream.
  	Profiler::CountFrameEvent(Profiler::FrameEvent::CpSeqLockstepBuffers);
@@ -1953,7 +1978,7 @@ index 3b0cb99a..f634fbda 100644
  	auto copy = std::make_shared<std::vector<uint32_t>>(rest_dw);
  	CpSeq::LockstepReadOp op;
  	op.address     = rest_begin;
-@@ -5601,7 +6097,7 @@ bool CommandProcessor::CheckCommandBytesPrefetch(Pm4Execution::BufferCursor& cur
+@@ -5601,7 +6111,7 @@ bool CommandProcessor::CheckCommandBytesPrefetch(Pm4Execution::BufferCursor& cur
  	const bool readable =
  	    !PrefetchOverlaps(rest_begin, rest_end) &&
  	    (cursor.copy != nullptr ? cursor.checked_epoch != 0
@@ -1962,7 +1987,7 @@ index 3b0cb99a..f634fbda 100644
  	if (!readable) {
  		// A pending CP write over the rest, GPU-touched bytes (the real parse reads them in
  		// lockstep), or a copy a CP write made stale.
-@@ -5616,12 +6112,10 @@ bool CommandProcessor::ReadGuestForPrefetch(uint64_t address, uint64_t size, voi
+@@ -5616,12 +6126,10 @@ bool CommandProcessor::ReadGuestForPrefetch(uint64_t address, uint64_t size, voi
  	if (size == 0) {
  		return true;
  	}
@@ -1976,7 +2001,7 @@ index 3b0cb99a..f634fbda 100644
  	return true;
  }
  
-@@ -5772,6 +6266,12 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5772,6 +6280,12 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  		CommandProcessor* previous_processor;
  		Pm4Execution*     previous_execution;
  	} scope(*this, execution);
@@ -1989,7 +2014,7 @@ index 3b0cb99a..f634fbda 100644
  	auto& sequencer = *m_sequencer;
  	for (;;) {
  		CommitStats::StepMark(CommitStats::Step::GapOpExit);
-@@ -5782,6 +6282,8 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5782,6 +6296,8 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  		}
  		CpSeq::OpView view;
  		if (!m_ops->Peek(view)) {
@@ -1998,7 +2023,7 @@ index 3b0cb99a..f634fbda 100644
  			// The sequencer has not produced the next op yet: spin briefly, then let other queues
  			// and services run while it parses.
  			Profiler::ScopedFrameWait starved(Profiler::FrameWait::CpSeqResolverStarved);
-@@ -5804,6 +6306,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5804,6 +6320,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  				if (elapsed < CpSeq::ResolverSpinNs()) {
  					continue;
  				}
@@ -2010,7 +2035,7 @@ index 3b0cb99a..f634fbda 100644
  				if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
  					break;
  				}
-@@ -5846,6 +6353,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5846,6 +6367,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  			sequencer.NoteExecuted(sequence + 1u);
  			continue;
  		}
@@ -2022,7 +2047,7 @@ index 3b0cb99a..f634fbda 100644
  		if (kind == CpSeq::OpKind::StreamEnd) {
  			EXIT_IF(view.As<CpSeq::StreamEndOp>().submission != submission);
  			if (m_verifier != nullptr && m_verifier->Follows(submission)) {
-@@ -5879,7 +6391,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+@@ -5879,7 +6405,11 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
  		}
  		// The back's per-packet work of the packets parsed since the previous op.
  		if ((header.flags & CpSeq::FlagAdvanceEpoch) != 0) {
@@ -11175,7 +11200,7 @@ index 3e110315..708f7e15 100644
  // steady_clock nanoseconds, the CPU domain of every sample and of the calibration mapping.
  [[nodiscard]] uint64_t NowNs() noexcept;
 diff --git a/src/graphics/host_gpu/renderer/image/image.cpp b/src/graphics/host_gpu/renderer/image/image.cpp
-index 06af0896..8d283902 100644
+index 06af0896..8739778e 100644
 --- a/src/graphics/host_gpu/renderer/image/image.cpp
 +++ b/src/graphics/host_gpu/renderer/image/image.cpp
 @@ -10,6 +10,7 @@
@@ -11186,7 +11211,19 @@ index 06af0896..8d283902 100644
  
  #include <algorithm>
  #include <array>
-@@ -319,6 +320,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
+@@ -273,6 +274,11 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
+                                    std::optional<ImageSubresourceRange> range) {
+ 	auto& state              = backing.state;
+ 	auto& subresource_states = backing.subresource_states;
++	// KYTY_CP_IMAGE_LOG: the state this transition reads (and, at the end, the one it leaves).
++	auto* const log = ImageLog::Current();
++	if (log != nullptr) [[unlikely]] {
++		log->Touch(*this);
++	}
+ 	if (range && info.IsVolume()) {
+ 		range->base_layer  = 0;
+ 		range->layer_count = 1;
+@@ -319,6 +325,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
  	Barriers barriers;
  	if (partial || has_subresource_states) {
  		NoteImageStateChange();
@@ -11194,15 +11231,28 @@ index 06af0896..8d283902 100644
  		if (!has_subresource_states) {
  			subresource_states.resize(info.resources.levels * info.resources.layers, state);
  		}
-@@ -396,6 +398,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
+@@ -396,6 +403,10 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
  
  	state = {destination_stage, destination_access, destination_layout, guest};
  	NoteImageStateChange();
 +	NoteTextureHeapChange();
++	if (log != nullptr) [[unlikely]] {
++		log->Changed(*this);
++	}
  	return barriers;
  }
  
-@@ -475,6 +478,7 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
+@@ -431,6 +442,9 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
+ 	                                                      range);
+ 	if (predicted && skip.verify == 0) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::ImageTransitSkips);
++		if (auto* log = ImageLog::Current(); log != nullptr) [[unlikely]] {
++			log->Touch(*this); // KYTY_CP_IMAGE_LOG: the chunk relies on this state
++		}
+ 		return;
+ 	}
+ 	KYTY_GPU_OP_SITE("image.transition");
+@@ -475,6 +489,7 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
  		return;
  	}
  	g_recorded_transitions.fetch_add(1, std::memory_order_relaxed);
@@ -11210,11 +11260,29 @@ index 06af0896..8d283902 100644
  	// Barrier batcher (render.h): merged with pending requests, recorded now or (deferrable) at
  	// the next flush point, ending an active rendering instance only when recorded.
  	if (m_scheduler.Active() && m_scheduler.Current().BatchImageBarriers(barriers, command_buffer,
+@@ -1110,6 +1125,9 @@ uint64_t Image::HashGuestEdges() const {
+ 
+ Image::~Image() {
+ 	KYTY_PROFILER_FUNCTION();
++	if (auto* log = ImageLog::Current(); log != nullptr) [[unlikely]] {
++		log->Forget(this); // KYTY_CP_IMAGE_LOG
++	}
+ 	for (const auto& cached: views) {
+ 		if (cached.view != nullptr) {
+ 			m_graphics.device.destroyImageView(cached.view, nullptr);
 diff --git a/src/graphics/host_gpu/renderer/image/image.h b/src/graphics/host_gpu/renderer/image/image.h
-index 5194b4bf..3ef1d9c4 100644
+index 5194b4bf..e449f4b0 100644
 --- a/src/graphics/host_gpu/renderer/image/image.h
 +++ b/src/graphics/host_gpu/renderer/image/image.h
-@@ -54,6 +54,17 @@ inline void NoteImageStateChange() noexcept {
+@@ -7,6 +7,7 @@
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/rangeSet.h"
+ #include "graphics/host_gpu/renderer/image/imageInfo.h"
++#include "graphics/host_gpu/renderer/image/imageLog.h"
+ #include "graphics/host_gpu/renderer/image/keptRanges.h"
+ 
+ #include <algorithm>
+@@ -54,6 +55,17 @@ inline void NoteImageStateChange() noexcept {
  	return g_image_state_epoch.load(std::memory_order_acquire);
  }
  
@@ -11232,7 +11300,7 @@ index 5194b4bf..3ef1d9c4 100644
  struct ImageBinding {
  	vk::ImageLayout  attachment_layout = vk::ImageLayout::eUndefined;
  	vk::AccessFlags2 attachment_access;
-@@ -172,6 +183,7 @@ public:
+@@ -172,6 +184,7 @@ public:
  		m_maybe_hash_valid = false;
  		m_partial_valid    = false;
  		NoteImageStateChange();
@@ -11240,7 +11308,7 @@ index 5194b4bf..3ef1d9c4 100644
  		kept_dirty.clear();
  	}
  
-@@ -292,7 +304,9 @@ public:
+@@ -292,7 +305,9 @@ public:
  
  	// Transfer attribution (diagnostics only): union of the guest ranges that dirtied this image
  	// since its last refresh, clipped to the image, and why it was last refreshed.
@@ -11250,7 +11318,7 @@ index 5194b4bf..3ef1d9c4 100644
  		const auto begin = std::max(vaddr, live.address);
  		const auto end   = std::min(vaddr + size, live.End());
  		if (begin >= end) {
-@@ -322,6 +336,7 @@ public:
+@@ -322,6 +337,7 @@ public:
  			m_maybe_cpu_dirty = true;
  		}
  		NoteImageStateChange();
@@ -11258,7 +11326,7 @@ index 5194b4bf..3ef1d9c4 100644
  	}
  	[[nodiscard]] bool NeedsMaybeCpuHash() const {
  		return m_maybe_cpu_dirty && !m_maybe_hash_valid;
-@@ -472,6 +487,7 @@ public:
+@@ -472,6 +488,7 @@ public:
  		m_buffer_modified = true;
  		m_partial_valid   = false;
  		NoteImageStateChange();
@@ -11266,7 +11334,7 @@ index 5194b4bf..3ef1d9c4 100644
  	}
  	void ClearBufferModified() noexcept {
  		m_buffer_modified = false;
-@@ -507,6 +523,14 @@ public:
+@@ -507,6 +524,14 @@ public:
  	ImageUsage       usage;
  	ImageBinding     binding;
  	bool             registered     = false;
@@ -11281,6 +11349,327 @@ index 5194b4bf..3ef1d9c4 100644
  	mutable uint32_t query_epoch    = 0;
  	uint64_t         track_addr     = 0;
  	uint64_t         track_addr_end = 0;
+@@ -563,8 +588,15 @@ public:
+ 	// access pair of the old and new scopes can conflict (see KYTY_DEPTH_FEEDBACK_KEEP).
+ 	void AdoptState(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access,
+ 	                vk::ImageLayout layout) noexcept {
++		auto* log = ImageLog::Current(); // KYTY_CP_IMAGE_LOG
++		if (log != nullptr) [[unlikely]] {
++			log->Touch(*this);
++		}
+ 		backing.state = {stage, access, layout};
+ 		NoteImageStateChange();
++		if (log != nullptr) [[unlikely]] {
++			log->Changed(*this);
++		}
+ 	}
+ 
+ private:
+diff --git a/src/graphics/host_gpu/renderer/image/imageLog.cpp b/src/graphics/host_gpu/renderer/image/imageLog.cpp
+new file mode 100644
+index 00000000..487967d0
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/image/imageLog.cpp
+@@ -0,0 +1,203 @@
++#include "graphics/host_gpu/renderer/image/imageLog.h"
++
++#include "graphics/host_gpu/renderer/image/image.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace Libs::Graphics {
++
++thread_local ImageLog* ImageLog::t_current = nullptr;
++
++ImageLog::Mode ImageLog::ConfiguredMode() {
++	static const Mode mode = [] {
++		const char* value = std::getenv("KYTY_CP_IMAGE_LOG");
++		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
++			return Mode::Off;
++		}
++		return std::strcmp(value, "verify") == 0 ? Mode::Verify : Mode::Stats;
++	}();
++	return mode;
++}
++
++static uint64_t FoldState(uint64_t hash, const VulkanImageState& state) noexcept {
++	const uint64_t words[4] = {static_cast<uint64_t>(static_cast<VkPipelineStageFlags2>(state.pl_stage)),
++	                           static_cast<uint64_t>(static_cast<VkAccessFlags2>(state.access_mask)),
++	                           static_cast<uint64_t>(static_cast<uint32_t>(state.layout)),
++	                           state.guest ? 1u : 0u};
++	for (const auto word: words) {
++		hash = (hash ^ word) * 0x100000001b3ull;
++		hash ^= hash >> 29u;
++	}
++	return hash;
++}
++
++ImageLog::Snapshot ImageLog::Take(const Image& image) noexcept {
++	Snapshot snapshot;
++	snapshot.state        = image.backing.state;
++	snapshot.subresources = static_cast<uint32_t>(image.backing.subresource_states.size());
++	uint64_t hash         = 0xcbf29ce484222325ull;
++	for (const auto& state: image.backing.subresource_states) {
++		hash = FoldState(hash, state);
++	}
++	snapshot.sub_hash = snapshot.subresources != 0 ? hash : 0;
++	return snapshot;
++}
++
++bool ImageLog::Snapshot::operator==(const Snapshot& other) const noexcept {
++	return state.pl_stage == other.state.pl_stage && state.access_mask == other.state.access_mask &&
++	       state.layout == other.state.layout && state.guest == other.state.guest &&
++	       subresources == other.subresources && sub_hash == other.sub_hash;
++}
++
++void ImageLog::Open() {
++	m_mode = ConfiguredMode();
++	m_entries.clear();
++	m_work_ops         = 0;
++	m_ops_first_change = UINT32_MAX;
++	t_current          = this;
++}
++
++ImageLog::Entry* ImageLog::Find(const Image& image) noexcept {
++	// A chunk touches few images; the latest ones are the likeliest.
++	for (auto it = m_entries.rbegin(); it != m_entries.rend(); ++it) {
++		if (it->image == &image) {
++			return &*it;
++		}
++	}
++	return nullptr;
++}
++
++void ImageLog::Mismatch(const char* where, const Entry& entry, const Snapshot& now) {
++	static std::atomic<uint32_t> logged {0};
++	if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
++		std::printf("ImageLog verify: unlogged state change of image 0x%016" PRIx64 " (%s): layout %d -> %d, "
++		            "access 0x%" PRIx64 " -> 0x%" PRIx64 ", subresource states %u -> %u\n",
++		            entry.image->info.data.address, where, static_cast<int>(entry.last.state.layout),
++		            static_cast<int>(now.state.layout),
++		            static_cast<uint64_t>(static_cast<VkAccessFlags2>(entry.last.state.access_mask)),
++		            static_cast<uint64_t>(static_cast<VkAccessFlags2>(now.state.access_mask)),
++		            entry.last.subresources, now.subresources);
++		std::fflush(stdout);
++	}
++}
++
++void ImageLog::Touch(const Image& image) {
++	auto* entry = Find(image);
++	if (entry == nullptr) {
++		const auto snapshot = Take(image);
++		m_entries.push_back({&image, snapshot, snapshot, 0});
++		return;
++	}
++	if (m_mode == Mode::Verify) {
++		m_stats.checks++;
++		const auto now = Take(image);
++		if (!(now == entry->last)) {
++			m_stats.mismatches_touch++;
++			Mismatch("at a touch", *entry, now);
++			entry->last = now;
++		}
++	}
++}
++
++void ImageLog::Changed(const Image& image) {
++	auto* entry = Find(image);
++	if (entry == nullptr) {
++		// AdoptState without a transition first: the state before is lost, so the chunk
++		// cannot be checked for this image; recorded as touched and changed.
++		const auto snapshot = Take(image);
++		m_entries.push_back({&image, snapshot, snapshot, 0});
++		entry = &m_entries.back();
++	}
++	entry->last = Take(image);
++	entry->changes++;
++	if (m_ops_first_change == UINT32_MAX) {
++		m_ops_first_change = m_work_ops;
++	}
++}
++
++void ImageLog::Forget(const Image* image) noexcept {
++	for (auto& entry: m_entries) {
++		if (entry.image == image) {
++			entry.image = nullptr;
++			m_stats.forgotten++;
++		}
++	}
++}
++
++void ImageLog::Close() {
++	if (t_current == this) {
++		t_current = nullptr;
++	}
++	m_stats.chunks++;
++	m_stats.work_ops += m_work_ops;
++	m_stats.ops_before_change += std::min(m_work_ops, m_ops_first_change);
++	bool changed = false;
++	for (const auto& entry: m_entries) {
++		if (entry.image == nullptr) {
++			continue;
++		}
++		m_stats.images++;
++		if (entry.changes != 0) {
++			m_stats.changed_images++;
++			m_stats.changes += entry.changes;
++			changed = true;
++		}
++		if (m_mode == Mode::Verify) {
++			m_stats.checks++;
++			const auto now = Take(*entry.image);
++			if (!(now == entry.last)) {
++				m_stats.mismatches_close++;
++				Mismatch("at the chunk's end", entry, now);
++			}
++		}
++	}
++	if (changed) {
++		m_stats.changing_chunks++;
++	}
++	m_entries.clear();
++	MaybePrint();
++}
++
++void ImageLog::MaybePrint() {
++	const auto now = static_cast<uint64_t>(
++	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
++	        .count());
++	if (m_print_ns == 0) {
++		m_print_ns = now;
++		return;
++	}
++	if (now - m_print_ns < 10'000'000'000ull) {
++		return;
++	}
++	m_print_ns    = now;
++	const auto& s = m_stats;
++	const auto& p = m_printed;
++	const auto  chunks   = s.chunks - p.chunks;
++	const auto  work_ops = s.work_ops - p.work_ops;
++	const auto  ratio    = [](uint64_t a, uint64_t b) {
++        return b != 0 ? static_cast<double>(a) / static_cast<double>(b) : 0.0;
++	};
++	std::printf("ImageLog 10s: chunks %" PRIu64 ", %.1f%% change image state; images a chunk %.2f (%.2f changed, "
++	            "%.2f changes); work ops %" PRIu64 ", %.1f%% before the chunk's first change",
++	            chunks, 100.0 * ratio(s.changing_chunks - p.changing_chunks, chunks),
++	            ratio(s.images - p.images, chunks), ratio(s.changed_images - p.changed_images, chunks),
++	            ratio(s.changes - p.changes, chunks), work_ops,
++	            100.0 * ratio(s.ops_before_change - p.ops_before_change, work_ops));
++	if (m_mode == Mode::Verify) {
++		std::printf("; verify %" PRIu64 " checks, %" PRIu64 " unlogged at a touch, %" PRIu64
++		            " at the end, %" PRIu64 " forgotten",
++		            s.checks - p.checks, s.mismatches_touch - p.mismatches_touch,
++		            s.mismatches_close - p.mismatches_close, s.forgotten - p.forgotten);
++	}
++	std::printf("\n");
++	std::fflush(stdout);
++	m_printed = s;
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/image/imageLog.h b/src/graphics/host_gpu/renderer/image/imageLog.h
+new file mode 100644
+index 00000000..991cac72
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/image/imageLog.h
+@@ -0,0 +1,90 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_IMAGELOG_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_IMAGELOG_H_
++
++#include "graphics/host_gpu/graphicContext.h"
++
++#include <cstdint>
++#include <vector>
++
++namespace Libs::Graphics {
++
++class Image;
++
++// Parallel-commit stage 4c (docs/parallel-commit.md): the image-state log of one CP chunk
++// (KYTY_CP_FRAGMENT_OPS). For each image the chunk's commands transition or rely on, the state it
++// found at the first touch (what a worker committing the chunk would have to assume) and the state
++// it left (what the CP would apply in chunk order). Image state is VulkanImageState, per image or
++// per subresource; it changes only in Image::GetBarriers (every transition, uploads included) and
++// Image::AdoptState, which report here, and when an image is created (not yet in any log).
++//
++// KYTY_CP_IMAGE_LOG=1: counts every 10 s (chunks, chunks that change image state, work ops before
++// the first change). =verify: also checks at every touch and at the chunk's end that the image's
++// state is the one the log last recorded, so no change escaped the log (an unlogged change, or one
++// made by another thread). Only the CP thread logs (thread-local log); costless when off.
++class ImageLog {
++public:
++	enum class Mode : uint8_t { Off, Stats, Verify };
++	[[nodiscard]] static Mode ConfiguredMode();
++
++	[[nodiscard]] static ImageLog* Current() noexcept { return t_current; }
++
++	// The CP opens the log with its chunk and closes it at the chunk's edge (sets the current log).
++	void Open();
++	void Close();
++
++	// Before an image's state is read for a transition (GetBarriers, Transit's no-op skip).
++	void Touch(const Image& image);
++	// After an image's state changed (GetBarriers, AdoptState).
++	void Changed(const Image& image);
++	// The image is being destroyed (its entry is no longer checked).
++	void Forget(const Image* image) noexcept;
++	// A draw or dispatch of the chunk ended (counts the work before the first state change).
++	void NoteWorkOp() noexcept { m_work_ops++; }
++
++	struct Snapshot {
++		VulkanImageState state;
++		uint32_t         subresources = 0; // per-subresource states (0: one state)
++		uint64_t         sub_hash     = 0; // of the per-subresource states
++		[[nodiscard]] bool operator==(const Snapshot& other) const noexcept;
++	};
++	[[nodiscard]] static Snapshot Take(const Image& image) noexcept;
++
++private:
++	struct Entry {
++		const Image* image   = nullptr;
++		Snapshot     first;
++		Snapshot     last;
++		uint32_t     changes = 0;
++	};
++	Entry* Find(const Image& image) noexcept;
++	void   Mismatch(const char* where, const Entry& entry, const Snapshot& now);
++	void   MaybePrint();
++
++	static thread_local ImageLog* t_current;
++
++	Mode               m_mode = Mode::Off;
++	std::vector<Entry> m_entries;
++	uint32_t           m_work_ops       = 0;
++	uint32_t           m_ops_first_change = UINT32_MAX; // work ops ended before the first change
++
++	struct Stats {
++		uint64_t chunks             = 0;
++		uint64_t changing_chunks    = 0; // chunks with at least one image state change
++		uint64_t images             = 0; // distinct images per chunk, summed
++		uint64_t changed_images     = 0;
++		uint64_t changes            = 0;
++		uint64_t work_ops           = 0;
++		uint64_t ops_before_change  = 0; // work ops of each chunk before its first change
++		uint64_t checks             = 0; // verify
++		uint64_t mismatches_touch   = 0;
++		uint64_t mismatches_close   = 0;
++		uint64_t forgotten          = 0;
++	};
++	Stats    m_stats;
++	Stats    m_printed;
++	uint64_t m_print_ns = 0;
++};
++
++} // namespace Libs::Graphics
++
++#endif /* EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_IMAGELOG_H_ */
 diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
 index 3ec93a4c..0dc7dd89 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
