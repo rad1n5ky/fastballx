@@ -2,6 +2,16 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-08 – Parallel commit 5a, first slice: dispatch binding plans; written buffers are the dispatch cost
+
+Kyty `KYTY_DRAW_PREP_DISPATCH_PLAN=1` (off by default): draw-prep workers also plan a dispatch's bindings, so the
+existing certificates, verify modes and stages 1-3 cover dispatches. Verify hybrid-run331: 99.9 % of ~1.08 million
+window dispatches per 10 s use a plan, 0 mismatches in ~41 million plan-item checks and ~7.1 million probes.
+A/B/C hybrid-run332-337: ~0.1 ms a frame less dispatch preparation, buffer resolution unchanged. The CP sampler
+(hybrid-run339) shows why: a third of `RebindBuffers` is the side effects of buffers a dispatch writes (GPU-write
+marks, image preserve/disown, invalidation). So 5b (logged GPU-write marks) comes before worker-encoded dispatch
+fragments. Details in `docs/parallel-commit.md`, "Stage 5a, first slice".
+
 ## 2026-12-08 – Parallel commit stage 4c: image-state logs; workers stop at the first transition
 
 Kyty `KYTY_CP_IMAGE_LOG=1|verify` (with chunks on, off by default) logs per CP chunk the image states the chunk

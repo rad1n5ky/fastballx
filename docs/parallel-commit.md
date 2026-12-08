@@ -574,6 +574,43 @@ entry), 5a has to log it too or check it against the CP's own commit in its veri
 
 Next: 5a (commit workers for pure ops).
 
+## Stage 5a, first slice (built, 2026-12-08): dispatch binding plans
+
+Where dispatch time goes (menu, `KYTY_CP_GAP_STATS`, ~4,000 dispatch ops a frame: ~2,600 batched or grouped,
+the rest through the full path): `disp.rebind` (buffer resolution) 1.4 ms a frame, `disp.other` (batching,
+grouping, the rest of the handler) 1.35 ms, `disp.emit` 0.45, `disp.bind` (prepare bindings) 0.4, program 0.2.
+The player's wide-shot capture (cap-20261208-010442): dispatches ~9.6 ms a frame of a 27-ms CP frame, of it
+`disp.other` 3.8, `disp.rebind` 2.9, `disp.program` 1.1, `disp.emit` 1.0, `disp.bind` 0.8.
+
+What changed (Kyty, `KYTY_DRAW_PREP_DISPATCH_PLAN=1`, off by default; needs `KYTY_DRAW_PREP_DISPATCH` and
+`KYTY_DRAW_PREP_BINDINGS`, both on in the preset): the worker that prepares a dispatch's program also plans its
+compute stage's bindings (`ComputeDispatchBindingPlan`, `plan.vertex`): V# ranges and their probes, user data,
+samplers, texture hashes, the same `PlanStage` the draws use. `DispatchDirect` and `DispatchIndirect` activate
+the plan when `ValidateDispatch` accepts the preparation and pass it to `PrepareBindings`, so every existing
+certificate and verify mode applies to dispatches, and stages 1-3 (probes, worker stream copies, worker hits)
+reach dispatch bindings. A "DispatchPlan" line every 10 s: dispatches committed from the window, with a plan,
+used, and the plan-item verify totals.
+
+Evidence (menu):
+- Verify, hybrid-run331 (`KYTY_DRAW_PREP_BINDINGS_VERIFY=1 KYTY_BINDING_PROBE=verify`): ~1.08 million window
+  dispatches per 10 s, **99.9 % with a plan, all used**; ~41 million plan-item checks per 10 s (draws and
+  dispatches), **0 mismatches**; probes ~7.1 million per 10 s (6.5 million draws only, hybrid-run261), **0
+  mismatches, 0 races**.
+- A/B/C/A/B/C (hybrid-run332-337, A = worker stream + hits, B = A + dispatch plans, C = all off):
+  `disp.bind` 0.37-0.41 / **0.29-0.31** / 0.39-0.41 ms a frame; `disp.rebind` 1.28-1.44 in all three;
+  dispatches a frame 3.54-3.92 / 3.65-3.88 / 3.69-3.86 ms. The plan takes ~0.1 ms of preparation off the CP;
+  buffer resolution does not move, as stage 3 found for draws.
+- Why `disp.rebind` does not move (CP sampler, hybrid-run339, B): `RebindBuffers` is 42 % of `DispatchDirect`.
+  Inside it, a third is the side effects of **written** buffers: the GPU-write mark (`NoteBufferContentWrite`,
+  15 %, its largest leaf), `PreserveImagesForGpuWrite`, image lookups and `Image::DisownBytes`,
+  `InvalidateMemoryFromGPU`, `IsGpuOwned`, `ResolveWrittenRanges`; buffer syncs another ~10 %; memo lookups,
+  the part probes answer, are small. Nearly every dispatch writes a buffer.
+
+What this means for the next slice: a worker can only take a dispatch off the CP once its written-buffer effects
+are logged and applied in order (5b's GPU-write logs), so 5b moves ahead of worker-encoded dispatch fragments.
+The write marks are also the largest single CP cost a dispatch has, so the log has to be cheaper to apply than
+the marks are to make today (batched per chunk, one tracker transition per range instead of one per binding).
+
 ## Alternative kept in view
 
 The mirror bindings of A1 (big-gains-plan.md) would delete most of the buffer-cache work instead of spreading it.

@@ -9825,7 +9825,7 @@ index 00000000..65f353b3
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHGROUP_H_
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.cpp b/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.cpp
-index 641b4d37..7fbc0703 100644
+index 641b4d37..5df6b832 100644
 --- a/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.cpp
 +++ b/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.cpp
 @@ -3,11 +3,13 @@
@@ -9842,7 +9842,15 @@ index 641b4d37..7fbc0703 100644
  #include "graphics/host_gpu/renderer/cache/samplerCache.h"
  #include "graphics/host_gpu/renderer/cache/textureCache.h"
  #include "graphics/host_gpu/renderer/colorRenderTarget.h"
-@@ -94,6 +96,32 @@ bool PlanRanges(const CompiledShaderInfo& program, const ResourceSnapshot& resou
+@@ -28,6 +30,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <bit>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <string_view>
+@@ -94,6 +97,32 @@ bool PlanRanges(const CompiledShaderInfo& program, const ResourceSnapshot& resou
  	return true;
  }
  
@@ -9875,19 +9883,112 @@ index 641b4d37..7fbc0703 100644
  // PrepareBindings' shader data after RebindBuffers' reset and fields (offsets not packed yet).
  bool PlanShaderData(const CompiledShaderInfo& program, const ResourceSnapshot& resources,
                      std::vector<uint32_t>& shader_data, bool& mip_stats_active) {
-@@ -583,6 +611,10 @@ void ComputeBindingPlan(const BindingPlanContext& context, const RegisterSnapsho
- 			stage.ranges_valid = PlanRanges(program, data, stage);
- 			if (!stage.ranges_valid) {
- 				Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepBindingAbstainRanges);
-+			} else if (context.buffers != nullptr &&
-+			           (BindingProbeMode::Get() != 0 || context.buffers->GetWorkerStream() != nullptr ||
-+			            context.buffers->WorkerHits() != 0)) {
-+				PlanProbes(*context.buffers, program, stage);
- 			}
- 		}
- 		if (BindingPartEnabled(parts, BindingPart::UserData)) {
+@@ -556,6 +585,67 @@ void PrefetchBindingPipeline(const BindingPlanContext& context, const RegisterSn
+ 	PlanPipeline(context, registers, index_args, prepared, plan, true);
+ }
+ 
++// One stage's plan: V# ranges (and their probes), user data, samplers, texture memo hashes.
++static void PlanStage(const BindingPlanContext& context, uint32_t parts,
++                      const CompiledShaderInfo& program, const ResourceSnapshot& data,
++                      StagePlan& stage) {
++	if (BindingPartEnabled(parts, BindingPart::Buffers)) {
++		stage.ranges_valid = PlanRanges(program, data, stage);
++		if (!stage.ranges_valid) {
++			Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepBindingAbstainRanges);
++		} else if (context.buffers != nullptr &&
++		           (BindingProbeMode::Get() != 0 || context.buffers->GetWorkerStream() != nullptr ||
++		            context.buffers->WorkerHits() != 0)) {
++			PlanProbes(*context.buffers, program, stage);
++		}
++	}
++	if (BindingPartEnabled(parts, BindingPart::UserData)) {
++		stage.shader_data_valid = PlanShaderData(program, data, stage.shader_data, stage.mip_stats_active);
++	}
++	if (BindingPartEnabled(parts, BindingPart::Samplers)) {
++		stage.samplers_valid = PlanSamplers(*context.samplers, program, data, stage);
++	}
++	// The memo part needs the hashes too (a run finds its entries by them).
++	const bool memo = BindingPartEnabled(parts, BindingPart::TextureMemo) &&
++	                  context.texture_memo != nullptr && TextureBindingMemo::Enabled();
++	if (BindingPartEnabled(parts, BindingPart::Textures) || memo) {
++		stage.texture_hashes_valid =
++		    PlanTextureHashes(program, data, memo ? context.texture_memo : nullptr, stage);
++		stage.texture_tags_valid = stage.texture_tags_valid && stage.texture_hashes_valid;
++	}
++}
++
++bool DispatchPlanEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_DRAW_PREP_DISPATCH_PLAN");
++		const bool  on    = value != nullptr && std::strcmp(value, "1") == 0;
++		if (on) {
++			std::printf("Kyty draw-prep: dispatch binding plans on (KYTY_DRAW_PREP_DISPATCH_PLAN)\n");
++			std::fflush(stdout);
++		}
++		return on;
++	}();
++	return enabled;
++}
++
++void ComputeDispatchBindingPlan(const BindingPlanContext& context, const PreparedDraw& prepared,
++                                BindingPlan& plan) {
++	plan.Reset();
++	const auto parts = BindingParts();
++	if (parts == 0 || !prepared.ok || prepared.compute_info.stage.program == nullptr ||
++	    !DispatchPlanEnabled()) {
++		return;
++	}
++	Profiler::ScopedFrameWait wait(Profiler::FrameWait::DrawPrepBindingPlan);
++	plan.parts = parts;
++	// Read before the first clamp: unchanged at commit, every clamp below answers the same then.
++	plan.vm_generation = LibKernel::Memory::VirtualRangesGeneration();
++	PlanStage(context, parts, *prepared.compute_info.stage.program, prepared.compute_prep.resources,
++	          plan.vertex);
++	plan.valid = true;
++	Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepBindingPlans);
++}
++
+ void ComputeBindingPlan(const BindingPlanContext& context, const RegisterSnapshot& registers,
+                         const DrawIndexArgs* index_args, const PreparedDraw& prepared,
+                         BindingPlan& plan) {
+@@ -577,33 +667,9 @@ void ComputeBindingPlan(const BindingPlanContext& context, const RegisterSnapsho
+ 	if (prepared.pixel_active && pixel_program == nullptr) {
+ 		return;
+ 	}
+-	const auto plan_stage = [&](const CompiledShaderInfo& program, const ResourceSnapshot& data,
+-	                            StagePlan& stage) {
+-		if (BindingPartEnabled(parts, BindingPart::Buffers)) {
+-			stage.ranges_valid = PlanRanges(program, data, stage);
+-			if (!stage.ranges_valid) {
+-				Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepBindingAbstainRanges);
+-			}
+-		}
+-		if (BindingPartEnabled(parts, BindingPart::UserData)) {
+-			stage.shader_data_valid =
+-			    PlanShaderData(program, data, stage.shader_data, stage.mip_stats_active);
+-		}
+-		if (BindingPartEnabled(parts, BindingPart::Samplers)) {
+-			stage.samplers_valid = PlanSamplers(*context.samplers, program, data, stage);
+-		}
+-		// The memo part needs the hashes too (a run finds its entries by them).
+-		const bool memo = BindingPartEnabled(parts, BindingPart::TextureMemo) &&
+-		                  context.texture_memo != nullptr && TextureBindingMemo::Enabled();
+-		if (BindingPartEnabled(parts, BindingPart::Textures) || memo) {
+-			stage.texture_hashes_valid =
+-			    PlanTextureHashes(program, data, memo ? context.texture_memo : nullptr, stage);
+-			stage.texture_tags_valid = stage.texture_tags_valid && stage.texture_hashes_valid;
+-		}
+-	};
+-	plan_stage(vertex_program, vertex_data, plan.vertex);
++	PlanStage(context, parts, vertex_program, vertex_data, plan.vertex);
+ 	if (pixel_program != nullptr) {
+-		plan_stage(*pixel_program, pixel_data, plan.pixel);
++		PlanStage(context, parts, *pixel_program, pixel_data, plan.pixel);
+ 	}
+ 
+ 	// KYTY_LOD_STATS_PLAIN_VARIANT=on: ExecutePreparedDraw's choice of the plain pixel program
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.h b/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.h
-index 754a3eb6..2f313153 100644
+index 754a3eb6..aa909c14 100644
 --- a/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.h
 +++ b/src/graphics/host_gpu/renderer/drawPrep/bindingPlan.h
 @@ -1,6 +1,7 @@
@@ -9928,6 +10029,23 @@ index 754a3eb6..2f313153 100644
  };
  
  // The plan of a draw whose preparation succeeded (prepared.ok), on the preparing thread, from the
+@@ -231,6 +239,16 @@ struct BindingPlanContext {
+ void ComputeBindingPlan(const BindingPlanContext& context, const RegisterSnapshot& registers,
+                         const DrawIndexArgs* index_args, const PreparedDraw& prepared,
+                         BindingPlan& plan);
++// KYTY_DRAW_PREP_DISPATCH_PLAN=1 (parallel commit 5a, off by default; needs KYTY_DRAW_PREP_DISPATCH
++// and KYTY_DRAW_PREP_BINDINGS): a dispatch's preparing thread also plans its compute stage's
++// bindings, in `plan.vertex` (V# ranges and their probes, user data, samplers, texture hashes), as a
++// draw's does. DispatchDirect and DispatchIndirect pass it to PrepareBindings when the preparation
++// validated; the same certificates and verify modes apply.
++[[nodiscard]] bool DispatchPlanEnabled();
++// The plan of a dispatch whose preparation succeeded, on the preparing thread. Leaves the plan
++// invalid when a switch is off or the preparation failed.
++void ComputeDispatchBindingPlan(const BindingPlanContext& context, const PreparedDraw& prepared,
++                                BindingPlan& plan);
+ // The engine, after committing a draw that had a valid plan: whether the draw used it
+ // (DrawPrepBindingPlansUsed) or dropped it (DrawPrepBindingPlansDropped).
+ void CountCommittedPlan(bool used);
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
 index 08eae437..fa54b020 100644
 --- a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
@@ -10256,7 +10374,7 @@ index a761344d..79de96d7 100644
  #if defined(_M_X64) || defined(__x86_64__)
  	return __rdtsc();
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
-index e207ee4e..4c298095 100644
+index e207ee4e..b9d74279 100644
 --- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
 +++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
 @@ -89,16 +89,7 @@ Failure FromReadFailure(ReadFailure failure) {
@@ -10324,7 +10442,18 @@ index e207ee4e..4c298095 100644
  }
  
  bool SamePrep(const PipelineCache::StagePrep& a, const PipelineCache::StagePrep& b) {
-@@ -1085,9 +1100,10 @@ void PrepareSlot(PipelineCache& pipeline_cache, Engine::Slot& slot, bool exact)
+@@ -1060,6 +1075,10 @@ void HashForRepeatTrace(Engine::Slot& slot) {
+ // After Prepare, on the preparing thread (KYTY_DRAW_PREP_BINDINGS): the slot's binding plan.
+ void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context) {
+ 	if (slot.kind == DrawKind::Dispatch) {
++		// KYTY_DRAW_PREP_DISPATCH_PLAN: the compute stage's plan (parallel commit 5a).
++		if (BindingParts() != 0 && DispatchPlanEnabled()) {
++			ComputeDispatchBindingPlan(context, slot.prepared, slot.plan);
++		}
+ 		return;
+ 	}
+ 	if (context.pipelines->PipelinePrefetchEnabled()) {
+@@ -1085,9 +1104,10 @@ void PrepareSlot(PipelineCache& pipeline_cache, Engine::Slot& slot, bool exact)
  }
  
  BindingPlanContext MakeBindingPlanContext(RenderContext& renderer) {
@@ -10337,6 +10466,79 @@ index e207ee4e..4c298095 100644
  }
  
  // The DrawPrep#k thread's number k (0 on other threads): its busy time is FrameWait
+@@ -1640,6 +1660,46 @@ uint64_t Engine::PublishDispatch(const DispatchArgs& args, const HW::Context& co
+ 	return position;
+ }
+ 
++// KYTY_DRAW_PREP_DISPATCH_PLAN: every 10 s (GPU thread) the dispatches committed from the window,
++// how many had a plan, how many used it (preparation validated), and the plan-item verify totals.
++static void NoteDispatchPlan(bool offered, bool used) {
++	struct Counts {
++		uint64_t dispatches = 0;
++		uint64_t offered    = 0;
++		uint64_t used       = 0;
++		uint64_t checks     = 0;
++		uint64_t mismatches = 0;
++	};
++	static Counts   counts;
++	static uint64_t print_ns = 0;
++	counts.dispatches++;
++	counts.offered += offered ? 1u : 0u;
++	counts.used += used ? 1u : 0u;
++	if ((counts.dispatches & 4095u) != 0 && print_ns != 0) {
++		return; // the clock is read every 4,096 dispatches
++	}
++	const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                           std::chrono::steady_clock::now().time_since_epoch())
++	                                           .count());
++	if (print_ns == 0) {
++		print_ns = now;
++		return;
++	}
++	if (now - print_ns < 10'000'000'000ull) {
++		return;
++	}
++	print_ns          = now;
++	auto&      totals = GetBindingTotals();
++	const auto checks = totals.verify_checks.load(std::memory_order_relaxed);
++	const auto bad    = totals.verify_mismatches.load(std::memory_order_relaxed);
++	std::printf("DispatchPlan 10s: %" PRIu64 " window dispatches, %" PRIu64 " with a plan, %" PRIu64
++	            " used; plan verify (draws and dispatches) %" PRIu64 " checks, %" PRIu64 " mismatches\n",
++	            counts.dispatches, counts.offered, counts.used, checks - counts.checks,
++	            bad - counts.mismatches);
++	std::fflush(stdout);
++	counts = {0, 0, 0, checks, bad};
++}
++
+ void Engine::ExecuteDispatch(uint64_t position, const std::function<void()>& dispatch) {
+ 	EXIT_IF(!GuestGpu::IsGpuThread());
+ 	EXIT_IF(m_workers == nullptr || m_workers->window.Empty() ||
+@@ -1648,12 +1708,25 @@ void Engine::ExecuteDispatch(uint64_t position, const std::function<void()>& dis
+ 	auto& executor = m_renderer.GetRenderExecutor();
+ 	EXIT_IF(slot.kind != DrawKind::Dispatch);
+ 	executor.m_prepared_dispatch = &slot.prepared;
++	// KYTY_DRAW_PREP_DISPATCH_PLAN: offered with the preparation; the dispatch activates it when the
++	// preparation validates (RenderExecutor::TakeDispatchPlan).
++	executor.m_binding_plan        = slot.plan.valid ? &slot.plan : nullptr;
++	executor.m_binding_plan_active = false;
+ 	dispatch();
+ 	if (executor.m_prepared_dispatch != nullptr) {
+ 		// The dispatch returned before its program lookup (no shader, zero groups).
+ 		executor.m_prepared_dispatch = nullptr;
+ 		g_totals.dispatch_unused.fetch_add(1, std::memory_order_relaxed);
+ 	}
++	if (DispatchPlanEnabled()) {
++		NoteDispatchPlan(slot.plan.valid, executor.m_binding_plan_active);
++	}
++	if (slot.plan.valid) {
++		CountCommittedPlan(executor.m_binding_plan_active);
++		slot.plan.Reset();
++	}
++	executor.m_binding_plan        = nullptr;
++	executor.m_binding_plan_active = false;
+ 	m_workers->window.Retire();
+ }
+ 
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
 index d34b4520..71ae8812 100644
 --- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
@@ -13484,16 +13686,17 @@ index 616078de..c63d9921 100644
  	uint64_t      m_run_key            = 0;     // the committed draw's structure key (the engine)
  	uint64_t      m_run_targets_key    = 0;     // and its registers' part (KYTY_DRAW_RUN_TARGETS)
 diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
-index 94444cce..0fdbb0ae 100644
+index 94444cce..a0b9ebd7 100644
 --- a/src/graphics/host_gpu/renderer/renderCompute.cpp
 +++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
-@@ -12,10 +12,13 @@
+@@ -12,10 +12,14 @@
  #include "graphics/guest_gpu/graphicsRun.h"
  #include "graphics/guest_gpu/hardwareContext.h"
  #include "graphics/guest_gpu/pm4.h"
 +#include "graphics/host_gpu/faultCost.h"
  #include "graphics/host_gpu/graphicContext.h"
  #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
++#include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
  #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
  #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
 +#include "graphics/host_gpu/renderer/dispatchBatch.h"
@@ -13501,7 +13704,7 @@ index 94444cce..0fdbb0ae 100644
  #include "graphics/host_gpu/renderer/image/imageInfo.h"
  #include "graphics/host_gpu/renderer/passTrace.h"
  #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
-@@ -23,6 +26,7 @@
+@@ -23,6 +27,7 @@
  #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
  #include "graphics/host_gpu/renderer/render.h"
  #include "graphics/host_gpu/renderer/renderContext.h"
@@ -13509,7 +13712,7 @@ index 94444cce..0fdbb0ae 100644
  #include "graphics/host_gpu/vulkanCommon.h"
  #include "graphics/shader/recompiler/CodegenOptions.h"
  #include "graphics/shader/recompiler/ir/ShaderIR.h"
-@@ -36,6 +40,8 @@
+@@ -36,6 +41,8 @@
  #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
  
  #include <algorithm>
@@ -13518,7 +13721,7 @@ index 94444cce..0fdbb0ae 100644
  #include <tuple>
  #include <array>
  #include <atomic>
-@@ -100,6 +106,395 @@ static void CountDispatchOverlap(bool unordered, bool enabled) {
+@@ -100,6 +107,395 @@ static void CountDispatchOverlap(bool unordered, bool enabled) {
  	PrintDispatchOverlap(enabled);
  }
  
@@ -13914,7 +14117,7 @@ index 94444cce..0fdbb0ae 100644
  static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
                                   GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
  	for (uint32_t i = 0; i < sources.size(); ++i) {
-@@ -365,7 +760,8 @@ bool OrderedAppendSplitEnabled() {
+@@ -365,7 +761,8 @@ bool OrderedAppendSplitEnabled() {
  
  void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                      uint32_t thread_group_x, uint32_t thread_group_y,
@@ -13924,7 +14127,7 @@ index 94444cce..0fdbb0ae 100644
  	KYTY_GPU_OP_SITE("dispatch");
  	// KYTY_CP_GAP_STATS: this scope's phases (drawPrep/cpGaps.h).
  	const CpGaps::Scope gap(CpGaps::Cat::DispatchOp);
-@@ -389,7 +785,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -389,7 +786,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  		return;
  	}
  
@@ -13940,7 +14143,7 @@ index 94444cce..0fdbb0ae 100644
  	// KYTY_DRAW_RUN: a dispatch ends the run of the draws before it (drawPrep/drawRun.h).
  	BeginDrawRun();
  	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
-@@ -445,7 +849,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -445,14 +850,17 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  			    cs_regs, sh_regs, serial_info, *serial_prep);
  			(void)DrawPrep::VerifyDispatch(*prepared, serial_program, serial_info, *serial_prep);
  		}
@@ -13949,7 +14152,17 @@ index 94444cce..0fdbb0ae 100644
  		input_info                 = prepared->compute_info;
  		input_info.stage.resources = &m_compute_prep.resources;
  		compute_program            = prepared->compute_program;
-@@ -466,6 +870,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
++		ActivateBindingPlan(); // KYTY_DRAW_PREP_DISPATCH_PLAN: the plan describes this program
+ 	} else {
+ 		compute_program = m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info,
+ 		                                                                 m_compute_prep);
+ 	}
++	// The dispatch's binding plan (parallel commit 5a), when its preparation validated.
++	auto* const stage_plan = m_binding_plan_active ? &m_binding_plan->vertex : nullptr;
+ 	CpGaps::Phase(CpGaps::Cat::DispatchOp);
+ 	if (!compute_program) {
+ 		// Temporary until RT is implemented.
+@@ -466,6 +874,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  
  	const auto& program   = *input_info.stage.program;
  	const auto& resources = *input_info.stage.resources;
@@ -13975,7 +14188,7 @@ index 94444cce..0fdbb0ae 100644
  	// A recorded metadata clear consumes the dispatch unless KYTY_COMPUTE_META_CLEAR_DISPATCH keeps
  	// its guest writes (upstream 01ce97388).
  	if (UpdateComputeMetaClears(input_info, buffer) && !ComputeMetaClearDispatchEnabled()) {
-@@ -477,6 +900,19 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -477,6 +904,19 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  		ResetBindings();
  		return;
  	}
@@ -13995,7 +14208,16 @@ index 94444cce..0fdbb0ae 100644
  
  	if (use_thread_dimensions) {
  		const uint32_t old_x = thread_group_x;
-@@ -520,6 +956,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -510,7 +950,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	auto& pipeline = *pipeline_or_null;
+ 	auto& bindings = m_compute_bindings;
+ 	CpGaps::Phase(CpGaps::Cat::DispatchBind);
+-	PrepareBindings(input_info.stage, bindings);
++	PrepareBindings(input_info.stage, bindings, stage_plan);
+ 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
+ 		// The requested thread extents initialize EXEC (upstream e4aca7a60).
+ 		std::copy(std::begin(input_info.dispatch_threads_num),
+@@ -520,6 +960,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	// The native dispatch size bounds workgroup ids for write-range proofs.
  	bindings.dispatch_groups     = {thread_group_x, thread_group_y, thread_group_z};
  	bindings.has_dispatch_groups = true;
@@ -14021,7 +14243,7 @@ index 94444cce..0fdbb0ae 100644
  	FindBuffers(bindings);
  	CpGaps::Phase(CpGaps::Cat::DispatchBda);
  	if (program.info.uses_dma) {
-@@ -543,6 +998,67 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -543,6 +1002,67 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	BindComputeLds(input_info, bindings, input_info.workgroup_counts);
  	m_rebind_epoch = m_context.GetBufferCache().UnregisterEpoch();
  	RebindBuffers(bindings);
@@ -14089,7 +14311,7 @@ index 94444cce..0fdbb0ae 100644
  	// KYTY_REBIND_AFTER_JOIN: a later binding's lookup joined a buffer an earlier one resolved.
  	if (RebindAfterJoinEnabled()) {
  		auto& cache = m_context.GetBufferCache();
-@@ -560,6 +1076,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -560,6 +1080,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	// transitions and dependencies are batched); the dispatch goes through Sink(), which records
  	// them first as one barrier, exactly as Handle() did.
  	buffer.BeginEmission();
@@ -14098,7 +14320,7 @@ index 94444cce..0fdbb0ae 100644
  	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
  	               std::span {&descriptor_stage, 1u});
  	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
-@@ -579,6 +1097,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -579,6 +1101,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	const bool overlap_enabled = DispatchOverlapEnabled();
  	const bool overlap         = buffer.TakeDispatchOverlap(no_overlap, overlap_enabled);
  	CountDispatchOverlap(overlap, overlap_enabled);
@@ -14109,7 +14331,7 @@ index 94444cce..0fdbb0ae 100644
  	if (has_storage_writes && !(overlap && overlap_enabled)) {
  		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
  		// while allowing the queue to execute asynchronously.
-@@ -676,9 +1198,16 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -676,9 +1202,16 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
  	// The removed host fence also ordered read-only dispatches before later writers.
  	ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
  	buffer.NoteGuestDispatch(no_overlap);
@@ -14126,7 +14348,7 @@ index 94444cce..0fdbb0ae 100644
  	// A proven uniform buffer fill leaves a known value (e.g. DCC fast-clear codes). Recording
  	// it lets consumers skip reading the range back while nothing else writes it.
  	{
-@@ -779,7 +1308,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+@@ -779,14 +1312,17 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
  			    cs_regs, buffer.GetRegisters().GetShaderRegisters(), serial_info, *serial_prep);
  			(void)DrawPrep::VerifyDispatch(*prepared, serial_program, serial_info, *serial_prep);
  		}
@@ -14135,7 +14357,17 @@ index 94444cce..0fdbb0ae 100644
  		input_info                 = prepared->compute_info;
  		input_info.stage.resources = &m_compute_prep.resources;
  		compute_program            = prepared->compute_program;
-@@ -801,6 +1330,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
++		ActivateBindingPlan(); // KYTY_DRAW_PREP_DISPATCH_PLAN: the plan describes this program
+ 	} else {
+ 		compute_program = m_context.GetPipelineCache().GetComputeProgram(
+ 		    cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info, m_compute_prep);
+ 	}
++	// The dispatch's binding plan (parallel commit 5a), when its preparation validated.
++	auto* const stage_plan = m_binding_plan_active ? &m_binding_plan->vertex : nullptr;
+ 	CpGaps::Phase(CpGaps::Cat::DispatchPipeline);
+ 	if (!compute_program) {
+ 		// Temporary until RT is implemented.
+@@ -801,8 +1337,11 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
  	}
  	auto& pipeline = *pipeline_or_null;
  	auto& bindings = m_compute_bindings;
@@ -14143,9 +14375,12 @@ index 94444cce..0fdbb0ae 100644
 +		FaultCost::WriteWatchSetShader(input_info.stage.program->shader_hash);
 +	}
  	CpGaps::Phase(CpGaps::Cat::DispatchBind);
- 	PrepareBindings(input_info.stage, bindings);
+-	PrepareBindings(input_info.stage, bindings);
++	PrepareBindings(input_info.stage, bindings, stage_plan);
  	// GPU-produced dispatch arguments: workgroup ids stay unbounded for write-range proofs.
-@@ -849,6 +1381,8 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	bindings.has_dispatch_groups = false;
+ 	FindBuffers(bindings);
+@@ -849,6 +1388,8 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
  	PreparedBindings* descriptor_stage = &bindings;
  	// Emission safe point (see DispatchDirect).
  	buffer.BeginEmission();
