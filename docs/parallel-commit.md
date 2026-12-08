@@ -4,7 +4,8 @@ Status 2026-12-08: stage 0 (measurement), stage 1 (worker-readable binding memo 
 mode), stage 2 (stream copies on the workers, `KYTY_WORKER_STREAM`) and the first part of stage 3 (memo hits,
 `KYTY_WORKER_HITS`) built, off by default; see their sections. The concrete plan for stages 4-5 is in "Stages 4-5:
 the concrete plan"; 4a (fragments), 4b (chunk edges, `KYTY_CP_FRAGMENT_OPS`) and 4c (image-state logs,
-`KYTY_CP_IMAGE_LOG`) built, off by default. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
+`KYTY_CP_IMAGE_LOG`) built, off by default; 5a's first slice (dispatch binding plans,
+`KYTY_DRAW_PREP_DISPATCH_PLAN`) and 5b's first slice (the GPU-write log, `KYTY_GPU_WRITE_LOG`) built, off by default. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
 (wide shot) and cap-20261205-213650 (substitution screen) of hybrid-run256-user, CP sampler profile
 (`tools/cp_profile.py`), menu commit steps of hybrid-run254 (`KYTY_CP_COMMIT_STATS=steps`).
 
@@ -610,6 +611,46 @@ What this means for the next slice: a worker can only take a dispatch off the CP
 are logged and applied in order (5b's GPU-write logs), so 5b moves ahead of worker-encoded dispatch fragments.
 The write marks are also the largest single CP cost a dispatch has, so the log has to be cheaper to apply than
 the marks are to make today (batched per chunk, one tracker transition per range instead of one per binding).
+
+## Stage 5b, first slice (built, 2026-12-08): the GPU-write log
+
+Measured first (menu, diagnostics build `work/kyty-build-diag`, hybrid-run341,
+`KYTY_BUFFER_LOOKUP_STATS=keys`, which now also counts written ranges per recording):
+- Writable storage bindings ~67,000 a second, about 0.6 ms of CP time a frame (diagnostics build): formatted
+  writable bindings 48,000/s at 0.33 µs (the written-epoch memo never takes them), written-epoch hits 10,600/s at
+  0.41 µs, full written path 3,400/s at 1.05 µs, narrowed (write-range proof) 4,700/s at 1.5 µs; image
+  invalidation 50 ns a binding (almost always the no-image skip); write-range resolution another 0.1 ms.
+- Their written ranges: ~96 a recording; 39 % repeat a range the same recording already wrote, 1 % first-in-tick
+  ranges the previous recording had.
+- For comparison, the largest binding cost is not on the written side: read misses copied into the stream ring
+  (258,000/s at 0.48 µs, ~2 ms a frame in that build), which is stage 2's ground.
+
+What changed (Kyty, `KYTY_GPU_WRITE_LOG=1` or `verify`, off by default): `WriteTickLog` (`writeTickMap.h`) in
+front of the buffer cache's write-tick map. Every GPU-write mark (`NoteBufferContentWrite`, all callers) notes its
+range with the recording's tick; the log keeps the tick's distinct ranges in a vector (a 1,024-slot table drops
+exact repeats) and assigns them to the `std::map` once: at the first read (side readbacks, shared buffers, eager
+publication: `MaxTick`), at a prune, or when the tick changes. Within one tick the order of the notes cannot matter
+(they all assign the same tick, and ticks only grow), so every read sees the map eager assignment would have made.
+`verify` keeps an eagerly assigned map beside it and compares every read. This is the structure a commit worker
+hands the CP for its chunk: ranges noted off the CP and applied in chunk order. A "GpuWriteLog 10s" line: marks,
+repeats dropped, ranges assigned, batches, map size, verify checks and mismatches.
+
+Evidence:
+- `memory_tracker_tests`: `TestWriteTickLogModel` (40,000 random notes, ticks, prunes and reads, both modes)
+  against an eagerly assigned map: same answers, same entries.
+- Verify, hybrid-run342 (menu): ~104,000 marks a second (every source, not only storage bindings), **9 %** exact
+  repeats in their recording (the 39 % above is storage bindings alone), ~100 ranges a batch, map 290-434 entries;
+  ~2,600 read checks per 10 s, **0 mismatches**.
+- A/B/A/B (hybrid-run343-346, menu, `KYTY_CP_GAP_STATS=1`, log on / off): `disp.rebind` 1.30-1.37 / 1.36-1.41 ms
+  a frame, about 0.04 ms less with the log; CP wall 16.74-16.94 / 16.92-17.08 ms. A small gain, as expected from
+  9 % repeats: the batching itself saves little, because the folded ranges still take one map update each.
+
+What this leaves for 5b's next slice: the log is the hand-off, but a worker that commits a written binding still
+needs the binding's buffer and a certificate that its synchronization would do nothing. The written-epoch memo
+holds exactly that (signature, structure epoch, removal stamp; `ObtainWrittenEpoch`), but only the CP reads it
+today. Next: a sequence word per written-epoch slot (as the binding memo got in stage 1), a worker probe of written
+bindings, and a verify mode comparing it with the CP's decision. Narrowed bindings are keyed by their write ranges,
+which only the CP resolves today (`ResolveWrittenRanges`), so the probe covers whole written bindings first.
 
 ## Alternative kept in view
 

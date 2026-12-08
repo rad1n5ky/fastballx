@@ -2,6 +2,17 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-08 – Parallel commit 5b, first slice: the GPU-write log
+
+Kyty `KYTY_GPU_WRITE_LOG=1` (off by default): the buffer cache's write-tick marks are batched per recording
+(`WriteTickLog`), exact repeats dropped, and assigned to the map at the first read or tick change. Every read
+sees the map eager assignment gives. Model test in `memory_tracker_tests`; verify hybrid-run342: 0 mismatches,
+~104,000 marks a second, only 9 % exact repeats within a recording. A/B/A/B hybrid-run343-346 (menu): buffer
+resolution of dispatches ~0.04 ms a frame less. Small on its own; it is the hand-off for commit workers. The
+diagnostics build (hybrid-run341) put writable storage bindings at ~0.6 ms a frame and read misses copied to the
+stream ring at ~2 ms a frame, the larger binding cost. Next 5b slice: worker probes of written bindings against
+the written-epoch memo (`docs/parallel-commit.md`, "Stage 5b, first slice").
+
 ## 2026-12-08 – Parallel commit 5a, first slice: dispatch binding plans; written buffers are the dispatch cost
 
 Kyty `KYTY_DRAW_PREP_DISPATCH_PLAN=1` (off by default): draw-prep workers also plan a dispatch's bindings, so the
