@@ -5,7 +5,8 @@ mode), stage 2 (stream copies on the workers, `KYTY_WORKER_STREAM`) and the firs
 `KYTY_WORKER_HITS`) built, off by default; see their sections. The concrete plan for stages 4-5 is in "Stages 4-5:
 the concrete plan"; 4a (fragments), 4b (chunk edges, `KYTY_CP_FRAGMENT_OPS`) and 4c (image-state logs,
 `KYTY_CP_IMAGE_LOG`) built, off by default; 5a's first slice (dispatch binding plans,
-`KYTY_DRAW_PREP_DISPATCH_PLAN`) and 5b's first slice (the GPU-write log, `KYTY_GPU_WRITE_LOG`) built, off by default. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
+`KYTY_DRAW_PREP_DISPATCH_PLAN`) and 5b's first two slices (the GPU-write log, `KYTY_GPU_WRITE_LOG`; worker probes of written bindings,
+`KYTY_WRITTEN_PROBE`) built, off by default. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
 (wide shot) and cap-20261205-213650 (substitution screen) of hybrid-run256-user, CP sampler profile
 (`tools/cp_profile.py`), menu commit steps of hybrid-run254 (`KYTY_CP_COMMIT_STATS=steps`).
 
@@ -651,6 +652,47 @@ holds exactly that (signature, structure epoch, removal stamp; `ObtainWrittenEpo
 today. Next: a sequence word per written-epoch slot (as the binding memo got in stage 1), a worker probe of written
 bindings, and a verify mode comparing it with the CP's decision. Narrowed bindings are keyed by their write ranges,
 which only the CP resolves today (`ResolveWrittenRanges`), so the probe covers whole written bindings first.
+
+## Stage 5b, second slice (built, 2026-12-08): workers probe written bindings
+
+What changed (Kyty, `KYTY_WRITTEN_PROBE=verify` or `exit`, off by default; needs the written-epoch memo,
+`ASTROHYBRID_COMMIT_EPOCH_FASTPATH`, on in `hybrid-env.cmd`):
+- Each written-epoch memo slot has a sequence word. `RecordWrittenEpoch` writes the slot as a seqlock (odd from the
+  invalidation to the end, every field stored atomically) and now also keeps the binding itself (buffer pointer and
+  offset), so a reader needs neither the slot vector nor the CP. Always on; a few thousand records a second, two
+  extra plain stores each.
+- `BufferCache::ProbeWrittenBinding` (any thread, changes nothing): `ObtainWrittenEpoch`'s inputs in its order
+  (structure epoch, removal stamp, a consistent tracker snapshot with its signature, then the slot through its
+  sequence word). A record whose certificate holds is a `WrittenHit` carrying the certificate (signature, structure
+  epoch, removal stamp, the key's caller buffer id) and the binding; otherwise `WrittenMiss`, or `Abstain` (a slot
+  being rewritten, a tracker lock).
+- The draw-prep workers probe every whole writable binding (not formatted, no raw image sync) of the draws and
+  dispatches they plan (`PlanProbes`; dispatches need `KYTY_DRAW_PREP_DISPATCH_PLAN=1`). `RebindBuffers` arms each
+  written probe; `ObtainWrittenEpoch` takes it, checks the certificate before its own lookup and, after it, compares
+  the binding it obtained (memo hit or full path) with the probe's. A binding the CP narrows (write-range proof) is
+  counted apart: the probe asked about the whole binding. "WrittenProbe 10s" line.
+
+Evidence, hybrid-run347 (menu, 60 s, `KYTY_WRITTEN_PROBE=verify KYTY_DRAW_PREP_DISPATCH_PLAN=1`), steady 10 s
+blocks:
+- ~19,500 written probes a second, about 78 % of the CP's written-epoch lookups (~25,000/s; the rest come from
+  draws and dispatches without a plan). Of the probes: 14 % narrowed at commit, 16 % probe misses, under 0.1 %
+  abstained, **69 % hits**.
+- Every hit's certificate still held at the binding (after the first block, which had 7,157 structure refusals
+  while buffers were still being created at load), and **every held probe agreed** with the CP's binding:
+  ~135,000 per block, **0 mismatches, 0 races**, in all six blocks.
+- About 9 % of the held probes were answered by a record the CP's own lookup no longer found (another key took the
+  slot in the 4,096-slot table between the probe and the binding); the CP's full path then gave the same binding.
+  So a worker probe already covers slightly more than the CP's own memo does.
+- Probe misses the CP's lookup then hit (a record made by an earlier draw after the probe): ~3,700 per block,
+  2 % of the probes.
+
+What this leaves for 5b: a worker now knows, with a certificate the CP can check in a few loads, which buffer a whole
+written binding gets and that its synchronization would do nothing. That is what a worker needs to commit a
+dispatch's written bindings itself; their side effects (content version, write marks, known fills, image
+invalidation) then go through the GPU-write log of the first slice. Not done yet: binding certified written
+probes on the CP without its lookup (as stage 3 does for reads; little gain on its own, the lookup is ~0.4 µs),
+narrowed bindings (the write-range proof would have to run on the worker), and the commit of written bindings on
+the workers.
 
 ## Alternative kept in view
 

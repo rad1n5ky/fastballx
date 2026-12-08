@@ -2,6 +2,17 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-08 – Parallel commit 5b, second slice: workers probe written bindings
+
+Kyty `KYTY_WRITTEN_PROBE=verify` (off by default, diagnostic): the written-epoch memo's slots got a sequence word
+(and keep their binding), so the draw-prep workers can read them; the workers probe every whole writable binding
+they plan and the CP compares each probe whose certificate still holds with the binding it obtained. Verify
+hybrid-run347 (menu, with `KYTY_DRAW_PREP_DISPATCH_PLAN=1`): ~19,500 written probes a second (78 % of the CP's
+written-epoch lookups), 69 % of them hits, all certified at the binding; ~135,000 held probes every 10 s agreed
+with the CP's binding, **0 mismatches, 0 races**. 9 % of the held probes found records the CP's own lookup had
+lost to slot reuse. No speed change by itself (verify only); it gives a worker the certified buffer of a written
+binding, which committing dispatches on workers needs (`docs/parallel-commit.md`, "Stage 5b, second slice").
+
 ## 2026-12-08 – Parallel commit 5b, first slice: the GPU-write log
 
 Kyty `KYTY_GPU_WRITE_LOG=1` (off by default): the buffer cache's write-tick marks are batched per recording
