@@ -1075,10 +1075,25 @@ index 36651b1a..944c0abf 100644
  	const auto sink = Detail::g_event_sink.load(std::memory_order_relaxed);
  	if (sink == Detail::CounterSink::Off) [[likely]] {
 diff --git a/src/common/slotVector.h b/src/common/slotVector.h
-index f1806f8b..e0fb5ed8 100644
+index f1806f8b..0bcbc7a5 100644
 --- a/src/common/slotVector.h
 +++ b/src/common/slotVector.h
-@@ -122,6 +122,11 @@ public:
+@@ -80,6 +80,14 @@ public:
+ 		return is_allocated(id) ? &*m_values[id.index].value : nullptr;
+ 	}
+ 
++	// The live value in slot `index` (any generation), or nullptr.
++	[[nodiscard]] const T* try_get_index(uint32_t index) const noexcept {
++		if (index >= m_values.size() || !m_values[index].value.has_value()) {
++			return nullptr;
++		}
++		return &*m_values[index].value;
++	}
++
+ 	[[nodiscard]] bool is_allocated(SlotId id) const noexcept {
+ 		if (g_slot_vector_dense.load(std::memory_order_relaxed)) {
+ 			return dense_allocated(id);
+@@ -122,6 +130,11 @@ public:
  		--m_size;
  	}
  
@@ -4033,7 +4048,7 @@ index 00000000..6c138393
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_BINDINGPROBE_H_
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-index b8b4737a..43fb52e4 100644
+index b8b4737a..486a733a 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 @@ -26,6 +26,7 @@
@@ -7353,7 +7368,25 @@ index b8b4737a..43fb52e4 100644
  	MaintainHotPages();
  	const auto tick = m_gc_tick++;
  	if (m_graphics.CanReportMemoryUsage()) {
-@@ -6130,10 +8542,12 @@ void BufferCache::SettleBdaWrittenRange(uint64_t vaddr, uint64_t size, uint64_t
+@@ -5937,11 +8349,12 @@ void BufferCache::PrepareBdaWrites() {
+ 	std::vector<std::pair<BufferId, GuestRange>> overlaps;
+ 	{
+ 		std::scoped_lock lock {m_texture_cache.m_lock};
+-		m_texture_cache.m_slot_images.ForEach([&](ImageId, const Image& image) {
+-			if (!image.IsGpuModified()) {
+-				return;
+-			}
+-			const auto begin = image.info.data.address;
++		// The hot table's GPU-modified bytes (a byte per slot) instead of a visit of every image.
++		m_texture_cache.m_image_hot.ForEachGpuModified([&](uint32_t index) {
++			const auto* found = m_texture_cache.m_slot_images.try_get_index(index);
++			EXIT_IF(found == nullptr || !found->IsGpuModified());
++			const auto& image = *found;
++			const auto  begin = image.info.data.address;
+ 			const auto end   = image.info.data.End();
+ 			auto       it    = m_buffers.upper_bound(begin);
+ 			if (it != m_buffers.begin()) {
+@@ -6130,10 +8543,12 @@ void BufferCache::SettleBdaWrittenRange(uint64_t vaddr, uint64_t size, uint64_t
  		auto& buffer = m_slot_buffers[id];
  		(void)SynchronizeBuffer(buffer, start, bytes, true, false, nullptr, "bda-write");
  		buffer.MarkContentWritten();
@@ -13423,7 +13456,7 @@ index 3e110315..708f7e15 100644
  // steady_clock nanoseconds, the CPU domain of every sample and of the calibration mapping.
  [[nodiscard]] uint64_t NowNs() noexcept;
 diff --git a/src/graphics/host_gpu/renderer/image/image.cpp b/src/graphics/host_gpu/renderer/image/image.cpp
-index 06af0896..63ae6789 100644
+index 06af0896..18d38a0c 100644
 --- a/src/graphics/host_gpu/renderer/image/image.cpp
 +++ b/src/graphics/host_gpu/renderer/image/image.cpp
 @@ -10,6 +10,7 @@
@@ -13493,7 +13526,7 @@ index 06af0896..63ae6789 100644
  	// Barrier batcher (render.h): merged with pending requests, recorded now or (deferrable) at
  	// the next flush point, ending an active rendering instance only when recorded.
  	if (m_scheduler.Active() && m_scheduler.Current().BatchImageBarriers(barriers, command_buffer,
-@@ -1012,11 +1030,22 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
+@@ -1012,11 +1030,23 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
  } // namespace ImageOps
  
  Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info,
@@ -13514,12 +13547,13 @@ index 06af0896..63ae6789 100644
 +	hot.frame_accessed_last = 0;
 +	hot.lru_tick            = 0;
 +	hot.lru_id              = 0;
++	*hot.gpu_modified       = 0;
 +	hot.struct_serial.fetch_add(1, std::memory_order_acq_rel);
 +	hot.state_serial.fetch_add(1, std::memory_order_acq_rel);
  	ImageOps::Validate(info);
  	m_cpu_dirty =
  	    !info.data.Empty() && info.metadata.compression == VideoOutCompression::Uncompressed;
-@@ -1110,6 +1139,9 @@ uint64_t Image::HashGuestEdges() const {
+@@ -1110,6 +1140,9 @@ uint64_t Image::HashGuestEdges() const {
  
  Image::~Image() {
  	KYTY_PROFILER_FUNCTION();
@@ -13529,12 +13563,13 @@ index 06af0896..63ae6789 100644
  	for (const auto& cached: views) {
  		if (cached.view != nullptr) {
  			m_graphics.device.destroyImageView(cached.view, nullptr);
-@@ -1118,6 +1150,11 @@ Image::~Image() {
+@@ -1118,6 +1151,12 @@ Image::~Image() {
  	if (backing.image != nullptr) {
  		m_graphics.DeleteImage(backing);
  	}
 +	// The slot's record outlives the image (ImageHot).
-+	hot.binding = {};
++	hot.binding       = {};
++	*hot.gpu_modified = 0;
 +	hot.struct_serial.fetch_add(1, std::memory_order_acq_rel);
 +	hot.state_serial.fetch_add(1, std::memory_order_acq_rel);
 +	g_image_struct_changes.fetch_add(1, std::memory_order_acq_rel);
@@ -13542,10 +13577,10 @@ index 06af0896..63ae6789 100644
  
  } // namespace Libs::Graphics
 diff --git a/src/graphics/host_gpu/renderer/image/image.h b/src/graphics/host_gpu/renderer/image/image.h
-index 5194b4bf..528a892d 100644
+index 5194b4bf..90e1ac74 100644
 --- a/src/graphics/host_gpu/renderer/image/image.h
 +++ b/src/graphics/host_gpu/renderer/image/image.h
-@@ -7,6 +7,7 @@
+@@ -7,11 +7,13 @@
  #include "graphics/host_gpu/graphicContext.h"
  #include "graphics/host_gpu/rangeSet.h"
  #include "graphics/host_gpu/renderer/image/imageInfo.h"
@@ -13553,7 +13588,13 @@ index 5194b4bf..528a892d 100644
  #include "graphics/host_gpu/renderer/image/keptRanges.h"
  
  #include <algorithm>
-@@ -54,6 +55,25 @@ inline void NoteImageStateChange() noexcept {
+ #include <atomic>
+ #include <compare>
++#include <cstring>
+ #include <limits>
+ #include <memory>
+ #include <optional>
+@@ -54,6 +56,25 @@ inline void NoteImageStateChange() noexcept {
  	return g_image_state_epoch.load(std::memory_order_acquire);
  }
  
@@ -13579,7 +13620,7 @@ index 5194b4bf..528a892d 100644
  struct ImageBinding {
  	vk::ImageLayout  attachment_layout = vk::ImageLayout::eUndefined;
  	vk::AccessFlags2 attachment_access;
-@@ -64,13 +84,67 @@ struct ImageBinding {
+@@ -64,13 +85,98 @@ struct ImageBinding {
  	bool             shader_write  = false;
  };
  
@@ -13603,6 +13644,9 @@ index 5194b4bf..528a892d 100644
 +	uint64_t              frame_accessed_last = 0;
 +	uint64_t              lru_tick            = 0;
 +	size_t                lru_id              = 0;
++	// The slot's byte in ImageHotTable's GPU-modified flags (Image::IsGpuModified mirrored there,
++	// so scans for GPU-modified images read a byte per slot: ImageHotTable::ForEachGpuModified).
++	uint8_t*              gpu_modified        = nullptr;
 +};
 +
 +// Stable-address records, one per image slot index (never moved or freed while the cache lives).
@@ -13611,29 +13655,57 @@ index 5194b4bf..528a892d 100644
 +	ImageHotTable() = default;
 +	KYTY_CLASS_NO_COPY(ImageHotTable);
 +	[[nodiscard]] ImageHot& operator[](uint32_t index) noexcept {
-+		return m_chunks[index >> ChunkBits][index & (ChunkSize - 1u)];
++		return m_chunks[index >> ChunkBits]->records[index & (ChunkSize - 1u)];
 +	}
 +	[[nodiscard]] const ImageHot& operator[](uint32_t index) const noexcept {
-+		return m_chunks[index >> ChunkBits][index & (ChunkSize - 1u)];
++		return m_chunks[index >> ChunkBits]->records[index & (ChunkSize - 1u)];
 +	}
 +	// The record of `index`, allocated on first use (texture-cache thread, before the image exists).
 +	[[nodiscard]] ImageHot& Ensure(uint32_t index) {
 +		const auto chunk = index >> ChunkBits;
 +		EXIT_IF(chunk >= MaxChunks);
 +		if (m_chunks == nullptr) {
-+			m_chunks = std::make_unique<std::unique_ptr<ImageHot[]>[]>(MaxChunks);
++			m_chunks = std::make_unique<std::unique_ptr<Chunk>[]>(MaxChunks);
 +		}
 +		if (m_chunks[chunk] == nullptr) {
-+			m_chunks[chunk] = std::make_unique<ImageHot[]>(ChunkSize);
++			m_chunks[chunk] = std::make_unique<Chunk>();
++			for (uint32_t i = 0; i < ChunkSize; i++) {
++				m_chunks[chunk]->records[i].gpu_modified = &m_chunks[chunk]->gpu_modified[i];
++			}
++			m_chunk_count = std::max(m_chunk_count, chunk + 1u);
 +		}
 +		return (*this)[index];
++	}
++	// fn(slot index) for every slot whose image is GPU-modified (reads a byte per slot, 8 at a time).
++	template <typename F>
++	void ForEachGpuModified(F&& fn) const {
++		for (uint32_t c = 0; c < m_chunk_count; c++) {
++			const auto* chunk = m_chunks[c].get();
++			if (chunk == nullptr) {
++				continue;
++			}
++			for (uint32_t i = 0; i < ChunkSize; i += 8) {
++				uint64_t word = 0;
++				std::memcpy(&word, chunk->gpu_modified + i, sizeof(word));
++				for (uint32_t j = 0; word != 0 && j < 8; j++, word >>= 8u) {
++					if ((word & 0xffu) != 0) {
++						fn((c << ChunkBits) + i + j);
++					}
++				}
++			}
++		}
 +	}
 +
 +private:
 +	static constexpr uint32_t ChunkBits = 10;
 +	static constexpr uint32_t ChunkSize = 1u << ChunkBits;
 +	static constexpr uint32_t MaxChunks = 1u << 12; // as SlotVector's dense records
-+	std::unique_ptr<std::unique_ptr<ImageHot[]>[]> m_chunks;
++	struct Chunk {
++		ImageHot records[ChunkSize];
++		uint8_t  gpu_modified[ChunkSize] {};
++	};
++	std::unique_ptr<std::unique_ptr<Chunk>[]> m_chunks;
++	uint32_t                                  m_chunk_count = 0;
 +};
 +
  class Image final {
@@ -13648,7 +13720,7 @@ index 5194b4bf..528a892d 100644
  	~Image();
  	KYTY_CLASS_NO_COPY(Image);
  
-@@ -136,6 +210,7 @@ public:
+@@ -136,6 +242,7 @@ public:
  	void AdoptContentSerial(uint64_t serial) noexcept {
  		m_content_serial = serial;
  		NoteImageStateChange();
@@ -13656,7 +13728,7 @@ index 5194b4bf..528a892d 100644
  	}
  	// A fresh serial from the same sequence, for ordering other writers against image writes
  	// (BufferCache::InvalidateContentRevisions stamps unbounded buffer writers with it).
-@@ -172,6 +247,7 @@ public:
+@@ -172,6 +279,7 @@ public:
  		m_maybe_hash_valid = false;
  		m_partial_valid    = false;
  		NoteImageStateChange();
@@ -13664,7 +13736,7 @@ index 5194b4bf..528a892d 100644
  		kept_dirty.clear();
  	}
  
-@@ -292,7 +368,9 @@ public:
+@@ -292,7 +400,9 @@ public:
  
  	// Transfer attribution (diagnostics only): union of the guest ranges that dirtied this image
  	// since its last refresh, clipped to the image, and why it was last refreshed.
@@ -13674,7 +13746,7 @@ index 5194b4bf..528a892d 100644
  		const auto begin = std::max(vaddr, live.address);
  		const auto end   = std::min(vaddr + size, live.End());
  		if (begin >= end) {
-@@ -322,6 +400,7 @@ public:
+@@ -322,6 +432,7 @@ public:
  			m_maybe_cpu_dirty = true;
  		}
  		NoteImageStateChange();
@@ -13682,7 +13754,24 @@ index 5194b4bf..528a892d 100644
  	}
  	[[nodiscard]] bool NeedsMaybeCpuHash() const {
  		return m_maybe_cpu_dirty && !m_maybe_hash_valid;
-@@ -472,6 +551,7 @@ public:
+@@ -368,11 +479,13 @@ public:
+ 
+ 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
+ 	void               MarkGpuModified() noexcept {
+-		m_gpu_modified  = true;
+-		m_partial_valid = false;
++		m_gpu_modified    = true;
++		*hot.gpu_modified = 1;
++		m_partial_valid   = false;
+ 	}
+ 	void ClearGpuModified() noexcept {
+-		m_gpu_modified = false;
++		m_gpu_modified    = false;
++		*hot.gpu_modified = 0;
+ 		m_owned.reset();
+ 		claimed_rect_valid = false;
+ 	}
+@@ -472,6 +585,7 @@ public:
  		m_buffer_modified = true;
  		m_partial_valid   = false;
  		NoteImageStateChange();
@@ -13690,7 +13779,7 @@ index 5194b4bf..528a892d 100644
  	}
  	void ClearBufferModified() noexcept {
  		m_buffer_modified = false;
-@@ -505,8 +585,29 @@ public:
+@@ -505,8 +619,29 @@ public:
  	VulkanImage      backing;
  	std::vector<CachedImageView> views;
  	ImageUsage       usage;
@@ -13721,7 +13810,7 @@ index 5194b4bf..528a892d 100644
  	mutable uint32_t query_epoch    = 0;
  	uint64_t         track_addr     = 0;
  	uint64_t         track_addr_end = 0;
-@@ -515,16 +616,18 @@ public:
+@@ -515,16 +650,18 @@ public:
  	std::vector<ImageId> stencil_ids;
  	// The current stencil plane's mapping into the depth image, also retained by its association.
  	ImageSubresourceRange stencil_subresources;
@@ -13745,7 +13834,7 @@ index 5194b4bf..528a892d 100644
  	// Last GPU writer among overlapping aliases; cleared when another alias takes the bytes.
  	bool             alias_owner         = false;
  	// KYTY_IMAGE_EXACT_RANGE_INVALIDATE (TextureCache::InvalidateMemoryFromGPU): a GPU buffer write
-@@ -563,8 +666,16 @@ public:
+@@ -563,8 +700,16 @@ public:
  	// access pair of the old and new scopes can conflict (see KYTY_DEPTH_FEEDBACK_KEEP).
  	void AdoptState(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access,
  	                vk::ImageLayout layout) noexcept {
