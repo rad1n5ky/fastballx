@@ -55,7 +55,10 @@ over the same memory (1920x1080 8.8 MB, 768x768, 256x512) were re-uploaded from 
 their draw's load op. They are no longer uploaded: ~575 MB/s less in the menu, GPU busy -0.2 ms median and
 -0.5 ms p95 (hybrid-run408-411), verify 0 mismatches. Left: the colour targets in the block (menu: the 4.7 MB
 1920x1080 render target, once a frame; substitution screen: the 16.7 MB format-71 image), not proven fully
-overwritten by their first draw. Needs a substitution-screen capture to see what is left there.
+overwritten by their first draw. Substitution screen (player capture cap-20261209-130112 vs cap-20261208-010311):
+image uploads 88.9 -> 60.1 MB a frame (8 depth uploads, 28.8 MB, skipped), GPU busy median 30.95 -> 29.78 ms,
+emulator GPU segments 3.71 -> 2.94 ms; the frame stays at 33 ms (two vblanks: the GPU is still over 16.7 ms).
+Left there: the tiler round trip, 5 uploads (58 MB) and 3 downloads (50 MB) a frame, unchanged.
 
 ### Substitution screen: fault handler time 0.8 to 3.5 ms a CP frame
 Status: Open
