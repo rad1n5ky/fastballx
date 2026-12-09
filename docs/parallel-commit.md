@@ -847,6 +847,45 @@ What is left:
 The next step for 5a's commit workers is the stream-epoch refusal: certify a stream copy across an ordering point
 whose writes do not touch its range (what `KYTY_WORKER_STREAM` already does for its own copies by comparing bytes).
 
+## Stage 5b, sixth slice: stream copies across dispatch advances (2026-12-09)
+
+The cheap half of that step. A DISPATCH_DIRECT packet moves the sync epoch (`AdvanceForDirectDispatch`) but is no
+ordering point: it orders no guest CPU write against later GPU work, and its shader's writes are GPU writes, which
+move the range's tracker signature. `KYTY_WORKER_STREAM` already binds its own copies across such advances (the
+copy's `SyncEpoch::CurrentExceptDispatches()` unchanged). `KYTY_STREAM_CROSS_DISPATCH` gives the binding memo's
+stream entries the same rule:
+
+- A stream entry stores that count (`BindingMemo::order`, in the field cached entries use for `touched`), read
+  after the epoch and before the copy. The lookup reuses an entry of an earlier epoch while its signature, tick
+  and count still hold, and moves it to the current epoch. Reading the epoch first matters: read the other way, an
+  ordering point between the two reads would leave an entry of the new epoch with old bytes.
+  `RecordWorkerCopy` had that race (it read the epoch after the byte check); it now records the epoch and count
+  `CheckWorkerCopy` read before its check.
+- Stream-hit probes carry the count (`BindingProbe::copy_order`). `KYTY_WORKER_HITS` binds them across dispatch
+  advances, and the probe verify mode counts them as held.
+- `verify` reuses nothing: the lookup copies again and compares the two copies' bytes ("StreamCross" line). It
+  turns `KYTY_STREAM_COPY_DEFER` off. The first verify run (hybrid-run395/396) reported 99.9 % "changed" because
+  deferred copies were not in the ring yet at the binding.
+
+Evidence (menu):
+- Verify, copies made at once (hybrid-run397): ~45,000 reuses per 10 s compared, **all bytes the same, 0
+  different**. Worker hits in verify with the switch on (hybrid-run402): 4.1 million held hits per 10 s, 0
+  mismatches. Unit tests: `--stream-cross-dispatch-only` (on and verify), the binding-memo suite with worker
+  stream, hits and probe verify.
+- Coverage: in the default setup ~57,000 stream copies per 10 s are reused (~95 a frame), against ~211,000 still
+  ended by a real ordering point (hybrid-run398/400). With the worker set, the CP's own reuses drop to ~9,000 and
+  the workers' `hit stream-epoch` refusals stay at ~380,000: **they almost all cross real ordering points**.
+- Speed: none. Commit 9.37 ms a frame on (hybrid-run400) against 9.32 / 9.50 off (399/401); hybrid-run398 was a
+  slow first start. So the switch is off by default and not in `hybrid-env.cmd`.
+
+What this settles for the stream-epoch refusals: the ordering points are real ones. A steady menu frame has ~140-160
+waits, ~70-90 CP slices and 240 end-of-pipe events (`CpGaps`, hybrid-run401), and each of them ends every
+stream copy. The bytes
+rarely change across them: the worker copies rechecked after an ordering point by hashing the guest bytes,
+~1.6 million per 10 s, with 0 changed (hybrid-run395). So the certificate that covers them is a byte recheck after
+the ordering point. On the CP it costs a read and a hash against a copy's read and write, no clear win. In a
+commit worker it is part of the chunk's own work after the ordering point, which is where stage 5's design puts it.
+
 ## Alternative kept in view
 
 The mirror bindings of A1 (big-gains-plan.md) would delete most of the buffer-cache work instead of spreading it.

@@ -2,6 +2,19 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-09 – Stream copies across dispatches: correct, but not where the refusals are
+
+Kyty: `KYTY_STREAM_CROSS_DISPATCH=1` (off by default, not in `hybrid-env.cmd`) lets the binding memo reuse a stream
+copy after a dispatch packet moves the sync epoch. A dispatch is no ordering point, the rule worker copies already
+use. Verify (copies made at once, hybrid-run397): ~45,000 reuses per 10 s, all bytes the same. Worker-hit verify
+(hybrid-run402): 0 mismatches. It reuses ~57,000 copies per 10 s in the default setup, but commit time does not
+move (9.37 against 9.32/9.50 ms, hybrid-run399-401). The workers' ~380,000 `hit stream-epoch` refusals all
+cross real ordering points (~150 waits and ~80 CP slices a frame). Across those, the guest bytes almost never
+change: 0 of ~1.6 million rechecked worker copies per 10 s. So the certificate they need is a byte recheck after
+the ordering point, work for a stage-5 commit worker. Fixed on the way: a recorded worker copy took its epoch
+after its byte check, a small race. Also: the first verify runs compared deferred copies that were not in the ring
+yet. Details: `docs/parallel-commit.md`, "Stage 5b, sixth slice".
+
 ## 2026-12-09 – Why the workers missed: a memo hash that ignored the low address bits
 
 A new "WorkerMiss" line (with the worker probes on) breaks down, per binding the CP still looks up itself, why no
