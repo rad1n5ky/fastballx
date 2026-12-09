@@ -2,6 +2,19 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-09 – Parallel commit 5b, third slice: written answers bound; formatted reads block dispatches
+
+Kyty: `KYTY_WRITTEN_PROBE=1` lets the CP bind a worker's certified written answer without its lookup;
+`KYTY_WRITTEN_EPOCH_TEXEL=1` puts formatted writable bindings through the written-epoch memo and the probes
+(their synchronization is the same as plain written ones); a memo key fix (always on) stops a range bound with and
+without `FindBuffers`' buffer id from evicting itself. Verify hybrid-run353/359 with the memo's own verify mode:
+0 mismatches. With texel and 32,768 slots (`KYTY_WRITTEN_EPOCH_BITS=15`) the memo accepts 81 % and workers answer
+~850,000 dispatch bindings per 10 s (hybrid-run361-364). No CP time change (hybrid-run349-352, 362-365): the lookup
+was never the cost. The new "WorkerRebind" line shows why dispatches stay on the CP: ~1 % of dispatch stages need
+no CP lookup, held back by formatted *reads* (~900,000 per 10 s, image synchronization) and plain read misses.
+Next: a "no image in this range" certificate so texel reads use the read memo and probes
+(`docs/parallel-commit.md`, "Stage 5b, third slice").
+
 ## 2026-12-08 – Parallel commit 5b, second slice: workers probe written bindings
 
 Kyty `KYTY_WRITTEN_PROBE=verify` (off by default, diagnostic): the written-epoch memo's slots got a sequence word

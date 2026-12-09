@@ -5,8 +5,9 @@ mode), stage 2 (stream copies on the workers, `KYTY_WORKER_STREAM`) and the firs
 `KYTY_WORKER_HITS`) built, off by default; see their sections. The concrete plan for stages 4-5 is in "Stages 4-5:
 the concrete plan"; 4a (fragments), 4b (chunk edges, `KYTY_CP_FRAGMENT_OPS`) and 4c (image-state logs,
 `KYTY_CP_IMAGE_LOG`) built, off by default; 5a's first slice (dispatch binding plans,
-`KYTY_DRAW_PREP_DISPATCH_PLAN`) and 5b's first two slices (the GPU-write log, `KYTY_GPU_WRITE_LOG`; worker probes of written bindings,
-`KYTY_WRITTEN_PROBE`) built, off by default. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
+`KYTY_DRAW_PREP_DISPATCH_PLAN`) and 5b's first three slices (the GPU-write log, `KYTY_GPU_WRITE_LOG`; worker probes of written bindings,
+`KYTY_WRITTEN_PROBE`, bound by the CP with `=1`; formatted written bindings, `KYTY_WRITTEN_EPOCH_TEXEL`) built, off
+by default. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
 (wide shot) and cap-20261205-213650 (substitution screen) of hybrid-run256-user, CP sampler profile
 (`tools/cp_profile.py`), menu commit steps of hybrid-run254 (`KYTY_CP_COMMIT_STATS=steps`).
 
@@ -693,6 +694,56 @@ invalidation) then go through the GPU-write log of the first slice. Not done yet
 probes on the CP without its lookup (as stage 3 does for reads; little gain on its own, the lookup is ~0.4 µs),
 narrowed bindings (the write-range proof would have to run on the worker), and the commit of written bindings on
 the workers.
+
+## Stage 5b, third slice (built, 2026-12-09): the CP binds workers' written answers; formatted written bindings
+
+What changed (Kyty):
+- `KYTY_WRITTEN_PROBE=1` (on; `verify` and `exit` as before): a written probe whose certificate holds at the
+  binding answers it; the CP applies the memo hit's effects (`ApplyWrittenEpochHit` with the probe's buffer and
+  offset) without its lookup. Refused while the memo's own verify mode is on.
+- `KYTY_WRITTEN_EPOCH_TEXEL=1` (off by default): formatted (texel) writable bindings go through the written-epoch
+  memo and the written probes too. Written, the texel flag changes nothing in `ObtainBufferNow` or
+  `SynchronizeBuffer` (the image synchronization is for texel reads; the flag only names an upload in the hang
+  trace), so the same record answers both.
+- **Memo key fix (always on):** a written-epoch record's key included the caller's buffer id, and a range is bound
+  with no id from some paths and with `FindBuffers`' id from others. The hash leaves the caller out, so the two
+  keys took turns in one slot and each missed. A hit now also accepts the record's own buffer as the caller's id
+  (`ObtainBufferNow` then binds that buffer directly, as the record did); the probe carries the record's id for
+  the same rule.
+- `KYTY_WRITTEN_EPOCH_BITS` (default 12): the table size, 2^bits slots.
+- A "WorkerRebind" line every 10 s with any worker probe on: per draw and dispatch stage, the buffer bindings the
+  workers answered (bound without a CP lookup), null and reused ones, the CP's remaining lookups by kind (read,
+  texel read, written, texel written, narrowed), and the stages that needed no CP lookup at all: what a commit
+  worker could take whole.
+- Unit test `shader_recompiler_compute_tests --written-probe-only` (on and verify): a probe made on another thread
+  finds the record; a formatted writable binding and a binding naming the record's own buffer take the record; an
+  armed probe is bound (on) or agrees (verify); a CPU write gets the stale probe refused and the range recorded
+  again.
+
+Evidence (menu, all with `KYTY_WORKER_STREAM=1 KYTY_WORKER_HITS=1 KYTY_DRAW_PREP_DISPATCH_PLAN=1`):
+- Verify with the memo's own verify mode (`ASTROHYBRID_COMMIT_EPOCH_FASTPATH=verify`, texel on): hybrid-run353
+  (old key) and hybrid-run359 (key fix): ~270,000-300,000 memo hits per 10 s checked against the full path,
+  **0 mismatches**; written probes ~340,000-360,000 held per 10 s, **0 mismatches, 0 races**.
+- What blocks dispatches (hybrid-run348, before the texel switch): **0 %** of dispatch stages had every binding
+  answered by a worker. Of ~2.98 million dispatch bindings per 10 s, 53 % are formatted: texel reads ~980,000 and
+  texel writes ~590,000, which no memo or probe took. Draw stages: ~38 % needed no CP lookup.
+- Texel on, before the key fix (hybrid-run354/356): workers answer ~740,000-770,000 dispatch bindings per 10 s
+  (twice as many), but memo acceptance fell from 86 % to 58 % ("other key" misses 30,000 -> 270,000 per 10 s);
+  32,768 slots did not help (hybrid-run358, 62 %): not capacity, the caller-id alternation above.
+- Key fix (hybrid-run360 / 361, texel on): acceptance 75 % with 4,096 slots, **81 %** with 32,768; probes bound
+  ~386,000 / ~450,000 per 10 s, caller refusals 0. What still misses: ~139,000 per 10 s are records made after the
+  probe (an earlier dispatch wrote the range first), the rest ranges that move from frame to frame.
+- Speed: none measurable. Written probe on/off (hybrid-run349-352): `disp.rebind` 0.43-0.47 / 0.48-0.51 µs a
+  dispatch, inside the spread. The whole set (probe on, texel, 15 bits) against probe off (hybrid-run362-365):
+  `disp.rebind` 1.435 / 1.429 / 1.453 / 1.422 ms a frame. As stage 3 found for reads, the lookup is not the cost;
+  the written binding's side effects and the formatted reads are.
+
+What this leaves: dispatch stages with no CP lookup are still ~1 %. The blocker now is formatted **reads** (~900,000
+per 10 s, `SynchronizeBufferFromImage`: an image lookup under the texture-cache lock and the alias-bytes move), then
+plain read misses the workers did not copy (~480,000). A texel read of a range no image overlaps is a plain read; the
+next slice is a certificate for "no image in this range" (a texture-cache registry generation, as the buffer
+structure epoch is for buffers) so those reads take the binding memo, the probes and the worker copies. Only then can
+5a's commit workers take whole dispatches, and only that moves the CP time.
 
 ## Alternative kept in view
 
