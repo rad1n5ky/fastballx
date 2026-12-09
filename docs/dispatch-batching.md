@@ -111,3 +111,124 @@ Where the implementation differs from the design above, and what the verify runs
   - 50k dispatches grouped;
   - 15k not grouped because they have images;
   - 41k with no variant: 14 programs whose memory is "address memory" (BDA); not covered yet.
+
+## Address-memory programs and layers (2026-12-09, verify runs hybrid-run452 to 455)
+
+**The "address memory" programs had no address memory.** In the wide shot, the costliest dispatches on the
+command thread were the character chain shaders `85a341ea`, `f43d6273`, `c7075ac1`, `e21b1ab3`, `f45b40c2`,
+`0e472476`, `711f9942`, `d8567fa0`, `2d8458d5` and `f7b054f9`. The menu's `KYTY_DISPATCH_PROGRAM_STATS`
+(hybrid-run451) shows them at 3.8-11.9 µs each on the normal path, about half of all `DispatchDirect` time,
+against 0.3-1.1 µs for the grouped ones. All of them were refused a variant as "address memory". They have no
+address access, though: their scalar reads of the SRT are replaced by reads of the flattened SRT
+(`SrtWalker::PatchReads`), and each replaced read leaves its `MemoryInfo` behind (kind `ScalarAddress`,
+accessed by no instruction). Their normal SPIR-V has no physical pointers, and `uses_dma` is false.
+`BatchedDispatchIneligible` now counts address memory only when an instruction still accesses it.
+`KYTY_DISPATCH_GROUP_UNUSED_ADDRESS=0` brings back the old rule, for before/after runs.
+
+**Returning atomics.** Verify (hybrid-run452/453, with a new per-shader tally) found one mismatching shader:
+`f45b40c2`, in about half of its spans, every dword. It allocates output slots with an atomic add whose returned
+value it uses (append), so where its output goes depends on the order its workgroups run in. The normal path
+runs the jobs one after the other; the variant interleaves them. A program with a buffer atomic whose result is
+used now gets no variant ("returning buffer atomic"). After that (hybrid-run454): 314k spans checked per 10 s,
+0 mismatches, every grouped shader included.
+
+**Layers (`KYTY_DISPATCH_GROUP_LAYERS`, on; 0 off).** With the chain shaders grouped, about 9,500 jobs per 10 s
+met an earlier job of their own group: one character runs the same shader several times on one buffer. The old
+rule then recorded every pending group up to that one, which left 2.5 jobs per batch. Now a job joins its
+program's latest pending group after the last group its memory meets, or opens a new group after every pending
+one. The order argument is the same as before: a job runs after every pending group its memory meets, and
+before only groups that do not meet it. A program's repeated passes become one group per pass, each holding
+that pass of every character. Verify (hybrid-run455): 0 mismatches in 132k spans. Verify covers fewer groups
+with layers, because larger groups more often span a submitted recording, which the harness skips.
+
+## Across partial flushes, and the memory index (2026-12-09, hybrid-run467 to 492)
+
+**Why runs ended too early.** In the wide shot (cap-20261209-162021) the character chain is one stretch of
+compute per character (`1fb6`, `4aef`, `c453`, `f43d` x3, `c650`). The game separates each character's passes
+with an `EventWrite` CS_PARTIAL_FLUSH (event type 0x07), and every partial flush ended the run. A group then held
+one character's pass, about 1,400 host dispatches a frame. In the menu, partial flushes ended about 48k runs per
+10 s.
+
+**Absorbing them (`KYTY_DISPATCH_GROUP_ACROSS_FLUSH`, on; live).** A CS partial flush with pending groups and no
+pending morph batch now leaves the run open (`AbsorbComputePartialFlush`, `graphicsRun.cpp`). The partial flush
+orders compute work against compute work recorded before it. Grouped jobs are recorded later, so the rules are
+these:
+- A group whose jobs meet an earlier group (`met >= 0`) is "ordered". It gets a full write barrier, and it does
+  not join the dispatch-overlap chain.
+- The partial flush still emits its own barrier, which orders the direct dispatches recorded before it.
+- A direct dispatch or a morph job that meets pending groups records them first and then breaks the overlap
+  chain.
+- The command thread reads guest memory to prepare a dispatch. When that memory is written by a pending group,
+  the group is recorded first (`FlushDispatchGroupsBeforeRead`). The check uses the prepared dispatch's
+  certificate ranges (`DrawPrep::PreparedReadRanges`); a serial preparation records every pending group.
+
+**Memory index.** "Which pending group does this job meet last" was a scan over every pending job, which grows
+with the square of the characters. It is now an index per run: the written spans and the read ranges, each
+range with the highest group that touches it. A job is placed in its program's first pending group after that
+group, else in a new group (list scheduling by depth).
+- The first index was a `std::map` of disjoint ranges. It cost 1.36 µs per job (hybrid-run483), because most
+  notes were fresh ranges, so most of them made a tree node.
+- It is now an unsorted buffer of 64 to 256 notes, which queries scan. A full buffer is merged into a sorted
+  array of disjoint pieces in one sweep, and that sweep also drops pieces of groups already recorded. An exact
+  repeat of one of the last 16 notes only raises its group.
+- Standalone check (`work/scratch/rmm`): 1.9M random queries against a brute-force list, 0 wrong. Speed per
+  note: 0.4x to 0.8x of the map's time.
+- In the game the note cost fell from 1.36 µs to under 0.8 µs per job.
+
+**Morph jobs.** Their hazard check derived the guest range of every buffer of the program: 0.72 µs, about 770k
+times per 10 s in the menu. It now uses the ranges the batch already decoded (`AppendDispatchBatch`):
+- the job's four windows, every time;
+- BITS and OUT only at a batch's first job, because any other dispatch, which is what grows a group, records
+  the batch first.
+
+**Verify** (`KYTY_DISPATCH_GROUP=verify`): 0 mismatches in every run.
+- hybrid-run470: across partial flushes, 15.6 jobs a batch.
+- hybrid-run471: morph jobs take the hazard check.
+- hybrid-run485: the flat index and the morph ranges, 274k spans checked per 10 s.
+
+**Menu A/B** (hybrid-run486 to 491, order A C D A C D, last 40 s of 60 s at the menu).
+- A: old rules (`UNUSED_ADDRESS=0 LAYERS=0`).
+- C: layers, runs end at partial flushes.
+- D: C plus runs across partial flushes, the default.
+
+| | dispatches grouped / 10 s | jobs a batch | `disp.*` ms/frame | `disp.other` | game frame median / p95 |
+|---|---|---|---|---|---|
+| A | 231k-235k | 7.5 | 4.21, 4.16 | 1.48, 1.49 | 17.64 / 21.14, 17.24 / 20.27 |
+| C | 375k-386k | 5.4 | 4.75, 4.37 | 3.13, 2.89 | 19.67 / 23.45, 18.15 / 21.16 |
+| D | 387k-402k | 14.0 | 4.80, 4.48 | 3.30, 3.06 | 18.28 / 21.37, 18.02 / 21.47 |
+
+In the menu, which has 2-3 characters, D still costs about 0.3-0.6 ms more of dispatch time than A:
+- the grouped path's own costs (append about 1.7 µs a job, flush about 12.7 µs a batch) sit in `disp.other`;
+- they outweigh what the grouped dispatches save in `rebind`, `emit` and `bind` (-1.3 ms).
+
+Across launches, D is cheaper than C: across partial flushes, batches hold 14 jobs instead of 5.4.
+
+**Same-process A/B.** `tools/live_ab.py` alternates the live switches `KYTY_DISPATCH_GROUP_PAUSE` and
+`KYTY_DISPATCH_GROUP_ACROSS_FLUSH` within one run, and compares each slot with the nearest slot of the reference
+state.
+- Harness check (hybrid-run492, menu, 3 s slots): a known 2 ms CP spin a flip read as +2.1 ms of CP a frame.
+- Same run, paired against C:
+
+  | State | CP a frame |
+  |---|---|
+  | No grouping | +0.54 ms |
+  | D | +0.57 ms |
+
+- Gameplay (`work/scratch/wide-live-ab`, the player's tutorial game, 2 s slots, 110 slots before a power cut),
+  paired against no grouping:
+
+  | State | All slots | Heavy slots (25 ms a frame or more, 17 pairs) |
+  |---|---|---|
+  | C | -0.56 ms a frame | -1.16 ms |
+  | D | +0.06 ms | -0.65 ms |
+
+**Decision: `KYTY_DISPATCH_GROUP_ACROSS_FLUSH` is off by default.** It stays a live switch, for later work.
+Collapsing the chain into fewer host dispatches did not pay, because each job still costs about as much as
+the direct dispatch it replaces:
+- the append, about 1.7 µs;
+- the flush;
+- the ordered groups' barriers;
+- the checks before command-thread reads.
+
+What is left to win is in that per-job work, not in the number of host dispatches. The flat index and the
+morph-job hazard check stay, since they also make C cheaper.

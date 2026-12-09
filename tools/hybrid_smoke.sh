@@ -58,7 +58,8 @@ done
 taskkill //F //IM mlb26.exe > /dev/null 2>&1
 sleep 1
 cp logs/anyps5.log logs/stdout.log logs/stderr.log "$D/" 2>/dev/null
-cp -r _HangTrace "$D/" 2>/dev/null
+# KEEP_HANG_TRACE=1: also copy the hang trace (~750 MB a run; it filled the disk at ~800 runs).
+[ "${KEEP_HANG_TRACE:-0}" = 1 ] && cp -r _HangTrace "$D/" 2>/dev/null
 [ -n "$lineup" ] && [ -n "$menu" ] && echo "bake: $((menu - lineup)) s (lineup ${lineup}s, menu ${menu}s)"
 echo "--- kyty / engine lines"
 grep -ah "\[kyty-gpu\|start_graphics\|end-of-pipe\|AgcSuspendPoint" "$D/stderr.log" "$D/stdout.log" "$D/anyps5.log" 2>/dev/null | sort -u | head -20

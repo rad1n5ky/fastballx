@@ -25,6 +25,19 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Compute chains with an image stay ungrouped (~1.5 ms of CP a frame in the wide shot)
+Status: Open
+Found: 2026-12-09, menu `KYTY_DISPATCH_PROGRAM_STATS` (hybrid-run451) and wide-shot GPU ops (cap-20261209-162021)
+Issue: dispatch grouping takes only programs without images. `cs:0x05d38a223b1daa65` (6 buffers, 1 image,
+~4.5 workgroups) costs 7.1 µs of CP per dispatch and runs ~168 times a frame in the wide shot (~1.2 ms);
+`cs:0x6aff9a78726acbd9` (16 buffers, 4 images) 8.3 µs, `cs:0xe8ccd8103dea7343` (1 image) 4.4 µs. Grouped
+programs cost 0.3-1.1 µs a dispatch.
+Proposed fix: let a group hold jobs whose image and sampler words are equal (key: program + T#/S# words), with
+sampled (read-only) images only; bind the images once at the flush through the normal path; a job whose
+images' memory meets a pending group's written spans records that group first (as a buffer read would).
+Check first (`KYTY_BINDING_VLOG`) how often consecutive jobs of these programs share their image words.
+Expected gain: up to ~1.5 ms of CP a frame in the wide shot, if the jobs share their images.
+
 ### Substitution screen: the GPU is the limit (29 ms a frame)
 Status: Open
 Found: 2026-12-08, player captures cap-20261207-134931 and cap-20261208-010311 (`docs/port-notes.md`, same date)
