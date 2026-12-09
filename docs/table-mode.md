@@ -1,0 +1,115 @@
+# Table mode: one resource block per draw instead of per-binding preparation
+
+Status 2026-12-09: design, stage 0 (census) under way. Replaces the end state of `docs/parallel-commit.md`
+(commit workers); see "Why not parallel commit".
+
+## The problem (wide shot, player capture cap-20261209-130150)
+
+The command processor (CP, `Thread_Gpu`) is the frame: 26.5 ms of wall time a frame, idle 0.13 ms, and the game's
+frame-to-frame time is the same 26.5 ms (the game waits for its frame's GPU work). The GPU is busy 13.3 ms and idle
+17 ms. Per CP frame (medians, `cp-frames.csv`): draw commit 13.0 ms (2,092 commits), dispatch work ~9.5 ms
+(`disp.other` 3.6, `disp.rebind` 2.7, `disp.program` 1.1, `disp.emit` 0.9, `disp.bind` 0.7), resolver 1.1,
+drawop 0.8, fault handler 0.75, head 1.1. RunStats (hybrid-run259-user): 2,028 draws at 7.4 µs and 7,088
+dispatches at 1.2 µs a frame.
+
+The other GPU-stack threads are not the limit yet: the CP recorder is ~57 % in its spin loop and ~16 % in the
+NVIDIA driver; the sequencer and the draw-prep threads mostly spin. Game threads are light.
+
+So the wide shot runs at 30 fps because one thread spends ~7 µs preparing each draw. The profile is flat
+(`tools/cp_profile.py`): buffer cache ~35-40 % (memo lookups, misses, stream copies, syncs), textures ~10 %,
+descriptors and encoding ~10 %, programs ~5 %. Months of single-step trims (memos, runs, certificates) each moved
+it by a few percent, because the cost is spread over many structures a draw touches, each touch a likely cache
+miss (DemonsSoulsPC's finding: per-draw cost is memory latency, not instructions).
+
+## Why not parallel commit
+
+DemonsSoulsPC's Kyty (`refs/KytyPS5-chenxiao07`, `.claude/skills/ps5-emu-optimization/references/general.md`)
+measured our plan's end state: "Render thread split; speculative parallel translation (8 workers)": flat to -15 %,
+because only 25-30 % of the work is thread-private (the caches are shared). Our stages 1-5b confirm the pattern on
+our side: ~0.3 ms in total. The workers stay useful for pure work (plans, probes), but they cannot take the
+commit.
+
+## What worked there: table mode
+
+DemonsSoulsPC (`docs/GPU-DRIVEN-XPR.md` of that tree, sections 3.4-3.14) took its draws to ~1.4 µs and gained
++10-19 % fps in CPU-bound scenes with:
+
+1. **A per-draw block, snapshotted at translation.** Every resource-table slot the draw's shaders read (the
+   flattened SRT dwords) and, per buffer, its device address and length go into one block in an upload ring with a
+   device address. The shaders read slots from the block and buffers through physical pointers (one level, no page
+   table, no dependency chain). Pushed per draw: user data and the block's address.
+2. **V# resolution through a direct-mapped cache** (65,536 x 64 B entries), each entry proven by the buffer
+   registration epoch of its 4 MiB tracking region, the mapping epoch and a per-region CPU-write generation,
+   re-proved on dirty pages. Resolves were ~0.2 µs a draw.
+3. **Image sets** keyed by the T#/S# words (LOD-statistics fields masked): a persistent descriptor set of images
+   and samplers, validated once a frame (image still registered, same state), bound only when it changes. Layouts
+   checked per draw inside a transit group.
+4. **Table dispatches** with the same block for compute (+2-4 %), with exact format specializations (the CPU
+   checks the V# format/dst_sel per use; a mismatching buffer falls back to a portable decode).
+5. Lessons that cost them days: register the buffers first and check the buffer registration epoch after every
+   lookup (a buffer join moved an address already written into the block: GPU hangs on first use of an effect);
+   key programs by every specialization input (start-instance SGPR); table programs and pipelines compile on their
+   own background workers and get their own driver cache; GPU-side reads of guest memory (UMA, no snapshot) are
+   wrong because the game rewrites constants after translation.
+
+## What it changes for us
+
+Our draw path already has most of the inputs: the draw-prep workers compute each draw's V# ranges, user data,
+samplers and texture memo hashes ahead (P4b), the CP flattens the SRT into an upload (`FlattenedSrt`), cache
+buffers and the stream ring have device addresses (`eShaderDeviceAddress`), and the SPIR-V emitter already
+loads, stores and does atomics through `PhysicalStorageBuffer` pointers (BDA page-table path). What a draw does
+today and what remains in table mode:
+
+| Today, per draw | Table mode |
+|---|---|
+| FindBuffers, RebindBuffers: per V# a binding memo lookup, a stream copy or a cache buffer, a `vk::DescriptorBufferInfo` | per V#: a direct-mapped resolve to (device address, bytes); stream copies as today |
+| PrepareBindings: per T# texture memo / FindImage, view | per draw: one image-set lookup by T#/S# words; the set's images proven once a frame |
+| CommitBindings: image transitions per image, descriptor writes per binding, push descriptor set | transitions only when the set's state serial changed; bind the set when it changes; push constants: user data + block address |
+| UploadShaderData + flattened SRT upload | one block in the ring (slots + buffer table) |
+
+## Stages (each behind a switch, each with a verify mode, measured in the menu and the wide shot)
+
+0. **Census** (now): a diagnostics build with line tables (`tools/build_kyty_variant.cmd census`,
+   `KYTY_CP_DIAGNOSTICS=ON`, `KYTY_DEBUG_LINES=ON`) and `KYTY_CP_COMMIT_STATS=steps`, one wide-shot F12 capture by
+   the player. Gives the per-step cost of a draw and a dispatch in that scene, and a CP profile with exact function
+   names. Decides what table mode must remove and the expected gain.
+1. **Buffers by address in the shader.** A table variant of each program: buffer resources become (address,
+   bytes) entries of the block, read and written through physical pointers with the guest's bounds behaviour
+   (reads past the range return 0, writes past it are dropped, as the descriptor path's robustness does now).
+   The runtime fills the entries from the same resolution as today. Verify: per draw, the entry equals the device
+   address of today's descriptor (buffer base + offset) and its range.
+2. **Resolve cache.** The V# -> (address, bytes) direct-mapped cache with region epochs, replacing the binding memo
+   lookup on the table path. Verify: every hit compared with the full lookup.
+3. **Image sets.** Persistent descriptor sets for images and samplers keyed by T#/S# words, frame validation,
+   transitions by state serial. Verify: the set's images and layouts compared with PrepareBindings' result.
+4. **Table dispatches** (the 7,000 a frame).
+5. **Workers fill the block.** The draw-prep workers already evaluate the slots; with stage 1-3 in place the CP's
+   share of a draw is the certificate check, the resolves that are not memo hits, the ring copy and the emit.
+
+**Stage 0, menu (hybrid-run412, census DLL, `KYTY_CP_COMMIT_STATS=steps`; timers inflate small steps).** Draws
+by why they start, per frame and µs each, with the steps table mode replaces (prepbind + findbuf + images +
+buffers + commitbind) against the rest:
+
+| Kind | Per frame | µs/draw | Replaced steps | Rest (emit, programs, vtx/idx, targets, acquire, setup) |
+|---|---|---|---|---|
+| pipeline change | 403 | 13.0 | 8.3 (prepbind 2.31, buffers 2.41, commitbind 2.15, images 0.91, findbuf 0.54) | 4.7 |
+| structure change | 252 | 9.9 | 6.4 | 3.5 |
+| instance (new targets) | 122 | 14.4 | 7.5 | 6.9 |
+| run continuation | 370 | 4.1 | 2.2 | 1.9 |
+
+About 60-65 % of the time of every draw kind is the per-binding resource work table mode removes. The wide-shot
+numbers come from the player's census capture (`profile-hybrid.cmd c` with the census DLL).
+
+Expected (to be checked against stage 0): draws from ~7.4 to ~2-2.5 µs and dispatches from ~1.2 to ~0.7 µs would
+take the wide shot's CP from ~26.5 to ~14-16 ms a frame. Its GPU (13.3 ms) then allows 60 fps.
+
+## Risks
+
+- **Shader cache:** table variants are new SPIR-V; the first start after each stage recompiles them (the
+  persistent cache holds them after that). Programs and pipelines of the table path need background compilation
+  from the start, so a new effect falls back to the normal path for a frame instead of stalling.
+- **GPU cost of physical pointers** on NVIDIA: DemonsSoulsPC measured GPU time flat to -0.6 ms with exact format
+  specializations; a portable (runtime format decode) program cost +1.2 ms there.
+- **Coherence:** the block is a snapshot at translation, the same semantics as today's flattened SRT and stream
+  copies. Buffer joins and re-registrations during a draw's lookups invalidate addresses already resolved: the
+  registration epoch is checked after the last lookup, and the draw falls back to the normal path when it moved.

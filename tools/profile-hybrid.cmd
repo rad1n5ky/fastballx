@@ -4,11 +4,30 @@ cd /d "%~dp0" || exit /b 1
 if /i "%~1"=="a" goto timeline
 if /i "%~1"=="b" goto attribution
 if /i "%~1"=="g" goto gpuframes
-echo Usage: %~nx0 a^|b^|g
+if /i "%~1"=="c" goto census
+echo Usage: %~nx0 a^|b^|g^|c
 echo   a   Baseline timeline, no samplers
 echo   b   Bottleneck attribution, not for comparing FPS
 echo   g   GPU frames: what the GPU spends a frame on, every 5 s (for GPU-bound scenes)
+echo   c   Draw census: per-step cost of each draw and dispatch (needs a KYTY_CP_DIAGNOSTICS build)
 exit /b 2
+
+:census
+rem Table-mode stage 0 (docs/table-mode.md): the command thread's per-step cost of every draw and
+rem dispatch every 10 s (stdout "Steps", "StartPhases"), the shared-state side effects of each draw
+rem ("RunStats"), and F12 captures as usual. Only meaningful with the diagnostics DLL that
+rem tools/build_kyty_variant.cmd census builds (the release DLL compiles the step timers out).
+set "mode=c"
+set "KYTY_FAULT_MAP="
+set "KYTY_CP_PASS_STATS="
+set "KYTY_CP_SAMPLER="
+set "KYTY_CP_SAMPLER_DIR="
+set "KYTY_DISPATCH_PROGRAM_STATS="
+set "KYTY_TEXTURE_UPLOAD_STATS="
+set "KYTY_GPU_OP_PROFILE="
+set "KYTY_PIPELINE_STATS="
+set "KYTY_PROTECT_SLOW_US="
+goto common
 
 :gpuframes
 rem One GPU timestamp capture of a whole frame every 5 s, at most 60 (gpuops\: per-operation GPU time
@@ -96,6 +115,10 @@ set "KYTY_TEXTURE_HEAP_STATS=1"
 rem Do not inherit heavier diagnostics from the calling terminal (mode b sets the GPU op profile).
 set "KYTY_CP_COMMIT_STATS="
 set "KYTY_CP_OP_STATS="
+if "%mode%"=="c" (
+    set "KYTY_CP_COMMIT_STATS=steps"
+    set "KYTY_RUN_STATS=1"
+)
 echo Logs: "%profile%"
 if "%mode%"=="b" echo Run the external thread sampler separately for the pitching and wide-shot scenes.
 rem Full path: with NoDefaultCurrentDirectoryInExePath set, cmd does not run programs from the
