@@ -121,6 +121,41 @@ image set keyed by the draw's T#/S# words replaces ~20 lookups, views and transi
 proof, without touching buffer access in the shaders (only the set index of image and sampler bindings changes).
 Buffers by address follow.
 
+## Image sets: the proof must be per set, not per binding
+
+Kyty int21 already caches texture sets across frames (`KYTY_XFRAME_REUSE`, `pipeline/textureSetCache.h`,
+`drawPrep/xframeReuse.h`) and measured -1.0 % (Sky Garden, 2026-10-07): each reused set is re-proved binding by
+binding under the texture-cache lock (`TextureBindingMemo::TryRepeatResolve`: memo tag, registered, no stencil
+association or rebind request, resident level, first-page structure version, alias partner), and the views,
+transitions, `BindImage` bookkeeping and the descriptor writes all still run per binding. In the wide shot the
+current set + history (`RepeatStageTextures`) also mostly miss: per pipeline-change draw, 1.60 set misses against
+0.43 hits. DemonsSoulsPC's lesson is the same ("memoizing per-draw results by key: slower"; "hit rate is not
+savings"). A set only pays when one O(1) proof replaces all per-binding work.
+
+**The proof: a static-image epoch.** An image is *static* while it is sampled only: registered, fully resident
+for the views in sets, not GPU-modified, not a render or depth target, not bound for storage, not CPU-dirty,
+maybe-dirty or buffer-modified, no stencil association or rebind request, in its shader-read layout. The texture
+cache keeps one counter, `static_epoch`, bumped (atomically: guest write faults mark images CPU-dirty from game
+threads) whenever an image that is a member of a cached set stops being static or changes structure:
+unregistration, page-version bumps on its pages, CPU-dirty and buffer-modified marks, GPU writes
+(`MarkImageGpuModified`, `CommitGpuWrite`), target and storage acquisition, a layout transition away from
+shader-read, residency changes, DCC/metadata decisions.
+
+**An image set** is keyed by the draw's programs and their T# and S# words. It holds the resolved bindings
+(image ids, descriptions, views), the samplers, a persistent `VkDescriptorSet` with all image and sampler
+descriptors of the draw's stages, and the `static_epoch` it was proven at. Built the normal way (full resolution,
+then a check that every image is static); used by a later draw while `static_epoch` is unchanged:
+- no ResolveTexture, no views, no transitions (static images are already in the shader-read layout), no image or
+  sampler descriptor writes: one `vkCmdBindDescriptorSets` when the set differs from the bound one;
+- the per-image bookkeeping that must still happen moves to once a frame per set (LRU touch,
+  `tick_accessed_last`) — images used by a set this frame are kept alive;
+- a set with any non-static image (render targets sampled later, storage images, GPU-written textures) takes the
+  normal path; such draws are measured separately.
+
+Shader side: image and sampler bindings move from the push descriptor set (set 0) to their own set (set 2; set 1
+is the texture heap), behind a codegen option that is part of the shader cache key. Verify mode: every set hit
+also runs the full resolution and view acquisition and compares image ids, descriptions, views and layouts.
+
 Expected (to be checked against stage 0): draws from ~7.4 to ~2-2.5 µs and dispatches from ~1.2 to ~0.7 µs would
 take the wide shot's CP from ~26.5 to ~14-16 ms a frame. Its GPU (13.3 ms) then allows 60 fps.
 
