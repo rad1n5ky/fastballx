@@ -931,7 +931,7 @@ index 00000000..64a876b7
 +
 +#endif
 diff --git a/src/common/profiler.cpp b/src/common/profiler.cpp
-index c0b11823..018446ce 100644
+index c0b11823..a4b94b9d 100644
 --- a/src/common/profiler.cpp
 +++ b/src/common/profiler.cpp
 @@ -5,6 +5,7 @@
@@ -942,7 +942,16 @@ index c0b11823..018446ce 100644
  
  #include <algorithm>
  #include <array>
-@@ -1164,11 +1165,17 @@ struct ThreadCountersRelease {
+@@ -465,6 +466,8 @@ constexpr std::array<const char*, kFrameEventCount> kFrameEventNames {
+     "FrameEvent.DrawPrepHintVerifyChecks.Cumulative",
+     "FrameEvent.DrawPrepHintVerifyMismatches.Cumulative",
+     "FrameEvent.DepthLayoutTransitionsAvoided.Cumulative",
++    "FrameEvent.DepthClearDiscards.Cumulative",
++    "FrameEvent.DepthClearDiscardBytes.Cumulative",
+     "FrameEvent.LodStatsPlainDraws.Cumulative",
+     "FrameEvent.LodStatsInstrumentedDraws.Cumulative",
+     "FrameEvent.LodStatsCanaryChecks.Cumulative",
+@@ -1164,11 +1167,17 @@ struct ThreadCountersRelease {
  	}
  };
  
@@ -960,7 +969,7 @@ index c0b11823..018446ce 100644
  	return AggregateEnabled() && tracy::ProfilerAvailable() && TracyIsConnected ? CounterSink::Thread
  	                                                                          : CounterSink::Off;
  }
-@@ -1285,6 +1292,7 @@ void EndBlock() {
+@@ -1285,6 +1294,7 @@ void EndBlock() {
  }
  
  void SetThreadName(const char* name) {
@@ -968,7 +977,7 @@ index c0b11823..018446ce 100644
  	if (name != nullptr) HangWatchdog::SetThreadName(name);
  	if (tracy::ProfilerAvailable() && name != nullptr) {
  		tracy::SetThreadName(name);
-@@ -1363,6 +1371,65 @@ uint64_t FrameEventTotal(FrameEvent kind) {
+@@ -1363,6 +1373,65 @@ uint64_t FrameEventTotal(FrameEvent kind) {
  	return total;
  }
  
@@ -1035,10 +1044,21 @@ index c0b11823..018446ce 100644
  	const auto sink  = Detail::g_event_sink.load(std::memory_order_relaxed);
  	const auto index = static_cast<size_t>(kind);
 diff --git a/src/common/profiler.h b/src/common/profiler.h
-index 36651b1a..e4079d21 100644
+index 36651b1a..944c0abf 100644
 --- a/src/common/profiler.h
 +++ b/src/common/profiler.h
-@@ -1440,6 +1440,15 @@ void CountFrameWorkShared(FrameWork kind) noexcept;
+@@ -808,6 +808,10 @@ enum class FrameEvent : uint32_t {
+ 	// KYTY_DEPTH_LAYOUT_STABLE: draws whose unsampled depth target kept its current layout where
+ 	// the per-draw layout would have transitioned it (and ended the rendering instance).
+ 	DepthLayoutTransitionsAvoided,
++	// KYTY_DEPTH_CLEAR_DISCARD=1: depth-target refreshes whose upload was skipped because the
++	// draw's load operation clears the whole image, and their image bytes.
++	DepthClearDiscards,
++	DepthClearDiscardBytes,
+ 	// KYTY_LOD_STATS_PLAIN_VARIANT: draws of GET_LOD_STATS-instrumented pixel programs that used the
+ 	// plain (feedback-free) variant because no image had a counter, and those that needed the
+ 	// instrumented one; verify mode: canary checks at GET_LOD_STATS and counters found changed.
+@@ -1440,6 +1444,15 @@ void CountFrameWorkShared(FrameWork kind) noexcept;
  // shared atomics). Diagnostics and tests.
  [[nodiscard]] uint64_t FrameEventTotal(FrameEvent kind);
  
@@ -8324,7 +8344,7 @@ index 689fcd79..ce8c5ae8 100644
  	bool                          m_coherent = false;
  	bool                          m_sparse   = false;
 diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
-index ecf5f09d..ccd73424 100644
+index ecf5f09d..7323109a 100644
 --- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 @@ -21,6 +21,7 @@
@@ -8335,7 +8355,23 @@ index ecf5f09d..ccd73424 100644
  #include "graphics/host_gpu/renderer/image/dccClear.h"
  #include "graphics/host_gpu/renderer/image/imageClearRange.h"
  #include "graphics/host_gpu/renderer/image/imageView.h"
-@@ -742,6 +743,7 @@ bool TextureCache::SafeToSyncIntoBuffer(const Image& image) {
+@@ -420,6 +421,15 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
+ 		                : "count only (every overlapped image is rebuilt as before)");
+ 		std::fflush(stdout);
+ 	}
++	if (const auto* discard = std::getenv("KYTY_DEPTH_CLEAR_DISCARD");
++	    discard != nullptr && *discard != '\0' && std::strcmp(discard, "0") != 0) {
++		m_depth_clear_discard = std::strcmp(discard, "verify") == 0 ? 2 : 1;
++		std::printf("Depth clear discard (KYTY_DEPTH_CLEAR_DISCARD=%s): %s\n", discard,
++		            m_depth_clear_discard == 1
++		                ? "a depth target the draw clears whole is not uploaded before the clear"
++		                : "verify (uploads as before, counts what it would skip)");
++		std::fflush(stdout);
++	}
+ 	m_gpu_write_skip  = EnvNotZero("KYTY_GPU_WRITE_IMAGE_SKIP");
+ 	if (m_gpu_write_skip) {
+ 		const auto* verify = std::getenv("KYTY_GPU_WRITE_IMAGE_SKIP_VERIFY");
+@@ -742,6 +752,7 @@ bool TextureCache::SafeToSyncIntoBuffer(const Image& image) {
  
  ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t resident_first,
                                    uint64_t resident_prefix) {
@@ -8343,7 +8379,7 @@ index ecf5f09d..ccd73424 100644
  	if (resident_first != 0 && resident_prefix == 0) {
  		resident_prefix = ResidentPrefixSize(info, resident_first);
  	}
-@@ -1120,6 +1122,7 @@ void TextureCache::UnregisterImage(ImageId id) {
+@@ -1120,6 +1131,7 @@ void TextureCache::UnregisterImage(ImageId id) {
  	m_registered_image_memory -= accounted;
  	image.registered = false;
  	NoteImageStateChange();
@@ -8351,7 +8387,7 @@ index ecf5f09d..ccd73424 100644
  }
  
  void TextureCache::DeleteImage(ImageId id) {
-@@ -2057,6 +2060,39 @@ const char* TextureCache::TryDirectReinterpret(Image& destination, Image& source
+@@ -2057,6 +2069,39 @@ const char* TextureCache::TryDirectReinterpret(Image& destination, Image& source
  	return nullptr;
  }
  
@@ -8391,7 +8427,7 @@ index ecf5f09d..ccd73424 100644
  bool TextureCache::CopyImage(ImageId destination_id, ImageId source_id, const char* context) {
  	RefreshCopySource(source_id);
  	// Levels the copy does not write must stay valid, and the result is GPU-owned.
-@@ -2105,6 +2141,19 @@ bool TextureCache::CopyImage(ImageId destination_id, ImageId source_id, const ch
+@@ -2105,6 +2150,19 @@ bool TextureCache::CopyImage(ImageId destination_id, ImageId source_id, const ch
  		Profiler::CountFrameEvent(Profiler::FrameEvent::ImageCopyD16);
  		lossless = false;
  		path     = "d16-convert";
@@ -8411,7 +8447,7 @@ index ecf5f09d..ccd73424 100644
  	} else {
  		if (source.backing.samples != 1 || destination.backing.samples != 1) {
  			EXIT("TextureCache: cross-format multisample image copy is unsupported\n");
-@@ -2250,6 +2299,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
+@@ -2250,6 +2308,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
  				cached.binding.needs_rebind = true;
  				NoteImageStateChange();
  			}
@@ -8420,7 +8456,7 @@ index ecf5f09d..ccd73424 100644
  			return other_id;
  		}
  	}
-@@ -2258,6 +2309,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
+@@ -2258,6 +2318,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
  	const auto replacement_id = InsertImage(info);
  	auto&      replacement    = m_slot_images[replacement_id];
  	replacement.usage         = cached.usage;
@@ -8428,7 +8464,7 @@ index ecf5f09d..ccd73424 100644
  	if (cached.binding.is_bound || cached.binding.is_target) {
  		cached.binding.needs_rebind = true;
  		NoteImageStateChange();
-@@ -2463,6 +2515,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
+@@ -2463,6 +2524,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
  	if (!info.IsBlock() || source.info.IsBlock()) {
  		expanded.usage = source.usage;
  	}
@@ -8436,7 +8472,7 @@ index ecf5f09d..ccd73424 100644
  	if (source.binding.is_bound || source.binding.is_target) {
  		source.binding.needs_rebind = true;
  		NoteImageStateChange();
-@@ -2585,7 +2638,93 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
+@@ -2585,7 +2647,93 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
  	return transfer;
  }
  
@@ -8530,7 +8566,77 @@ index ecf5f09d..ccd73424 100644
  	// Scratch buffers from the tiler stay alive until this operation's last tick (tiler.h).
  	const TileManager::ScratchHold scratch_hold(m_tiler);
  	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
-@@ -4113,11 +4252,13 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
+@@ -2707,6 +2855,42 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
+ 	}
+ 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
+ 	bool       guest_refresh = false;
++	if (upload && m_discard_upload == id && intent == RefreshIntent::Write && !image.depth_id &&
++	    !image.HasKeptDirty()) {
++		// KYTY_DEPTH_CLEAR_DISCARD (FindDepthTarget): the draw's load operation clears every depth
++		// value of this single-level image, so the bytes an upload would write are never seen.
++		// The image is taken as refreshed, as after an upload (its owned bytes are claimed by the
++		// draw's write right after, so none needs to reach the buffer first).
++		auto& totals = m_depth_discard_totals;
++		totals.discarded++;
++		totals.bytes += image.live.size;
++		if (m_depth_clear_discard == 1) {
++			Profiler::CountFrameEvent(Profiler::FrameEvent::DepthClearDiscards);
++			Profiler::CountFrameEvent(Profiler::FrameEvent::DepthClearDiscardBytes, image.live.size);
++			if (HangTrace::Enabled()) {
++				HangTrace::RecordTransfer(HangTrace::TransferKind::ImageUpload, "depth-clear-discard",
++				                          "depth-target", image.info.data.address,
++				                          static_cast<uint32_t>(image.backing.format),
++				                          image.info.extent.width, image.info.extent.height, 0,
++				                          image.DirtySpanBytes());
++			}
++			image.residency_refresh = false;
++			image.ClearBufferModified();
++			if (m_exact_range_mode == 1) {
++				NoteExactRangeRewrite(image);
++			}
++			image.NoteUpload();
++			image.ClearDirtySpan();
++			if (image.IsCpuDirty()) {
++				image.RefreshComplete();
++			}
++			if (image.ChunkTracked()) {
++				image.chunks.whole_released = false;
++				image.ClearChunkDirty();
++			}
++			return;
++		}
++	}
+ 	if (upload && AliasBytesEnabled() && !image.depth_id) {
+ 		// The rebuild reads buffer (or guest) bytes over the whole image. Bytes it still owns
+ 		// itself (a bounded buffer write took the others) reach the buffer first; a read also
+@@ -2738,6 +2922,26 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
+ 		                                                : image.info.data.address)
+ 		        : nullptr;
+ 		const auto binding = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
++		if (HangTrace::CpWatch(image.info.data.address, image.info.data.size)) {
++			// cp.csv "refresh": value = intent (0 read, 1 write) | binding << 4 | usage bits << 8
++			// (1 render target, 2 depth target, 4 storage); ref = dirty span bytes; aux = 1 buffer-
++			// modified, 2 CPU-dirty, 4 GPU-modified, 8 owns no bytes, 16 owns all bytes, 32 first.
++			HangTrace::CpEvent event;
++			event.event   = "refresh";
++			event.address = image.info.data.address;
++			event.value   = static_cast<uint64_t>(intent == RefreshIntent::Write ? 1 : 0) |
++			              (static_cast<uint64_t>(binding) << 4u) |
++			              (static_cast<uint64_t>((image.usage.render_target ? 1 : 0) |
++			                                     (image.usage.depth_target ? 2 : 0) |
++			                                     (image.usage.storage ? 4 : 0))
++			               << 8u);
++			event.ref  = span;
++			event.aux  = (image.IsBufferModified() ? 1 : 0) | (image.IsCpuDirty() ? 2 : 0) |
++			            (image.IsGpuModified() ? 4 : 0) | (image.OwnsNoBytes() ? 8 : 0) |
++			            (image.OwnsAllBytes() ? 16 : 0) | (first ? 32 : 0);
++			event.size = image.info.data.size;
++			HangTrace::RecordCp(event);
++		}
+ 		// A refresh from guest memory of a sampled-only chunk-tracked image leaves native
+ 		// contents equal to guest bytes everywhere; later refreshes can then be partial.
+ 		guest_refresh = image.ChunkTracked() && !image.IsBufferModified() &&
+@@ -4113,11 +4317,13 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
  	record.depth_id             = depth_id;
  	record.stencil_subresources = depth.stencil_subresources;
  	NoteImageStateChange();
@@ -8544,7 +8650,160 @@ index ecf5f09d..ccd73424 100644
  	if (record != nullptr) {
  		*record = {};
  	}
-@@ -4811,13 +4952,18 @@ void TextureCache::SyncAliasFromOwner(ImageId id) {
+@@ -4641,6 +4847,17 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc,
+ 	}
+ 	RequireFullResidency(id);
+ 	TouchImage(image);
++	if (written != nullptr && HangTrace::CpWatch(image.info.data.address, image.info.data.size)) {
++		// cp.csv "rt-rect": the draw's written rectangle (value: width << 32 | height, ref: x << 32 | y).
++		HangTrace::CpEvent event;
++		event.event   = "rt-rect";
++		event.address = image.info.data.address;
++		event.value   = (uint64_t {written->extent.width} << 32u) | written->extent.height;
++		event.ref     = (static_cast<uint64_t>(static_cast<uint32_t>(written->offset.x)) << 32u) |
++		            static_cast<uint32_t>(written->offset.y);
++		event.size = image.info.data.size;
++		HangTrace::RecordCp(event);
++	}
+ 	MarkImageGpuModified(image);
+ 	image.usage.render_target = true;
+ 	RefreshImage(id, RefreshIntent::Write);
+@@ -4673,7 +4890,11 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc,
+ 	return image.FindView(desc.view_info);
+ }
+ 
+-vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
++vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc,
++                                            const vk::Extent3D* clear_area, bool* discarded) {
++	if (discarded != nullptr) {
++		*discarded = false;
++	}
+ 	if (desc.type != BindingType::DepthTarget) {
+ 		EXIT("TextureCache: invalid depth-target binding\n");
+ 	}
+@@ -4698,27 +4919,28 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
+ 		                             static_cast<uint32_t>(offset / slice_size),
+ 		                             desc.info.resources.layers};
+ 	}
+-	image.info.stencil = desc.info.stencil;
++	image.info.stencil  = desc.info.stencil;
+ 	image.info.metadata = desc.info.metadata;
+-	if (desc.info.HasMetadata()) {
+-		// Inserts only when the key is absent, without building and freeing a node (and its
+-		// 8192-slice clear mask) every draw when it is present.
+-		const auto [metadata, inserted] =
+-		    m_surface_metas.try_emplace(desc.info.metadata.range.address);
+-		if (inserted) {
+-			metadata->second.type = MetaDataInfo::Type::HTile;
+-			if (image.info.htile_initial_clear) {
+-				metadata->second.clear_mask.set();
+-			}
+-		}
+-		// The only insertion into m_surface_metas (EraseSurfaceMeta). Every draw with this target
+-		// asks again; only an added entry is a change (KYTY_META_CLEAR_MEMO's generation).
+-		m_surface_meta_inserts += inserted ? 1u : 0u;
+-		if (inserted) {
+-			NoteSurfaceMetaChange();
++	InsertDepthMeta(image, desc);
++	// KYTY_DEPTH_CLEAR_DISCARD: the clear covers every texel of every layer of the only level.
++	const bool covered = m_depth_clear_discard != 0 && clear_area != nullptr &&
++	                     image.info.resources.levels == 1 && desc.view_info.base_level == 0 &&
++	                     desc.view_info.base_layer == 0 &&
++	                     clear_area->depth >= image.info.resources.layers &&
++	                     clear_area->width >= image.info.extent.width &&
++	                     clear_area->height >= image.info.extent.height && image.info.extent.depth == 1;
++	if (covered) {
++		m_depth_discard_totals.targets++;
++		const auto before = m_depth_discard_totals.discarded;
++		m_discard_upload  = id;
++		RefreshImage(id, RefreshIntent::Write);
++		m_discard_upload = {};
++		if (discarded != nullptr) {
++			*discarded = m_depth_discard_totals.discarded != before;
+ 		}
++	} else {
++		RefreshImage(id, RefreshIntent::Write);
+ 	}
+-	RefreshImage(id, RefreshIntent::Write);
+ 	CommitGpuWrite(image);
+ 	if (desc.info.HasStencil()) {
+ 		RefreshImage(AssociateStencil(id, desc.info.stencil), RefreshIntent::Write);
+@@ -4726,6 +4948,74 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
+ 	return image.FindView(desc.view_info);
+ }
+ 
++void TextureCache::InsertDepthMeta(const Image& image, const ImageDesc& desc) {
++	if (!desc.info.HasMetadata()) {
++		return;
++	}
++	// Inserts only when the key is absent, without building and freeing a node (and its
++	// 8192-slice clear mask) every draw when it is present.
++	const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
++	if (inserted) {
++		metadata->second.type = MetaDataInfo::Type::HTile;
++		if (image.info.htile_initial_clear) {
++			metadata->second.clear_mask.set();
++		}
++	}
++	// The only insertion into m_surface_metas (EraseSurfaceMeta). Every draw with this target
++	// asks again; only an added entry is a change (KYTY_META_CLEAR_MEMO's generation).
++	m_surface_meta_inserts += inserted ? 1u : 0u;
++	if (inserted) {
++		NoteSurfaceMetaChange();
++	}
++}
++
++void TextureCache::PrepareDepthMeta(ImageId id, const ImageDesc& desc) {
++	std::scoped_lock lock {m_lock};
++	InsertDepthMeta(m_slot_images[id], desc);
++}
++
++void TextureCache::NoteDepthDiscardBegin(bool began_new_instance) {
++	auto& totals = m_depth_discard_totals;
++	totals.checks++;
++	if (!began_new_instance) {
++		// The draw continued an instance begun before its acquisition: its depth load operation
++		// is not this draw's clear, so a skipped upload left stale depth values (on) or would
++		// have (verify).
++		if (totals.mismatches++ < 8) {
++			std::printf("DepthClearDiscard: MISMATCH, a draw whose depth upload was %s did not begin "
++			            "a new rendering instance\n",
++			            m_depth_clear_discard == 1 ? "skipped" : "skippable");
++			std::fflush(stdout);
++		}
++	}
++	ReportDepthDiscard();
++}
++
++void TextureCache::ReportDepthDiscard() {
++	const auto now_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                              std::chrono::steady_clock::now().time_since_epoch())
++	                                              .count());
++	if (m_depth_discard_report_ns == 0) {
++		m_depth_discard_report_ns = now_ns;
++		return;
++	}
++	if (now_ns - m_depth_discard_report_ns < 10'000'000'000ull) {
++		return;
++	}
++	const auto& t = m_depth_discard_totals;
++	const auto& p = m_depth_discard_reported;
++	std::printf("DepthClearDiscard %.0fs (%s): %" PRIu64 " depth targets cleared whole, %" PRIu64
++	            " uploads %s (%.1f MB) | %" PRIu64 " checked, %" PRIu64 " MISMATCH\n",
++	            static_cast<double>(now_ns - m_depth_discard_report_ns) / 1e9,
++	            m_depth_clear_discard == 1 ? "on" : "verify", t.targets - p.targets,
++	            t.discarded - p.discarded, m_depth_clear_discard == 1 ? "skipped" : "skippable",
++	            static_cast<double>(t.bytes - p.bytes) / (1024.0 * 1024.0), t.checks - p.checks,
++	            t.mismatches - p.mismatches);
++	std::fflush(stdout);
++	m_depth_discard_report_ns = now_ns;
++	m_depth_discard_reported  = t;
++}
++
+ void TextureCache::MarkGpuWritten(ImageId id) {
+ 	std::scoped_lock lock {m_lock};
+ 	auto&            image = m_slot_images[id];
+@@ -4811,13 +5101,18 @@ void TextureCache::SyncAliasFromOwner(ImageId id) {
  			                          static_cast<uint32_t>(image.backing.format),
  			                          image.info.extent.width, image.info.extent.height, bytes, 0);
  		};
@@ -8566,6 +8825,75 @@ index ecf5f09d..ccd73424 100644
  			return;
  		}
  		// Skip the copy when this alias already holds exactly the owner's native bits: its last
+@@ -5613,6 +5908,15 @@ uint64_t TextureCache::MaterializeOwnedBytes(GuestRange range, ImageId only, Ima
+ 			                           Coherence::Source::ImageGpuClear);
+ 		}
+ 		moved += bytes;
++		if (HangTrace::CpWatch(data.address, data.size)) {
++			HangTrace::CpEvent event;
++			event.event   = "materialize";
++			event.address = data.address;
++			event.value   = static_cast<uint64_t>(image.backing.format);
++			event.ref     = bytes;
++			event.size    = data.size;
++			HangTrace::RecordCp(event);
++		}
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::AliasBytesMaterializations);
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::AliasBytesMaterializedBytes, bytes);
+ 		HangTrace::RecordTransfer(HangTrace::TransferKind::ImageCopy, "alias-bytes", reason,
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index b0179b1b..7eb437f2 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -158,7 +158,23 @@ public:
+ 	// 64 KiB blocks under it (KYTY_ALIAS_BYTES). nullptr: the whole image may be written.
+ 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc,
+ 	                                             const vk::Rect2D* written = nullptr);
+-	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc);
++	// clear_area: the render area (width, height, layer count from the view's base layer) the draw's
++	// rendering instance clears the depth aspect over with its load operation, or nullptr when it
++	// loads. With KYTY_DEPTH_CLEAR_DISCARD=1 an area that covers every texel of a single-level
++	// image makes a pending refresh skip its upload (the clear replaces every depth value; the
++	// stencil plane is refreshed as before). *discarded: whether that happened (verify: would have).
++	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc,
++	                                            const vk::Extent3D* clear_area = nullptr,
++	                                            bool*               discarded  = nullptr);
++	// FindDepthTarget's HTile entry insertion alone (it inserts again only when absent), so the
++	// draw can decide its clear before the depth target is refreshed (KYTY_DEPTH_CLEAR_DISCARD).
++	void PrepareDepthMeta(ImageId id, const ImageDesc& desc);
++	// KYTY_DEPTH_CLEAR_DISCARD: 0 off (default), 1 on, 2 verify (uploads, counts what it would skip).
++	[[nodiscard]] int DepthClearDiscardMode() const noexcept { return m_depth_clear_discard; }
++	// The draw path's check after BeginRendering: a discarded (or would-be) upload's draw began a
++	// new rendering instance (whose depth load operation is then the clear). Counted, reported
++	// every 10 s in a "DepthClearDiscard" line; a failure is logged.
++	void NoteDepthDiscardBegin(bool began_new_instance);
+ 	[[nodiscard]] Image&        GetImage(ImageId id) {
+ 		auto& image = m_slot_images[id];
+ 		TouchImage(image);
+@@ -666,6 +682,23 @@ private:
+ 	void NoteExactRangeRewrite(Image& image);
+ 	void PrintExactRangeSummary();
+ 	int  m_exact_range_mode = 0;
++	// KYTY_DEPTH_CLEAR_DISCARD (FindDepthTarget): the image whose refresh InitializeImage skips the
++	// upload of, and the totals of the "DepthClearDiscard" line.
++	int     m_depth_clear_discard = 0;
++	ImageId m_discard_upload {};
++	// FindDepthTarget's HTile entry insertion (PrepareDepthMeta). Caller holds m_lock.
++	void InsertDepthMeta(const Image& image, const ImageDesc& desc);
++	struct DepthDiscardTotals {
++		uint64_t targets    = 0; // depth-target acquisitions with a covering clear
++		uint64_t discarded  = 0; // refreshes whose upload was skipped (verify: would have been)
++		uint64_t bytes      = 0; // their image bytes
++		uint64_t checks     = 0; // draws checked after BeginRendering
++		uint64_t mismatches = 0; // of those, no new rendering instance (must stay 0)
++	};
++	DepthDiscardTotals m_depth_discard_totals;
++	DepthDiscardTotals m_depth_discard_reported;
++	uint64_t           m_depth_discard_report_ns = 0;
++	void               ReportDepthDiscard();
+ 	struct ExactRangeTotals {
+ 		uint64_t exact_writes = 0; // buffer writes whose range equals an image's range
+ 		uint64_t kept         = 0; // partly overlapped images left unrebuilt (count: would be)
 diff --git a/src/graphics/host_gpu/renderer/cache/workerStream.cpp b/src/graphics/host_gpu/renderer/cache/workerStream.cpp
 new file mode 100644
 index 00000000..8f099aaa
@@ -15323,7 +15651,7 @@ index 00000000..351efed1
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_TEXTUREHEAP_H_
 diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
-index 616078de..c63d9921 100644
+index 616078de..af709c51 100644
 --- a/src/graphics/host_gpu/renderer/render.h
 +++ b/src/graphics/host_gpu/renderer/render.h
 @@ -12,6 +12,7 @@
@@ -15492,7 +15820,20 @@ index 616078de..c63d9921 100644
  	// Records the metadata clears a dispatch's buffer writes establish; whether it recorded one
  	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
  	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
-@@ -1377,6 +1456,67 @@ private:
+@@ -1265,6 +1344,12 @@ private:
+ 	// are recorded outside rendering, or end it (shader-write barrier), so while this instance
+ 	// stays active the barrier still covers every argument write.
+ 	uint64_t m_indirect_barrier_rendering = 0;
++	// KYTY_DEPTH_CLEAR_DISCARD: the acquisition skipped (or, verify, could have skipped) its depth
++	// target's upload, and the rendering instance active then; checked after the draw's
++	// BeginRendering() (CheckDepthDiscard), which must begin a new instance (the clear).
++	bool     m_depth_discard_pending = false;
++	uint64_t m_depth_discard_before  = 0;
++	void     CheckDepthDiscard(const CommandBuffer& buffer);
+ 	// KYTY_DEPTH_FEEDBACK_KEEP: the depth attachment of the draw being recorded and whether the
+ 	// draw writes it, applied to Image::feedback_instance/_serial once BeginRendering() has
+ 	// chosen the draw's rendering instance (NoteDepthFeedback).
+@@ -1377,6 +1462,67 @@ private:
  	// KYTY_NATIVE_INDIRECT_MESH (meshIndirect.h): created by the first native indirect mesh draw.
  	std::unique_ptr<MeshIndirect::Converter> m_mesh_indirect;
  
@@ -15560,7 +15901,7 @@ index 616078de..c63d9921 100644
  	// KYTY_DRAW_RUN (drawPrep/drawRun.h): the run the last recorded draw can seed and the committed
  	// draw's part in it (GPU thread; draws hold the render mutex).
  	struct DrawRunImage {
-@@ -1522,6 +1662,38 @@ private:
+@@ -1522,6 +1668,38 @@ private:
  	bool          m_run_prev_valid     = false; // m_run.valid when the committed draw began
  	bool          m_run_active         = false; // the draw takes the delta path
  	uint64_t      m_rebind_epoch       = 0;     // KYTY_REBIND_AFTER_JOIN: UnregisterEpoch at resolution
@@ -16357,7 +16698,7 @@ index 0adaebd0..fe476e47 100644
  	{
  		Common::LockGuard lock(m_interrupt_mutex);
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 3000169c..ffed14ae 100644
+index 3000169c..f9d202d5 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
 @@ -20,6 +20,7 @@
@@ -16389,7 +16730,104 @@ index 3000169c..ffed14ae 100644
  // One per RenderExecutor, reused by every draw instead of being value-initialised (tens of KB)
  // each time. Reset() returns it to the value-initialised state for every field a draw reads
  // before writing: the fields below `programs` are bookkeeping for that.
-@@ -1138,15 +1134,10 @@ void RenderExecutor::NoteDepthFeedback(const CommandBuffer& buffer) {
+@@ -890,6 +886,15 @@ struct DrawCallInfo {
+ 	[[nodiscard]] const char* Name() const { return IsIndexed() ? "DrawIndex" : "DrawIndexAuto"; }
+ };
+ 
++void RenderExecutor::CheckDepthDiscard(const CommandBuffer& buffer) {
++	if (!m_depth_discard_pending) {
++		return;
++	}
++	m_depth_discard_pending = false;
++	const auto active       = buffer.ActiveRenderingSerial();
++	m_context.GetTextureCache().NoteDepthDiscardBegin(active != 0 && active != m_depth_discard_before);
++}
++
+ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
+                                                  uint32_t color_count, RenderDepthInfo& depth,
+                                                  vk::ImageAspectFlags& feedback_aspects,
+@@ -900,6 +905,11 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
+ 	feedback_aspects       = {};
+ 	m_depth_feedback.valid = false;
+ 	auto&       cache = m_context.GetTextureCache();
++	if (m_depth_discard_pending) {
++		// The previous acquisition's draw never began rendering after it.
++		m_depth_discard_pending = false;
++		cache.NoteDepthDiscardBegin(false);
++	}
+ 	RenderState state {};
+ 	state.width                 = std::numeric_limits<uint32_t>::max();
+ 	state.height                = std::numeric_limits<uint32_t>::max();
+@@ -948,24 +958,50 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
+ 		// FindDepthTarget treats the binding as a write. Restored below for draws that write
+ 		// neither aspect, so an alias synchronized from this image stays provably identical.
+ 		const auto  content_mark = cache.MarkContent(depth.image_id);
+-		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
+-		const auto& metadata   = depth.desc.info.metadata;
+-		if (metadata.kind == ImageMetadataKind::Htile && depth.depth_clear_enable &&
+-		    !cache.ClearMeta(metadata.range.address)) {
+-			EXIT("failed to acquire HTile metadata for a depth clear\n");
+-		}
+-		const bool meta_clear =
+-		    metadata.kind == ImageMetadataKind::Htile &&
+-		    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
+-		depth.load_clear_aspects = {};
+-		if (depth.depth_clear_enable || meta_clear)
+-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
+-		// Apply pending clears to compressed stencil as well as depth (upstream 5bf37f52a).
+-		if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
+-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
+-		if (meta_clear &&
+-		    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {
+-			EXIT("failed to consume HTile clear state\n");
++		const auto& metadata     = depth.desc.info.metadata;
++		const auto  decide_clear = [&] {
++			if (metadata.kind == ImageMetadataKind::Htile && depth.depth_clear_enable &&
++			    !cache.ClearMeta(metadata.range.address)) {
++				EXIT("failed to acquire HTile metadata for a depth clear\n");
++			}
++			const bool meta_clear =
++			    metadata.kind == ImageMetadataKind::Htile &&
++			    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
++			depth.load_clear_aspects = {};
++			if (depth.depth_clear_enable || meta_clear)
++				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
++			// Apply pending clears to compressed stencil as well as depth (upstream 5bf37f52a).
++			if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
++				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
++			if (meta_clear &&
++			    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {
++				EXIT("failed to consume HTile clear state\n");
++			}
++		};
++		vk::ImageView image_view;
++		if (cache.DepthClearDiscardMode() != 0) {
++			// KYTY_DEPTH_CLEAR_DISCARD: the clear is decided before the refresh (the HTile entry
++			// FindDepthTarget would insert is inserted first), so a refresh the clear makes unseen
++			// can skip its upload. The render area is the one set below: the colour targets' and
++			// this view's smallest extent and layer count.
++			cache.PrepareDepthMeta(depth.image_id, depth.desc);
++			decide_clear();
++			const auto& view = depth.desc.view_info;
++			const bool  clears_depth =
++			    static_cast<bool>(depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth) &&
++			    static_cast<bool>(ImageViewOps::DepthAspectMask(view.format) &
++			                      vk::ImageAspectFlagBits::eDepth);
++			const vk::Extent3D area {std::min(state.width, depth.desc.info.extent.width),
++			                         std::min(state.height, depth.desc.info.extent.height),
++			                         std::min(state.num_layers, view.layer_count)};
++			bool discarded = false;
++			image_view     = cache.FindDepthTarget(depth.image_id, depth.desc,
++			                                       clears_depth ? &area : nullptr, &discarded);
++			m_depth_discard_pending = discarded;
++			m_depth_discard_before  = buffer.ActiveRenderingSerial();
++		} else {
++			image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
++			decide_clear();
+ 		}
+ 		auto& image = cache.GetImage(depth.image_id);
+ 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
+@@ -1138,15 +1174,10 @@ void RenderExecutor::NoteDepthFeedback(const CommandBuffer& buffer) {
  	}
  }
  
@@ -16408,7 +16846,7 @@ index 3000169c..ffed14ae 100644
  }
  
  enum class CbColorMode : uint8_t {
-@@ -1277,6 +1268,9 @@ struct PreparedIndirectBuffers {
+@@ -1277,6 +1308,9 @@ struct PreparedIndirectBuffers {
  	vk::DeviceSize args_offset  = 0;
  	vk::Buffer     count        = nullptr;
  	vk::DeviceSize count_offset = 0;
@@ -16418,7 +16856,7 @@ index 3000169c..ffed14ae 100644
  };
  
  // Pure superset of the ConsumeMetadataColorOperation, DepthStencilCopy and ResolveColorTargets
-@@ -1328,10 +1322,31 @@ static std::optional<bool> ResolveNativePrimitiveRestart(const CommandBuffer& bu
+@@ -1328,10 +1362,31 @@ static std::optional<bool> ResolveNativePrimitiveRestart(const CommandBuffer& bu
  
  // Argument and count records stay in GPU memory. The stream-buffer path of ObtainBuffer only
  // applies to CPU-written ranges, whose snapshot is then equally current.
@@ -16451,7 +16889,7 @@ index 3000169c..ffed14ae 100644
  	const auto [args, args_offset] = cache.ObtainBuffer(source.args_addr, source.ArgsSize(), false);
  	EXIT_IF(args == nullptr || (args_offset & 3u) != 0);
  	prepared.args        = args->Handle();
-@@ -1346,6 +1361,16 @@ static PreparedIndirectBuffers ObtainIndirectBuffers(CommandBuffer&            b
+@@ -1346,6 +1401,16 @@ static PreparedIndirectBuffers ObtainIndirectBuffers(CommandBuffer&            b
  	return prepared;
  }
  
@@ -16468,7 +16906,7 @@ index 3000169c..ffed14ae 100644
  // Shader and transfer writes (compute culling, DMA, cache uploads) -> indirect command fetch.
  // Must be recorded outside a rendering instance.
  static void IndirectArgumentsBarrier(const CommandBuffer& buffer, const CommandSink& vk_buffer) {
-@@ -1899,24 +1924,9 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
+@@ -1899,24 +1964,9 @@ static void CopyPreparedVertexInfo(ShaderVertexInputInfo& dst, const ShaderVerte
  	}
  }
  
@@ -16495,7 +16933,7 @@ index 3000169c..ffed14ae 100644
  }
  
  static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache::StagePrep& b) {
-@@ -1924,7 +1934,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
+@@ -1924,7 +1974,8 @@ static bool SameStagePrep(const PipelineCache::StagePrep& a, const PipelineCache
  	const auto& y = b.resources;
  	return x.buffers == y.buffers && x.images == y.images && x.samplers == y.samplers &&
  	       x.flattened_srt == y.flattened_srt && x.user_data == y.user_data &&
@@ -16505,7 +16943,15 @@ index 3000169c..ffed14ae 100644
  	       a.permutation == b.permutation;
  }
  
-@@ -3992,7 +4003,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -3515,6 +3566,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
+ 	const auto rendering = AcquireRenderTargets(buffer, &color, 1, depth, feedback);
+ 	if (depth.load_clear_aspects) {
+ 		m_context.GetCommandScheduler().BeginRendering(rendering);
++		CheckDepthDiscard(buffer);
+ 	}
+ 	auto& cache = m_context.GetTextureCache();
+ 	auto& source = cache.GetImage(depth.image_id);
+@@ -3992,7 +4044,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		// first; acquiring them again after the bindings then finds the same or a merged,
  		// still covering, buffer and merges nothing. Mesh shaders read indices by address (the
  		// range registered above), not through an index buffer binding.
@@ -16514,7 +16960,7 @@ index 3000169c..ffed14ae 100644
  		if (index_source.size != 0 && !mesh_active) {
  			(void)m_context.GetBufferCache().ObtainBuffer(index_source.address, index_source.size,
  			                                              false);
-@@ -4079,7 +4090,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4079,7 +4131,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		mesh_slot = m_mesh_indirect->Reserve();
  	}
  	if (indirect != nullptr) {
@@ -16523,7 +16969,7 @@ index 3000169c..ffed14ae 100644
  	}
  	CommitStats::StepMark(CommitStats::Step::IndexPrepare);
  	CommitStats::Mark(CommitStats::Phase::VertexIndex);
-@@ -4093,8 +4104,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4093,8 +4145,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// bindings, which are made again after it (their reservations follow the image identities).
  	// KYTY_DRAW_RUN_INDIRECT: an indirect continuation also needs the argument barrier of this
  	// rendering instance (recording one ends rendering, which a continuation never does).
@@ -16534,7 +16980,7 @@ index 3000169c..ffed14ae 100644
  	// KYTY_DRAW_RUN_TARGETS: kept targets whose attachments changed during the buffer work are
  	// resolved now, with the same repeated binding work as a continuation's fallback.
  	const bool targets_late = m_run_targets_kept &&
-@@ -4134,7 +4145,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4134,7 +4186,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		}
  		index_binding = PrepareIndexBuffer(buffer, index_source);
  		if (indirect != nullptr) {
@@ -16543,7 +16989,7 @@ index 3000169c..ffed14ae 100644
  		}
  	}
  	// KYTY_REBIND_AFTER_JOIN: a buffer the bindings resolved was retired since (a later lookup of
-@@ -4163,7 +4174,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4163,7 +4215,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  				index_binding = PrepareIndexBuffer(buffer, index_source);
  			}
  			if (indirect != nullptr) {
@@ -16552,7 +16998,7 @@ index 3000169c..ffed14ae 100644
  			}
  		}
  	}
-@@ -4398,6 +4409,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4398,6 +4450,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// Emission safe point (KYTY_CP_RECORDER): no native handle obtained during the preparation above
  	// is alive; from here the draw's commands go to the recorder (render.h, CommandBuffer::Sink).
  	const auto vk_buffer = buffer.EmissionSink();
@@ -16561,7 +17007,7 @@ index 3000169c..ffed14ae 100644
  	SetDrawDebugPhase(buffer, submit_id, draw, emit, draw.IsIndexed() ? 0x100u : 0x200u);
  	CommitStats::StepMark(CommitStats::Step::DrawScope);
  	if (!mesh_active) {
-@@ -4501,7 +4514,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4501,7 +4555,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	if (!draw.IsIndexed()) {
  		SetDrawDebugPhase(buffer, submit_id, draw, emit, 0x400u);
  	}
@@ -16572,7 +17018,11 @@ index 3000169c..ffed14ae 100644
  		// Pipeline barriers cannot be recorded inside dynamic rendering. Every buffer write is
  		// recorded outside rendering or ends it (ShaderWriteBarrier), so the rendering instance
  		// begun right after the previous barrier needs no new one while it remains active.
-@@ -4522,7 +4537,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4519,10 +4575,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		const CommitStats::SubScope begin_scope(CommitStats::Sub::Begin);
+ 		m_context.GetCommandScheduler().BeginRendering(rendering);
+ 	}
++	CheckDepthDiscard(buffer);
  	if (m_depth_feedback.valid) {
  		NoteDepthFeedback(buffer);
  	}
@@ -16581,7 +17031,7 @@ index 3000169c..ffed14ae 100644
  		// A state change above only switched instances; no buffer write came in between.
  		m_indirect_barrier_rendering = buffer.ActiveRenderingSerial();
  	}
-@@ -4872,6 +4887,64 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4872,6 +4929,64 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	}
  }
  

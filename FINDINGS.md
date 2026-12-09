@@ -49,6 +49,13 @@ Proposed fix: trace who writes the range on that screen (a player run with `KYTY
 `KYTY_HANG_TRACE_CP_WATCH=0x1388420000:0x1900000`), then keep the bytes in the image (alias the buffer view, or
 skip the download/upload round trip when the buffer write came from the image itself).
 Expected gain: ~1.7 ms of GPU a frame on the substitution screen.
+Progress 2026-12-09 (depth part done, `KYTY_DEPTH_CLEAR_DISCARD`, on in `hybrid-env.cmd`): the menu has the same
+block (hybrid-run406 trace). Compute passes write scratch buffers there every frame, and the depth targets laid
+over the same memory (1920x1080 8.8 MB, 768x768, 256x512) were re-uploaded from those bytes and then cleared by
+their draw's load op. They are no longer uploaded: ~575 MB/s less in the menu, GPU busy -0.2 ms median and
+-0.5 ms p95 (hybrid-run408-411), verify 0 mismatches. Left: the colour targets in the block (menu: the 4.7 MB
+1920x1080 render target, once a frame; substitution screen: the 16.7 MB format-71 image), not proven fully
+overwritten by their first draw. Needs a substitution-screen capture to see what is left there.
 
 ### Substitution screen: fault handler time 0.8 to 3.5 ms a CP frame
 Status: Open

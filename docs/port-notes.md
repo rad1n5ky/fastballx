@@ -2,6 +2,23 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-09 – Depth targets cleared whole are no longer uploaded first
+
+The image churn of the substitution screen (FINDINGS.md) also happens in the menu. A hang trace of the 20 MB block
+at `0x1388420000` (hybrid-run406, `KYTY_HANG_TRACE_CP_WATCH`, new cp.csv events `refresh`, `rt-rect`,
+`materialize`) shows each frame's compute passes writing scratch buffers there. The 1920x1080 depth target
+(8.8 MB), a 768x768 one and three 256x512 ones lie over the same memory. Each was therefore "buffer-modified" at
+its next binding and re-uploaded whole (~1,100 times per 20 s each), then cleared by its draw's depth load op.
+Kyty: `KYTY_DEPTH_CLEAR_DISCARD=1` (on in `hybrid-env.cmd`) decides the draw's depth clear (DB clear or HTile
+clear state) before the target is refreshed. When the clear covers every texel of a single-level image (render
+area and layer count), the refresh is taken as done without an upload. The stencil plane is refreshed as before.
+After the draw's BeginRendering, a check confirms that a new rendering instance began, which is the one whose
+load op is the clear. Verify mode (hybrid-run407): ~1,750 skippable uploads per 10 s (~5.7 GB), 0 mismatches.
+Before/after in the menu, alternating (hybrid-run408/410 off, 409/411 on, last 50 s): GPU busy per frame
+median 10.32/10.43 → 10.11/10.23 ms, p95 14.74/15.16 → 14.22/14.41 ms. CP time unchanged; fps unchanged (vsync
+cap). Left: the colour targets in the block (the menu's 4.7 MB render target once a frame; the substitution
+screen's 16.7 MB format-71 image).
+
 ## 2026-12-09 – A byte recheck would not beat the stream copy
 
 `KYTY_STREAM_RECHECK_STATS=1` (diagnostic) timed the certificate proposed below against the copy it would save.

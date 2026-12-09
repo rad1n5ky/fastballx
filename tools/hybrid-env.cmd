@@ -61,6 +61,11 @@ rem Formatted buffer reads of pages with no image on them go through that bindin
 rem plain reads there): about 0.13 ms a frame less dispatch binding in the menu (hybrid-run374-381), every
 rem texel read of the menu qualified, verify mode 0 mismatches. KYTY_TEXEL_READ_MEMO=verify checks it.
 if not defined KYTY_TEXEL_READ_MEMO set "KYTY_TEXEL_READ_MEMO=1"
+rem A depth target the draw clears whole (load-op clear over every texel) is not re-uploaded from memory
+rem first: compute passes reuse the depth targets' memory every frame, so each was uploaded (~575 MB/s in
+rem the menu) only to be cleared. GPU busy -0.2 ms a frame median, -0.5 ms p95 in the menu
+rem (hybrid-run408-411); KYTY_DEPTH_CLEAR_DISCARD=verify counts and checks it (0 mismatches).
+if not defined KYTY_DEPTH_CLEAR_DISCARD set "KYTY_DEPTH_CLEAR_DISCARD=1"
 rem Persistent shader, program and pipeline caches (run-hybrid\_PipelineCache): without a title ID the
 rem hybrid never opens them and recompiles shaders every start and during play. Derived from the game's
 rem shaders: never commit or ship that folder.
