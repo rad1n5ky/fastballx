@@ -97,8 +97,29 @@ buffers + commitbind) against the rest:
 | instance (new targets) | 122 | 14.4 | 7.5 | 6.9 |
 | run continuation | 370 | 4.1 | 2.2 | 1.9 |
 
-About 60-65 % of the time of every draw kind is the per-binding resource work table mode removes. The wide-shot
-numbers come from the player's census capture (`profile-hybrid.cmd c` with the census DLL).
+About 60-65 % of the time of every draw kind is the per-binding resource work table mode removes.
+
+**Stage 0, wide shot (player census, work/scratch/profile-c-20261209-132159-143, windows 13:23:42-13:24:22,
+~310-345 frames per 10 s, diagnostics build).** RunStats: work ops 27.2 ms a frame, draws 19.0 ms (1,754 a frame,
+10.8 µs each), dispatches 8.2 ms (6,239 a frame, 1.31 µs each, 84.6 % pure hits = 35.8 % of dispatch time).
+Every draw has 4.1 memo misses and 3.9 stream copies. Draws by kind:
+
+| Kind | Per frame | µs/draw | ms a frame | Replaced steps µs | Rest µs |
+|---|---|---|---|---|---|
+| pipeline change | 610 | 12.8 | 7.8 | 8.5 | 4.3 |
+| structure change | 196 | 10.3 | 2.0 | 6.8 | 3.5 |
+| instance | 175 | 11.4 | 2.0 | 5.1 | 6.3 |
+| run continuation | 645 | 3.5 | 2.3 | 1.8 | 1.7 |
+
+A pipeline-change draw binds on average **20 textures, 11 samplers and 17.5 buffers** (12.6 memo hits, 5.0
+misses) and writes 12.4 descriptors. Its texture side alone: texture resolution 2.20 µs, views 1.03, transitions
+0.56, plus most of the descriptor build and push (push 1.96, descbuild 0.58, descset 0.57). Its buffer side:
+RebindBuffers 2.36 (read hits 0.61, misses 0.98, signatures 0.15).
+
+**Order changed by the census: image sets first.** The textures are the largest single block of a draw, and an
+image set keyed by the draw's T#/S# words replaces ~20 lookups, views and transitions with one hash lookup and a
+proof, without touching buffer access in the shaders (only the set index of image and sampler bindings changes).
+Buffers by address follow.
 
 Expected (to be checked against stage 0): draws from ~7.4 to ~2-2.5 µs and dispatches from ~1.2 to ~0.7 µs would
 take the wide shot's CP from ~26.5 to ~14-16 ms a frame. Its GPU (13.3 ms) then allows 60 fps.
