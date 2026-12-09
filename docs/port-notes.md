@@ -2,6 +2,15 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-09 – A byte recheck would not beat the stream copy
+
+`KYTY_STREAM_RECHECK_STATS=1` (diagnostic) timed the certificate proposed below against the copy it would save.
+In the menu (hybrid-run404), ~560 stream copies a frame end at an ordering point with unchanged bytes (0 changed
+of ~1.26 million). Rechecking them costs ~145 ns each (read ~3 KB, XXH3), but the CP's whole miss path costs
+~110 ns, because deferred stream copies leave the memcpy to the recorder thread. All of it is ~0.06 ms a frame.
+Dropped: stream copies are not where the CP's time goes. Details: `docs/parallel-commit.md`, end of "Stage 5b,
+sixth slice".
+
 ## 2026-12-09 – Stream copies across dispatches: correct, but not where the refusals are
 
 Kyty: `KYTY_STREAM_CROSS_DISPATCH=1` (off by default, not in `hybrid-env.cmd`) lets the binding memo reuse a stream

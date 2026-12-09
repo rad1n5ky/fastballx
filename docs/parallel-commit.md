@@ -883,8 +883,18 @@ waits, ~70-90 CP slices and 240 end-of-pipe events (`CpGaps`, hybrid-run401), an
 stream copy. The bytes
 rarely change across them: the worker copies rechecked after an ordering point by hashing the guest bytes,
 ~1.6 million per 10 s, with 0 changed (hybrid-run395). So the certificate that covers them is a byte recheck after
-the ordering point. On the CP it costs a read and a hash against a copy's read and write, no clear win. In a
-commit worker it is part of the chunk's own work after the ordering point, which is where stage 5's design puts it.
+the ordering point.
+
+Measured (`KYTY_STREAM_RECHECK_STATS=1`, hybrid-run404, default setup): per frame ~560 CP stream copies are
+ended by an epoch advance with the same tick and signature, ~3 KB each, and **their bytes never changed** (0 of
+~1.26 million over 40 s). But the recheck is dearer than the copy it would save: **~145 ns** to read the guest
+bytes and hash them, against **~110 ns** for the CP's whole miss path. With deferred stream copies
+(`KYTY_STREAM_COPY_DEFER=1`, the preset) the CP only queues the copy, and the recorder thread does the memcpy. All
+of it is ~0.06 ms a frame. Every stream copy together costs the CP ~0.8 ms a frame (~6,000 at ~135 ns).
+
+**Verdict: no byte recheck.** The stream-epoch refusals are not a CP cost worth a certificate. For stage 5, a
+commit worker that meets one should copy, as `KYTY_WORKER_STREAM` does, and not recheck. The diagnostic stays
+(gated; while on it hashes every stream copy, ~1 ms a frame).
 
 ## Alternative kept in view
 
