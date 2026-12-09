@@ -1074,6 +1074,22 @@ index 36651b1a..944c0abf 100644
  inline void CountFrameEvent(FrameEvent kind, uint64_t amount) {
  	const auto sink = Detail::g_event_sink.load(std::memory_order_relaxed);
  	if (sink == Detail::CounterSink::Off) [[likely]] {
+diff --git a/src/common/slotVector.h b/src/common/slotVector.h
+index f1806f8b..e0fb5ed8 100644
+--- a/src/common/slotVector.h
++++ b/src/common/slotVector.h
+@@ -122,6 +122,11 @@ public:
+ 		--m_size;
+ 	}
+ 
++	// The index the next insert() takes (side tables indexed by slot prepare it first).
++	[[nodiscard]] uint32_t next_index() const noexcept {
++		return m_free_list.empty() ? static_cast<uint32_t>(m_values.size()) : m_free_list.back();
++	}
++
+ 	[[nodiscard]] size_t size() const noexcept { return m_size; }
+ 	[[nodiscard]] size_t capacity() const noexcept { return m_values.size(); }
+ 
 diff --git a/src/common/threads.cpp b/src/common/threads.cpp
 index 1de8ba4f..a68dc24f 100644
 --- a/src/common/threads.cpp
@@ -8344,7 +8360,7 @@ index 689fcd79..ce8c5ae8 100644
  	bool                          m_coherent = false;
  	bool                          m_sparse   = false;
 diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
-index ecf5f09d..7323109a 100644
+index ecf5f09d..fd4506b5 100644
 --- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
 @@ -21,6 +21,7 @@
@@ -8379,7 +8395,25 @@ index ecf5f09d..7323109a 100644
  	if (resident_first != 0 && resident_prefix == 0) {
  		resident_prefix = ResidentPrefixSize(info, resident_first);
  	}
-@@ -1120,6 +1131,7 @@ void TextureCache::UnregisterImage(ImageId id) {
+@@ -749,7 +760,8 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t resident_first
+ 	const uint32_t sparse_first = m_sparse_textures && resident_first != 0 && resident_prefix != 0
+ 	                                  ? resident_first
+ 	                                  : 0u;
+-	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info, sparse_first);
++	auto&      hot = m_image_hot.Ensure(m_slot_images.next_index());
++	const auto id  = m_slot_images.insert(m_graphics, m_scheduler, info, hot, sparse_first);
+ 	if (VramStats::Enabled()) {
+ 		if (const auto bytes = m_graphics.NativeImageBytes(m_slot_images[id].backing); bytes != 0) {
+ 			m_vram_creates.first++;
+@@ -1060,6 +1072,7 @@ void TextureCache::RegisterImage(ImageId id) {
+ 	});
+ 	image.registered = true;
+ 	NoteImageStateChange();
++	g_image_registry_epoch.fetch_add(1, std::memory_order_acq_rel);
+ 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
+ 	image.lru_tick   = m_lru_cache.TickOf(image.lru_id);
+ 	m_total_used_memory += image.AccountedSize();
+@@ -1120,6 +1133,7 @@ void TextureCache::UnregisterImage(ImageId id) {
  	m_registered_image_memory -= accounted;
  	image.registered = false;
  	NoteImageStateChange();
@@ -8387,7 +8421,66 @@ index ecf5f09d..7323109a 100644
  }
  
  void TextureCache::DeleteImage(ImageId id) {
-@@ -2057,6 +2069,39 @@ const char* TextureCache::TryDirectReinterpret(Image& destination, Image& source
+@@ -1255,6 +1269,22 @@ void TextureCache::TouchImage(Image& image) {
+ 	image.lru_tick = m_lru_cache.TickOf(image.lru_id);
+ }
+ 
++void TextureCache::TouchHot(ImageId id) {
++	auto& hot = m_image_hot[id.index];
++	// TouchImage: the frame stamp, then (registered images only) the LRU call unless the item's tick
++	// mirror is current. When the mirror is current, TouchImage makes no LRU call whether the image
++	// is registered or not, so the stamp is all (the skip counter may count an unregistered one).
++	if (m_lru_touch_skip && m_lru_touch_skip_verify == 0 && hot.lru_tick >= m_gc_tick &&
++	    !HangTrace::CpWatch(0, ~uint64_t {0})) {
++		hot.frame_accessed_last = m_frame.load(std::memory_order_relaxed);
++		m_lru_touch_totals.skips.store(
++		    m_lru_touch_totals.skips.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++		Profiler::CountFrameEvent(Profiler::FrameEvent::ImageLruTouchSkips);
++		return;
++	}
++	TouchImage(m_slot_images[id]);
++}
++
+ bool TextureCache::LruMirrorHolds(Image& image, bool skip) {
+ 	const auto bump = [](std::atomic<uint64_t>& counter, uint64_t amount = 1) {
+ 		counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
+@@ -1434,6 +1464,9 @@ uint32_t TextureCache::UpdateChunkWatchers(Image& image, uint32_t first, uint32_
+ 	} else {
+ 		chunks.untracked_count += changed;
+ 		NoteImageStateChange();
++		if (changed != 0) {
++			image.NoteTextureHeapChange(); // as UntrackImage
++		}
+ 	}
+ 	return changed;
+ }
+@@ -1735,6 +1768,9 @@ void TextureCache::UntrackImage(ImageId id) {
+ 	if (!image.IsTracked()) {
+ 		return;
+ 	}
++	// A released watch makes the next use refresh the image (TextureBindingMemo::RefreshIsNoOp):
++	// a structural change for image sets (pipeline/imageSet.h).
++	image.NoteTextureHeapChange();
+ 	if (image.ChunkTracked()) {
+ 		(void)UpdateChunkWatchers<false>(image, 0, image.chunks.count);
+ 		std::fill(image.chunks.untracked.begin(), image.chunks.untracked.end(), 0);
+@@ -1786,6 +1822,7 @@ void TextureCache::UntrackImageHead(ImageId id) {
+ 	const auto size    = address - begin;
+ 	image.track_addr   = address;
+ 	NoteImageStateChange();
++	image.NoteTextureHeapChange(); // as UntrackImage
+ 	if (image.track_addr == image.track_addr_end) {
+ 		MarkAsMaybeDirty(id, image);
+ 	}
+@@ -1804,6 +1841,7 @@ void TextureCache::UntrackImageTail(ImageId id) {
+ 	const auto size      = end - address;
+ 	image.track_addr_end = address;
+ 	NoteImageStateChange();
++	image.NoteTextureHeapChange(); // as UntrackImage
+ 	if (image.track_addr == image.track_addr_end) {
+ 		MarkAsMaybeDirty(id, image);
+ 	}
+@@ -2057,6 +2095,39 @@ const char* TextureCache::TryDirectReinterpret(Image& destination, Image& source
  	return nullptr;
  }
  
@@ -8427,7 +8520,7 @@ index ecf5f09d..7323109a 100644
  bool TextureCache::CopyImage(ImageId destination_id, ImageId source_id, const char* context) {
  	RefreshCopySource(source_id);
  	// Levels the copy does not write must stay valid, and the result is GPU-owned.
-@@ -2105,6 +2150,19 @@ bool TextureCache::CopyImage(ImageId destination_id, ImageId source_id, const ch
+@@ -2105,6 +2176,19 @@ bool TextureCache::CopyImage(ImageId destination_id, ImageId source_id, const ch
  		Profiler::CountFrameEvent(Profiler::FrameEvent::ImageCopyD16);
  		lossless = false;
  		path     = "d16-convert";
@@ -8447,7 +8540,7 @@ index ecf5f09d..7323109a 100644
  	} else {
  		if (source.backing.samples != 1 || destination.backing.samples != 1) {
  			EXIT("TextureCache: cross-format multisample image copy is unsupported\n");
-@@ -2250,6 +2308,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
+@@ -2250,6 +2334,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
  				cached.binding.needs_rebind = true;
  				NoteImageStateChange();
  			}
@@ -8456,7 +8549,7 @@ index ecf5f09d..7323109a 100644
  			return other_id;
  		}
  	}
-@@ -2258,6 +2318,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
+@@ -2258,6 +2344,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
  	const auto replacement_id = InsertImage(info);
  	auto&      replacement    = m_slot_images[replacement_id];
  	replacement.usage         = cached.usage;
@@ -8464,7 +8557,7 @@ index ecf5f09d..7323109a 100644
  	if (cached.binding.is_bound || cached.binding.is_target) {
  		cached.binding.needs_rebind = true;
  		NoteImageStateChange();
-@@ -2463,6 +2524,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
+@@ -2463,6 +2550,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
  	if (!info.IsBlock() || source.info.IsBlock()) {
  		expanded.usage = source.usage;
  	}
@@ -8472,7 +8565,7 @@ index ecf5f09d..7323109a 100644
  	if (source.binding.is_bound || source.binding.is_target) {
  		source.binding.needs_rebind = true;
  		NoteImageStateChange();
-@@ -2585,7 +2647,93 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
+@@ -2585,7 +2673,93 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
  	return transfer;
  }
  
@@ -8566,7 +8659,7 @@ index ecf5f09d..7323109a 100644
  	// Scratch buffers from the tiler stay alive until this operation's last tick (tiler.h).
  	const TileManager::ScratchHold scratch_hold(m_tiler);
  	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
-@@ -2707,6 +2855,42 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
+@@ -2707,6 +2881,42 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
  	}
  	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
  	bool       guest_refresh = false;
@@ -8609,7 +8702,7 @@ index ecf5f09d..7323109a 100644
  	if (upload && AliasBytesEnabled() && !image.depth_id) {
  		// The rebuild reads buffer (or guest) bytes over the whole image. Bytes it still owns
  		// itself (a bounded buffer write took the others) reach the buffer first; a read also
-@@ -2738,6 +2922,26 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
+@@ -2738,6 +2948,26 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
  		                                                : image.info.data.address)
  		        : nullptr;
  		const auto binding = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
@@ -8636,7 +8729,7 @@ index ecf5f09d..7323109a 100644
  		// A refresh from guest memory of a sampled-only chunk-tracked image leaves native
  		// contents equal to guest bytes everywhere; later refreshes can then be partial.
  		guest_refresh = image.ChunkTracked() && !image.IsBufferModified() &&
-@@ -4113,11 +4317,13 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
+@@ -4113,11 +4343,13 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
  	record.depth_id             = depth_id;
  	record.stencil_subresources = depth.stencil_subresources;
  	NoteImageStateChange();
@@ -8650,7 +8743,7 @@ index ecf5f09d..7323109a 100644
  	if (record != nullptr) {
  		*record = {};
  	}
-@@ -4641,6 +4847,17 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc,
+@@ -4641,6 +4873,17 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc,
  	}
  	RequireFullResidency(id);
  	TouchImage(image);
@@ -8668,7 +8761,7 @@ index ecf5f09d..7323109a 100644
  	MarkImageGpuModified(image);
  	image.usage.render_target = true;
  	RefreshImage(id, RefreshIntent::Write);
-@@ -4673,7 +4890,11 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc,
+@@ -4673,7 +4916,11 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc,
  	return image.FindView(desc.view_info);
  }
  
@@ -8681,7 +8774,7 @@ index ecf5f09d..7323109a 100644
  	if (desc.type != BindingType::DepthTarget) {
  		EXIT("TextureCache: invalid depth-target binding\n");
  	}
-@@ -4698,27 +4919,28 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
+@@ -4698,27 +4945,28 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
  		                             static_cast<uint32_t>(offset / slice_size),
  		                             desc.info.resources.layers};
  	}
@@ -8728,7 +8821,7 @@ index ecf5f09d..7323109a 100644
  	CommitGpuWrite(image);
  	if (desc.info.HasStencil()) {
  		RefreshImage(AssociateStencil(id, desc.info.stencil), RefreshIntent::Write);
-@@ -4726,6 +4948,74 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
+@@ -4726,6 +4974,74 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
  	return image.FindView(desc.view_info);
  }
  
@@ -8803,7 +8896,7 @@ index ecf5f09d..7323109a 100644
  void TextureCache::MarkGpuWritten(ImageId id) {
  	std::scoped_lock lock {m_lock};
  	auto&            image = m_slot_images[id];
-@@ -4811,13 +5101,18 @@ void TextureCache::SyncAliasFromOwner(ImageId id) {
+@@ -4811,13 +5127,18 @@ void TextureCache::SyncAliasFromOwner(ImageId id) {
  			                          static_cast<uint32_t>(image.backing.format),
  			                          image.info.extent.width, image.info.extent.height, bytes, 0);
  		};
@@ -8825,7 +8918,7 @@ index ecf5f09d..7323109a 100644
  			return;
  		}
  		// Skip the copy when this alias already holds exactly the owner's native bits: its last
-@@ -5613,6 +5908,15 @@ uint64_t TextureCache::MaterializeOwnedBytes(GuestRange range, ImageId only, Ima
+@@ -5613,6 +5934,15 @@ uint64_t TextureCache::MaterializeOwnedBytes(GuestRange range, ImageId only, Ima
  			                           Coherence::Source::ImageGpuClear);
  		}
  		moved += bytes;
@@ -8842,7 +8935,7 @@ index ecf5f09d..7323109a 100644
  		Profiler::CountFrameEvent(Profiler::FrameEvent::AliasBytesMaterializedBytes, bytes);
  		HangTrace::RecordTransfer(HangTrace::TransferKind::ImageCopy, "alias-bytes", reason,
 diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
-index b0179b1b..7eb437f2 100644
+index b0179b1b..541809b4 100644
 --- a/src/graphics/host_gpu/renderer/cache/textureCache.h
 +++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
 @@ -158,7 +158,23 @@ public:
@@ -8870,7 +8963,27 @@ index b0179b1b..7eb437f2 100644
  	[[nodiscard]] Image&        GetImage(ImageId id) {
  		auto& image = m_slot_images[id];
  		TouchImage(image);
-@@ -666,6 +682,23 @@ private:
+@@ -316,6 +332,10 @@ private:
+ 	void                      FreeImage(ImageId id, HangTrace::ImageFreeReason reason =
+ 	                                                    HangTrace::ImageFreeReason::Other);
+ 	void                      TouchImage(Image& image);
++	// TouchImage of a live image on its dense record (ImageHot): the image is visited only when its
++	// LRU item must move (or the LRU skip, its verification or the CP watch window is on).
++	void                      TouchHot(ImageId id);
++	[[nodiscard]] bool        ExactRangeModeOn() const noexcept { return m_exact_range_mode != 0; }
+ 	void                      SyncAliasFromOwner(ImageId id);
+ 	void                      TrackImage(ImageId id);
+ 	// Chunk-granular tracking (Image::ChunkState). Caller holds m_lock.
+@@ -557,6 +577,8 @@ private:
+ 	uint64_t m_gpu_dcc_records = 0;
+ 	uint64_t m_gpu_dcc_reuses = 0;
+ 	uint64_t m_gpu_dcc_fallbacks = 0;
++	// Per-slot per-draw image state (ImageHot); declared first: the images' destructors write it.
++	ImageHotTable                                     m_image_hot;
+ 	Common::SlotVector<Image>                         m_slot_images;
+ 	ImagePageTable                                    m_image_page_table;
+ 	std::unordered_map<vk::Format, ImageId>           m_null_images;
+@@ -666,6 +688,23 @@ private:
  	void NoteExactRangeRewrite(Image& image);
  	void PrintExactRangeSummary();
  	int  m_exact_range_mode = 0;
@@ -13310,7 +13423,7 @@ index 3e110315..708f7e15 100644
  // steady_clock nanoseconds, the CPU domain of every sample and of the calibration mapping.
  [[nodiscard]] uint64_t NowNs() noexcept;
 diff --git a/src/graphics/host_gpu/renderer/image/image.cpp b/src/graphics/host_gpu/renderer/image/image.cpp
-index 06af0896..8739778e 100644
+index 06af0896..63ae6789 100644
 --- a/src/graphics/host_gpu/renderer/image/image.cpp
 +++ b/src/graphics/host_gpu/renderer/image/image.cpp
 @@ -10,6 +10,7 @@
@@ -13321,7 +13434,17 @@ index 06af0896..8739778e 100644
  
  #include <algorithm>
  #include <array>
-@@ -273,6 +274,11 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
+@@ -240,6 +241,9 @@ uint64_t Image::RecordedTransitions() noexcept {
+ void Image::NotePossibleWrite() noexcept {
+ 	m_content_serial = NextContentSerial();
+ 	NoteImageStateChange();
++	// Image sets' run marks (ImageSets::Entry::run_marks) hold the content serial: a new one is a
++	// state change of the member.
++	hot.state_serial.fetch_add(1, std::memory_order_acq_rel);
+ 	// Every native write (copy, clear, draw/dispatch binding, upload) ends the guarantee that
+ 	// clean chunks match guest memory; a guest-sourced upload sets it again afterwards.
+ 	m_partial_valid = false;
+@@ -273,6 +277,11 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
                                     std::optional<ImageSubresourceRange> range) {
  	auto& state              = backing.state;
  	auto& subresource_states = backing.subresource_states;
@@ -13333,26 +13456,26 @@ index 06af0896..8739778e 100644
  	if (range && info.IsVolume()) {
  		range->base_layer  = 0;
  		range->layer_count = 1;
-@@ -319,6 +325,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
+@@ -319,6 +328,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
  	Barriers barriers;
  	if (partial || has_subresource_states) {
  		NoteImageStateChange();
-+		NoteTextureHeapChange();
++		NoteTextureHeapChange(true);
  		if (!has_subresource_states) {
  			subresource_states.resize(info.resources.levels * info.resources.layers, state);
  		}
-@@ -396,6 +403,10 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
+@@ -396,6 +406,10 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
  
  	state = {destination_stage, destination_access, destination_layout, guest};
  	NoteImageStateChange();
-+	NoteTextureHeapChange();
++	NoteTextureHeapChange(true);
 +	if (log != nullptr) [[unlikely]] {
 +		log->Changed(*this);
 +	}
  	return barriers;
  }
  
-@@ -431,6 +442,9 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
+@@ -431,6 +445,9 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
  	                                                      range);
  	if (predicted && skip.verify == 0) {
  		Profiler::CountFrameEvent(Profiler::FrameEvent::ImageTransitSkips);
@@ -13362,7 +13485,7 @@ index 06af0896..8739778e 100644
  		return;
  	}
  	KYTY_GPU_OP_SITE("image.transition");
-@@ -475,6 +489,7 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
+@@ -475,6 +492,7 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
  		return;
  	}
  	g_recorded_transitions.fetch_add(1, std::memory_order_relaxed);
@@ -13370,7 +13493,33 @@ index 06af0896..8739778e 100644
  	// Barrier batcher (render.h): merged with pending requests, recorded now or (deferrable) at
  	// the next flush point, ending an active rendering instance only when recorded.
  	if (m_scheduler.Active() && m_scheduler.Current().BatchImageBarriers(barriers, command_buffer,
-@@ -1110,6 +1125,9 @@ uint64_t Image::HashGuestEdges() const {
+@@ -1012,11 +1030,22 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
+ } // namespace ImageOps
+ 
+ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info,
+-             uint32_t sparse_first_level)
+-    : info(image_info), live(image_info.data),
++             ImageHot& hot_record, uint32_t sparse_first_level)
++    : info(image_info), live(image_info.data), hot(hot_record), binding(hot_record.binding),
+       stencil_subresources {0, image_info.resources.levels, 0, image_info.resources.layers},
+-      m_graphics(graphics), m_scheduler(scheduler) {
++      tick_accessed_last(hot_record.tick_accessed_last),
++      frame_accessed_last(hot_record.frame_accessed_last), lru_id(hot_record.lru_id),
++      lru_tick(hot_record.lru_tick), m_graphics(graphics), m_scheduler(scheduler) {
+ 	KYTY_PROFILER_FUNCTION();
++	// A new occupant of the slot: its per-draw state starts empty, and image sets that recorded the
++	// slot's counters for an earlier image see a change.
++	hot.binding             = {};
++	hot.tick_accessed_last  = 0;
++	hot.frame_accessed_last = 0;
++	hot.lru_tick            = 0;
++	hot.lru_id              = 0;
++	hot.struct_serial.fetch_add(1, std::memory_order_acq_rel);
++	hot.state_serial.fetch_add(1, std::memory_order_acq_rel);
+ 	ImageOps::Validate(info);
+ 	m_cpu_dirty =
+ 	    !info.data.Empty() && info.metadata.compression == VideoOutCompression::Uncompressed;
+@@ -1110,6 +1139,9 @@ uint64_t Image::HashGuestEdges() const {
  
  Image::~Image() {
  	KYTY_PROFILER_FUNCTION();
@@ -13380,8 +13529,20 @@ index 06af0896..8739778e 100644
  	for (const auto& cached: views) {
  		if (cached.view != nullptr) {
  			m_graphics.device.destroyImageView(cached.view, nullptr);
+@@ -1118,6 +1150,11 @@ Image::~Image() {
+ 	if (backing.image != nullptr) {
+ 		m_graphics.DeleteImage(backing);
+ 	}
++	// The slot's record outlives the image (ImageHot).
++	hot.binding = {};
++	hot.struct_serial.fetch_add(1, std::memory_order_acq_rel);
++	hot.state_serial.fetch_add(1, std::memory_order_acq_rel);
++	g_image_struct_changes.fetch_add(1, std::memory_order_acq_rel);
+ }
+ 
+ } // namespace Libs::Graphics
 diff --git a/src/graphics/host_gpu/renderer/image/image.h b/src/graphics/host_gpu/renderer/image/image.h
-index 5194b4bf..e449f4b0 100644
+index 5194b4bf..528a892d 100644
 --- a/src/graphics/host_gpu/renderer/image/image.h
 +++ b/src/graphics/host_gpu/renderer/image/image.h
 @@ -7,6 +7,7 @@
@@ -13392,7 +13553,7 @@ index 5194b4bf..e449f4b0 100644
  #include "graphics/host_gpu/renderer/image/keptRanges.h"
  
  #include <algorithm>
-@@ -54,6 +55,17 @@ inline void NoteImageStateChange() noexcept {
+@@ -54,6 +55,25 @@ inline void NoteImageStateChange() noexcept {
  	return g_image_state_epoch.load(std::memory_order_acquire);
  }
  
@@ -13407,10 +13568,95 @@ index 5194b4bf..e449f4b0 100644
 +	return g_texture_heap_epoch.load(std::memory_order_acquire);
 +}
 +
++// KYTY_IMAGE_SETS (pipeline/imageSet.h). Advanced by every image registration
++// (TextureCache::RegisterImage): a new image on a page can change what a lookup of an image set's
++// member description finds.
++inline std::atomic<uint64_t> g_image_registry_epoch {1};
++// Advanced by every structural change of any image (Image::NoteTextureHeapChange): a stage whose set
++// was checked before buffer discovery checks its members again only when this moved since.
++inline std::atomic<uint64_t> g_image_struct_changes {1};
++
  struct ImageBinding {
  	vk::ImageLayout  attachment_layout = vk::ImageLayout::eUndefined;
  	vk::AccessFlags2 attachment_access;
-@@ -172,6 +184,7 @@ public:
+@@ -64,13 +84,67 @@ struct ImageBinding {
+ 	bool             shader_write  = false;
+ };
+ 
++// An image's per-draw state, kept apart from the Image object in a dense table indexed by the
++// image's slot (TextureCache::m_image_hot, ImageHotTable). An Image is about 1 KB, and every draw
++// touched ~20 of them several times (binding marks per binding, their reset after the draw, the
++// last-use tick, image-set checks): each a likely cache miss on a scattered object, the largest
++// part of a draw's texture cost once resolution is cached (docs/table-mode.md, "Image hot state").
++// The record of a slot outlives its images: a new image in the slot continues its counters (the
++// destructor advances them), so a set that recorded an earlier image's counters sees the change.
++struct ImageHot {
++	// KYTY_IMAGE_SETS (pipeline/imageSet.h): change counters an image set compares with the values
++	// it recorded for its members (Image::NoteTextureHeapChange). Changed from game threads (CPU
++	// dirtiness, under the texture-cache lock) and the command processor.
++	std::atomic<uint32_t> struct_serial {0};
++	std::atomic<uint32_t> state_serial {0};
++	// Image::binding, tick_accessed_last, frame_accessed_last, lru_id and lru_tick refer here
++	// (TextureCache::TouchHot touches an image without visiting it while its LRU item is current).
++	ImageBinding          binding;
++	uint64_t              tick_accessed_last  = 0;
++	uint64_t              frame_accessed_last = 0;
++	uint64_t              lru_tick            = 0;
++	size_t                lru_id              = 0;
++};
++
++// Stable-address records, one per image slot index (never moved or freed while the cache lives).
++class ImageHotTable {
++public:
++	ImageHotTable() = default;
++	KYTY_CLASS_NO_COPY(ImageHotTable);
++	[[nodiscard]] ImageHot& operator[](uint32_t index) noexcept {
++		return m_chunks[index >> ChunkBits][index & (ChunkSize - 1u)];
++	}
++	[[nodiscard]] const ImageHot& operator[](uint32_t index) const noexcept {
++		return m_chunks[index >> ChunkBits][index & (ChunkSize - 1u)];
++	}
++	// The record of `index`, allocated on first use (texture-cache thread, before the image exists).
++	[[nodiscard]] ImageHot& Ensure(uint32_t index) {
++		const auto chunk = index >> ChunkBits;
++		EXIT_IF(chunk >= MaxChunks);
++		if (m_chunks == nullptr) {
++			m_chunks = std::make_unique<std::unique_ptr<ImageHot[]>[]>(MaxChunks);
++		}
++		if (m_chunks[chunk] == nullptr) {
++			m_chunks[chunk] = std::make_unique<ImageHot[]>(ChunkSize);
++		}
++		return (*this)[index];
++	}
++
++private:
++	static constexpr uint32_t ChunkBits = 10;
++	static constexpr uint32_t ChunkSize = 1u << ChunkBits;
++	static constexpr uint32_t MaxChunks = 1u << 12; // as SlotVector's dense records
++	std::unique_ptr<std::unique_ptr<ImageHot[]>[]> m_chunks;
++};
++
+ class Image final {
+ public:
+ 	// sparse_first_level > 0 (KYTY_TEXTURE_SPARSE_RESIDENCY, TextureCache::InsertImage): try a sparse
+ 	// residency image with memory behind levels >= it only (GraphicContext::CreateSparseImage);
+ 	// a format or usage that cannot be sparse gets an ordinary image.
++	// hot: the record of the slot the image goes into (ImageHotTable).
+ 	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info,
+-	      uint32_t sparse_first_level = 0);
++	      ImageHot& hot, uint32_t sparse_first_level = 0);
+ 	~Image();
+ 	KYTY_CLASS_NO_COPY(Image);
+ 
+@@ -136,6 +210,7 @@ public:
+ 	void AdoptContentSerial(uint64_t serial) noexcept {
+ 		m_content_serial = serial;
+ 		NoteImageStateChange();
++		hot.state_serial.fetch_add(1, std::memory_order_acq_rel); // image sets' run marks
+ 	}
+ 	// A fresh serial from the same sequence, for ordering other writers against image writes
+ 	// (BufferCache::InvalidateContentRevisions stamps unbounded buffer writers with it).
+@@ -172,6 +247,7 @@ public:
  		m_maybe_hash_valid = false;
  		m_partial_valid    = false;
  		NoteImageStateChange();
@@ -13418,7 +13664,7 @@ index 5194b4bf..e449f4b0 100644
  		kept_dirty.clear();
  	}
  
-@@ -292,7 +305,9 @@ public:
+@@ -292,7 +368,9 @@ public:
  
  	// Transfer attribution (diagnostics only): union of the guest ranges that dirtied this image
  	// since its last refresh, clipped to the image, and why it was last refreshed.
@@ -13428,7 +13674,7 @@ index 5194b4bf..e449f4b0 100644
  		const auto begin = std::max(vaddr, live.address);
  		const auto end   = std::min(vaddr + size, live.End());
  		if (begin >= end) {
-@@ -322,6 +337,7 @@ public:
+@@ -322,6 +400,7 @@ public:
  			m_maybe_cpu_dirty = true;
  		}
  		NoteImageStateChange();
@@ -13436,7 +13682,7 @@ index 5194b4bf..e449f4b0 100644
  	}
  	[[nodiscard]] bool NeedsMaybeCpuHash() const {
  		return m_maybe_cpu_dirty && !m_maybe_hash_valid;
-@@ -472,6 +488,7 @@ public:
+@@ -472,6 +551,7 @@ public:
  		m_buffer_modified = true;
  		m_partial_valid   = false;
  		NoteImageStateChange();
@@ -13444,22 +13690,62 @@ index 5194b4bf..e449f4b0 100644
  	}
  	void ClearBufferModified() noexcept {
  		m_buffer_modified = false;
-@@ -507,6 +524,14 @@ public:
+@@ -505,8 +585,29 @@ public:
+ 	VulkanImage      backing;
+ 	std::vector<CachedImageView> views;
  	ImageUsage       usage;
- 	ImageBinding     binding;
+-	ImageBinding     binding;
++	// The dense per-draw record of this image's slot (ImageHot); binding and tick_accessed_last
++	// live there.
++	ImageHot&        hot;
++	ImageBinding&    binding;
  	bool             registered     = false;
 +	// Some texture heap held this image (set by its resolution, never cleared: a stale mark only
 +	// costs heaps an extra validation). Its changes advance g_texture_heap_epoch.
 +	bool             texture_heap_member = false;
-+	void             NoteTextureHeapChange() const noexcept {
++	// KYTY_IMAGE_SETS (pipeline/imageSet.h): the change counters of hot. Every change a texture
++	// heap's validation reads is also one an image set's proof reads. state_only: a
++	// layout/access/stage change (the member's transition runs again); otherwise a structural change
++	// (registration, deletion, rebind request, stencil association, residency, CPU dirtiness, buffer
++	// modification: the set is resolved again), which also advances g_image_struct_changes.
++	void             NoteTextureHeapChange(bool state_only = false) const noexcept {
 +		if (texture_heap_member) {
 +			g_texture_heap_epoch.fetch_add(1, std::memory_order_acq_rel);
 +		}
++		if (!state_only) {
++			hot.struct_serial.fetch_add(1, std::memory_order_acq_rel);
++			g_image_struct_changes.fetch_add(1, std::memory_order_acq_rel);
++		}
++		hot.state_serial.fetch_add(1, std::memory_order_acq_rel);
 +	}
  	mutable uint32_t query_epoch    = 0;
  	uint64_t         track_addr     = 0;
  	uint64_t         track_addr_end = 0;
-@@ -563,8 +588,15 @@ public:
+@@ -515,16 +616,18 @@ public:
+ 	std::vector<ImageId> stencil_ids;
+ 	// The current stencil plane's mapping into the depth image, also retained by its association.
+ 	ImageSubresourceRange stencil_subresources;
+-	uint64_t         tick_accessed_last  = 0;
+-	uint64_t         frame_accessed_last = 0; // presented guest frames, see TextureCache::AdvanceFrame
++	uint64_t&        tick_accessed_last;  // hot.tick_accessed_last
++	// Presented guest frames, see TextureCache::AdvanceFrame (hot.frame_accessed_last).
++	uint64_t&        frame_accessed_last;
+ 	// KYTY_PIPELINE_SKIP: the last presented frame (+1) this image was a draw's render target, and
+ 	// in how many distinct frames it was one (saturating), see DrawOnlyChangesPicture.
+ 	uint64_t         skip_target_frame  = 0;
+ 	uint32_t         skip_target_frames = 0;
+-	size_t           lru_id              = 0;
++	size_t&          lru_id; // hot.lru_id
+ 	// While registered: the tick of TextureCache's LRU item lru_id (KYTY_IMAGE_LRU_SKIP). Set from
+-	// the item after every Insert (RegisterImage) and Touch (TouchImage), its only writers.
+-	uint64_t         lru_tick            = 0;
++	// the item after every Insert (RegisterImage) and Touch (TouchImage), its only writers
++	// (hot.lru_tick).
++	uint64_t&        lru_tick;
+ 	// Last GPU writer among overlapping aliases; cleared when another alias takes the bytes.
+ 	bool             alias_owner         = false;
+ 	// KYTY_IMAGE_EXACT_RANGE_INVALIDATE (TextureCache::InvalidateMemoryFromGPU): a GPU buffer write
+@@ -563,8 +666,16 @@ public:
  	// access pair of the old and new scopes can conflict (see KYTY_DEPTH_FEEDBACK_KEEP).
  	void AdoptState(vk::PipelineStageFlags2 stage, vk::AccessFlags2 access,
  	                vk::ImageLayout layout) noexcept {
@@ -13469,6 +13755,7 @@ index 5194b4bf..e449f4b0 100644
 +		}
  		backing.state = {stage, access, layout};
  		NoteImageStateChange();
++		NoteTextureHeapChange(true);
 +		if (log != nullptr) [[unlikely]] {
 +			log->Changed(*this);
 +		}
@@ -13781,7 +14068,7 @@ index 00000000..991cac72
 +
 +#endif /* EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_IMAGELOG_H_ */
 diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
-index 3ec93a4c..2a4c7907 100644
+index 3ec93a4c..664f0100 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
 +++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
 @@ -26,6 +26,12 @@
@@ -13828,7 +14115,425 @@ index 3ec93a4c..2a4c7907 100644
  	const auto invalidate_start = resource.written ? BufferLookupStats::Now() : 0;
  	if (narrowed) {
  		for (const auto& range: *written_ranges) {
-@@ -1637,6 +1656,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
+@@ -1416,14 +1435,19 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
+ 	if (image.info.data.Empty()) {
+ 		return;
+ 	}
+-	if (image.binding.is_bound) {
+-		image.binding.force_general |= image.binding.shader_write != storage;
++	MarkImageBound(id, image.binding, storage);
++}
++
++// BindImage's marks, on the image's dense record (ImageHot) only.
++void RenderExecutor::MarkImageBound(ImageId id, ImageBinding& binding, bool storage) {
++	if (binding.is_bound) {
++		binding.force_general |= binding.shader_write != storage;
+ 	}
+-	if (!Common::RendererBatchEnabled() || (!image.binding.is_bound && !image.binding.is_target)) {
++	if (!Common::RendererBatchEnabled() || (!binding.is_bound && !binding.is_target)) {
+ 		m_bound_images.push_back(id);
+ 	}
+-	image.binding.is_bound = true;
+-	image.binding.shader_write |= storage;
++	binding.is_bound = true;
++	binding.shader_write |= storage;
+ }
+ 
+ void RenderExecutor::BindRenderTarget(ImageId id) {
+@@ -1435,10 +1459,12 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
+ }
+ 
+ void RenderExecutor::ResetBindings() {
++	// The marks live in the slots' dense records (ImageHot): no image is visited. An id whose image
++	// was deleted meanwhile names a record its destructor already cleared, or a new image of that
++	// slot, whose marks this reset clears too (every mark lives until the next reset).
++	auto& hot = m_context.GetTextureCache().m_image_hot;
+ 	for (const auto id: m_bound_images) {
+-		if (auto* image = m_context.GetTextureCache().m_slot_images.try_get(id); image != nullptr) {
+-			image->binding = {};
+-		}
++		hot[id.index].binding = {};
+ 	}
+ 	m_bound_images.clear();
+ }
+@@ -1626,6 +1652,376 @@ bool RenderExecutor::TakeStoredTextureSet(const ShaderRecompiler::IR::CompiledSh
+ 	return found;
+ }
+ 
++// KYTY_IMAGE_SETS (pipeline/imageSet.h).
++void RenderExecutor::ReturnImageSet(PreparedBindings& prepared) {
++	if (prepared.image_set >= 0 && m_image_sets) {
++		auto& entry = m_image_sets->At(static_cast<uint32_t>(prepared.image_set));
++		if (entry.holder == &prepared) {
++			std::swap(entry.bindings, prepared.images);
++			entry.holder = nullptr;
++		}
++		// prepared.images no longer holds the bindings of its texture words.
++		prepared.texture_program = nullptr;
++	}
++	prepared.image_set      = -1;
++	prepared.image_set_fast = false;
++}
++
++bool RenderExecutor::PrepareImageSet(const ShaderRecompiler::IR::CompiledShaderInfo& program,
++                                     const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
++                                     PreparedBindings&                               prepared) {
++	prepared.image_set_fast   = false;
++	prepared.image_set_verify = false;
++	if (!m_image_sets) {
++		m_image_sets = std::make_unique<ImageSets::Table>();
++	}
++	ReportImageSets();
++	if (program.info.images.empty()) {
++		ReturnImageSet(prepared);
++		return false;
++	}
++	auto&       table         = *m_image_sets;
++	auto&       totals        = table.GetTotals();
++	auto&       texture_cache = m_context.GetTextureCache();
++	const auto& words         = snapshot.images;
++	const auto  frame         = texture_cache.Frame();
++	totals.prepares++;
++	int32_t index = prepared.image_set;
++	if (index >= 0) {
++		const auto& entry = table.At(static_cast<uint32_t>(index));
++		if (entry.program == &program && std::ranges::equal(entry.words, words)) {
++			totals.current++;
++		} else {
++			ReturnImageSet(prepared);
++			index = -1;
++		}
++	}
++	bool inserted = false;
++	if (index < 0) {
++		const auto hash = ImageSets::Table::Hash(&program, words);
++		index           = table.Find(&program, words, hash);
++		if (index >= 0 && table.At(static_cast<uint32_t>(index)).holder != nullptr) {
++			totals.slow_held++;
++			return false;
++		}
++		if (index < 0) {
++			index = table.Insert(&program, words, hash, frame);
++			if (index < 0) {
++				totals.slow_full++;
++				return false;
++			}
++			inserted = true;
++		} else {
++			totals.taken++;
++		}
++		auto& entry = table.At(static_cast<uint32_t>(index));
++		std::swap(entry.bindings, prepared.images);
++		entry.holder       = &prepared;
++		prepared.image_set = index;
++	}
++	auto&      entry          = table.At(static_cast<uint32_t>(index));
++	const auto registry_epoch = g_image_registry_epoch.load(std::memory_order_acquire);
++	entry.last_use            = frame;
++	if (entry.resolved && (prepared.images.size() != program.info.images.size() ||
++	                       entry.members.size() != prepared.images.size())) {
++		// Someone cleared the held vector (a draw-run recall of a program without images).
++		entry.resolved = false;
++	}
++	// The normal path resolves into prepared.images; FinishImageSet proves the result.
++	// The vector is rewritten from now on (views and layouts reset): unproven until the commit, which
++	// a skipped draw never reaches.
++	const auto slow = [&](uint64_t& counter) {
++		counter++;
++		entry.pending_registry_epoch = registry_epoch;
++		entry.resolved               = false;
++		return false;
++	};
++	if (!entry.resolved) {
++		return slow(inserted ? totals.slow_new : totals.slow_unresolved);
++	}
++	if (entry.registry_epoch != registry_epoch) {
++		return slow(totals.slow_registry);
++	}
++	prepared.image_set_struct_mark = g_image_struct_changes.load(std::memory_order_acquire);
++	if (!ImageSetMembersHold(entry, true)) {
++		return slow(totals.slow_changed);
++	}
++	if (ImageSets::GetMode() == ImageSets::Mode::Verify) {
++		// The full path resolves again; FinishImageSet compares its result with these claims.
++		prepared.image_set_verify = true;
++		prepared.image_set_claim.resize(prepared.images.size());
++		for (size_t i = 0; i < prepared.images.size(); i++) {
++			const auto& binding = prepared.images[i];
++			auto&       claim   = prepared.image_set_claim[i];
++			claim.image_id      = binding.image_id;
++			claim.view          = binding.image_view;
++			claim.layout        = binding.layout;
++			claim.skip          = false;
++			claim.barrier       = false;
++			claim.mip_views.assign(binding.mip_views.begin(), binding.mip_views.end());
++		}
++		return slow(totals.fast);
++	}
++	// BindImage of every sampled member, on the dense records (a null image is never marked).
++	auto& hot = texture_cache.m_image_hot;
++	for (size_t i = 0; i < prepared.images.size(); i++) {
++		if (!entry.members[i].null) {
++			const auto id = prepared.images[i].image_id;
++			MarkImageBound(id, hot[id.index].binding, false);
++		}
++	}
++	if (HangTrace::Enabled()) {
++		for (const auto& word: words) {
++			const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(word);
++			if (!descriptor.IsNull()) {
++				HangTrace::RecordTexture(descriptor.fields);
++			}
++		}
++	}
++	if (prepared.texture_program != &program || !std::ranges::equal(prepared.texture_words, words)) {
++		prepared.texture_program = &program;
++		prepared.texture_words.assign(words.begin(), words.end());
++	}
++	prepared.image_set_fast = true;
++	totals.fast++;
++	return true;
++}
++
++bool RenderExecutor::ImageSetMembersHold(ImageSets::Entry& entry, bool touch) {
++	auto&      texture_cache = m_context.GetTextureCache();
++	auto&      hot_table     = texture_cache.m_image_hot;
++	const auto frame         = texture_cache.Frame();
++	const auto gc_tick       = texture_cache.m_gc_tick;
++	const auto tick          = m_context.GetCommandScheduler().CurrentTick();
++	// FindImage's access bookkeeping, which every binding's memo hit does per draw: the frame/LRU
++	// touch once per frame and GC tick, the last-use tick once per submission tick (on the dense
++	// record: only the frame touch visits the image).
++	const bool touch_frame = touch && (entry.ready_frame != frame || entry.ready_gc_tick != gc_tick);
++	const bool touch_tick  = touch && (touch_frame || entry.ready_tick != tick);
++	const auto& bindings   = entry.holder != nullptr
++	                             ? static_cast<const PreparedBindings*>(entry.holder)->images
++	                             : entry.bindings;
++	for (size_t i = 0; i < bindings.size(); i++) {
++		const auto& member = entry.members[i];
++		if (member.null) {
++			continue;
++		}
++		// The slot's counter also moves when its image is deleted or replaced (ImageHot).
++		auto& hot = hot_table[bindings[i].image_id.index];
++		if (hot.struct_serial.load(std::memory_order_acquire) != member.struct_serial) {
++			return false;
++		}
++		if (touch_tick) {
++			hot.tick_accessed_last = tick;
++		}
++		if (touch_frame) {
++			// The image is live (the slot's counter would have moved). usage.texture is sticky and was
++			// set by the resolution the set was proven from.
++			texture_cache.TouchHot(bindings[i].image_id);
++			if (texture_cache.ExactRangeModeOn()) [[unlikely]] {
++				texture_cache.NoteExactRangeStaleUse(texture_cache.m_slot_images[bindings[i].image_id],
++				                                     false);
++			}
++		}
++	}
++	if (touch_frame || touch_tick) {
++		m_image_sets->GetTotals().touches++;
++		entry.ready_frame   = frame;
++		entry.ready_gc_tick = gc_tick;
++		entry.ready_tick    = tick;
++	}
++	return true;
++}
++
++// Whether binding i's transition would do nothing (a current or verified set): its member's state
++// counter did not move since the set's last commit, and neither then nor now is the member one of
++// its draw's targets or storage images (its layout and access are then per draw). Dense reads only.
++bool RenderExecutor::ImageSetMemberSettled(const PreparedBindings& prepared, size_t i) {
++	const auto& members = m_image_sets->At(static_cast<uint32_t>(prepared.image_set)).members;
++	if (i >= members.size()) {
++		return false; // verify mode: a resolution of another size (reported as a mismatch)
++	}
++	const auto& member = members[i];
++	const auto& hot =
++	    m_context.GetTextureCache().m_image_hot[prepared.images[i].image_id.index];
++	const auto& marks = hot.binding;
++	return !member.transit &&
++	       hot.state_serial.load(std::memory_order_relaxed) == member.state_serial &&
++	       !marks.is_target && !marks.force_general && !marks.shader_write;
++}
++
++void RenderExecutor::FinishImageSet(PreparedBindings& prepared, uint32_t skipped, uint32_t ran) {
++	auto&      table         = *m_image_sets;
++	auto&      totals        = table.GetTotals();
++	const auto index         = static_cast<uint32_t>(prepared.image_set);
++	auto&      entry         = table.At(index);
++	auto&      texture_cache = m_context.GetTextureCache();
++	auto&      hot_table     = texture_cache.m_image_hot;
++	const auto& bindings     = prepared.images;
++	// After this commit's transitions (they advanced the members' state counters): the counters as
++	// they are now, and whether a member is one of the draw's targets or storage images (its layout
++	// and access are per draw: its transition runs at the next use too). structure: also whether the
++	// member is a null image and its structural counter (a proof).
++	const auto record = [&](bool structure) {
++		entry.members.resize(bindings.size());
++		for (size_t i = 0; i < bindings.size(); i++) {
++			auto&      member = entry.members[i];
++			const auto id     = bindings[i].image_id;
++			if (structure) {
++				const auto* image = texture_cache.m_slot_images.try_get(id);
++				if (image == nullptr) {
++					return false;
++				}
++				member.null          = image->info.data.Empty();
++				member.struct_serial = image->hot.struct_serial.load(std::memory_order_acquire);
++			}
++			const auto& hot     = hot_table[id.index];
++			member.state_serial = hot.state_serial.load(std::memory_order_acquire);
++			member.transit      = hot.binding.is_target || hot.binding.force_general ||
++			                      hot.binding.shader_write;
++		}
++		return true;
++	};
++	totals.skipped_transits += skipped;
++	totals.transits += ran;
++	if (prepared.image_set_fast) {
++		if (ran != 0) {
++			(void)record(false);
++		}
++		return;
++	}
++	if (prepared.image_set_verify) {
++		prepared.image_set_verify = false;
++		totals.verify_checks++;
++		const char* what = nullptr;
++		size_t      at   = 0;
++		if (prepared.image_set_claim.size() != bindings.size()) {
++			what = "binding count";
++		}
++		for (size_t i = 0; what == nullptr && i < bindings.size(); i++) {
++			at = i;
++			const auto& claim   = prepared.image_set_claim[i];
++			const auto& binding = bindings[i];
++			if (claim.image_id != binding.image_id) {
++				what = "image";
++			} else if (claim.view != binding.image_view) {
++				what = "view";
++			} else if (!std::ranges::equal(claim.mip_views, binding.mip_views)) {
++				what = "mip views";
++			} else if (claim.skip && claim.layout != binding.layout) {
++				what = "layout";
++			} else if (claim.skip && claim.barrier) {
++				what = "a skipped transition recorded a barrier";
++			}
++		}
++		if (what != nullptr) {
++			totals.verify_mismatches++;
++			if (totals.verify_mismatches <= 16) {
++				const auto* image =
++				    at < bindings.size() ? texture_cache.m_slot_images.try_get(bindings[at].image_id)
++				                         : nullptr;
++				std::fprintf(
++				    stderr,
++				    "ImageSets verify MISMATCH: %s (program 0x%016" PRIx64 ", binding %zu of %zu; "
++				    "claimed layout %d, now %d; image %ux%u fmt %d levels %u layers %u, state layout %d, "
++				    "subresource states %zu, target %d general %d write %d, frame %" PRIu64 ")\n",
++				    what, prepared.runtime->program->shader_hash, at, bindings.size(),
++				    at < prepared.image_set_claim.size()
++				        ? static_cast<int>(prepared.image_set_claim[at].layout) : -1,
++				    at < bindings.size() ? static_cast<int>(bindings[at].layout) : -1,
++				    image ? image->info.extent.width : 0, image ? image->info.extent.height : 0,
++				    image ? static_cast<int>(image->info.pixel_format) : -1,
++				    image ? image->info.resources.levels : 0, image ? image->info.resources.layers : 0,
++				    image ? static_cast<int>(image->backing.state.layout) : -1,
++				    image ? image->backing.subresource_states.size() : size_t {0},
++				    image ? image->binding.is_target : 0, image ? image->binding.force_general : 0,
++				    image ? image->binding.shader_write : 0, texture_cache.Frame());
++			}
++		}
++	}
++	// Prove the full path's result: every binding an exact memo answer of a sampled, clean,
++	// registered image (or a null image), no DCC description. The run marks belong to the last proof.
++	entry.run_marks_valid = false;
++	std::scoped_lock lock {texture_cache.m_lock};
++	int reason = bindings.empty() ? 5 : -1;
++	for (const auto& binding: bindings) {
++		if (binding.desc.type != TextureCache::BindingType::Texture) {
++			reason = 0;
++			break;
++		}
++		if (binding.memo_tag == 0) {
++			reason = 1;
++			break;
++		}
++		if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
++			reason = 2;
++			break;
++		}
++		const auto* image = texture_cache.m_slot_images.try_get(binding.image_id);
++		if (image == nullptr || binding.image_view == nullptr ||
++		    (!image->info.data.Empty() &&
++		     (!image->registered || image->depth_id || image->binding.needs_rebind ||
++		      !TextureBindingMemo::RefreshIsNoOp(*image)))) {
++			reason = 3;
++			break;
++		}
++	}
++	if (reason < 0 && entry.pending_registry_epoch !=
++	                      g_image_registry_epoch.load(std::memory_order_acquire)) {
++		reason = 4;
++	}
++	if (reason < 0 && !record(true)) {
++		reason = 3;
++	}
++	if (reason >= 0) {
++		totals.refused[reason]++;
++		entry.resolved = false;
++		return;
++	}
++	entry.resolved       = true;
++	entry.registry_epoch = entry.pending_registry_epoch;
++	entry.ready_frame    = texture_cache.Frame();
++	entry.ready_gc_tick  = texture_cache.m_gc_tick;
++	entry.ready_tick     = m_context.GetCommandScheduler().CurrentTick();
++	totals.proofs++;
++}
++
++void RenderExecutor::ReportImageSets() {
++	const auto now_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                              std::chrono::steady_clock::now().time_since_epoch())
++	                                              .count());
++	if (m_image_sets_report_ns == 0) {
++		m_image_sets_report_ns = now_ns;
++		return;
++	}
++	if (now_ns - m_image_sets_report_ns < 10'000'000'000ull || !m_image_sets) {
++		return;
++	}
++	m_image_sets_report_ns = now_ns;
++	auto& t = m_image_sets->GetTotals();
++	std::printf("ImageSets 10s: %" PRIu64 " stage preparations (%" PRIu64 " held, %" PRIu64
++	            " taken), %" PRIu64 " current (transitions skipped %" PRIu64 ", ran %" PRIu64
++	            "); slow: new %" PRIu64 " unresolved %" PRIu64 " changed %" PRIu64 " registry %" PRIu64
++	            " held-elsewhere %" PRIu64 " no-slot %" PRIu64 "; touches %" PRIu64 ", rechecks %" PRIu64
++	            " (changed %" PRIu64 "); proofs %" PRIu64 ", refused: storage %" PRIu64
++	            " memo %" PRIu64 " dcc %" PRIu64 " state %" PRIu64 " registry %" PRIu64 " empty %" PRIu64
++	            "; %u entries, %" PRIu64 " evictions; verify %" PRIu64 " checks, %" PRIu64
++	            " MISMATCH; run marks copied %" PRIu64 " taken %" PRIu64 " (verify %" PRIu64
++	            " checks, %" PRIu64 " MISMATCH)\n",
++	            t.prepares, t.current, t.taken, t.fast, t.skipped_transits, t.transits, t.slow_new,
++	            t.slow_unresolved, t.slow_changed, t.slow_registry, t.slow_held, t.slow_full, t.touches,
++	            t.rechecks, t.late_changed, t.proofs, t.refused[0], t.refused[1], t.refused[2],
++	            t.refused[3], t.refused[4], t.refused[5], m_image_sets->Used(), t.evictions,
++	            t.verify_checks, t.verify_mismatches, t.run_copies, t.run_takes, t.run_checks,
++	            t.run_mismatches);
++	std::fflush(stdout);
++	const auto mismatches     = t.verify_mismatches;
++	const auto run_mismatches = t.run_mismatches;
++	t                         = {};
++	t.verify_mismatches       = mismatches; // cumulative
++	t.run_mismatches          = run_mismatches;
++}
++
+ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
+                                      PreparedBindings& prepared, DrawPrep::StagePlan* plan,
+                                      bool keep_images) {
+@@ -1637,6 +2033,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
  	prepared.xframe_verify_views = false;
  	prepared.plan             = plan;
  	prepared.plan_shader_data = false;
@@ -13836,7 +14541,22 @@ index 3ec93a4c..2a4c7907 100644
  	prepared.gds = {nullptr, 0, VK_WHOLE_SIZE};
  	prepared.flattened_srt = {};
  	prepared.shader_data_buffer = {};
-@@ -1837,6 +1857,80 @@ static void NoteBufferOutOfBoundsMode(const ShaderBufferResource& descriptor, ui
+@@ -1651,7 +2048,13 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
+ 	// KYTY_DRAW_RUN continuation: the texture and sampler bindings are the previous draw's (the
+ 	// same program, T# and S# words; RenderExecutor::DrawRunCandidate).
+ 	CommitStats::SubScope texture_scope(CommitStats::Sub::Textures);
+-	if (!keep_images && !RepeatStageTextures(program, snapshot, prepared)) {
++	// KYTY_IMAGE_SETS: the stage's image set replaces the current set and its history.
++	bool repeated = keep_images;
++	if (!keep_images) {
++		repeated = ImageSets::Enabled() ? PrepareImageSet(program, snapshot, prepared)
++		                                : RepeatStageTextures(program, snapshot, prepared);
++	}
++	if (!repeated) {
+ 		// KYTY_DRAW_PREP_BINDINGS textures: the memo hashes the preparing worker computed.
+ 		const auto count  = static_cast<uint32_t>(program.info.images.size());
+ 		const bool hashes = plan != nullptr && plan->texture_hashes_valid &&
+@@ -1837,6 +2240,80 @@ static void NoteBufferOutOfBoundsMode(const ShaderBufferResource& descriptor, ui
  	     descriptor.NumRecords(), address);
  }
  
@@ -13917,7 +14637,7 @@ index 3ec93a4c..2a4c7907 100644
  void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
  	KYTY_PROFILER_FUNCTION();
  	EXIT_IF(prepared.runtime == nullptr || !*prepared.runtime);
-@@ -1863,12 +1957,15 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
+@@ -1863,12 +2340,15 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
  	}
  	const bool verify = use_plan && DrawPrep::BindingsVerifyMode() != 0;
  	const bool prefetch_at_find = cache.CanPrefetchReadBinding(true);
@@ -13938,7 +14658,7 @@ index 3ec93a4c..2a4c7907 100644
  		uint64_t address = 0;
  		uint64_t size    = 0;
  		if (use_plan) {
-@@ -1882,43 +1979,10 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
+@@ -1882,43 +2362,10 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
  			size    = range.size;
  		}
  		if (!use_plan || verify) {
@@ -13986,7 +14706,7 @@ index 3ec93a4c..2a4c7907 100644
  			if (verify) {
  				DrawPrep::CountBindingVerifyCheck();
  				if (serial_base != address || serial_size != size ||
-@@ -1933,18 +1997,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
+@@ -1933,18 +2380,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
  			prepared.buffer_sources.push_back({});
  			continue;
  		}
@@ -14006,7 +14726,7 @@ index 3ec93a4c..2a4c7907 100644
  		if (prefetch_at_find) {
  			const auto& resource = program.info.buffers[i];
  			if (!resource.written && !resource.formatted) {
-@@ -1954,6 +2007,70 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
+@@ -1954,6 +2390,70 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
  		BufferLookupStats::PartScope find_scope(BufferLookupStats::Part::FindCall);
  		prepared.buffer_sources.push_back({address, size, cache.FindBuffer(address, size)});
  	}
@@ -14077,7 +14797,7 @@ index 3ec93a4c..2a4c7907 100644
  }
  
  void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
-@@ -2027,7 +2144,8 @@ static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&
+@@ -2027,7 +2527,8 @@ static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&
  			scratch.evaluator.Evaluate(program.write_ranges, inputs);
  			evaluated = true;
  		}
@@ -14087,7 +14807,7 @@ index 3ec93a4c..2a4c7907 100644
  		result = proven ? "narrowed" : "unbounded";
  	}
  	uint64_t written_bytes = source.size;
-@@ -2081,6 +2199,19 @@ static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&
+@@ -2081,6 +2582,19 @@ static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&
  	return narrowed ? &scratch.ranges : nullptr;
  }
  
@@ -14107,7 +14827,7 @@ index 3ec93a4c..2a4c7907 100644
  void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings* const> stages,
                 std::span<const RenderColorInfo> colors) {
  	std::string line;
-@@ -2201,6 +2332,226 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
+@@ -2201,6 +2715,226 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
  	std::printf("%s\n", line.c_str());
  }
  
@@ -14334,7 +15054,7 @@ index 3ec93a4c..2a4c7907 100644
  void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
  	KYTY_PROFILER_FUNCTION();
  	auto* pass = CpGaps::CurrentDrawPassSample();
-@@ -2242,6 +2593,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+@@ -2242,6 +2976,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
  		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
  			const auto& source   = prepared.buffer_sources[i];
  			const auto& resource = program.info.buffers[i];
@@ -14344,7 +15064,7 @@ index 3ec93a4c..2a4c7907 100644
  			if (source.address != 0 && source.size != 0 && !resource.written && !resource.formatted) {
  				cache.PrefetchReadBindingHint(source.address, source.size);
  			}
-@@ -2251,7 +2605,55 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+@@ -2251,7 +2988,55 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
  	CommitStats::StepMark(CommitStats::Step::RbHead);
  	const auto* uniform_binding = ShaderRecompiler::IR::FindBinding(
  	    program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
@@ -14400,7 +15120,7 @@ index 3ec93a4c..2a4c7907 100644
  		uint32_t buffer_offset = 0;
  		const std::vector<GuestRange>* written = nullptr;
  		// Read-only bindings return nullptr without consulting the write proof.
-@@ -2266,11 +2668,67 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+@@ -2266,11 +3051,67 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
  		}
  		const bool uniform_view = uniform_binding != nullptr &&
  		                          std::ranges::binary_search(uniform_binding->resources, i);
@@ -14468,17 +15188,224 @@ index 3ec93a4c..2a4c7907 100644
  	CommitStats::StepMark(CommitStats::Step::RbBindings);
  	prepared.mip_stats_canary = false;
  	BufferLookupStats::PartScope mip_scope(BufferLookupStats::Part::MipStats);
-@@ -2311,6 +2769,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+@@ -2311,6 +3152,28 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
  	const auto& snapshot = *prepared.runtime->resources;
  	auto&       images   = prepared.images;
  	EXIT_IF(images.size() != program.info.images.size());
 +	// KYTY_TEXTURE_HEAP: the heap's entries first, so a stage binding that replaces one of their
 +	// images flags it for the commit (textureHeap.cpp).
 +	PrepareTextureHeap(prepared);
++	if (prepared.image_set_fast) {
++		// KYTY_IMAGE_SETS: a current set's views are its bindings' (PrepareImageSet), unless a member
++		// changed since (buffer discovery ran in between): then the normal acquisition below, as for
++		// any binding, and the commit proves the set again.
++		auto& entry  = m_image_sets->At(static_cast<uint32_t>(prepared.image_set));
++		auto& totals = m_image_sets->GetTotals();
++		if (g_image_struct_changes.load(std::memory_order_acquire) == prepared.image_set_struct_mark) {
++			return;
++		}
++		totals.rechecks++;
++		if (ImageSetMembersHold(entry, false)) {
++			return;
++		}
++		prepared.image_set_fast = false;
++		totals.late_changed++;
++		// The bindings were resolved under the epoch PrepareImageSet checked.
++		entry.pending_registry_epoch = entry.registry_epoch;
++		entry.resolved               = false;
++	}
  	auto& texture_cache = m_context.GetTextureCache();
  	// KYTY_DRAW_SEQUENCE_FAST (textures): when every binding would get TryAcquireView's hit and
  	// nothing else (TextureBindingMemo::TryRepeatViews, one texture-cache lock for the stage).
-@@ -3144,6 +3605,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+@@ -2784,12 +3647,147 @@ private:
+ 
+ } // namespace
+ 
++// KYTY_IMAGE_SET_CENSUS=1 (diagnostic, off by default; docs/table-mode.md, image sets): per draw and
++// dispatch that commits its own image bindings, whether every bound image is "static" (null, or
++// registered, not GPU-modified, not a render/depth target, not bound for storage or in GENERAL, not
++// CPU-dirty, maybe-dirty or buffer-modified, no stencil association or rebind request), how many are
++// not and why, and how many distinct sets (programs + T# words + samplers) a window has and how many
++// of them the previous window had too. A "ImageSetCensus" line every 10 s.
++static bool ImageSetCensusEnabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_IMAGE_SET_CENSUS");
++		return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
++	}();
++	return enabled;
++}
++
++namespace {
++struct ImageSetCensus {
++	enum Reason : uint32_t { Target, GpuModified, Storage, Dirty, Structure, ReasonCount };
++	struct Kind {
++		uint64_t calls = 0, with_images = 0, images = 0, all_static = 0, one = 0, two = 0, more = 0;
++		std::array<uint64_t, ReasonCount> reasons {};
++		uint64_t static_images_in_mixed = 0;
++	};
++	std::array<Kind, 2> kinds {}; // 0 draws, 1 dispatches
++	std::unordered_set<uint64_t> keys, previous_keys, static_keys;
++	uint64_t report_ns = 0;
++};
++} // namespace
++
++// find_image: the texture cache's slot lookup (m_slot_images.try_get; RenderExecutor is its friend).
++template <typename FindImage>
++static void NoteImageSetCensus(const FindImage& find_image, vk::PipelineBindPoint point,
++                               std::span<PreparedBindings* const> stages, bool keep_images) {
++	static ImageSetCensus census;
++	if (keep_images) {
++		return;
++	}
++	auto&    kind      = census.kinds[point == vk::PipelineBindPoint::eCompute ? 1 : 0];
++	uint64_t key       = 0x9e3779b97f4a7c15ull;
++	uint32_t total     = 0;
++	uint32_t dynamic   = 0;
++	const auto mix     = [&](uint64_t value) { key = (key ^ value) * 0x100000001b3ull; };
++	for (const auto* stage: stages) {
++		if (stage == nullptr || stage->runtime == nullptr || !*stage->runtime) {
++			continue;
++		}
++		mix(reinterpret_cast<uintptr_t>(stage->runtime->program));
++		for (const auto& word: stage->runtime->resources->images) {
++			mix(CommitStats::Hash(&word, sizeof(word), 0));
++		}
++		for (const auto sampler: stage->samplers) {
++			mix(reinterpret_cast<uintptr_t>(static_cast<VkSampler>(sampler)));
++		}
++		for (const auto& binding: stage->images) {
++			total++;
++			auto* image = find_image(binding.image_id);
++			if (image == nullptr) {
++				continue;
++			}
++			if (image->info.data.Empty()) {
++				continue; // a permanent null image
++			}
++			ImageSetCensus::Reason reason = ImageSetCensus::ReasonCount;
++			if (!image->registered || image->depth_id || image->binding.needs_rebind) {
++				reason = ImageSetCensus::Structure;
++			} else if (image->binding.is_target || image->usage.render_target ||
++			           image->usage.depth_target) {
++				reason = ImageSetCensus::Target;
++			} else if (image->IsGpuModified()) {
++				reason = ImageSetCensus::GpuModified;
++			} else if (binding.desc.type == TextureCache::BindingType::Storage ||
++			           image->binding.force_general || image->usage.storage) {
++				reason = ImageSetCensus::Storage;
++			} else if (image->IsCpuDirty() || image->IsBufferModified()) {
++				reason = ImageSetCensus::Dirty;
++			}
++			if (reason != ImageSetCensus::ReasonCount) {
++				dynamic++;
++				kind.reasons[reason]++;
++			}
++		}
++	}
++	kind.calls++;
++	if (total != 0) {
++		kind.with_images++;
++		kind.images += total;
++		if (dynamic == 0) {
++			kind.all_static++;
++			census.static_keys.insert(key);
++		} else {
++			(dynamic == 1 ? kind.one : dynamic == 2 ? kind.two : kind.more)++;
++			kind.static_images_in_mixed += total - dynamic;
++		}
++		census.keys.insert(key);
++	}
++	const auto now_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                              std::chrono::steady_clock::now().time_since_epoch())
++	                                              .count());
++	if (census.report_ns == 0) {
++		census.report_ns = now_ns;
++		return;
++	}
++	if (now_ns - census.report_ns < 10'000'000'000ull) {
++		return;
++	}
++	uint64_t kept = 0;
++	for (const auto k: census.keys) {
++		kept += census.previous_keys.contains(k) ? 1u : 0u;
++	}
++	for (uint32_t i = 0; i < 2; i++) {
++		const auto& k = census.kinds[i];
++		std::printf("ImageSetCensus 10s %s: %" PRIu64 " with images of %" PRIu64 ", %" PRIu64
++		            " images; all static %" PRIu64 ", 1 dynamic %" PRIu64 ", 2 %" PRIu64 ", 3+ %" PRIu64
++		            " (static images in those %" PRIu64 "); dynamic by reason: target %" PRIu64
++		            " gpu-modified %" PRIu64 " storage %" PRIu64 " dirty %" PRIu64 " structure %" PRIu64 "\n",
++		            i == 0 ? "draws" : "dispatches", k.with_images, k.calls, k.images, k.all_static, k.one,
++		            k.two, k.more, k.static_images_in_mixed, k.reasons[0], k.reasons[1], k.reasons[2],
++		            k.reasons[3], k.reasons[4]);
++	}
++	std::printf("ImageSetCensus 10s: %zu distinct sets (%zu all static), %" PRIu64
++	            " also in the previous window\n",
++	            census.keys.size(), census.static_keys.size(), kept);
++	std::fflush(stdout);
++	census.kinds         = {};
++	census.previous_keys = std::move(census.keys);
++	census.keys.clear();
++	census.static_keys.clear();
++	census.report_ns = now_ns;
++}
++
+ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+                                     vk::PipelineBindPoint              pipeline_bind_point,
+                                     const PipelineCache::Pipeline&     pipeline,
+                                     std::span<PreparedBindings* const> prepared_bindings,
+                                     bool                               keep_images) {
+ 	KYTY_PROFILER_FUNCTION();
++	if (ImageSetCensusEnabled()) [[unlikely]] {
++		auto& census_cache = m_context.GetTextureCache();
++		NoteImageSetCensus([&](ImageId id) { return census_cache.m_slot_images.try_get(id); },
++		                   pipeline_bind_point, prepared_bindings,
++		                   keep_images);
++	}
+ 	// Storage writes were reserved during preparation. A later binding/table upload may have
+ 	// submitted that recording before this command was emitted. Its readbacks must wait for
+ 	// the final recording, not the already submitted preparation tick. No dirty range expands.
+@@ -2907,7 +3905,24 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		CommitStats::SubScope          transitions_scope(CommitStats::Sub::Transitions);
+ 		// KYTY_DRAW_RUN continuation: every image is in the state the previous draw's transitions
+ 		// left it in (RenderExecutor::DrawRunImagesUnchanged), which the bindings' layouts record.
++		// KYTY_IMAGE_SETS: a current set's member whose state did not change since the set's last
++		// commit (ImageSetMemberSettled) is not visited; verify mode visits it and checks that its
++		// transition recorded nothing and left its layout.
++		const bool image_set  = !keep_images && prepared->image_set >= 0;
++		const bool set_fast   = image_set && prepared->image_set_fast;
++		const bool set_verify = image_set && prepared->image_set_verify;
++		uint32_t   set_skipped = 0;
++		uint32_t   set_ran     = 0;
+ 		for (uint32_t i = 0; !keep_images && i < program.info.images.size(); i++) {
++			const bool settled = (set_fast || set_verify) && ImageSetMemberSettled(*prepared, i);
++			if (settled && set_fast) {
++				set_skipped++;
++				continue;
++			}
++			if (set_fast || set_verify) {
++				(settled ? set_skipped : set_ran)++;
++			}
++			const auto transitions_0 = set_verify ? Image::RecordedTransitions() : 0;
+ 			auto& image   = m_context.GetTextureCache().GetImage(descriptors.images[i].image_id);
+ 			auto& binding = descriptors.images[i];
+ 			const auto&                 view = binding.desc.view_info;
+@@ -2956,6 +3971,14 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 				              vk::AccessFlagBits2::eShaderRead, range, vk_buffer, true);
+ 			}
+ 			binding.layout = image.backing.state.layout;
++			if (set_verify && i < prepared->image_set_claim.size()) {
++				auto& claim   = prepared->image_set_claim[i];
++				claim.skip    = settled;
++				claim.barrier = Image::RecordedTransitions() != transitions_0;
++			}
++		}
++		if (image_set) {
++			FinishImageSet(*prepared, set_skipped, set_ran);
+ 		}
+ 
+ 		transitions_scope.Stop();
+@@ -3144,6 +4167,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
  			pass->descriptor_ticks += CpGaps::Tsc() - descriptor_start;
  		}
  	}
@@ -14489,7 +15416,7 @@ index 3ec93a4c..2a4c7907 100644
  }
  
 diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
-index 810269d2..b8b005bd 100644
+index 810269d2..35be129b 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
 +++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
 @@ -18,6 +18,9 @@
@@ -14502,7 +15429,7 @@ index 810269d2..b8b005bd 100644
  
  namespace DrawPrep {
  struct StagePlan;
-@@ -88,6 +91,14 @@ struct PreparedBindings {
+@@ -88,6 +91,34 @@ struct PreparedBindings {
  	// (user dwords and mip-statistics fields filled in, memory offsets zero).
  	DrawPrep::StagePlan*                  plan             = nullptr;
  	bool                                  plan_shader_data = false;
@@ -14514,10 +15441,30 @@ index 810269d2..b8b005bd 100644
 +	// commit checks that its serial is still texture_heap_serial.
 +	TextureHeap*                          texture_heap        = nullptr;
 +	uint64_t                              texture_heap_serial = 0;
++	// KYTY_IMAGE_SETS (pipeline/imageSet.h): the image set entry whose bindings `images` holds (-1:
++	// none), and whether this preparation used it as proven (no resolution, no views; a member's
++	// transition only when it is not settled). image_set_verify: verify mode, the entry would have
++	// been used as proven; the full path ran and the commit compares (image_set_claim).
++	int32_t                               image_set        = -1;
++	bool                                  image_set_fast   = false;
++	bool                                  image_set_verify = false;
++	// g_image_struct_changes when the members were checked (RebindImages checks again if it moved).
++	uint64_t                              image_set_struct_mark = 0;
++	struct ImageSetClaim {
++		ImageId                    image_id;
++		vk::ImageView              view = nullptr;
++		vk::ImageLayout            layout = vk::ImageLayout::eUndefined;
++		// Set by the commit: the member was settled (the fast path would not have visited it), and
++		// its transition recorded a barrier.
++		bool                       skip    = false;
++		bool                       barrier = false;
++		std::vector<vk::ImageView> mip_views;
++	};
++	std::vector<ImageSetClaim>            image_set_claim;
  };
  
  // NoteBufferOutOfBoundsMode's combination of a V# (OOB_SELECT, stride, swizzle, ADD_TID): the bit
-@@ -151,6 +162,39 @@ struct RenderColorInfo;
+@@ -151,6 +182,39 @@ struct RenderColorInfo;
  void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings* const> stages,
                 std::span<const RenderColorInfo> colors);
  
@@ -14557,6 +15504,307 @@ index 810269d2..b8b005bd 100644
  } // namespace Libs::Graphics
  
  #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DESCRIPTORS_H_
+diff --git a/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp b/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp
+new file mode 100644
+index 00000000..a7b5b4c2
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp
+@@ -0,0 +1,97 @@
++#include "graphics/host_gpu/renderer/pipeline/imageSet.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <xxhash.h>
++
++namespace Libs::Graphics::ImageSets {
++
++Mode GetMode() {
++	static const Mode mode = [] {
++		const auto* value = std::getenv("KYTY_IMAGE_SETS");
++		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
++			return Mode::Off;
++		}
++		return std::strcmp(value, "verify") == 0 ? Mode::Verify : Mode::On;
++	}();
++	return mode;
++}
++
++bool MarksVerify() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_IMAGE_SET_MARKS_VERIFY");
++		return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
++	}();
++	return enabled;
++}
++
++Table::Table(): m_entries(std::make_unique<Entry[]>(kCapacity)) {}
++
++Table::~Table() = default;
++
++uint64_t Table::Hash(const ShaderRecompiler::IR::CompiledShaderInfo*      program,
++                     std::span<const ShaderRecompiler::IR::DescriptorValue> words) {
++	const auto seed = reinterpret_cast<uint64_t>(program) * 0x9e3779b97f4a7c15ull + words.size();
++	return XXH3_64bits_withSeed(words.data(), words.size_bytes(), seed);
++}
++
++int32_t Table::Find(const ShaderRecompiler::IR::CompiledShaderInfo*      program,
++                    std::span<const ShaderRecompiler::IR::DescriptorValue> words, uint64_t hash) {
++	for (uint32_t i = 0; i < kProbe; i++) {
++		const auto  index = static_cast<uint32_t>((hash + i) & (kCapacity - 1));
++		const auto& entry = m_entries[index];
++		if (entry.used && entry.hash == hash && entry.program == program &&
++		    std::ranges::equal(entry.words, words)) {
++			return static_cast<int32_t>(index);
++		}
++	}
++	return -1;
++}
++
++int32_t Table::Insert(const ShaderRecompiler::IR::CompiledShaderInfo*      program,
++                      std::span<const ShaderRecompiler::IR::DescriptorValue> words, uint64_t hash,
++                      uint64_t now) {
++	int32_t victim = -1;
++	for (uint32_t i = 0; i < kProbe; i++) {
++		const auto index = static_cast<uint32_t>((hash + i) & (kCapacity - 1));
++		auto&      entry = m_entries[index];
++		if (!entry.used) {
++			victim = static_cast<int32_t>(index);
++			break;
++		}
++		if (entry.holder != nullptr) {
++			continue;
++		}
++		if (victim < 0 || entry.last_use < m_entries[victim].last_use) {
++			victim = static_cast<int32_t>(index);
++		}
++	}
++	if (victim < 0) {
++		return -1;
++	}
++	auto& entry = m_entries[victim];
++	if (entry.used) {
++		m_totals.evictions++;
++	} else {
++		m_used++;
++	}
++	entry.program = program;
++	entry.hash    = hash;
++	entry.words.assign(words.begin(), words.end());
++	entry.bindings.clear();
++	entry.members.clear();
++	entry.holder                 = nullptr;
++	entry.used                   = true;
++	entry.resolved               = false;
++	entry.run_marks_valid        = false;
++	entry.pending_registry_epoch = 0;
++	entry.registry_epoch         = 0;
++	entry.ready_frame            = 0;
++	entry.ready_gc_tick          = 0;
++	entry.ready_tick             = 0;
++	entry.last_use               = now;
++	return victim;
++}
++
++} // namespace Libs::Graphics::ImageSets
+diff --git a/src/graphics/host_gpu/renderer/pipeline/imageSet.h b/src/graphics/host_gpu/renderer/pipeline/imageSet.h
+new file mode 100644
+index 00000000..058dbf95
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/pipeline/imageSet.h
+@@ -0,0 +1,192 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_IMAGESET_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_IMAGESET_H_
++
++#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
++#include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
++
++#include <cstdint>
++#include <memory>
++#include <span>
++#include <vector>
++
++// KYTY_IMAGE_SETS (startup; default off; 1 on, verify): image sets proven once and checked by
++// per-image change counters (docs/table-mode.md, "Image sets").
++//
++// A draw's stage binds ~20 textures; each is resolved per draw through the texture binding memo
++// (key hash, entry compare, hit conditions per binding), its view acquired (TryAcquireView per
++// binding), transitioned (Image::Transit per binding) and written as a descriptor. The memo makes
++// each step cheap, but the per-binding work stays: about 4 us of a pipeline-change draw in the wide
++// shot (cap-20261209-130150, table-mode census). Kyty's earlier set caches (the stage history,
++// KYTY_XFRAME_REUSE) kept it, because they re-proved every binding through the memo on every use.
++//
++// An image set is a stage's program and T# words with their resolved bindings (images, final
++// descriptions, views, the layouts the last commit left). It is proven once, at the end of a commit
++// that resolved it the full way: every binding an exact memo answer (memo_tag != 0: a first-page
++// lookup without alias partner or view rebase), sampled, no DCC description, its image registered,
++// without stencil association or rebind request, and with nothing to refresh. The set then records
++// each member's two change counters, which live in the dense per-slot records (ImageHot, image.h),
++// not in the ~1 KB Image objects: a set's check reads ~20 neighbouring small records instead of ~20
++// scattered objects (the objects' cache misses were most of a current set's cost).
++//
++// Every change a texture heap's validation reads (Image::NoteTextureHeapChange: unregistration,
++// rebind requests, stencil associations, residency, CPU dirtiness, buffer modification) and the
++// image's deletion advance the structural counter; layout/access/stage changes advance the state
++// counter. A later use compares the counters of its members: equal structural counters mean every
++// binding would resolve to the same image, description and view again (the memo's and the view
++// memo's conditions, member by member); a member whose state counter is equal, and which is not one
++// of the draw's targets or storage images (the binding marks, also in ImageHot) now or at the set's
++// last commit, needs no transition: the commit visits only the other members. One load per member,
++// no fan-out: a change costs one counter increment whatever the number of sets holding the image (a
++// first version pushed notifications to the sets and lost 2 ms a frame to depth and render-target
++// changes of images held by thousands of sets).
++//  - A new image registration anywhere (g_image_registry_epoch) can change what a member's
++//    first-page lookup finds: the set is resolved and proven again after one.
++//  - FindImage's LRU/frame touches and last-use tick: done by the same loop, once per texture-cache
++//    frame / GC tick and submission tick, as every memo hit does them per draw.
++//  - Buffer discovery runs between the preparation and the views (FindBuffers): when any image
++//    changed structurally meanwhile (g_image_struct_changes), RebindImages checks the members again.
++//
++// A current set's draw does no resolution and no view acquisition, marks its members bound on their
++// dense records, and transitions only the members that are not settled. The descriptors are built
++// from the set's bindings as before.
++//
++// Ownership: an entry owns its bindings vector; the stage that uses it holds it (swapped into
++// PreparedBindings::images, O(1)) until the stage binds another set, then gives it back. An entry
++// held by one stage is not used by another (that stage takes the normal path).
++//
++// verify: a current set is resolved the full way anyway (normal path), and the result is compared
++// with the set's bindings after the commit (image, view, mip views; for each settled member, its
++// layout and Image::RecordedTransitions around its transition: a barrier there is a mismatch).
++// MISMATCH must stay 0. One "ImageSets" console line every 10 s while on (transitions counted per
++// member).
++namespace Libs::Graphics::ImageSets {
++
++enum class Mode : uint8_t { Off, On, Verify };
++
++[[nodiscard]] Mode GetMode();
++[[nodiscard]] inline bool Enabled() {
++	return GetMode() != Mode::Off;
++}
++
++inline constexpr uint32_t kCapacity = 8192; // entries (power of two)
++inline constexpr uint32_t kProbe    = 8;    // linear probe window
++
++// KYTY_DRAW_RUN: what a draw-run record keeps of an image it refers to (RenderExecutor::DrawRunImage,
++// MakeDrawRunImage), defined here so a set can keep its members' marks (Entry::run_marks).
++struct RunMark {
++	ImageId                 id {};
++	vk::Image               image = nullptr;
++	vk::PipelineStageFlags2 stage;
++	vk::AccessFlags2        access;
++	vk::ImageLayout         layout         = vk::ImageLayout::eUndefined;
++	uint64_t                serial         = 0;
++	uint64_t                address        = 0; // guest range (info.data)
++	uint64_t                size           = 0;
++	uint32_t                resident_first = 0;
++	bool                    registered     = false;
++	bool                    single_state   = false; // no per-subresource states
++	bool                    texture        = false; // a sampled binding (else an attachment)
++};
++
++// A member's counters as the set's last proof or commit left them (null: a permanent null image;
++// transit: it was one of that draw's targets or storage images, so its next use transitions it).
++struct Member {
++	uint32_t struct_serial = 0;
++	uint32_t state_serial  = 0;
++	bool     null          = false;
++	bool     transit       = false;
++};
++
++struct Entry {
++	const ShaderRecompiler::IR::CompiledShaderInfo*      program = nullptr;
++	uint64_t                                             hash    = 0;
++	std::vector<ShaderRecompiler::IR::DescriptorValue> words;
++	std::vector<TextureBinding>                          bindings;
++	// Index-aligned with the bindings (stays with the entry while a stage holds the bindings).
++	std::vector<Member>                                  members;
++	// The stage holding `bindings` (null: the entry holds them).
++	const PreparedBindings*                              holder   = nullptr;
++	bool                                                 used     = false;
++	// Proven: `bindings` and `members` describe a full resolution of `words`.
++	bool                                                 resolved = false;
++	// KYTY_DRAW_RUN: the members' run-record marks (index-aligned), taken while the members' state
++	// counters were run_states and their structural counters the members' (the proof's); run_clean:
++	// every member passed the record's clean test then. A record of a draw whose members still have
++	// those counters copies them instead of visiting the images (RenderExecutor::DrawRunRecordDraw).
++	// The state counter also moves with an image's content serial (Image::NotePossibleWrite).
++	std::vector<RunMark>                                 run_marks;
++	std::vector<uint32_t>                                run_states;
++	bool                                                 run_clean       = false;
++	bool                                                 run_marks_valid = false;
++	// g_image_registry_epoch when the bindings were last resolved (pending) and proven.
++	uint64_t                                             pending_registry_epoch = 0;
++	uint64_t                                             registry_epoch         = 0;
++	// The texture-cache frame and GC tick, and the submission tick, of the members' last touches.
++	uint64_t                                             ready_frame   = 0;
++	uint64_t                                             ready_gc_tick = 0;
++	uint64_t                                             ready_tick    = 0;
++	uint64_t                                             last_use      = 0;
++};
++
++struct Totals {
++	uint64_t prepares = 0;      // stage preparations with images
++	uint64_t current = 0;       // the stage still held the set
++	uint64_t taken = 0;         // taken from the table
++	uint64_t fast = 0;          // used as proven
++	uint64_t transits = 0;      // ... whose transitions ran
++	uint64_t skipped_transits = 0;
++	uint64_t touches = 0;       // checks that also touched the members (new frame, GC tick or tick)
++	uint64_t slow_new = 0;      // not in the table
++	uint64_t slow_unresolved = 0;
++	uint64_t slow_changed = 0;  // a member changed structurally
++	uint64_t slow_registry = 0;
++	uint64_t slow_held = 0;     // held by another stage
++	uint64_t slow_full = 0;     // no free entry in the probe window
++	uint64_t rechecks = 0;      // members checked again after buffer discovery
++	uint64_t late_changed = 0;  // ... and one had changed
++	uint64_t proofs = 0;
++	uint64_t refused[6] {};     // proof refused: storage, memo tag, DCC, image state, registry, empty
++	uint64_t evictions = 0;
++	uint64_t verify_checks = 0;
++	uint64_t verify_mismatches = 0;
++	uint64_t run_copies = 0;    // run records that copied a set's marks
++	uint64_t run_takes = 0;     // ... that took them from the images and kept them
++	uint64_t run_checks = 0;    // KYTY_IMAGE_SET_MARKS_VERIFY: copies compared with fresh marks
++	uint64_t run_mismatches = 0; // ... that differed (must stay 0)
++};
++
++// KYTY_IMAGE_SET_MARKS_VERIFY=1 (startup; diagnostic): a run record that copies a set's marks also
++// takes them from the images and compares (counted in the "ImageSets" line).
++[[nodiscard]] bool MarksVerify();
++
++class Table {
++public:
++	Table();
++	~Table();
++	Table(const Table&)            = delete;
++	Table& operator=(const Table&) = delete;
++
++	[[nodiscard]] static uint64_t Hash(const ShaderRecompiler::IR::CompiledShaderInfo* program,
++	                                   std::span<const ShaderRecompiler::IR::DescriptorValue> words);
++	// The entry of (program, words), or -1.
++	[[nodiscard]] int32_t Find(const ShaderRecompiler::IR::CompiledShaderInfo*      program,
++	                           std::span<const ShaderRecompiler::IR::DescriptorValue> words,
++	                           uint64_t                                               hash);
++	// A new entry for (program, words): a free slot of the probe window, or its least recently used
++	// entry not held by a stage. -1: none.
++	[[nodiscard]] int32_t Insert(const ShaderRecompiler::IR::CompiledShaderInfo*      program,
++	                             std::span<const ShaderRecompiler::IR::DescriptorValue> words,
++	                             uint64_t hash, uint64_t now);
++	[[nodiscard]] Entry& At(uint32_t index) { return m_entries[index]; }
++	[[nodiscard]] Totals& GetTotals() { return m_totals; }
++	[[nodiscard]] uint32_t Used() const { return m_used; }
++
++private:
++	std::unique_ptr<Entry[]> m_entries;
++	uint32_t                 m_used = 0;
++	Totals                   m_totals;
++};
++
++} // namespace Libs::Graphics::ImageSets
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_IMAGESET_H_
 diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
 index e6a21a25..f798a5dd 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
@@ -15651,18 +16899,21 @@ index 00000000..351efed1
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_TEXTUREHEAP_H_
 diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
-index 616078de..af709c51 100644
+index 616078de..b7b8a6b0 100644
 --- a/src/graphics/host_gpu/renderer/render.h
 +++ b/src/graphics/host_gpu/renderer/render.h
-@@ -12,6 +12,7 @@
+@@ -10,8 +10,10 @@
+ #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptorSetReuse.h"
  #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
++#include "graphics/host_gpu/renderer/pipeline/imageSet.h"
  #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
  #include "graphics/host_gpu/renderer/pipeline/textureBindingMemo.h"
 +#include "graphics/host_gpu/renderer/pipeline/textureHeap.h"
  #include "graphics/host_gpu/renderer/pipeline/textureSetCache.h"
  #include "graphics/host_gpu/renderer/renderTarget.h"
  #include "graphics/host_gpu/vulkanCommon.h"
-@@ -57,6 +58,11 @@ namespace MeshIndirect {
+@@ -57,6 +59,11 @@ namespace MeshIndirect {
  class Converter;
  } // namespace MeshIndirect
  
@@ -15674,7 +16925,7 @@ index 616078de..af709c51 100644
  enum class CommandBufferDebugOp : uint32_t {
  	DispatchDirect,
  	DrawIndex,
-@@ -104,6 +110,10 @@ struct DrawIndirectSource {
+@@ -104,6 +111,10 @@ struct DrawIndirectSource {
  	uint64_t index_base_addr     = 0;
  	uint32_t index_buffer_size   = 0;
  	uint32_t index_type_and_size = 0;
@@ -15685,7 +16936,7 @@ index 616078de..af709c51 100644
  
  	[[nodiscard]] uint32_t RecordSize() const { return indexed ? 20u : 16u; }
  	// Bytes covering every record that max_count allows.
-@@ -311,6 +321,9 @@ public:
+@@ -311,6 +322,9 @@ public:
  	// returns true and 	ake is set, the pending request was dropped: the caller skips its
  	// ShaderWriteHazard request and keeps its own ShaderAccess request after the dispatch.
  	[[nodiscard]] bool TakeDispatchOverlap(bool lds, bool take) const;
@@ -15695,7 +16946,7 @@ index 616078de..af709c51 100644
  	// Whether anything is pending, and whether queued upload copies are (RequestUploadCopy).
  	[[nodiscard]] bool HasPendingBarriers() const noexcept { return !m_pending.Empty(); }
  	[[nodiscard]] bool HasPendingUploads() const noexcept { return !m_pending.uploads.empty(); }
-@@ -342,6 +355,28 @@ public:
+@@ -342,6 +356,28 @@ public:
  		const CommandBuffer& m_buffer;
  	};
  
@@ -15724,7 +16975,7 @@ index 616078de..af709c51 100644
  	// Identifies the active rendering instance; 0 while no instance is active.
  	[[nodiscard]] uint64_t ActiveRenderingSerial() const {
  		return m_rendering ? m_rendering_serial : 0;
-@@ -383,6 +418,10 @@ public:
+@@ -383,6 +419,10 @@ public:
  	// descriptor update of set 0 at that bind point, both of which go through this class.
  	void BindDescriptorSet(vk::PipelineBindPoint point, vk::PipelineLayout layout,
  	                       vk::DescriptorSet set);
@@ -15735,7 +16986,7 @@ index 616078de..af709c51 100644
  	// Records vkCmdPushConstants(layout, stages, 0, size, data) unless the last update recorded
  	// in this command buffer was exactly this one and no other update can have been recorded
  	// since (KYTY_PUSH_CONSTANT_SHADOW). Other recorders reach the native handle only through
-@@ -527,9 +566,11 @@ private:
+@@ -527,9 +567,11 @@ private:
  
  	// KYTY_CP_RECORDER: the scheduler's recorder and its encoder (null when off), and whether a
  	// direct window is open (the CP records natively after a drain; see Sink()).
@@ -15750,7 +17001,7 @@ index 616078de..af709c51 100644
  	[[nodiscard]] bool      Encoding() const noexcept {
  		return m_encoder != nullptr && !m_direct_window;
  	}
-@@ -1002,11 +1043,19 @@ public:
+@@ -1002,11 +1044,19 @@ public:
  		if (!m_owner->Encoding()) {
  			return false;
  		}
@@ -15770,7 +17021,7 @@ index 616078de..af709c51 100644
  	const CommandBuffer* m_owner;
  };
  
-@@ -1060,11 +1109,25 @@ public:
+@@ -1060,11 +1110,25 @@ public:
  	~RenderExecutor();
  	KYTY_CLASS_NO_COPY(RenderExecutor);
  
@@ -15797,7 +17048,7 @@ index 616078de..af709c51 100644
  
  	// plan: the committed draw's binding plan for this stage (KYTY_DRAW_PREP_BINDINGS), or null.
  	// keep_images (KYTY_DRAW_RUN continuation): the stage's texture and sampler bindings are the
-@@ -1212,6 +1275,22 @@ private:
+@@ -1212,6 +1276,44 @@ private:
  	// fresh: the writes refer to an upload made for this command (KYTY_SET_REUSE_FRESH).
  	void CommitDescriptorSet(CommandBuffer& buffer, vk::PipelineBindPoint point,
  	                         const PipelineCache::Pipeline& pipeline, bool fresh);
@@ -15817,10 +17068,32 @@ index 616078de..af709c51 100644
 +	// Some image of the draw being prepared that a heap holds is also its target or written by it.
 +	[[nodiscard]] bool TextureHeapTargetConflict() const;
 +	std::unique_ptr<TextureHeapCache> m_texture_heaps;
++	// KYTY_IMAGE_SETS (pipeline/imageSet.h). PrepareBindings' part: puts the stage's image set (its
++	// bindings) into prepared.images; true when it is current (nothing to resolve, BindImage done),
++	// false when the caller resolves the bindings the normal way (into the same vector).
++	[[nodiscard]] bool PrepareImageSet(const ShaderRecompiler::IR::CompiledShaderInfo& program,
++	                                   const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
++	                                   PreparedBindings&                               prepared);
++	// Gives the stage's set (if any) back to its entry.
++	void ReturnImageSet(PreparedBindings& prepared);
++	// CommitBindings' part, per binding of a current (or verified) set: whether its transition would
++	// do nothing (dense reads only).
++	[[nodiscard]] bool ImageSetMemberSettled(const PreparedBindings& prepared, size_t i);
++	// After the stage's transitions (skipped and ran: members not visited / visited): proves a set
++	// resolved the full way, or records a current one's member counters; verify mode compares.
++	void FinishImageSet(PreparedBindings& prepared, uint32_t skipped, uint32_t ran);
++	// BindImage's marks on a dense record (ImageHot), without the image.
++	void MarkImageBound(ImageId id, ImageBinding& binding, bool storage);
++	void ReportImageSets();
++	std::unique_ptr<ImageSets::Table> m_image_sets;
++	uint64_t                          m_image_sets_report_ns = 0;
++	// Checks the set's member serials on the dense records (touches the members on a new frame or
++	// tick when `touch`). Returns false when a member changed structurally.
++	[[nodiscard]] bool ImageSetMembersHold(ImageSets::Entry& entry, bool touch);
  	// Records the metadata clears a dispatch's buffer writes establish; whether it recorded one
  	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
  	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
-@@ -1265,6 +1344,12 @@ private:
+@@ -1265,6 +1367,12 @@ private:
  	// are recorded outside rendering, or end it (shader-write barrier), so while this instance
  	// stays active the barrier still covers every argument write.
  	uint64_t m_indirect_barrier_rendering = 0;
@@ -15833,7 +17106,7 @@ index 616078de..af709c51 100644
  	// KYTY_DEPTH_FEEDBACK_KEEP: the depth attachment of the draw being recorded and whether the
  	// draw writes it, applied to Image::feedback_instance/_serial once BeginRendering() has
  	// chosen the draw's rendering instance (NoteDepthFeedback).
-@@ -1377,6 +1462,67 @@ private:
+@@ -1377,22 +1485,70 @@ private:
  	// KYTY_NATIVE_INDIRECT_MESH (meshIndirect.h): created by the first native indirect mesh draw.
  	std::unique_ptr<MeshIndirect::Converter> m_mesh_indirect;
  
@@ -15900,8 +17173,40 @@ index 616078de..af709c51 100644
 +
  	// KYTY_DRAW_RUN (drawPrep/drawRun.h): the run the last recorded draw can seed and the committed
  	// draw's part in it (GPU thread; draws hold the render mutex).
- 	struct DrawRunImage {
-@@ -1522,6 +1668,38 @@ private:
+-	struct DrawRunImage {
+-		ImageId                 id {};
+-		vk::Image               image = nullptr;
+-		vk::PipelineStageFlags2 stage;
+-		vk::AccessFlags2        access;
+-		vk::ImageLayout         layout         = vk::ImageLayout::eUndefined;
+-		uint64_t                serial         = 0;
+-		uint64_t                address        = 0; // guest range (info.data)
+-		uint64_t                size           = 0;
+-		uint32_t                resident_first = 0;
+-		bool                    registered     = false;
+-		bool                    single_state   = false; // no per-subresource states
+-		bool                    texture        = false; // a sampled binding (else an attachment)
+-	};
++	using DrawRunImage = ImageSets::RunMark;
+ 	struct DrawRunRecord {
+ 		bool              valid            = false;
+ 		uint64_t          key              = 0;
+@@ -1458,6 +1614,14 @@ private:
+ 	void                       BeginDrawRun();
+ 	[[nodiscard]] bool DrawRunCommandUnchanged(const CommandBuffer& buffer) const;
+ 	[[nodiscard]] DrawRunImage MakeDrawRunImage(ImageId id, bool texture) const;
++	// A current image set's texture marks appended to m_run.images (DrawRunRecordDraw); false when
++	// the stage has none (the caller takes them).
++	[[nodiscard]] bool DrawRunSetMarks(const PreparedBindings& stage, bool& clean);
++	// KYTY_DRAW_RUN_RECALL with image sets: the stage's set for a recall (renderDraw.cpp).
++	template <typename RecallTextures>
++	[[nodiscard]] int DrawRunRecallImageSet(const PreparedBindings& prepared,
++	                                        const ShaderStageRuntime& runtime,
++	                                        const RecallTextures& textures, int32_t& entry);
+ 	// attachments_only: the textures of the record are not checked (KYTY_DRAW_RUN_ACQUIRE).
+ 	// DrawRunImagesChange: 0 when unchanged, else the first difference (verify-mode detail).
+ 	// attachment_serials: false compares the content serials of the textures only (a recall).
+@@ -1522,6 +1686,38 @@ private:
  	bool          m_run_prev_valid     = false; // m_run.valid when the committed draw began
  	bool          m_run_active         = false; // the draw takes the delta path
  	uint64_t      m_rebind_epoch       = 0;     // KYTY_REBIND_AFTER_JOIN: UnregisterEpoch at resolution
@@ -16698,7 +18003,7 @@ index 0adaebd0..fe476e47 100644
  	{
  		Common::LockGuard lock(m_interrupt_mutex);
 diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
-index 3000169c..f9d202d5 100644
+index 3000169c..cb1477bf 100644
 --- a/src/graphics/host_gpu/renderer/renderDraw.cpp
 +++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
 @@ -20,6 +20,7 @@
@@ -16943,7 +18248,291 @@ index 3000169c..f9d202d5 100644
  	       a.permutation == b.permutation;
  }
  
-@@ -3515,6 +3566,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
+@@ -2629,33 +2680,111 @@ bool RenderExecutor::DrawRunImagesUnchanged(bool compare_serials, bool attachmen
+ 	return unchanged;
+ }
+ 
++// KYTY_IMAGE_SETS + KYTY_DRAW_RUN: a current set's texture marks for the run record (caller holds the
++// texture-cache lock). The set keeps the marks it took last time; while every member still has the
++// structural counter of the set's proof and the state counter it had then, those marks are what
++// MakeDrawRunImage and the clean test would give again (each field they read is behind one of the
++// counters: registration, rebind request, residency, CPU dirtiness, buffer modification and tracking
++// behind the structural one, layout/access/stage, per-subresource states and the content serial
++// behind the state one), so they are copied without visiting the images. Otherwise they are taken
++// and kept. False: not a current set (the caller takes the marks).
++bool RenderExecutor::DrawRunSetMarks(const PreparedBindings& stage, bool& clean) {
++	if (!stage.image_set_fast || stage.image_set < 0 || !m_image_sets) {
++		return false;
++	}
++	auto&       entry    = m_image_sets->At(static_cast<uint32_t>(stage.image_set));
++	auto&       totals   = m_image_sets->GetTotals();
++	const auto& bindings = stage.images;
++	const auto  count    = bindings.size();
++	if (entry.members.size() != count) {
++		return false;
++	}
++	auto& cache = m_context.GetTextureCache();
++	auto& hot   = cache.m_image_hot;
++	bool  hold  = entry.run_marks_valid && entry.run_marks.size() == count;
++	for (size_t i = 0; i < count; i++) {
++		const auto& record = hot[bindings[i].image_id.index];
++		const auto& member = entry.members[i];
++		if (!member.null && record.struct_serial.load(std::memory_order_acquire) != member.struct_serial) {
++			return false; // changed since the preparation: the images' own state
++		}
++		hold = hold && record.state_serial.load(std::memory_order_acquire) == entry.run_states[i];
++	}
++	auto&      images     = m_run.images;
++	const auto mark_clean = [&](const DrawRunImage& mark) {
++		const auto* image = cache.m_slot_images.try_get(mark.id);
++		return image != nullptr && !image->binding.needs_rebind &&
++		       (image->info.data.Empty() ||
++		        (image->registered && !image->IsCpuDirty() && !image->IsBufferModified())) &&
++		       DrawRunTextureReady(*image);
++	};
++	if (hold) {
++		totals.run_copies++;
++		if (ImageSets::MarksVerify()) [[unlikely]] {
++			totals.run_checks++;
++			bool fresh_clean = true;
++			bool same        = true;
++			for (size_t i = 0; i < count; i++) {
++				const auto  fresh = MakeDrawRunImage(bindings[i].image_id, true);
++				const auto& kept  = entry.run_marks[i];
++				fresh_clean       = fresh_clean && mark_clean(fresh);
++				same = same && fresh.id == kept.id && fresh.image == kept.image &&
++				       fresh.stage == kept.stage && fresh.access == kept.access &&
++				       fresh.layout == kept.layout && fresh.serial == kept.serial &&
++				       fresh.address == kept.address && fresh.size == kept.size &&
++				       fresh.resident_first == kept.resident_first &&
++				       fresh.registered == kept.registered && fresh.single_state == kept.single_state;
++			}
++			if (!same || fresh_clean != entry.run_clean) {
++				if (totals.run_mismatches++ < 16) {
++					std::fprintf(stderr, "ImageSets marks verify MISMATCH: %s (program 0x%016" PRIx64 ")\n",
++					             same ? "clean test" : "a mark", stage.runtime->program->shader_hash);
++				}
++			}
++		}
++		images.insert(images.end(), entry.run_marks.begin(), entry.run_marks.end());
++		clean = clean && entry.run_clean;
++		return true;
++	}
++	totals.run_takes++;
++	entry.run_marks.clear();
++	entry.run_states.clear();
++	bool set_clean = true;
++	for (size_t i = 0; i < count; i++) {
++		// The counter first: a change while the mark is taken leaves it behind (taken again later).
++		entry.run_states.push_back(
++		    hot[bindings[i].image_id.index].state_serial.load(std::memory_order_acquire));
++		entry.run_marks.push_back(MakeDrawRunImage(bindings[i].image_id, true));
++		set_clean = set_clean && mark_clean(entry.run_marks.back());
++	}
++	entry.run_clean       = set_clean;
++	entry.run_marks_valid = true;
++	images.insert(images.end(), entry.run_marks.begin(), entry.run_marks.end());
++	clean = clean && set_clean;
++	return true;
++}
++
+ void RenderExecutor::DrawRunMarkBindings() {
+-	auto& images = m_context.GetTextureCache().m_slot_images;
++	// On the slots' dense records (ImageHot): the marks' images are not visited.
++	auto& cache = m_context.GetTextureCache();
++	auto& hot   = cache.m_image_hot;
+ 	for (const auto& mark: m_run.images) {
+-		auto* image = images.try_get(mark.id);
+-		if (image == nullptr) {
++		if (!cache.m_slot_images.is_allocated(mark.id)) {
+ 			continue; // the late check falls back
+ 		}
++		auto& binding = hot[mark.id.index].binding;
+ 		if (mark.texture) {
+-			// BindImage (no storage bindings in a run).
+-			if (image->info.data.Empty()) {
++			// BindImage (no storage bindings in a run); the mark's range is the image's info.data.
++			if (mark.address == 0 && mark.size == 0) {
+ 				continue;
+ 			}
+-			if (image->binding.is_bound) {
+-				image->binding.force_general |= image->binding.shader_write;
+-			}
+-			if (!Common::RendererBatchEnabled() ||
+-			    (!image->binding.is_bound && !image->binding.is_target)) {
+-				m_bound_images.push_back(mark.id);
+-			}
+-			image->binding.is_bound = true;
++			MarkImageBound(mark.id, binding, false);
+ 		} else {
+ 			// BindRenderTarget.
+-			if (!Common::RendererBatchEnabled() ||
+-			    (!image->binding.is_bound && !image->binding.is_target)) {
++			if (!Common::RendererBatchEnabled() || (!binding.is_bound && !binding.is_target)) {
+ 				m_bound_images.push_back(mark.id);
+ 			}
+-			image->binding.is_target = true;
++			binding.is_target = true;
+ 		}
+ 	}
+ }
+@@ -2930,6 +3059,52 @@ static int DrawRunRecallSet(const PreparedBindings& prepared, const ShaderStageR
+ 	return -2;
+ }
+ 
++// KYTY_DRAW_RUN_RECALL with KYTY_IMAGE_SETS: the stage's set of these words is in the image-set table
++// (the stage history is not kept). -1: the stage's current set (or no textures), -3: the table entry
++// `entry` (not held by another stage), -2: none, or not the bindings the record committed.
++template <typename RecallTextures>
++int RenderExecutor::DrawRunRecallImageSet(const PreparedBindings& prepared, const ShaderStageRuntime& runtime,
++                                          const RecallTextures& textures, int32_t& entry) {
++	const auto& program = *runtime.program;
++	const auto& words   = runtime.resources->images;
++	if (program.info.images.size() != textures.size()) {
++		return -2;
++	}
++	if (textures.empty()) {
++		return -1;
++	}
++	const auto same = [&](const std::vector<TextureBinding>& images) {
++		if (images.size() != textures.size()) {
++			return false;
++		}
++		for (size_t i = 0; i < images.size(); i++) {
++			const auto& binding = images[i];
++			const auto& kept    = textures[i];
++			if (binding.image_id != kept.id || binding.image_view != kept.view ||
++			    binding.layout != kept.layout || DrawRunMipViewsHash(binding.mip_views) != kept.mips) {
++				return false;
++			}
++		}
++		return true;
++	};
++	if (prepared.texture_program == &program && std::ranges::equal(prepared.texture_words, words)) {
++		return same(prepared.images) ? -1 : -2;
++	}
++	if (!m_image_sets) {
++		return -2;
++	}
++	const std::span<const ShaderRecompiler::IR::DescriptorValue> key(words);
++	entry = m_image_sets->Find(&program, key, ImageSets::Table::Hash(&program, key));
++	if (entry < 0) {
++		return -2;
++	}
++	const auto& found = m_image_sets->At(static_cast<uint32_t>(entry));
++	if (found.holder != nullptr) {
++		return -2; // another stage holds it (this stage's own is its current set, checked above)
++	}
++	return same(found.bindings) ? -3 : -2;
++}
++
+ // KYTY_DRAW_RUN_RECALL (drawPrep/drawRun.h): whether the committed draw continues a kept record of
+ // its rendering instance (PrepareDrawRenderState, after DrawRunCandidate declined a plain
+ // continuation). On success the record is m_run (the previous one kept in its place) and, unless in
+@@ -2971,10 +3146,18 @@ bool RenderExecutor::DrawRunRecallCandidate(const CommandBuffer& buffer, DrawRen
+ 	const auto vertex_textures = std::span(record.recall_textures).first(record.recall_vertex_textures);
+ 	const auto pixel_textures  = std::span(record.recall_textures).subspan(record.recall_vertex_textures);
+ 	auto&      vertex          = m_graphics_bindings.vertex[0];
+-	const auto vertex_set      = DrawRunRecallSet(vertex, state.vertex_info[0].stage, vertex_textures);
+-	const auto pixel_set       = state.ps_active ? DrawRunRecallSet(*m_graphics_bindings.pixel,
+-	                                                                state.ps_input_info.stage, pixel_textures)
+-	                                             : (pixel_textures.empty() ? -1 : -2);
++	const bool image_sets      = ImageSets::Enabled();
++	int32_t    vertex_entry    = -1;
++	int32_t    pixel_entry     = -1;
++	const auto vertex_set =
++	    image_sets ? DrawRunRecallImageSet(vertex, state.vertex_info[0].stage, vertex_textures, vertex_entry)
++	               : DrawRunRecallSet(vertex, state.vertex_info[0].stage, vertex_textures);
++	const auto pixel_set =
++	    !state.ps_active ? (pixel_textures.empty() ? -1 : -2)
++	    : image_sets     ? DrawRunRecallImageSet(*m_graphics_bindings.pixel, state.ps_input_info.stage,
++	                                             pixel_textures, pixel_entry)
++	                     : DrawRunRecallSet(*m_graphics_bindings.pixel, state.ps_input_info.stage,
++	                                        pixel_textures);
+ 	const auto pixel_samplers  = record.recall_samplers.size() - record.recall_vertex_samplers;
+ 	if (vertex_set == -2 || pixel_set == -2 ||
+ 	    state.vertex_info[0].stage.program->info.samplers.size() != record.recall_vertex_samplers ||
+@@ -3007,11 +3190,23 @@ bool RenderExecutor::DrawRunRecallCandidate(const CommandBuffer& buffer, DrawRen
+ 	}
+ 	// The record's bindings: each stage's texture set back from its history, its samplers, and the
+ 	// record's targets.
+-	const auto restore = [](PreparedBindings& prepared, const ShaderStageRuntime& runtime, int set,
+-	                        std::span<const vk::Sampler> samplers) {
++	// KYTY_IMAGE_SETS: a set from the table (-3) is taken as PrepareImageSet takes one (the stage's
++	// current set given back first); it is not marked as proven for this draw (image_set_fast).
++	const auto restore = [this](PreparedBindings& prepared, const ShaderStageRuntime& runtime, int set,
++	                            std::span<const vk::Sampler> samplers, int32_t entry) {
+ 		if (runtime.program->info.images.empty()) {
++			ReturnImageSet(prepared);
+ 			prepared.images.clear();
+ 			prepared.texture_program = nullptr;
++		} else if (set == -3) {
++			ReturnImageSet(prepared);
++			auto& taken = m_image_sets->At(static_cast<uint32_t>(entry));
++			std::swap(taken.bindings, prepared.images);
++			taken.holder             = &prepared;
++			prepared.image_set       = entry;
++			prepared.texture_program = runtime.program;
++			prepared.texture_words.assign(runtime.resources->images.begin(),
++			                              runtime.resources->images.end());
+ 		} else if (set >= 0) {
+ 			auto& found = prepared.texture_history[static_cast<size_t>(set)];
+ 			std::swap(found.program, prepared.texture_program);
+@@ -3022,10 +3217,10 @@ bool RenderExecutor::DrawRunRecallCandidate(const CommandBuffer& buffer, DrawRen
+ 	};
+ 	const auto samplers = std::span<const vk::Sampler>(m_run.recall_samplers);
+ 	restore(vertex, state.vertex_info[0].stage, vertex_set,
+-	        samplers.first(m_run.recall_vertex_samplers));
++	        samplers.first(m_run.recall_vertex_samplers), vertex_entry);
+ 	if (state.ps_active) {
+ 		restore(*m_graphics_bindings.pixel, state.ps_input_info.stage, pixel_set,
+-		        samplers.subspan(m_run.recall_vertex_samplers));
++		        samplers.subspan(m_run.recall_vertex_samplers), pixel_entry);
+ 	}
+ 	for (uint32_t i = 0; i < m_run.color_count; i++) {
+ 		state.color_info[i] = m_run.colors[i];
+@@ -3214,25 +3409,32 @@ void RenderExecutor::DrawRunRecordDraw(const CommandBuffer& buffer, const DrawRe
+ 		// KYTY_DRAW_RUN_IMAGE_EPOCH: the epoch before the marks, valid when every marked image also
+ 		// passes the check's flag tests now (what the marks do not record).
+ 		const auto epoch = ImageStateEpoch();
++		auto&      cache = m_context.GetTextureCache();
++		const auto mark_clean = [&](const DrawRunImage& mark) {
++			const auto* image = cache.m_slot_images.try_get(mark.id);
++			return image != nullptr && !image->binding.needs_rebind &&
++			       (image->info.data.Empty() ||
++			        (image->registered && !image->IsCpuDirty() && !image->IsBufferModified())) &&
++			       (!mark.texture || DrawRunTextureReady(*image));
++		};
++		bool clean = true;
+ 		for (const auto* stage: stages) {
++			if (DrawRunSetMarks(*stage, clean)) {
++				continue;
++			}
+ 			for (const auto& binding: stage->images) {
+ 				run.images.push_back(MakeDrawRunImage(binding.image_id, true));
++				clean = clean && mark_clean(run.images.back());
+ 			}
+ 		}
+ 		run.attachments_begin = static_cast<uint32_t>(run.images.size());
+ 		for (uint32_t i = 0; i < state.color_count; i++) {
+ 			run.images.push_back(MakeDrawRunImage(state.color_info[i].image_id, false));
++			clean = clean && mark_clean(run.images.back());
+ 		}
+ 		if (state.depth_info.image_id) {
+ 			run.images.push_back(MakeDrawRunImage(state.depth_info.image_id, false));
+-		}
+-		bool clean = true;
+-		for (const auto& mark: run.images) {
+-			const auto* image = m_context.GetTextureCache().m_slot_images.try_get(mark.id);
+-			clean = clean && image != nullptr && !image->binding.needs_rebind &&
+-			        (image->info.data.Empty() ||
+-			         (image->registered && !image->IsCpuDirty() && !image->IsBufferModified())) &&
+-			        (!mark.texture || DrawRunTextureReady(*image));
++			clean = clean && mark_clean(run.images.back());
+ 		}
+ 		run.image_epoch = clean ? epoch : 0;
+ 	}
+@@ -3515,6 +3717,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
  	const auto rendering = AcquireRenderTargets(buffer, &color, 1, depth, feedback);
  	if (depth.load_clear_aspects) {
  		m_context.GetCommandScheduler().BeginRendering(rendering);
@@ -16951,7 +18540,7 @@ index 3000169c..f9d202d5 100644
  	}
  	auto& cache = m_context.GetTextureCache();
  	auto& source = cache.GetImage(depth.image_id);
-@@ -3992,7 +4044,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -3992,7 +4195,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		// first; acquiring them again after the bindings then finds the same or a merged,
  		// still covering, buffer and merges nothing. Mesh shaders read indices by address (the
  		// range registered above), not through an index buffer binding.
@@ -16960,7 +18549,7 @@ index 3000169c..f9d202d5 100644
  		if (index_source.size != 0 && !mesh_active) {
  			(void)m_context.GetBufferCache().ObtainBuffer(index_source.address, index_source.size,
  			                                              false);
-@@ -4079,7 +4131,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4079,7 +4282,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		mesh_slot = m_mesh_indirect->Reserve();
  	}
  	if (indirect != nullptr) {
@@ -16969,7 +18558,7 @@ index 3000169c..f9d202d5 100644
  	}
  	CommitStats::StepMark(CommitStats::Step::IndexPrepare);
  	CommitStats::Mark(CommitStats::Phase::VertexIndex);
-@@ -4093,8 +4145,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4093,8 +4296,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// bindings, which are made again after it (their reservations follow the image identities).
  	// KYTY_DRAW_RUN_INDIRECT: an indirect continuation also needs the argument barrier of this
  	// rendering instance (recording one ends rendering, which a continuation never does).
@@ -16980,7 +18569,7 @@ index 3000169c..f9d202d5 100644
  	// KYTY_DRAW_RUN_TARGETS: kept targets whose attachments changed during the buffer work are
  	// resolved now, with the same repeated binding work as a continuation's fallback.
  	const bool targets_late = m_run_targets_kept &&
-@@ -4134,7 +4186,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4134,7 +4337,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		}
  		index_binding = PrepareIndexBuffer(buffer, index_source);
  		if (indirect != nullptr) {
@@ -16989,7 +18578,7 @@ index 3000169c..f9d202d5 100644
  		}
  	}
  	// KYTY_REBIND_AFTER_JOIN: a buffer the bindings resolved was retired since (a later lookup of
-@@ -4163,7 +4215,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4163,7 +4366,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  				index_binding = PrepareIndexBuffer(buffer, index_source);
  			}
  			if (indirect != nullptr) {
@@ -16998,7 +18587,7 @@ index 3000169c..f9d202d5 100644
  			}
  		}
  	}
-@@ -4398,6 +4450,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4398,6 +4601,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	// Emission safe point (KYTY_CP_RECORDER): no native handle obtained during the preparation above
  	// is alive; from here the draw's commands go to the recorder (render.h, CommandBuffer::Sink).
  	const auto vk_buffer = buffer.EmissionSink();
@@ -17007,7 +18596,7 @@ index 3000169c..f9d202d5 100644
  	SetDrawDebugPhase(buffer, submit_id, draw, emit, draw.IsIndexed() ? 0x100u : 0x200u);
  	CommitStats::StepMark(CommitStats::Step::DrawScope);
  	if (!mesh_active) {
-@@ -4501,7 +4555,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4501,7 +4706,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	if (!draw.IsIndexed()) {
  		SetDrawDebugPhase(buffer, submit_id, draw, emit, 0x400u);
  	}
@@ -17018,7 +18607,7 @@ index 3000169c..f9d202d5 100644
  		// Pipeline barriers cannot be recorded inside dynamic rendering. Every buffer write is
  		// recorded outside rendering or ends it (ShaderWriteBarrier), so the rendering instance
  		// begun right after the previous barrier needs no new one while it remains active.
-@@ -4519,10 +4575,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4519,10 +4726,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  		const CommitStats::SubScope begin_scope(CommitStats::Sub::Begin);
  		m_context.GetCommandScheduler().BeginRendering(rendering);
  	}
@@ -17031,7 +18620,7 @@ index 3000169c..f9d202d5 100644
  		// A state change above only switched instances; no buffer write came in between.
  		m_indirect_barrier_rendering = buffer.ActiveRenderingSerial();
  	}
-@@ -4872,6 +4929,64 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+@@ -4872,6 +5080,64 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
  	}
  }
  

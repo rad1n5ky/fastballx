@@ -159,6 +159,91 @@ also runs the full resolution and view acquisition and compares image ids, descr
 Expected (to be checked against stage 0): draws from ~7.4 to ~2-2.5 µs and dispatches from ~1.2 to ~0.7 µs would
 take the wide shot's CP from ~26.5 to ~14-16 ms a frame. Its GPU (13.3 ms) then allows 60 fps.
 
+## Image sets as built (`KYTY_IMAGE_SETS`, 2026-12-09)
+
+What was built differs from the plan above in the proof: instead of one global static epoch (which every render
+target change would move), each image has two change counters, and a set records its members' values.
+
+- **Push notifications first (dropped).** A change notified every set holding the image. Menu CP 17.36 ->
+  19.31 ms a frame: depth and render-target images are held by thousands of sets, so every target change fanned
+  out (targets 4.55 µs, post 4.59 µs a continuation draw).
+- **Per-image counters.** A structural counter (everything a texture heap's validation reads: registration,
+  deletion, rebind requests, stencil association, residency, CPU dirtiness, buffer modification) and a state
+  counter (layout/access/stage). A use compares its ~20 members' counters: one load each, no fan-out. A new
+  image registration anywhere (`g_image_registry_epoch`) re-proves the set. Verify mode (full resolution
+  compared with the set, and every skipped transition checked against `Image::RecordedTransitions`): 0
+  mismatches (hybrid-run418, 424).
+- **Result (menu, hybrid-run425/427 on vs 426/428 off): draw commit 9.67 -> 9.49 ms a frame (-2 %), p95 game
+  frame 20.2 -> 19.8 ms.** About 93 % of stage preparations find their current set; 6 % are refused because a
+  binding was not an exact memo answer.
+
+**Why so little: the misses moved.** Census of pipeline-change draws in the menu, sets off (hybrid-run422)
+against on (hybrid-run429), µs a draw:
+
+| Step | Off | On |
+|---|---|---|
+| texture resolution (`textures`) | 2.06 | 1.66 |
+| views | 0.86 | 0.04 |
+| `images` step | 0.90 | 0.07 |
+| transitions | 0.52 | 0.83 |
+| run record | 0.87 | 1.14 |
+| descriptor build | 0.62 | 0.72 |
+| draw total | 12.27 | 11.75 |
+
+Resolution and views disappeared, but transitions, the run record and the descriptor build became slower by
+nearly the same amount: without the views, they were now the first to touch each member's `Image`. An `Image` is
+about 1 KB; the set check, `BindImage`, the transitions, `ResetBindings` after the draw and the run record each
+read or wrote fields on different cache lines of ~20 scattered objects a draw. Caching a step's result only moves
+the misses to the next step that touches the object (DemonsSoulsPC: per-draw cost is memory latency).
+
+## Image hot state (dense per-slot records)
+
+The per-draw part of an image's state moves out of the `Image` object into a dense table indexed by the image's
+slot (`ImageHot`, `TextureCache::m_image_hot`, `image/image.h`): the two change counters, the binding marks
+(`ImageBinding`: bound, target, storage, force-general, rebind request, attachment layout) and the last-use tick.
+`Image::binding` and `Image::tick_accessed_last` are references into the record, so every other reader is
+unchanged. A slot's record outlives its images; a new image continues the slot's counters (constructor and
+destructor advance them), so a set that recorded an earlier image sees the change.
+
+- `ResetBindings` after each draw clears the marks of its bound images on the records, without visiting them.
+- A current set's check reads its members' records; the last-use tick is written there; only the once-a-frame
+  LRU touch visits the images.
+- `BindImage` for a current set's members, and a draw-run continuation's marks (`DrawRunMarkBindings`), write the
+  records only.
+- Transitions per member instead of per set: a member is skipped when its state counter is unchanged since the
+  set's last commit and it is not one of the draw's targets or storage images, now or then. The commit visits
+  only the other members (before: all ~20 when any one changed, about half the draws). Binding marks no longer
+  advance the state counter (the current marks are read instead), so `ResetBindings` writes nothing else.
+- The draw-run record keeps a current set's texture marks in the set (`ImageSets::Entry::run_marks`) and copies
+  them while every member still has the structural counter of the set's proof and the state counter it had
+  when they were taken. For that the state counter also moves with an image's content serial
+  (`NotePossibleWrite`, `AdoptContentSerial`). `KYTY_IMAGE_SET_MARKS_VERIFY=1` takes the marks anyway and
+  compares: 0 mismatches (hybrid-run435, 175,000 copies in 10 s; `KYTY_DRAW_RUN_IMAGE_EPOCH=verify` clean too).
+- Fix found on the way: releasing an image's page watch (`UntrackImage`, head/tail and chunk untracking) did
+  not count as a structural change, although it makes the next use refresh the image
+  (`TextureBindingMemo::RefreshIsNoOp`). A set could have skipped that refresh (a later CPU write to the
+  released page would then be missed). It now advances the structural counter (and the texture heap epoch).
+- Verify (hybrid-run430): 0 mismatches over ~450,000 set uses in 10 s; member transitions skipped 97 % of the
+  time (7.5 M skipped, 0.25 M run in 10 s), against 47 % of whole sets before.
+- The frame touch: 75 % of set uses are a set's first of the frame (a set is used ~1.3 times a frame), and that
+  touch still visited every member (LRU, last-use frame). `frame_accessed_last`, `lru_tick` and `lru_id` moved
+  to the record too; `TextureCache::TouchHot` visits an image only when its LRU item must move.
+- Draw-run recall found a stage's earlier set in the per-stage texture history, which image sets do not fill:
+  recalls fell from ~15,400 to ~1,400 per 10 s and those draws took the full path. Recall now takes the set
+  from the image-set table (`DrawRunRecallImageSet`). `KYTY_DRAW_RUN=verify`: 0 mismatches over 588,000 checks
+  (hybrid-run443).
+
+**Result.** Census (menu, draw time a frame by kind, hybrid-run444 on with marks verify vs 445 off): 11.22 vs
+11.90 ms; continuations 413 vs 365 a frame. Release, alternating (hybrid-run446-449, menu, last 40 s): CP draw
+commit 9.39 / 9.24 ms a frame on vs 10.30 / 10.29 off (-10 %); game frame median 16.93 / 16.84 vs 17.29 /
+17.31 ms, p95 20.08 / 19.75 vs 21.01 / 21.05 ms. The off path itself is ~0.6 ms slower than before the hot
+records (hybrid-run428: 9.66 ms): `Image::binding` is now one indirection away, a second cache line for code
+that also reads the image; against that old baseline the gain is ~4 %.
+
+The lesson stands: each removed per-image touch moved part of the cost to the next consumer until all of them
+read the dense records. Table mode's remaining per-draw work (descriptor writes, buffer resolution, the emit)
+must be judged the same way: by the draw's total, not one step.
+
 ## Risks
 
 - **Shader cache:** table variants are new SPIR-V; the first start after each stage recompiles them (the

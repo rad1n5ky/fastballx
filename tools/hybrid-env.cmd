@@ -66,6 +66,12 @@ rem first: compute passes reuse the depth targets' memory every frame, so each w
 rem the menu) only to be cleared. GPU busy -0.2 ms a frame median, -0.5 ms p95 in the menu
 rem (hybrid-run408-411); KYTY_DEPTH_CLEAR_DISCARD=verify counts and checks it (0 mismatches).
 if not defined KYTY_DEPTH_CLEAR_DISCARD set "KYTY_DEPTH_CLEAR_DISCARD=1"
+rem Image sets: a stage's textures (program + T# words) are resolved once and reused while their images'
+rem change counters hold (dense per-slot records, not the image objects); only changed members are
+rem transitioned, and draw-run records and recalls use the sets. Menu draw commit 10.3 -> 9.3 ms a frame,
+rem game frame p95 21.0 -> 19.9 ms (hybrid-run446-449). KYTY_IMAGE_SETS=verify and
+rem KYTY_IMAGE_SET_MARKS_VERIFY=1 check it (0 mismatches). docs/table-mode.md.
+if not defined KYTY_IMAGE_SETS set "KYTY_IMAGE_SETS=1"
 rem Persistent shader, program and pipeline caches (run-hybrid\_PipelineCache): without a title ID the
 rem hybrid never opens them and recompiles shaders every start and during play. Derived from the game's
 rem shaders: never commit or ship that folder.
