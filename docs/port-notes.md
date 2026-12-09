@@ -2,6 +2,20 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-09 – Parallel commit 5b, fourth slice: texel reads through the read memo; worker ring per worker
+
+Kyty: `KYTY_TEXEL_READ_MEMO=1` (on in `hybrid-env.cmd`). A formatted buffer read of pages that hold no registered
+image (`NoImagesOnPages`, the lock-free page counts) is a plain read binding, so it goes through the binding memo,
+and the draw-prep workers probe it. In the menu every texel read qualified: ~890,000 per 10 s, verify 0 mismatches
+(hybrid-run366), plus memo and probe verify 0 (hybrid-run367). `disp.rebind` is about 0.13 ms a frame lower, with
+the worker stages and without them (hybrid-run374-381, alternating). Commit total and fps are unchanged.
+
+Found on the way: the worker stream ring was split into 16 segments for 6 workers. 40 of its 64 MiB were never
+used, and the workers' segments ran full (1.8-3.8 million refused copies per 10 s). It is now split by worker
+count (workers + 1), with 0 full: draw stages answered wholly by workers went from 62 % to 85 % at the same 64 MiB.
+With every worker switch on, 20.6 % of dispatch stages need no CP lookup (from ~1 %; hybrid-run382). Details:
+`docs/parallel-commit.md`, "Stage 5b, fourth slice".
+
 ## 2026-12-09 – Parallel commit 5b, third slice: written answers bound; formatted reads block dispatches
 
 Kyty: `KYTY_WRITTEN_PROBE=1` lets the CP bind a worker's certified written answer without its lookup;

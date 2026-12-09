@@ -7,7 +7,8 @@ the concrete plan"; 4a (fragments), 4b (chunk edges, `KYTY_CP_FRAGMENT_OPS`) and
 `KYTY_CP_IMAGE_LOG`) built, off by default; 5a's first slice (dispatch binding plans,
 `KYTY_DRAW_PREP_DISPATCH_PLAN`) and 5b's first three slices (the GPU-write log, `KYTY_GPU_WRITE_LOG`; worker probes of written bindings,
 `KYTY_WRITTEN_PROBE`, bound by the CP with `=1`; formatted written bindings, `KYTY_WRITTEN_EPOCH_TEXEL`) built, off
-by default. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
+by default. 5b's fourth slice (2026-12-09): texel reads of pages without images through the read memo,
+`KYTY_TEXEL_READ_MEMO`, on in `hybrid-env.cmd`; the worker ring split by worker count. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
 (wide shot) and cap-20261205-213650 (substitution screen) of hybrid-run256-user, CP sampler profile
 (`tools/cp_profile.py`), menu commit steps of hybrid-run254 (`KYTY_CP_COMMIT_STATS=steps`).
 
@@ -744,6 +745,55 @@ plain read misses the workers did not copy (~480,000). A texel read of a range n
 next slice is a certificate for "no image in this range" (a texture-cache registry generation, as the buffer
 structure epoch is for buffers) so those reads take the binding memo, the probes and the worker copies. Only then can
 5a's commit workers take whole dispatches, and only that moves the CP time.
+
+## Stage 5b, fourth slice (built, 2026-12-09): texel reads through the read memo; the worker ring per worker
+
+What changed (Kyty):
+- `KYTY_TEXEL_READ_MEMO` (`1` on, `verify`, `exit`; **on in `hybrid-env.cmd`**): a texel read (formatted, or raw
+  with the raw image sync setting) differs from a plain read only in `SynchronizeBufferFromImage`: download a
+  GPU-written image that aliases the range and move alias bytes. Every tracker step is the same. When no image is
+  registered on the range's 1 MiB image pages, that step finds nothing. That is `TextureCache::NoImagesOnPages`:
+  lock-free and exact, the same page counts `KYTY_GPU_WRITE_IMAGE_SKIP` (default on) relies on. So such a read
+  goes through the binding memo (`ObtainReadBinding`) like a plain read. No new generation counter was needed: the
+  page counts already are the "no image here" certificate, and the CP checks them again at the binding.
+  `verify`: the claim is checked under the texture-cache lock (`FindImageFromRange` finds none,
+  `MayOverlapImages` is false), and the read takes the full path. A "TexelReadMemo" line comes every 10 s.
+- The draw-prep workers probe texel reads too (`ProbeTexelReadBinding`, which abstains with `Why::Image` when an
+  image is on the pages), so worker copies and memo hits serve them.
+- **Worker ring split by worker count (always on with `KYTY_WORKER_STREAM`):** the ring was split into 16
+  segments, one per copying thread, but only the 6 draw-prep workers (`KYTY_DRAW_PREP_WORKERS`) copy. So 40 of the
+  64 MiB were never used, while the workers' 4 MiB segments ran full: 1.8 million refused copies per 10 s already
+  before this slice, 3.8 million with texel reads. Now there are workers + 1 segments (the CP prepares slots
+  inline or by stealing), about 9 MiB each.
+- Unit tests: `--texel-read-memo-only` (on and verify): texel reads of a page without images hit the memo, a
+  probe predicts the hit, and a plain read gets the same binding; with an image on the page the probe abstains
+  and the memo declines. `--worker-stream-ring-only`: a two-segment ring splits in halves, and a third thread
+  gets no segment.
+
+Evidence (menu):
+- Verify (hybrid-run366, worker set on): ~890,000 texel reads per 10 s; **every one** was on pages with no image.
+  **0 mismatches** against the locked lookup.
+- On, with the memo's and the probes' verify modes (hybrid-run367: `KYTY_BINDING_EPOCH_MEMO_VERIFY=1`,
+  `KYTY_BINDING_PROBE=verify`, `KYTY_WORKER_STREAM=verify`, `KYTY_WORKER_HITS=verify`): every texel read through
+  the memo, **0 mismatches** in the memo and all probe kinds.
+- Ring (worker set, texel reads on): 64 MiB in 16 segments (hybrid-run368): segment full 3.8 million per 10 s.
+  Draw stages with no CP lookup: 37.6 % (61.7 % with texel reads off, hybrid-run369). 256 MiB (hybrid-run370 /
+  371): 0 full, 84 %. 64 MiB in 7 segments (hybrid-run374): **0 full, 85.2 %**. Same as 256 MiB, with no extra
+  memory.
+- Coverage (hybrid-run374 against 369): the CP's own texel-read lookups for dispatches went from ~960,000 to
+  ~335,000 per 10 s. Worker-answered dispatch bindings went from 738,000 to 1,645,000. With
+  `KYTY_WRITTEN_EPOCH_TEXEL=1` and 15 bits too (hybrid-run382): **20.6 %** of dispatch stages need no CP lookup
+  (~1 % before), and 84.6 % of draw stages.
+- Speed, `disp.rebind` medians, alternating runs:
+  - Worker set: on 1.290 / 1.254 ms a frame, off 1.412 / 1.402 ms (hybrid-run374-377).
+  - Default setup (no worker switches): on 1.230 / 1.261 ms, off 1.361 / 1.411 ms (hybrid-run378-381).
+  - About **-0.13 ms a frame** (-10 % of dispatch rebinding). Commit total (9.15-9.41 ms) and fps (52.4-53.6) stay
+    inside their spread.
+
+What this leaves: the dispatches the workers cannot answer still have ~330,000 texel reads and ~250,000 texel
+writes per 10 s that the CP resolves. Those are probes that did not hold at the binding: misses, and stream copies
+from before an ordering point. They are not yet broken down by kind; that breakdown is the next step toward
+commit workers taking whole dispatches.
 
 ## Alternative kept in view
 

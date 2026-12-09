@@ -57,6 +57,10 @@ if not defined ASTROHYBRID_OPT_2 set "ASTROHYBRID_OPT_2=1"
 rem Read-only half of the buffer binding memo's epoch fast path (the writable half corrupted cloth in
 rem Astro Bot; "read" is its shipped setting).
 if not defined ASTROHYBRID_COMMIT_EPOCH_FASTPATH set "ASTROHYBRID_COMMIT_EPOCH_FASTPATH=read"
+rem Formatted buffer reads of pages with no image on them go through that binding memo too (they are
+rem plain reads there): about 0.13 ms a frame less dispatch binding in the menu (hybrid-run374-381), every
+rem texel read of the menu qualified, verify mode 0 mismatches. KYTY_TEXEL_READ_MEMO=verify checks it.
+if not defined KYTY_TEXEL_READ_MEMO set "KYTY_TEXEL_READ_MEMO=1"
 rem Persistent shader, program and pipeline caches (run-hybrid\_PipelineCache): without a title ID the
 rem hybrid never opens them and recompiles shaders every start and during play. Derived from the game's
 rem shaders: never commit or ship that folder.
