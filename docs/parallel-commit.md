@@ -8,7 +8,8 @@ the concrete plan"; 4a (fragments), 4b (chunk edges, `KYTY_CP_FRAGMENT_OPS`) and
 `KYTY_DRAW_PREP_DISPATCH_PLAN`) and 5b's first three slices (the GPU-write log, `KYTY_GPU_WRITE_LOG`; worker probes of written bindings,
 `KYTY_WRITTEN_PROBE`, bound by the CP with `=1`; formatted written bindings, `KYTY_WRITTEN_EPOCH_TEXEL`) built, off
 by default. 5b's fourth slice (2026-12-09): texel reads of pages without images through the read memo,
-`KYTY_TEXEL_READ_MEMO`, on in `hybrid-env.cmd`; the worker ring split by worker count. Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
+`KYTY_TEXEL_READ_MEMO`, on in `hybrid-env.cmd`; the worker ring split by worker count. Fifth slice: the "WorkerMiss"
+breakdown and the memo hash fix (dispatch stages a worker could take whole: 21 % -> 53 %, 75 % with a 2^18 read memo). Design written 2026-12-05. Evidence: the player's captures cap-20261205-213620
 (wide shot) and cap-20261205-213650 (substitution screen) of hybrid-run256-user, CP sampler profile
 (`tools/cp_profile.py`), menu commit steps of hybrid-run254 (`KYTY_CP_COMMIT_STATS=steps`).
 
@@ -794,6 +795,57 @@ What this leaves: the dispatches the workers cannot answer still have ~330,000 t
 writes per 10 s that the CP resolves. Those are probes that did not hold at the binding: misses, and stream copies
 from before an ordering point. They are not yet broken down by kind; that breakdown is the next step toward
 commit workers taking whole dispatches.
+
+## Stage 5b, fifth slice (built, 2026-12-09): why workers miss; the memo hash fix
+
+What changed (Kyty):
+- **"WorkerMiss" line** (with any worker probe on, next to "WorkerRebind"): for each kind of binding the CP still
+  looked up itself (read, texel read, written, texel written, narrowed), why no worker answer was bound. The
+  causes are:
+  - the probe's kind: not probed, abstained (and why), a miss, a stream decision without a copy, a hit while
+    `KYTY_WORKER_HITS` is off;
+  - or the certificate the cache refused (`BufferCache::TakeProbeRefusal`: copy, hit and written refusals by
+    reason; an image on the pages at the binding).
+
+  A miss is also split by whether the CP's own lookup hit (then the record was made after the worker probed) or
+  missed too. For the latter, it shows what the CP's lookup missed on (`LastLookupMiss`: empty slot, another
+  range, signature, old stream, structure, epoch, removals). The line also counts stages that came without probes,
+  and the read memo's records and skipped records. `KYTY_WORKER_MISS_LOG=<n>` prints n sampled dispatch misses
+  (shader, binding slot, range).
+- **Memo hash fix (always on):** the read binding memo, the written-epoch memo, the range memo and the GPU-write
+  log hashed `(vaddr >> 4) * K ^ size * K2`. MLB's dispatches bind formatted ranges in pairs 8 bytes apart with
+  one size (shader e21b1ab31337e525: slots 4 and 6 at X and X + 8, 9,600 bytes; slots 12 and 16 likewise for
+  writes). Both took one slot and evicted each other at every dispatch, whatever the table size. The hashes now
+  use every address bit. Unit test `--binding-memo-hash-only` (the measured pairs, and pairs 4-12 bytes apart
+  over 4,096 bases).
+- `KYTY_BINDING_MEMO_BITS` (11-20; default 15 with `KYTY_CP_COMMIT`'s bindslots, else 11): the read memo's size.
+
+Evidence (menu, worker set with `KYTY_WRITTEN_EPOCH_TEXEL=1`, `KYTY_WRITTEN_EPOCH_BITS=15`):
+- Before the fix (hybrid-run383-389): CP lookups per 10 s for dispatches were 335,000 texel reads and 259,000 texel
+  writes, almost all probe misses. About 115,000 and 137,000 were misses where the CP's later lookup hit; the rest
+  missed at the CP too, on "another range in the slot" (165,000 and 117,000). An 8x larger table (2^18,
+  hybrid-run386) removed plain-read conflicts but not these. Records were never skipped (4.8 million per 10 s, 0
+  skips). The sampled misses (hybrid-run389) were the 8-byte pairs above.
+- After the fix (hybrid-run390): **52.9 %** of dispatch stages need no CP lookup (20.8 % before). CP texel-read
+  lookups for dispatches fell to 97,000 per 10 s, texel-write lookups to 17,000, written to 8,000. With the read memo
+  at 2^18 slots (hybrid-run394): **74.6 %**, texel reads 21,000. The remaining "other key" misses were capacity.
+  Draw stages stay at ~86 %.
+- The written-epoch memo now accepts 88.1 % at its default 4,096 slots (75 % before; hybrid-run393).
+- Verify (hybrid-run393: the read memo's and written memo's verify modes, `KYTY_BINDING_PROBE=verify`, worker
+  stream, hits and written probes in verify): **0 mismatches** everywhere.
+- Speed: none in the default setup. `disp.rebind` 1.292 / 1.252 ms a frame (hybrid-run391/392) against 1.230 /
+  1.261 before the fix (hybrid-run378/380); commit and fps the same. As before, the lookups are not the CP's cost.
+  What the fix buys is worker coverage: three quarters of dispatch stages could now be committed whole by a worker.
+
+What is left:
+- Draws: their remaining ~450,000-540,000 CP lookups per 10 s are mostly memo hits on stream copies the CP refuses
+  (`hit stream-epoch` ~320,000-380,000: the copy was made before an ordering point moved the sync epoch;
+  `hit tick` 67,000-110,000).
+- Dispatches: about 28,000 narrowed written bindings (written-range proofs, which have no probe of their own),
+  ~15,000 texel reads at 2^18 slots, and ~8,000 written misses.
+
+The next step for 5a's commit workers is the stream-epoch refusal: certify a stream copy across an ordering point
+whose writes do not touch its range (what `KYTY_WORKER_STREAM` already does for its own copies by comparing bytes).
 
 ## Alternative kept in view
 

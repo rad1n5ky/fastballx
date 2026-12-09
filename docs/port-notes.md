@@ -2,6 +2,17 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-09 – Why the workers missed: a memo hash that ignored the low address bits
+
+A new "WorkerMiss" line (with the worker probes on) breaks down, per binding the CP still looks up itself, why no
+worker answer was bound. In the menu, almost all dispatch misses came from MLB binding formatted ranges in pairs 8
+bytes apart with one size. The binding memos hashed `vaddr >> 4`, so both ranges of a pair took one slot and
+evicted each other at every dispatch, at any table size. The hashes now use every address bit (read memo,
+written-epoch memo, range memo, GPU-write log). With the worker switches on, dispatch stages that need no CP
+lookup went from 20.8 % to 52.9 % (74.6 % with `KYTY_BINDING_MEMO_BITS=18`). The written memo accepts 88 % instead
+of 75 %. Verify: 0 mismatches (hybrid-run393). No CP time change in the default setup (hybrid-run391/392 against
+378/380). Details: `docs/parallel-commit.md`, "Stage 5b, fifth slice".
+
 ## 2026-12-09 – Parallel commit 5b, fourth slice: texel reads through the read memo; worker ring per worker
 
 Kyty: `KYTY_TEXEL_READ_MEMO=1` (on in `hybrid-env.cmd`). A formatted buffer read of pages that hold no registered
