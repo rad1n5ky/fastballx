@@ -72,6 +72,20 @@ rem transitioned, and draw-run records and recalls use the sets. Menu draw commi
 rem game frame p95 21.0 -> 19.9 ms (hybrid-run446-449). KYTY_IMAGE_SETS=verify and
 rem KYTY_IMAGE_SET_MARKS_VERIFY=1 check it (0 mismatches). docs/table-mode.md.
 if not defined KYTY_IMAGE_SETS set "KYTY_IMAGE_SETS=1"
+rem Table mode, stages 1 and 3 (docs/table-mode.md): graphics shaders read their buffers by device address
+rem from a table in their shader data, and their images and samplers come from one persistent descriptor set
+rem per image set, bound by handle. Draw runs off with it: a run's record (each start draw's image marks,
+rem recall copies) then costs more than its continuations save. Menu A/B, alternating, last 40 s (hybrid-
+rem run521/522/524 old settings, 523/525 these): draw commit 9.3-9.97 -> 7.87-8.74 ms a frame, 9.4-9.7 ->
+rem 8.2-8.4 us a draw, game frame median 17.2-17.7 -> 16.8-17.0 ms, p95 21.0-21.2 -> 19.2-19.3 ms, frames
+rem over one vblank 132-162 -> 31-67. Not yet measured in the wide shot, where draw runs continue more
+rem draws (37 %). Changes the shader cache key: the first start after switching recompiles every shader.
+rem FASTBALLX_TABLE_MODE=0 restores the earlier settings (no tables, draw runs on).
+if "%FASTBALLX_TABLE_MODE%"=="0" goto table_mode_done
+if not defined KYTY_TABLE_BUFFERS set "KYTY_TABLE_BUFFERS=1"
+if not defined KYTY_TABLE_IMAGES set "KYTY_TABLE_IMAGES=1"
+if not defined KYTY_DRAW_RUN set "KYTY_DRAW_RUN=0"
+:table_mode_done
 rem Persistent shader, program and pipeline caches (run-hybrid\_PipelineCache): without a title ID the
 rem hybrid never opens them and recompiles shaders every start and during play. Derived from the game's
 rem shaders: never commit or ship that folder.

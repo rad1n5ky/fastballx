@@ -295,6 +295,31 @@ misses are CPU-written constants (`KYTY_STREAM_COPY_STATS`: ~3,600 stream copies
 <= 256 bytes, ~700 ranges copied twice in a frame); a copy is needed for each, so a resolve cache's ceiling is the
 hit path plus the miss overhead around the copy (~1 ms a frame in the menu), not the whole 2 µs a draw.
 
+## Draw runs off with table mode (2026-12-09, the default in `tools/hybrid-env.cmd`)
+
+With stages 1 + 3 on, a draw run's bookkeeping costs more than its continuations save in the menu. Census with
+the CP sampler (hybrid-run527, tables on, runs on): `DrawRunRecordDraw` 4.4 % of the CP, 57 % of it in
+`DrawRunSetMarks`, which takes each member's mark from its `Image` object again in two of three records ("run
+marks copied 121k, taken 254k" per 10 s: a set used once a frame meets changed state counters every time);
+recall 0.5 %, `DrawRunKeep` 0.5 %. Per start draw (census steps, pipeline-change draws) runrecord 1.6 µs and
+runcandidate +0.5 µs, while 27 % of draws continue.
+
+Menu A/B, release DLL, alternating, last 40 s of each run (`run_summary.py`, CpGaps):
+
+| Runs | Setup | Draw commit ms/frame | µs/draw | Game frame median / p95 | Frames over one vblank |
+|---|---|---|---|---|---|
+| 517, 519 | tables, runs off | 8.16-8.64, 8.07-8.43 | 8.47, 8.41 | 17.06 / 19.69, 16.97 / 19.68 | 85, 67 |
+| 518, 520 | tables, runs on | 9.46-9.58, 8.99-9.18 | 9.60, 9.10 | 17.25 / 20.92, 17.28 / 20.44 | 126, 122 |
+| 521, 522, 524 | old default (no tables, runs on) | 9.30-9.97 | 9.36-9.73 | 17.21-17.70 / 20.99-21.21 | 132-162 |
+| 523, 525 | tables, runs off | 7.87-8.74 | 8.15, 8.41 | 16.96 / 19.34, 16.77 / 19.15 | 67, 31 |
+
+No "Kick failed", depth clears normal in all. With runs off every draw is a start draw at ~8 µs (census
+hybrid-run526, pipeline-change draws): buffers 2.3 (bindings 1.53, FindBuffers 0.41, shader data 0.26), image set
+check 1.25, commit binding 0.98, programs 0.45, vertex/index 0.69, acquisition 0.61, targets 0.31.
+
+Open: the wide shot, where draw runs continued 37 % of the draws (cap-20261209-130150). If it loses there, the fix
+is a record that keeps the image set entries and their state counters instead of per-member marks.
+
 ## Risks
 
 - **Shader cache:** table variants are new SPIR-V; the first start after each stage recompiles them (the

@@ -14,6 +14,11 @@ cd /c/fbx/run-hybrid && mkdir -p logs && rm -f logs/anyps5.log logs/stdout.log l
 # VAR=value arguments still win (env below). Process priority is not raised here.
 export KYTY_LABEL_MODE=split KYTY_HANG_WATCHDOG=0
 if [ "${FASTBALLX_KYTY_TUNING:-1}" != 0 ]; then
+  # FASTBALLX_TABLE_MODE=0: hybrid-env.cmd's goto past the table-mode lines, which this parser does not follow.
+  if [ "${FASTBALLX_TABLE_MODE:-1}" = 0 ]; then
+    : "${KYTY_TABLE_BUFFERS:=0}" "${KYTY_TABLE_IMAGES:=0}" "${KYTY_DRAW_RUN:=1}"
+    export KYTY_TABLE_BUFFERS KYTY_TABLE_IMAGES KYTY_DRAW_RUN
+  fi
   [ -f kyty-preset.cmd ] || { echo "kyty-preset.cmd missing: run py -3 -I tools/make_run_hybrid.py"; exit 1; }
   while IFS= read -r line; do
     if [[ "$line" =~ ^if\ not\ defined\ ([A-Z0-9_]+)\ set\ \"([A-Z0-9_]+)=([^\"]*)\"$ ]] && [ -z "${!BASH_REMATCH[1]+x}" ]; then
