@@ -896,6 +896,46 @@ of it is ~0.06 ms a frame. Every stream copy together costs the CP ~0.8 ms a fra
 commit worker that meets one should copy, as `KYTY_WORKER_STREAM` does, and not recheck. The diagnostic stays
 (gated; while on it hashes every stream copy, ~1 ms a frame).
 
+## Stage 5a, build plan (2026-12-10): commit workers
+
+Why now: the mirror (A1) is out without write announcements (`docs/command-processor-rework.md`, "Part A
+measured"), and the op trace puts the ceiling of chunked commit on today's buffer cache at -25 to -28 % of the
+CP's op time in the menu with 4 recorders (real uploads stopping a chunk; soft or hard cuts), -47 % with uploads
+handled on the workers. The wide shot has more of its op time in long runs (73 % soft, 82 % hard), so ~25 -> ~18 ms
+of CP is the target there, ~16 ms with uploads.
+
+The unit is the chunk of stage 4b. Chunk 0 of a run stays on the CP; chunk k >= 1 goes to a draw-prep thread,
+which commits it with its own `RenderExecutor` into its own fragment, in **worker mode**: any change of shared
+state stops the chunk at that op, and the CP commits the rest. The CP splices fragments in chunk order and, before
+splicing chunk k, checks what chunk k assumed (binding certificates, the image states of its `ImageLog`, the
+structure epochs of the caches) against the state the CP's own commits left; a failed check discards the fragment
+and the CP commits the chunk itself. What worker mode allows, from the groundwork:
+
+| Part of a commit | Worker mode |
+|---|---|
+| Buffer read bindings | probes and worker stream copies (stages 1-3); a miss or an upload stops |
+| Written bindings | written probes (5b); the write marks go into the chunk's `WriteTickLog`, applied at the splice |
+| Textures | image sets reused unchanged; a set rebuild that changes image state stops (4c) |
+| Pipelines | pipeline cache hits; a creation stops |
+| Descriptors, push constants, dynamic state, draws | its executor and fragment encoder (4a/4b) |
+| LRU touches, memo records, counters | per-worker logs, applied or dropped at the splice |
+| Render targets | the same targets as the chunk's start (the edge state); a change stops |
+
+Steps, each with a switch and a verify mode, in this order:
+1. **Worker mode as a thread-local flag**, checked at every shared-state mutation reachable from
+   `ExecutePreparedDraw` and `DispatchDirect` (buffer cache records, uploads, joins, creations, texture cache
+   transitions and creations, pipeline creation, descriptor heap growth, scheduler/command-buffer changes). A
+   check records the reason and throws the chunk back (a `WorkerStop`). With the flag never set this costs a
+   thread-local load per site.
+2. **Shadow verify on the CP thread** (`KYTY_COMMIT_WORKERS=shadow`): before committing a chunk, the CP commits it
+   once in worker mode into a throwaway fragment with a second executor, then normally; the two fragments'
+   packet digests (up to a worker stop) must match. No concurrency yet: this proves worker mode makes the same
+   commands and names every stop reason, at about twice the commit cost.
+3. **Concurrent commit** (`KYTY_COMMIT_WORKERS=1`): chunks k >= 1 on the draw-prep threads, assumptions checked at
+   the splice, A/B in the menu, then the wide shot.
+4. **Uploads on the workers** (hoisted to the run's start from the binding plans), if step 3's stop reasons say
+   so.
+
 ## Alternative kept in view
 
 The mirror bindings of A1 (big-gains-plan.md) would delete most of the buffer-cache work instead of spreading it.
