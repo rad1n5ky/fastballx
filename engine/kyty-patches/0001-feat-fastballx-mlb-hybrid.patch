@@ -13542,12 +13542,13 @@ index a42bbd05..effc1172 100644
  	bool                          m_coalesce = false;
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/runStats.cpp b/src/graphics/host_gpu/renderer/drawPrep/runStats.cpp
 new file mode 100644
-index 00000000..97dc1767
+index 00000000..3602511a
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/drawPrep/runStats.cpp
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,354 @@
 +#include "graphics/host_gpu/renderer/drawPrep/runStats.h"
 +
++#include "common/perfCapture.h"
 +#include "graphics/guest_gpu/graphicsRun.h"
 +
 +#include <algorithm>
@@ -13565,10 +13566,20 @@ index 00000000..97dc1767
 +
 +namespace Detail {
 +
-+bool g_enabled = [] {
-+	const char* value = std::getenv("KYTY_RUN_STATS");
++namespace {
++
++bool EnvOn(const char* name) {
++	const char* value = std::getenv(name);
 +	return value != nullptr && value[0] == '1';
-+}();
++}
++
++// KYTY_RUN_STATS=1: the 10 s blocks; KYTY_RUN_TRACE=1: the capture's op trace.
++const bool g_stats = EnvOn("KYTY_RUN_STATS");
++const bool g_trace = EnvOn("KYTY_RUN_TRACE");
++
++} // namespace
++
++bool g_enabled = g_stats || g_trace;
 +
 +namespace {
 +
@@ -13593,7 +13604,8 @@ index 00000000..97dc1767
 +constexpr uint64_t WindowNs    = 10'000'000'000ull;
 +constexpr const char* EventNames[EventCount] = {"memo miss",     "stream copy",  "buffer sync",
 +                                                "written",       "buffer create", "image find",
-+                                                "image create",  "image upload", "layout change"};
++                                                "image create",  "image upload", "layout change",
++                                                "pipeline create"};
 +// Events a worker could not do from shared read-only state alone (misses and creations), as
 +// opposed to the ordered effects a chunk can log (GPU-write marks, layout changes).
 +constexpr uint32_t MissMask = (1u << static_cast<uint32_t>(Event::MemoMiss)) |
@@ -13602,7 +13614,9 @@ index 00000000..97dc1767
 +                              (1u << static_cast<uint32_t>(Event::BufferCreate)) |
 +                              (1u << static_cast<uint32_t>(Event::ImageFind)) |
 +                              (1u << static_cast<uint32_t>(Event::ImageCreate)) |
-+                              (1u << static_cast<uint32_t>(Event::ImageUpload));
++                              (1u << static_cast<uint32_t>(Event::ImageUpload)) |
++                              (1u << static_cast<uint32_t>(Event::PipelineCreate));
++static_assert(EventCount <= 16, "TraceRecord::events holds 16 events");
 +
 +uint64_t NowNs() {
 +	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -13745,10 +13759,85 @@ index 00000000..97dc1767
 +	w.start_ns = now;
 +}
 +
++// KYTY_RUN_TRACE: the GPU thread's records of the running capture, written in blocks.
++class Trace {
++public:
++	void Add(uint64_t start, uint64_t now, OpClass op_class, bool draw, const char* name, uint16_t events) {
++		const auto epoch = PerfCapture::Active();
++		if (epoch != m_epoch) {
++			Close();
++			m_epoch = epoch;
++			if (epoch != 0) Open(epoch);
++		}
++		if (m_file == nullptr) return;
++		const auto origin = PerfCapture::OriginNs();
++		TraceRecord record {};
++		record.start_ns = start > origin ? start - origin : 0;
++		record.dur_ns   = static_cast<uint32_t>(std::min<uint64_t>(now - start, UINT32_MAX));
++		record.events   = events;
++		record.kind     = op_class == OpClass::Work   ? (draw ? 0 : 1)
++		                  : op_class == OpClass::Soft ? 2
++		                  : op_class == OpClass::Hard ? 3
++		                                              : 4;
++		record.name     = NameId(name);
++		m_block[m_used++] = record;
++		if (m_used == m_block.size()) Flush();
++	}
++
++private:
++	void Open(uint32_t epoch) {
++		const auto dir = PerfCapture::Dir(epoch);
++		if (dir.empty()) return;
++		m_file  = std::fopen((dir + "run-trace.bin").c_str(), "wb");
++		m_names = std::fopen((dir + "run-trace-names.txt").c_str(), "w");
++		m_ids.clear();
++		if (m_file == nullptr || m_names == nullptr) {
++			std::printf("RunTrace: cannot write in %s\n", dir.c_str());
++			Close();
++		}
++	}
++	void Flush() {
++		if (m_file != nullptr && m_used != 0) {
++			std::fwrite(m_block.data(), sizeof(TraceRecord), m_used, m_file);
++			std::fflush(m_file);
++		}
++		m_used = 0;
++	}
++	void Close() {
++		Flush();
++		if (m_file != nullptr) std::fclose(m_file);
++		if (m_names != nullptr) std::fclose(m_names);
++		m_file = m_names = nullptr;
++	}
++	uint8_t NameId(const char* name) {
++		const auto found = m_ids.find(name);
++		if (found != m_ids.end()) return found->second;
++		const auto id = static_cast<uint8_t>(std::min<size_t>(m_ids.size(), 255));
++		m_ids.emplace(name, id);
++		std::fprintf(m_names, "%u %s\n", static_cast<unsigned>(id), name);
++		std::fflush(m_names);
++		return id;
++	}
++
++	uint32_t                         m_epoch = 0;
++	std::FILE*                       m_file  = nullptr;
++	std::FILE*                       m_names = nullptr;
++	std::array<TraceRecord, 8192>    m_block {};
++	size_t                           m_used  = 0;
++	std::map<std::string, uint8_t>   m_ids;
++};
++
++Trace g_trace_file;
++// The last traced op found a capture running: time the next op too, so the file closes.
++bool g_trace_open = false;
++
 +} // namespace
 +
 +uint64_t Detail::BeginOp() {
 +	if (!GuestGpu::IsGpuThread()) return 0;
++	// Trace alone: time ops only while a capture runs (or one just ended: its file closes at the
++	// next op).
++	if (!g_stats && PerfCapture::Active() == 0 && !g_trace_open) return 0;
 +	t_events.fill(0);
 +	t_in_op = true;
 +	return NowNs();
@@ -13757,6 +13846,15 @@ index 00000000..97dc1767
 +void Detail::EndOp(uint64_t token, OpClass op_class, bool draw, const char* name) {
 +	t_in_op = false;
 +	const auto now = NowNs();
++	if (g_trace) {
++		uint16_t events = 0;
++		for (size_t e = 0; e < EventCount; ++e) {
++			if (Detail::t_events[e] != 0) events |= static_cast<uint16_t>(1u << e);
++		}
++		g_trace_file.Add(token, now, op_class, draw, name, events);
++		g_trace_open = PerfCapture::Active() != 0;
++	}
++	if (!g_stats) return;
 +	auto&      w   = g_window;
 +	if (w.start_ns == 0) w.start_ns = token;
 +	switch (op_class) {
@@ -13804,10 +13902,10 @@ index 00000000..97dc1767
 +} // namespace Libs::Graphics::RunStats
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/runStats.h b/src/graphics/host_gpu/renderer/drawPrep/runStats.h
 new file mode 100644
-index 00000000..faa6e124
+index 00000000..56675a48
 --- /dev/null
 +++ b/src/graphics/host_gpu/renderer/drawPrep/runStats.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,85 @@
 +#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_RUNSTATS_H_
 +#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_RUNSTATS_H_
 +
@@ -13825,6 +13923,13 @@ index 00000000..faa6e124
 +//    the caches make them, on the GPU thread inside the op.
 +// Every 10 s the GPU thread prints a "RunStats" block to stdout and starts a new window. Off: each
 +// hook is one predictable branch on a global flag.
++//
++// KYTY_RUN_TRACE=1 (default off; diagnostics, FastballX docs/command-processor-rework.md gate 1):
++// while a performance capture runs (common/perfCapture.h: F12, or KYTY_CAPTURE_AT), every op the
++// GPU thread executes is one 16-byte record in <capture>/run-trace.bin (TraceRecord: start in ns
++// since the capture's origin, duration, class, name id, events as a bit mask), and the op names
++// go to run-trace-names.txt ("<id> <name>"). tools/run_trace_schedule.py schedules the trace on N
++// recorders. Without KYTY_RUN_STATS=1 ops are timed only while a capture runs (no RunStats blocks).
 +namespace Libs::Graphics::RunStats {
 +
 +enum class Event : uint8_t {
@@ -13837,8 +13942,19 @@ index 00000000..faa6e124
 +	ImageCreate,    // an image inserted (TextureCache::InsertImage)
 +	ImageUpload,    // an image uploaded from guest memory (TextureCache::UploadImage)
 +	LayoutChange,   // an image transition that records barriers (Image::Transit)
++	PipelineCreate, // a pipeline the GPU thread created itself (PipelineCache::GetGraphicsPipelineImpl)
 +	Count,
 +};
++
++// KYTY_RUN_TRACE's record (little-endian, packed to 16 bytes).
++struct TraceRecord {
++	uint64_t start_ns; // since the capture's origin (PerfCapture::OriginNs)
++	uint32_t dur_ns;
++	uint16_t events;   // bit e: Event e happened in the op
++	uint8_t  kind;     // 0 draw, 1 dispatch, 2 soft ordering point, 3 hard, 4 ignored
++	uint8_t  name;     // id in run-trace-names.txt
++};
++static_assert(sizeof(TraceRecord) == 16);
 +
 +// How an op orders the work around it (see above).
 +enum class OpClass : uint8_t { Work, Soft, Hard, Ignore };
@@ -17218,10 +17334,18 @@ index 00000000..7d794458
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_IMAGESET_H_
 diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
-index e6a21a25..845d5ad2 100644
+index e6a21a25..fcf2fef7 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
 +++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
-@@ -2201,10 +2201,7 @@ struct PipelineCache::ProgramCache {
+@@ -22,6 +22,7 @@
+ #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
++#include "graphics/host_gpu/renderer/drawPrep/runStats.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+ #include "graphics/host_gpu/renderer/image/imageView.h"
+ #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+@@ -2201,10 +2202,7 @@ struct PipelineCache::ProgramCache {
  	static bool PermutationMatches(const Permutation& candidate,
  	                               const ShaderRecompiler::IR::ResourceSpecialization& specialization,
  	                               uint32_t push_data_cursor) {
@@ -17233,7 +17357,7 @@ index e6a21a25..845d5ad2 100644
  		       candidate.specialization == specialization;
  	}
  
-@@ -2366,10 +2363,12 @@ struct PipelineCache::ProgramCache {
+@@ -2366,10 +2364,12 @@ struct PipelineCache::ProgramCache {
  	}
  
  #if defined(_MSC_VER) && defined(_WIN64) && defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL == 0
@@ -17248,7 +17372,7 @@ index e6a21a25..845d5ad2 100644
  	// new member must join BuildDiskKey (or be shown not to change a translation) before this
  	// size is updated.
  	static_assert(sizeof(ShaderRecompiler::CompileOptions) == 88,
-@@ -2999,6 +2998,13 @@ struct PipelineCache::ProgramCache {
+@@ -2999,6 +2999,13 @@ struct PipelineCache::ProgramCache {
  				disk->Invalidate(disk_source->id);
  			} else if (disk_source->skip_dispatch) {
  				NoteDiskSkip(options);
@@ -17262,7 +17386,7 @@ index e6a21a25..845d5ad2 100644
  				lock.lock();
  				const auto entry =
  				    programs.try_emplace(key, ShaderRecompiler::IR::ResourcePlan {}).first;
-@@ -3039,6 +3045,8 @@ struct PipelineCache::ProgramCache {
+@@ -3039,6 +3046,8 @@ struct PipelineCache::ProgramCache {
  				// Skipped ray-tracing shaders are never compiled; dump their guest code here.
  				DumpShaderOriginal(ProgramStageName(options.stage), options.shader_hash,
  				                   params.code, translated.decoded_dump);
@@ -17271,7 +17395,7 @@ index e6a21a25..845d5ad2 100644
  				DumpCallTargets(ProgramStageName(options.stage), options.shader_hash,
  				                translated.call_targets);
  				if (disk_on) {
-@@ -3285,7 +3293,9 @@ struct PipelineCache::ProgramCache {
+@@ -3285,7 +3294,9 @@ struct PipelineCache::ProgramCache {
  		std::vector<uint32_t> layout;
  		const auto&           program = permutation.program;
  		for (const auto& binding: program.bindings.descriptors) {
@@ -17282,7 +17406,7 @@ index e6a21a25..845d5ad2 100644
  			layout.push_back(static_cast<uint32_t>(NativeDescriptorType(binding.kind)));
  			layout.push_back(NativeDescriptorCount(binding));
  		}
-@@ -3537,10 +3547,7 @@ struct PipelineCache::ProgramCache {
+@@ -3537,10 +3548,7 @@ struct PipelineCache::ProgramCache {
  			if (ResourceReuseEnabled() && ResourceDependencyCacheEnabled() &&
  			    source->reuse.current.prepared_reads.Valid()) {
  				const auto* cached = PermutationAt(*source, source->reuse.current.permutation_index);
@@ -17294,7 +17418,7 @@ index e6a21a25..845d5ad2 100644
  					Profiler::CountFrameEvent(Profiler::FrameEvent::ResourceCachePermutationHits);
  					return Bind(*cached, input_info, prep, push_data_cursor);
  				}
-@@ -3806,6 +3813,67 @@ struct PipelineCache::ProgramCache {
+@@ -3806,6 +3814,67 @@ struct PipelineCache::ProgramCache {
  				}
  			});
  		}
@@ -17362,7 +17486,7 @@ index e6a21a25..845d5ad2 100644
  	}
  
  	void ReportRamStats() {
-@@ -3844,6 +3912,9 @@ struct PipelineCache::ProgramCache {
+@@ -3844,6 +3913,9 @@ struct PipelineCache::ProgramCache {
  	size_t                  kept_bytes = 0;
  	// Background spirv-val; null when validation is off or synchronous.
  	std::unique_ptr<SpirvValidator> validator;
@@ -17372,7 +17496,7 @@ index e6a21a25..845d5ad2 100644
  };
  
  void PipelineCache::ReportRamStats() {
-@@ -5236,8 +5307,9 @@ struct PipelineCache::JournalReplay {
+@@ -5236,8 +5308,9 @@ struct PipelineCache::JournalReplay {
  			bindings.push_back({signature[i], static_cast<vk::DescriptorType>(signature[i + 1]), signature[i + 2],
  			                    vk::ShaderStageFlags(signature[i + 3]), nullptr});
  		}
@@ -17383,7 +17507,7 @@ index e6a21a25..845d5ad2 100644
  		// Modules by stage index: list records have every hash 0.
  		uint32_t   lookup   = 0;
  		const auto snapshot = GraphicsPipelineSnapshot::Deserialize(
-@@ -6518,7 +6590,7 @@ bool SameSnapshot(const ShaderRecompiler::IR::ResourceSnapshot& a,
+@@ -6518,7 +6591,7 @@ bool SameSnapshot(const ShaderRecompiler::IR::ResourceSnapshot& a,
                    const ShaderRecompiler::IR::ResourceSnapshot& b) {
  	return a.buffers == b.buffers && a.images == b.images && a.samplers == b.samplers &&
  	       a.flattened_srt == b.flattened_srt && a.user_data == b.user_data &&
@@ -17392,7 +17516,7 @@ index e6a21a25..845d5ad2 100644
  }
  
  // The oracle prepares copies of the stage inputs serially and compares every output that the
-@@ -6944,6 +7016,24 @@ PipelineCache::SpeculativeResult PipelineCache::PrepareComputeProgramSpeculative
+@@ -6944,6 +7017,24 @@ PipelineCache::SpeculativeResult PipelineCache::PrepareComputeProgramSpeculative
  	return result;
  }
  
@@ -17417,6 +17541,22 @@ index e6a21a25..845d5ad2 100644
  bool PipelineStaticParameters::operator==(const PipelineStaticParameters& other) const noexcept {
  	return std::memcmp(this, &other, sizeof(*this)) == 0;
  }
+@@ -7687,6 +7778,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 		                          .total_ns    = create_ns,
+ 		                          .detail      = detail});
+ 	}
++	RunStats::Note(RunStats::Event::PipelineCreate);
+ 	AddCompileStall(create_ns);
+ 	// A fast build left the driver cache untouched; its optimized build notes the creation. A probe
+ 	// hit added nothing to it.
+@@ -7769,6 +7861,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
+ 		                          .pipeline_ns = create_ns,
+ 		                          .total_ns    = create_ns});
+ 	}
++	RunStats::Note(RunStats::Event::PipelineCreate);
+ 	AddCompileStall(create_ns);
+ 	FlushCompileStall();
+ 	if (!built_fast && !fast_result.cache_hit) NotePipelineCreated(create_ns);
 diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
 index 949057dc..44b0c5d6 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h

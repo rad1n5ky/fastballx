@@ -1,0 +1,200 @@
+"""Gate 1 of docs/command-processor-rework.md: schedule a KYTY_RUN_TRACE on N recorders.
+
+Usage: py -3 -I tools/run_trace_schedule.py <capture folder> [--min-run 64] [--overhead-us 10]
+                                            [--recorders 6] [--skip-s 0]
+
+Reads <capture>/run-trace.bin (16-byte records, Kyty drawPrep/runStats.h TraceRecord) and
+run-trace-names.txt. Frames end at the hard op "Flip". For each frame, the GPU thread's ops are
+replayed in order:
+- Runs: the ops between two ordering points. "hard" cuts only at hard points (the CP itself writes
+  memory, waits or decides control flow: what the rework's recorders cannot cross); "soft" also cuts
+  at GPU-timeline events (partial flushes, RELEASE_MEM, ...), as Regaliant's par.rs does.
+- A run of at least --min-run ops is split by op count into one chunk per recorder. The main CP
+  records chunk 0; each worker records its chunk from the run's start (plus --overhead-us) until its
+  first op with a stop event, and the main CP, once it reaches that chunk, records the rest itself
+  (plus --overhead-us to collect each chunk). Shorter runs and the ordering points stay on the main CP.
+- Stop sets: "strict" = image find / create / upload, layout change, pipeline create, buffer create;
+  "images" = image create / upload and pipeline create only (image lookups and transitions made
+  worker-safe). Buffer events (memo misses, stream copies, syncs, written bindings) never stop a
+  chunk: the mirror makes them private.
+Per frame: wall = flip to flip on the GPU thread; ops = the ops' time; other = wall - ops (kept
+serial: sequencer hand-offs, submissions, waits). Predicted wall = wall - (ops' time saved). Factor
+0.7: work ops at 70 % of today's cost (the mirror's cheaper bindings), a guess to bracket.
+Median and p95 over frames, in ms.
+"""
+
+import argparse
+import pathlib
+import statistics
+import struct
+import sys
+
+EVENTS = ["memo miss", "stream copy", "buffer sync", "written", "buffer create", "image find",
+          "image create", "image upload", "layout change", "pipeline create"]
+BIT = {name: 1 << i for i, name in enumerate(EVENTS)}
+STOPS = {
+    "strict": BIT["image find"] | BIT["image create"] | BIT["image upload"] | BIT["layout change"]
+              | BIT["pipeline create"] | BIT["buffer create"],
+    "images": BIT["image create"] | BIT["image upload"] | BIT["pipeline create"],
+}
+DRAW, DISPATCH, SOFT, HARD, IGNORE = range(5)
+
+
+def read_trace(folder):
+    names = {}
+    for line in (folder / "run-trace-names.txt").read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            i, _, n = line.partition(" ")
+            names[int(i)] = n
+    data = (folder / "run-trace.bin").read_bytes()
+    count = len(data) // 16
+    records = list(struct.iter_unpack("<QIHBB", data[:count * 16]))
+    return records, names
+
+
+def split_frames(records, names, skip_ns):
+    flip = next((i for i, n in names.items() if n == "Flip"), None)
+    frames, current = [], []
+    for r in records:
+        current.append(r)
+        if r[3] == HARD and r[4] == flip:
+            frames.append(current)
+            current = []
+    # (wall, records): wall from the previous frame's flip to this one's end. The first frame
+    # starts mid-frame; drop it and frames before --skip-s.
+    out = []
+    for prev, f in zip(frames, frames[1:]):
+        if f[0][0] >= skip_ns:
+            out.append((f[-1][0] + f[-1][1] - (prev[-1][0] + prev[-1][1]), f))
+    return out
+
+
+def schedule_run(durs, stops, recorders, min_run, overhead):
+    """Wall time of one run on `recorders` recorders (ns)."""
+    total = sum(durs)
+    n = len(durs)
+    if recorders <= 1 or n < min_run:
+        return total, 0, 0
+    k = min(recorders, n)
+    bounds = [n * j // k for j in range(k + 1)]
+    t = sum(durs[bounds[0]:bounds[1]])
+    stopped = 0
+    for j in range(1, k):
+        lo, hi = bounds[j], bounds[j + 1]
+        par = 0
+        rest = 0
+        for i in range(lo, hi):
+            if stops[i]:
+                rest = sum(durs[i:hi])
+                stopped += 1
+                break
+            par += durs[i]
+        t = max(t, overhead + par) + overhead + rest
+    return t, k - 1, stopped
+
+
+def analyse(frames, split, stop_mask, recorders, min_run, overhead, factor):
+    out = []
+    chunks = stops_hit = 0
+    long_ops_ns = all_ops_ns = 0
+    for wall, frame in frames:
+        ops_ns = 0
+        new_ops_ns = 0
+        run_d, run_s = [], []
+
+        def close():
+            nonlocal new_ops_ns, chunks, stops_hit, long_ops_ns
+            if run_d:
+                t, c, s = schedule_run(run_d, run_s, recorders, min_run, overhead)
+                new_ops_ns += t
+                chunks += c
+                stops_hit += s
+                if len(run_d) >= min_run:
+                    long_ops_ns += sum(run_d)
+                run_d.clear()
+                run_s.clear()
+
+        for start, dur, events, kind, name in frame:
+            d = dur * factor if kind in (DRAW, DISPATCH) else dur
+            ops_ns += dur
+            cut = kind == HARD or (split == "soft" and kind == SOFT)
+            if cut:
+                close()
+                new_ops_ns += d
+            else:
+                run_d.append(d)
+                run_s.append(events & stop_mask != 0)
+        close()
+        all_ops_ns += ops_ns
+        out.append((wall, ops_ns, wall - ops_ns + new_ops_ns))
+    return out, chunks, stops_hit, long_ops_ns / max(all_ops_ns, 1)
+
+
+def ms(values, q):
+    values = sorted(values)
+    if q == 50:
+        return statistics.median(values) / 1e6
+    return values[min(len(values) - 1, int(len(values) * q / 100))] / 1e6
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("capture")
+    parser.add_argument("--min-run", type=int, default=64)
+    parser.add_argument("--overhead-us", type=float, default=10.0)
+    parser.add_argument("--recorders", type=int, default=6)
+    parser.add_argument("--skip-s", type=float, default=0.0)
+    # Frames analysed: every k-th, at most this many (the replay is pure Python).
+    parser.add_argument("--max-frames", type=int, default=400)
+    args = parser.parse_args()
+    folder = pathlib.Path(args.capture)
+    records, names = read_trace(folder)
+    frames = split_frames(records, names, int(args.skip_s * 1e9))
+    if len(frames) > args.max_frames:
+        step = len(frames) // args.max_frames + 1
+        frames = frames[::step]
+    if len(frames) < 10:
+        sys.exit(f"only {len(frames)} frames in the trace")
+    print(f"{len(records)} records, {len(frames)} frames")
+
+    # What the trace holds, per frame.
+    kinds = [0] * 5
+    kind_ns = [0] * 5
+    ev_ops = [0] * len(EVENTS)
+    work_ops = 0
+    for _, f in frames:
+        for _, dur, events, kind, _ in f:
+            kinds[kind] += 1
+            kind_ns[kind] += dur
+            if kind in (DRAW, DISPATCH):
+                work_ops += 1
+                for i in range(len(EVENTS)):
+                    if events >> i & 1:
+                        ev_ops[i] += 1
+    n = len(frames)
+    walls = [wall for wall, _ in frames]
+    print(f"per frame: {kinds[0] / n:.0f} draws {kind_ns[0] / n / 1e6:.2f} ms, {kinds[1] / n:.0f} dispatches "
+          f"{kind_ns[1] / n / 1e6:.2f} ms, {kinds[2] / n:.0f} soft points {kind_ns[2] / n / 1e6:.2f} ms, "
+          f"{kinds[3] / n:.0f} hard points {kind_ns[3] / n / 1e6:.2f} ms, {kinds[4] / n:.0f} other "
+          f"{kind_ns[4] / n / 1e6:.2f} ms; GPU-thread wall median {ms(walls, 50):.2f} ms")
+    print("work ops with the event: " + ", ".join(f"{EVENTS[i]} {100.0 * ev_ops[i] / max(work_ops, 1):.1f}%"
+                                                for i in range(len(EVENTS)) if ev_ops[i]))
+
+    for split in ("hard", "soft"):
+        for stop in ("strict", "images"):
+            print(f"\n== runs cut at {split} points, stops: {stop}, min run {args.min_run}, "
+                  f"overhead {args.overhead_us:.0f} us")
+            print("recorders  factor  ops ms (med)  wall ms med   p95   chunks/f  stopped")
+            for factor in (1.0, 0.7):
+                for r in range(1, args.recorders + 1):
+                    res, chunks, stopped, long_share = analyse(frames, split, STOPS[stop], r, args.min_run,
+                                                               args.overhead_us * 1000, factor)
+                    new_ops = [w - (wall - ops) for wall, ops, w in res]
+                    print(f"{r:9d}  {factor:6.1f}  {ms(new_ops, 50):12.2f}  {ms([x[2] for x in res], 50):11.2f} "
+                          f"{ms([x[2] for x in res], 95):5.2f}  {chunks / len(res):8.1f}  "
+                          f"{100.0 * stopped / max(chunks, 1):6.1f}%")
+            print(f"op time in runs of {args.min_run}+ ops: {100.0 * long_share:.1f}%")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

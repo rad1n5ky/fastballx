@@ -25,6 +25,17 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Sequencer and recorder threads spin most of their time (~1.5 cores)
+Status: Open
+Found: 2026-12-10, wide-shot capture cap-20261210-130914 (`thread-samples*.csv`, release DLL)
+Issue: CpSequencer uses 19.1 and the CP recorder 17.3 of 20 CPU-seconds, ~57 % and ~65 % of their samples in
+`Sequencer::WaitSlow` and `Ring::WaitPublished`. With the CP, two draw-prep workers at ~76 % and four at ~28 %, ~7
+cores are busy on a 6-core / 12-thread CPU, so spinners can share a physical core with the CP thread.
+Proposed fix: spin briefly, then block on an event (WaitOnAddress); or fold into the command-processor rework
+(`docs/command-processor-rework.md`), whose recorders replace these threads.
+Expected gain: unknown; frees ~1.5 cores and the CP's SMT sibling. Measure CP commit ms a frame with the waits
+blocking.
+
 ### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
 Status: Open
 Found: 2026-12-09, CP sampler on the census DLL, menu, tables on (hybrid-run527, `cp_profile.py --inline`)

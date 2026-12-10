@@ -1,0 +1,175 @@
+# Command-processor rework: one GPU address space and parallel recording
+
+Status 2026-12-10: design and evidence only; nothing built. Gate 1 decides whether it is built.
+
+## The bottleneck, measured (wide shot, player capture cap-20261210-130914, tables on)
+
+- The game waits on the CP the whole frame (guest wait `AstroHybridProxy` 26.4 ms a frame). The CP takes 24.9 ms
+  from submission to flip; the GPU is busy 15.5 ms and idle 13.2 ms a frame, waiting for it. The frame (33 ms,
+  two vblanks) is set by the CP. Every ms off the CP is a ms off the frame until the GPU (15.5 ms median, 22.5 p95)
+  limits.
+- The CP's work is ~2,100 draws (~5.4 µs each, commit 11.4 ms) and ~6,200 dispatches (~10 ms), done one after
+  another on one thread. No function is above ~3 % self time: the cost is spread over every step of every op.
+- Per op, almost everything touches shared caches (RunStats, wide shot, profile-c-20261209-132159-143): 94 % of
+  draws have binding-memo misses (4.1 each), 92 % stream copies (3.9 each), 25 % buffer syncs between cached
+  buffers; dispatches the same in smaller numbers. That is why each op is slow and why ops cannot run in parallel.
+- Around one CP thread, Kyty runs the sequencer (19.1 of 20 CPU-seconds), the recorder (17.3), and six draw-prep
+  workers (15.3, 15.3, 4 x ~5.5): about 7 busy cores on a 6-core / 12-thread Ryzen 5600X. The sequencer and the
+  recorder spend most of it spinning in waits (`Sequencer::WaitSlow` ~57 %, `Ring::WaitPublished` ~65 % of their
+  samples).
+
+## What was tried before, and why it did not move the frame
+
+| Attempt | Result | Why |
+|---|---|---|
+| Hot pages: ring pages left unprotected, compared to a shadow at every binding (port-notes 2026-12-04) | 39.7 -> 29 fps | 30,000 page compares a frame, 99.8 % unchanged: a check per binding |
+| A1 mirror (big-gains-plan, 2026-12-05) | not built, judged blocked | assumed every ring page must be write-protected to know it changed (~15 ms of faults a frame) |
+| Parallel-commit stages 1-5b (`docs/parallel-commit.md`) | ~0.3 ms in total | moved pieces of each op to workers; the CP still did every op, in order |
+| Table mode stages 1 + 3, image sets | draw commit -1.7 ms (wide shot) | removed descriptor work, ~15 % of an op |
+| DemonsSoulsPC: 8-worker speculative translation | flat to -15 % | only 25-30 % of an op was thread-private; the rest wrote shared caches |
+| Upstream Kyty parallel translation (`KYTY_SPECULATE`) | 0-10 % | same: the in-order commit stays serial |
+
+Each of these trimmed the cost of an op or moved part of it; none changed that one thread does every op through
+shared caches. That is what this rework changes, and it is why it can give a large gain where those could not.
+
+## The design
+
+Two parts, the first the precondition of the second.
+
+**Part A: one GPU address space for buffers (the mirror).** One sparse device-local buffer over the guest GPU
+ranges, 64 KiB pages bound on first use. Every buffer binding (read or written, draw or dispatch, vertex/index
+fetch) is the mirror at guest address minus base: through table mode's buffer table it is one add, no cache
+lookup, no buffer joins, no syncs between cached buffers (one GPU copy of each byte). Page states (atomic, per 4
+KiB page):
+- quiet CPU data: uploaded once, then write-protected; a CPU write faults and makes the page dirty again;
+- volatile CPU data (written within the last few frames: the game's per-frame rings): never protected; each
+  binding copies the bytes it reads into its recorder's staging ring at translation time and the batch copies
+  them into the mirror. This is today's stream copy without the shared memo, the signature and the shared ring,
+  so its cost is the memcpy plus a staging append. It is not a compare at every binding (the hot-page dead end),
+  and it keeps DemonsSoulsPC's lesson: CPU data is captured when the CP translates it, because the game rewrites
+  constants after submitting.
+- GPU-written pages: the mirror is authoritative; guest pages are protected no-access in batches at submission
+  end and read back from the mirror when the CPU touches them (Kyty's current read-back path, fed from one place).
+
+Ordering on the GPU follows the game's own synchronization, as on the hardware: its partial flushes, cache
+actions, RELEASE_MEM and waits become global barriers (Kyty does this already, `EmitGlobalBarrier`); the
+per-binding hazard work (write ticks, dispatch-group memory index, ShaderWriteHazard) goes, because with one
+address space and staging copies in batch prologues the emulator no longer inserts copies of its own between ops.
+Images stay in the texture cache. Image uploads and the reverse copies of buffer-written image memory read from
+and write to the mirror.
+
+Write-watch is not needed: volatile pages are never protected, quiet pages fault rarely. MLB maps one block twice
+(phys 0x2c4a00000, 644 MB, at 0x1080000000 and 0x1680000000; the rings at 0x1085... are in it), so the mirror and
+its page states are keyed by physical address for direct memory, and both views share them.
+
+**Part B: parallel recording of synchronization-free runs** (Regaliant's `par.rs`, adapted). A run of ops between
+the game's sync packets is split into chunks of at least 64 ops. Each recorder has its own register-state copy,
+staging ring and command buffers, and records its chunk with the same code. Chunks are submitted in program
+order. An op that needs shared mutable state a recorder cannot touch (image creation or upload, a new pipeline, a
+mapping change) ends the chunk there, and the main CP records the rest of that chunk itself. The recorders replace
+the draw-prep workers and the sequencer, and the recorder thread if command buffers are recorded directly; they
+are not added on top of them (the CPU is already at ~7 busy cores of 6 physical).
+
+## What LarpCity (`refs/larp`, Xbox Series layer on D3D12) adds
+
+Read 2026-12-10 (`crates/larp-gpu/src`: `heapfeed.rs`, `finals.rs`, `wcheap.rs`, `watch.rs`, `regions.rs`,
+`list.rs`).
+
+- **Translation at record time does not carry over.** LarpCity zeroes the console command list's write limits so
+  every command reaches it as a call, and translates on the game's own recording threads (`list.rs`). MLB builds
+  its command buffers through libSceAgc calls too, but on one render thread (thread 20644 in cap-20261210-130914:
+  6.5 of 20 CPU-seconds, the Agc calls; the job workers use almost none). Moving translation there would put the
+  CP's 25 ms on that thread: no parallelism. Part B stays the way to parallel work.
+- **Write announcements instead of watching memory (`heapfeed.rs`, `finals.rs`).** Hooks on the engine's own
+  calls (cache write-back, frame-heap flip, transient page release, constant pools, ring lock/unlock) name the byte
+  ranges the CPU just wrote; the bytes go to upload memory at once on the caller's thread and into the one GPU
+  buffer before the next submission. No protection, no write-watch, no compares, no per-binding check. A range
+  stays "final" (one generation, copied once) until the engine's next call over it. A check mode checksums final
+  ranges and compares title memory with what went up, at each flip and each submission. For MLB this would
+  replace Part A's bind-time ring copies: the copies leave the CP for the render thread, which is idle ~2/3 of
+  the frame, and it does not care which of the two views (0x1080... / 0x1680...) the game writes through. It
+  needs MLB's constant-ring allocator found in the eboot (strings and code patterns; Fastball may name it), as a
+  game hook in `host/`, with the check mode as its verify.
+- **The game's own memory labels (`regions.rs`, `wcheap.rs`).** Memory the title declares GPU-only (or a buffer
+  created for GPU writes) is "the GPU's from its creation to its release": never refreshed, snapshotted, compared
+  or written back. The PS5 equivalent is the protection of `sceKernelMapDirectMemory` (CPU read/write and GPU
+  read/write bits), which AnyPS5's log does not print today. Mappings without CPU write need no CPU-write
+  tracking at all in Part A.
+
+None of this changes where the large gain comes from (Part B); it makes Part A cheaper per op and removes its
+riskiest piece (deciding per page whether CPU data is volatile).
+
+## Expected gain, and what it rests on
+
+Wide shot, release build: ops ~21 ms of the CP's 25. Share of op time in sync-free runs of 64 ops or more: 73 %
+(RunStats soft runs, profile-c). With 4 recorders at today's per-op cost: 4 + 21 x (0.27 + 0.73 / 4) = ~13.5 ms; with
+the mirror's cheaper ops (~25-35 % less per op: no memo, no syncs, no hazard index) ~10-11 ms. That puts the CP
+under the GPU's 15.5 ms: the wide shot goes from two vblanks (33 ms) to GPU-bound (~16-17 ms median).
+
+What this rests on, and is not proven yet:
+1. That the ops inside long runs really need no shared mutable state once buffers are in the mirror. The image
+   share (7 % of draws find an image, 5 % change layouts) and pipeline creation must be rare enough that chunks
+   rarely stop.
+2. That per-op cost does not rise on recorders (cache misses, atomics). Regaliant's own scaling: +6 % fps from 2 to
+   4 workers on 8 logical CPUs, measured where the GPU may have limited; not a CP-scaling number.
+3. That the GPU keeps up: its p95 is 22.5 ms in the wide shot, so a stable 60 also needs GPU work (FINDINGS GPU
+   entries); the CP rework alone gives the median.
+
+## Gate 1, menu (2026-12-10, hybrid-run528, cap-20261210-134218)
+
+`KYTY_RUN_TRACE=1 KYTY_CAPTURE_AT=100 KYTY_CAPTURE_GPU_OPS=0`, 20 s of menu, 5.0 M op records (80 MB), no GPU
+errors. `py -3 -I tools/run_trace_schedule.py <capture> --max-frames 300` (289 frames). Per frame: 1,208 draws
+10.2 ms, 2,218 dispatches 4.0 ms, 729 soft points 0.85 ms, 204 hard points 0.14 ms; GPU-thread wall 16.9 ms (the
+menu is capped at 60 Hz). Ops with the event: memo miss 40 %, stream copy 40 %, buffer sync 13 %, image find 3.2 %,
+layout change 2.6 %, image upload 0.1 %, pipeline creation none.
+
+| Recorders | ops ms (median) | wall ms median / p95 | same, ops at 70 % cost |
+|---|---|---|---|
+| 1 (today) | 14.9 | 16.9 / 20.6 | 12.8 / 15.4 |
+| 2 | 10.0 | 12.1 / 14.5 | 9.3 / 11.1 |
+| 4 | 7.9 | 10.0 / 12.0 | 7.8 / 9.5 |
+| 6 | 7.2 | 9.2 / 11.0 | 7.3 / 8.8 |
+
+Runs cut at hard points only, strict stops (22 % of 4-recorder chunks stop early, mostly at image lookups and
+transitions); with image lookups made worker-safe 9.8 ms. Cut also at soft points (Regaliant's rule) 10.8 ms. Only
+55 % of the menu's op time is in runs of 64+ ops (the wide shot: ~82 %), so the menu is the harder case. The
+parallel ceiling is real: 4 recorders halve the CP's op time.
+
+## The CPU budget: the limit after the CP (found with Gate 1)
+
+Thread samples with exact symbols (census DLL, menu, cap-20261210-134533) split each helper's time into real work
+and waiting: CpSequencer 17.8 CPU-s of 20, ~80 % spinning (`Sequencer::WaitSlow`, `ReadyRef`); CP recorder 16.1,
+~67 % spinning (`Ring::WaitPublished`), the rest the driver's recording; draw-prep workers 12.8 + 12.8 + 4 x ~4.8,
+15-35 % spinning (`workerGate.h:229`). Draw-prep is used, not wasted (99 % of prepared draws and all prepared
+dispatches are committed), and costs ~8.6 µs of CPU per op: about twice the CP's own work. Its real work: ~40 %
+guarded guest reads (`TryReadShaderCleanBacking`), ~25 % the resource-table walk (`SrtTraceSession`), ~15 %
+recording the reads for the commit's certificate (`ReadSet::Record`).
+
+Applied to the wide-shot capture (cap-20261210-130914, 37.6 fps): ~4.3 cores of real work, ~114 ms of CPU a frame
+(draw-prep ~54, CP ~25, game and audio ~22, recorder ~8, sequencer ~5), plus ~1.8 cores of spinning. At 60 fps the
+same work is ~6.9 cores, on a 6-core / 12-thread Ryzen 5600X worth ~7.5 cores with SMT. So a parallel CP alone
+would run into the CPU's total throughput before 60 fps in the wide shot. The rework must also cut work per op:
+
+1. Draw-prep's table walks are the largest CPU consumer. Regaliant moves them to the GPU for buffers ("GPU-resolved
+   chains", `rdna/src/translate/mod.rs` `Spec::gpu_loads` / `gpu_res`): with the mirror, a shader reads its scalar
+   loads and buffer V#s from guest addresses itself, as the PS5's GPU does, and the CPU walks nothing for them.
+   Images stay CPU-resolved (image sets). This needs Part A and recompiler work; it is the largest work cut
+   available.
+2. The mirror (Part A) removes the CP's buffer work (memo, stream copies, syncs: ~30 % of an op).
+3. The helpers' spinning (~1.8 cores) has to go, or the recorders have no cores: the spin limits
+   (`KYTY_CP_SEQ_SPIN_US` 200, `KYTY_CP_RECORDER_SPIN_US` 30, `KYTY_DRAW_PREP_SPIN_US` 10) are a settings A/B.
+
+Order: Part A (mirror) -> GPU-resolved buffer descriptors -> Part B (parallel recording), each measured.
+
+## Gates (each a measurement, before the next build)
+
+- **Gate 1, the ceiling, from a trace (no rework).** A per-op trace in Kyty (off by default): per op its cost, its
+  run, and whether it touched state the mirror would not make private (image find/create/upload, layout change,
+  pipeline creation, buffer creation, mapping change). A script schedules the trace on N recorders with chunk stops
+  at those ops and gives the CP time a frame for N = 1..6. Pass: under 14 ms in the wide shot with 4 recorders.
+  If it fails, the rework is not built, and the trace says which shared state to remove first. Alongside: log
+  the protection of each `MapDirectMemory` (AnyPS5) to size the GPU-only memory, and look for MLB's
+  constant-ring allocator (LarpCity's announcement model).
+- **Gate 2, the mirror alone, menu and wide shot.** Part A behind `KYTY_MIRROR` with a verify mode (each binding
+  compared with today's resolution). Pass: per-op cost down at least 25 % and no visual change.
+- **Gate 3, parallel recording.** Part B behind its switch; same scenes, alternating runs, median and p95.
