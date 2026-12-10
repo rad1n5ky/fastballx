@@ -244,6 +244,40 @@ The lesson stands: each removed per-image touch moved part of the cost to the ne
 read the dense records. Table mode's remaining per-draw work (descriptor writes, buffer resolution, the emit)
 must be judged the same way: by the draw's total, not one step.
 
+## Stages 1 and 3 as built (2026-12-09, not committed, off by default)
+
+**Stage 1, `KYTY_TABLE_BUFFERS=1` (codegen).** Graphics programs with buffers read and write them through
+`PhysicalStorageBuffer` pointers taken from a buffer table in their shader data (per buffer: address low, high,
+bytes; `BindingLayout::buffer_table_dword`), bounds-checked in the shader. The shader data itself is a stream-ring
+upload whose device address is pushed in two push-constant dwords (`shader_data_address_dword`), so these programs
+have no Buffers/UniformBuffers/ShaderData descriptors. The first version kept the table in push constants or a
+ShaderData binding and hung the GPU in player rendering (hybrid-run495, "Kick failed"); the address version has
+reached the menu in every run since (496-509). `KYTY_TABLE_BUFFERS_ONLY=vs|ps|ro|rw` limits it (diagnostic).
+
+**Stage 3, `KYTY_TABLE_IMAGES=1` (codegen).** A graphics program's images and samplers (not one sampling a
+texture heap) are descriptor set `2 + binding group` (`IR::ImageTableSet`); set 1 is the heap or an empty layout.
+Renderer binding lists carry the set in the binding number's high bits (`EncodeLayoutBinding`), and
+`AcquirePipelineLayout` splits them (image table layouts interned per device). `CommitImageTable`: a proven image
+set (`pipeline/imageSet.h`) owns a persistent set (`DescriptorHeap::AllocatePersistent`, FREE_DESCRIPTOR_SET
+pools), written from the bindings of its last resolution (`Entry::proof`) and bound by handle while the samplers
+and, when transitions ran, the members' layouts are those it was written with; otherwise a new one replaces it
+(the old one is freed once its tick completes). Stages without a proven set write a per-tick set; a draw-run
+continuation binds the stage's last set again. `CommandBuffer::BindImageTable` shadows sets 2-5 per bind point and
+drops the shadow at any descriptor command with another pipeline layout (or the first set 0/heap command with
+this one), which is when Vulkan may disturb them. `KYTY_TABLE_IMAGES_VERIFY=1` compares every bound table with the
+descriptors the stage would write; "ImageTables" line every 10 s.
+
+**Measured, menu (both on vs stage 1 alone).** hybrid-run503 (verify): 217,463 table binds checked, 0 MISMATCH;
+78 % of stage commits bind a kept table, 10 % continuations, 11 % per-tick sets (image sets that never prove,
+"refused: memo"). Census (hybrid-run509 vs 502, start draws): 10.41 -> 9.94 µs; CommitBindings 1.37 -> 1.00
+(descbuild 0.58 -> 0.37, descset 0.24 -> 0.06, writes 5.65 -> 2.44 a draw). Alternating release runs 505-508
+(images on / off / on / off): draw commit 9.89 / 9.67 / 10.69 / 10.26 ms a frame, game frame median 17.81 / 17.70
+/ 18.63 / 17.85 ms: the ~0.45 ms a frame the census predicts is inside the run-to-run spread.
+
+Stages 1 + 3 together (census, start draw 10.59 -> 9.94 µs) removed the descriptor work; what is left of a start
+draw is spread over many steps (buffers 2.06, emit 1.57, prepbind 1.35, commitbind 1.16, runrecord 1.10,
+programs 0.79, vtxidx 0.75). The largest is buffer resolution, stage 2's target.
+
 ## Risks
 
 - **Shader cache:** table variants are new SPIR-V; the first start after each stage recompiles them (the
