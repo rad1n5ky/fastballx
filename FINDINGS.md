@@ -25,6 +25,19 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
+Status: Open
+Found: 2026-12-09, CP sampler on the census DLL, menu, tables on (hybrid-run527, `cp_profile.py --inline`)
+Issue: `AppendDispatchGroup` is 6.4 % of the CP, 45 % of it in `GroupMemoryIndex::Note`/`Last` (`RangeMaxMap`:
+insertion sorts, `partition_point`, merges per job) = 2.9 % of the CP. The GPU-write tick map (`WriteTickMap`, a
+`std::map` keyed by address) is searched by `ObtainWrittenEpoch` (`ApplyWrittenEpochHit` -> `Assign`, node
+extract/insert), `SynchronizeBuffer` and group flushes: ~1.5-2 % of the CP in tree walks alone. The wide shot has
+~3x the menu's dispatches (6,239 a frame), so likely 2-3 ms a frame there.
+Proposed fix: a page- or bucket-indexed hazard index for the open group (jobs note ranges into fixed buckets, a
+lookup reads one bucket) instead of sorted range maps rebuilt per job; a flat, page-indexed tick table (or a small
+sorted vector with a last-hit cursor) instead of the `std::map` in `WriteTickMap`.
+Expected gain: ~0.8-1 ms a frame of CP in the menu, more in the wide shot.
+
 ### Compute chains with an image stay ungrouped (~1.5 ms of CP a frame in the wide shot)
 Status: Open
 Found: 2026-12-09, menu `KYTY_DISPATCH_PROGRAM_STATS` (hybrid-run451) and wide-shot GPU ops (cap-20261209-162021)
