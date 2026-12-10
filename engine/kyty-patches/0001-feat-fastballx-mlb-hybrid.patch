@@ -4059,7 +4059,7 @@ index 00000000..6c138393
 +
 +#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_BINDINGPROBE_H_
 diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
-index b8b4737a..9e4d4daa 100644
+index b8b4737a..b7f7a7d6 100644
 --- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 +++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
 @@ -26,6 +26,7 @@
@@ -4070,15 +4070,17 @@ index b8b4737a..9e4d4daa 100644
  #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
  #include "graphics/host_gpu/renderer/render.h"
  #include "graphics/host_gpu/renderer/renderContext.h"
-@@ -46,6 +47,7 @@
+@@ -46,7 +47,9 @@
  #include <cstdio>
  #include <cstdlib>
  #include <cstring>
 +#include <ctime>
  #include <fmt/format.h>
++#include <map>
  #include <memory>
  #include <string>
-@@ -59,6 +61,8 @@
+ #include <unordered_map>
+@@ -59,6 +62,8 @@
  #include <utility>
  #include <vector>
  
@@ -4087,7 +4089,7 @@ index b8b4737a..9e4d4daa 100644
  #if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
  #include <xmmintrin.h>
  #endif
-@@ -411,6 +415,137 @@ void ReportReadFaultPublished(uint32_t frame) {
+@@ -411,6 +416,137 @@ void ReportReadFaultPublished(uint32_t frame) {
  	            take(state.verify_different));
  }
  
@@ -4225,7 +4227,7 @@ index b8b4737a..9e4d4daa 100644
  // The number of regions copies (source ascending) give when a copy starting at most `gap` bytes
  // after the previous region's source end joins it.
  uint64_t CountMergedRegions(std::span<const vk::BufferCopy> copies, uint64_t gap) {
-@@ -558,6 +693,11 @@ uint64_t ParseEnvU64(const char* name, uint64_t fallback) {
+@@ -558,6 +694,11 @@ uint64_t ParseEnvU64(const char* name, uint64_t fallback) {
  	return end == value || *end != '\0' ? fallback : parsed;
  }
  
@@ -4237,7 +4239,7 @@ index b8b4737a..9e4d4daa 100644
  // Guest write-fault policy of the buffer tracker (RegionManager::MarkWriteFault):
  //   KYTY_FAULT_AHEAD_KB   aligned window made CPU-dirty around a write-faulting page: a power of
  //                         two, 8..256 KiB (default 32); 0 or 4 disables fault-ahead.
-@@ -627,6 +767,52 @@ void StreamCopyProbeAdd(uint64_t size, uint64_t cycles, uint64_t vaddr) {
+@@ -627,6 +768,52 @@ void StreamCopyProbeAdd(uint64_t size, uint64_t cycles, uint64_t vaddr) {
  	static uint64_t count = 0, bytes = 0, total = 0, large = 0, start = 0, dup = 0, dup_bytes = 0;
  	static uint64_t hist[8] = {};
  	static std::unordered_map<uint64_t, uint64_t> last;
@@ -4290,7 +4292,7 @@ index b8b4737a..9e4d4daa 100644
  	{
  		const auto key = vaddr ^ (size << 44u);
  		const auto t   = __rdtsc();
-@@ -650,6 +836,13 @@ void StreamCopyProbeAdd(uint64_t size, uint64_t cycles, uint64_t vaddr) {
+@@ -650,6 +837,13 @@ void StreamCopyProbeAdd(uint64_t size, uint64_t cycles, uint64_t vaddr) {
  	}
  	if (now - start >= 42'000'000'000ull) {
  		std::printf("StreamCopy 10s: dup8ms %" PRIu64 " dupbytes %" PRIu64 " keys %zu ", dup, dup_bytes, last.size());
@@ -4304,7 +4306,7 @@ index b8b4737a..9e4d4daa 100644
  		dup = dup_bytes = 0;
  		last.clear();
  		std::printf("copies %" PRIu64 " bytes %" PRIu64 " cycles %" PRIu64
-@@ -750,8 +943,16 @@ bool WrittenSyncSkipEnabled() {
+@@ -750,8 +944,16 @@ bool WrittenSyncSkipEnabled() {
  
  // KYTY_FALSE_SHARING_WRITES (default off; =1 on): write faults on GPU-owned pages at bytes the GPU
  // never wrote release the page without draining the GPU (BufferCache::TryFalseSharingWrite).
@@ -4322,7 +4324,7 @@ index b8b4737a..9e4d4daa 100644
  }
  
  // KYTY_BDA_SYNC_EPOCH_VERIFY=1|exit: every skipped BDA pass runs anyway and counts the pages the
-@@ -1255,6 +1456,12 @@ void BufferCache::DeleteBuffer(BufferId id) {
+@@ -1255,6 +1457,12 @@ void BufferCache::DeleteBuffer(BufferId id) {
  	if (IsBufferInvalid(id)) {
  		return;
  	}
@@ -4335,7 +4337,7 @@ index b8b4737a..9e4d4daa 100644
  	{
  		// A pending side copy reads this buffer outside the scheduler's timeline; the deferred
  		// erase below is not ordered after it.
-@@ -1289,7 +1496,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+@@ -1289,7 +1497,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
  		    });
  		    // Ownership moves to the backing publication registered below (which bumps again).
  		    CleanVerdict::Invalidate(address, bytes, Coherence::Source::BufferDirtySubtract);
@@ -4344,7 +4346,7 @@ index b8b4737a..9e4d4daa 100644
  		    m_gpu_modified_ranges.Subtract(address, bytes);
  	    });
  	if (copies.empty()) {
-@@ -1357,7 +1564,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+@@ -1357,7 +1565,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
  		// The pages are released before this publication lands: remember its bytes (uploads skip
  		// them meanwhile) and, verifying, their guest contents now.
  		early->ranges = publication_ranges;
@@ -4353,7 +4355,7 @@ index b8b4737a..9e4d4daa 100644
  			for (const auto& range: early->ranges) {
  				const auto at = early->snapshot.size();
  				early->snapshot.resize(at + range.size);
-@@ -1371,12 +1578,16 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
+@@ -1371,12 +1579,16 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t
  	                                    early, copies = std::move(copies),
  	                                    owner = std::move(temporary)] {
  		(owner ? *owner : m_download_buffer).Invalidate(offset, total_size);
@@ -4376,7 +4378,7 @@ index b8b4737a..9e4d4daa 100644
  		}
  		EndBackingPublication(publication);
  		if (early != nullptr) {
-@@ -1420,9 +1631,78 @@ void BufferCache::VerifyEarlyRelease(const EarlyReleasedDownload& early) {
+@@ -1420,9 +1632,78 @@ void BufferCache::VerifyEarlyRelease(const EarlyReleasedDownload& early) {
  	}
  }
  
@@ -4457,7 +4459,7 @@ index b8b4737a..9e4d4daa 100644
  	});
  }
  
-@@ -1507,8 +1787,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+@@ -1507,8 +1788,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
        m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, UploadRingSize(),
                         graphics.transfer_queue != nullptr),
        m_upload_dma(UploadDma::Create(graphics, scheduler)),
@@ -4469,7 +4471,7 @@ index b8b4737a..9e4d4daa 100644
        m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
        m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
        m_texture_cache(texture_cache) {
-@@ -1527,25 +1808,157 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+@@ -1527,25 +1809,157 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
  	// keeps only with incremental BDA synchronization.
  	m_bda_epoch_verify = m_bda_epoch_skip && m_bda_incremental_sync ? BdaEpochVerifyMode() : 0;
  	if (SyncEpoch::Enabled() && BindingEpochMemoEnabled()) {
@@ -4632,7 +4634,7 @@ index b8b4737a..9e4d4daa 100644
  	}
  	if (m_bda_pagetable_buffer.IsSparse()) {
  		m_bda_sparse = std::make_unique<SparsePageTable>(m_graphics, m_bda_pagetable_buffer.Handle(),
-@@ -1569,7 +1982,8 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+@@ -1569,7 +1983,8 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
  		buffer->Fill(0, buffer->Size(), 0);
  	}
  	const auto null_id =
@@ -4642,7 +4644,7 @@ index b8b4737a..9e4d4daa 100644
  	EXIT_IF(null_id != NULL_BUFFER_ID);
  	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
  	if (SideReadbackEnabled()) {
-@@ -1626,6 +2040,11 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
+@@ -1626,6 +2041,11 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
  	if (!GuestRange {vaddr, size}.Valid()) {
  		EXIT("BufferCache: invalid memory-invalidation range\n");
  	}
@@ -4654,7 +4656,7 @@ index b8b4737a..9e4d4daa 100644
  	ForgetKnownFills(vaddr, size);
  	const auto flush = [this, vaddr, size] { ReadMemory(vaddr, size, true); };
  	if (!write_fault) {
-@@ -1810,6 +2229,8 @@ void BufferCache::CollectHotPages(Buffer& buffer, std::span<const GuestRange> ho
+@@ -1810,6 +2230,8 @@ void BufferCache::CollectHotPages(Buffer& buffer, std::span<const GuestRange> ho
  	}
  	MemoryStats::Count(MemoryStats::Counter::HotUploadPages, visited);
  	MemoryStats::Count(MemoryStats::Counter::HotUploadSkipped, skipped);
@@ -4663,7 +4665,7 @@ index b8b4737a..9e4d4daa 100644
  	if (settled != 0) {
  		Profiler::CountFrameEvent(Profiler::FrameEvent::HotPageCheckSettles, settled);
  		m_range_memo_totals.settles += settled;
-@@ -1912,6 +2333,11 @@ private:
+@@ -1912,6 +2334,11 @@ private:
  } // namespace
  
  void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool retried_write) {
@@ -4675,7 +4677,7 @@ index b8b4737a..9e4d4daa 100644
  	std::optional<ReadFaultDiagScope> diag;
  	if (ReadFaultDiag::Covers(vaddr, size) && !is_write && !GuestGpu::IsGpuThread()) {
  		diag.emplace(vaddr, m_scheduler.GetMasterSemaphore());
-@@ -2006,6 +2432,60 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+@@ -2006,6 +2433,60 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
  			state.other.fetch_add(1, std::memory_order_relaxed);
  		}
  	}
@@ -4736,7 +4738,7 @@ index b8b4737a..9e4d4daa 100644
  	const auto diag_path = [&diag](const char* path) {
  		if (diag) {
  			diag->SetPath(path);
-@@ -2081,14 +2561,21 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+@@ -2081,14 +2562,21 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
  			return;
  		}
  	}
@@ -4758,7 +4760,7 @@ index b8b4737a..9e4d4daa 100644
  		});
  		record(std::nullopt);
  		return;
-@@ -2130,6 +2617,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+@@ -2130,6 +2618,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
  	auto                          result    = SideIssueResult::Other;
  	const auto                    sync_mark = diag ? ReadFaultDiag::NowNs() : 0;
  	gpu.SendCommandSync([&, this, vaddr, size, is_write] {
@@ -4766,7 +4768,7 @@ index b8b4737a..9e4d4daa 100644
  		if (!is_write || g_readback_eager_writes.On()) {
  			NoteEagerRead(vaddr, size, false);
  		}
-@@ -2154,7 +2642,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+@@ -2154,7 +2643,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
  			             : result == SideIssueResult::CurrentWriter ? CpGaps::Event::DrainCurrentWriter
  			             : result == SideIssueResult::Unbounded     ? CpGaps::Event::DrainUnbounded
  			                                                        : CpGaps::Event::DrainOther);
@@ -4776,7 +4778,7 @@ index b8b4737a..9e4d4daa 100644
  		}
  	});
  	if (diag) {
-@@ -2254,6 +2744,17 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
+@@ -2254,6 +2745,17 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
  	if (m_gpu_modified_ranges.Intersects(vaddr, size) || OverlapsUnpublished(vaddr, size)) {
  		return false;
  	}
@@ -4794,7 +4796,7 @@ index b8b4737a..9e4d4daa 100644
  	// ...and no address-writing shader may still be writing bytes nobody tracks.
  	if (m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick)) {
  		return false;
-@@ -2284,6 +2785,7 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
+@@ -2284,6 +2786,7 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
  	}
  	auto early    = std::make_shared<EarlyReleasedDownload>();
  	early->verify = m_false_sharing_verify != 0;
@@ -4802,7 +4804,7 @@ index b8b4737a..9e4d4daa 100644
  	if (!DownloadBufferMemory(buffer, page_begin, page_end - page_begin, early)) {
  		return false;
  	}
-@@ -2311,6 +2813,160 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
+@@ -2311,6 +2814,160 @@ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemory
  	return true;
  }
  
@@ -4963,7 +4965,7 @@ index b8b4737a..9e4d4daa 100644
  BufferCache::SideIssueResult BufferCache::TryIssueSideReadback(
      uint64_t vaddr, uint64_t size, std::shared_ptr<SideReadback>& issued) {
  	EXIT_IF(!GuestGpu::IsGpuThread() || m_side == nullptr);
-@@ -2439,7 +3095,7 @@ BufferCache::SideIssueResult BufferCache::TryIssueSideReadback(
+@@ -2439,7 +3096,7 @@ BufferCache::SideIssueResult BufferCache::TryIssueSideReadback(
  		CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtySubtract);
  	}
  	for (const auto& range: dirty) {
@@ -4972,7 +4974,7 @@ index b8b4737a..9e4d4daa 100644
  		m_gpu_modified_ranges.Subtract(range.address, range.size);
  	}
  	m_memory_tracker.MarkReadbackPending(chosen->begin, chosen->end - chosen->begin);
-@@ -2783,10 +3439,31 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
+@@ -2783,10 +3440,31 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
  	if (m_side == nullptr) {
  		return;
  	}
@@ -5006,7 +5008,7 @@ index b8b4737a..9e4d4daa 100644
  		// Completed writers need no entry: their ranges read back as the prune floor.
  		const auto completed = m_scheduler.GetMasterSemaphore().KnownGpuTick();
  		m_write_ticks.Prune(completed);
-@@ -2801,72 +3478,356 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
+@@ -2801,72 +3479,356 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
  	}
  }
  
@@ -5410,7 +5412,7 @@ index b8b4737a..9e4d4daa 100644
  	if (OverlapsPendingSideReadback(page, end) ||
  	    HasPendingBackingPublication(page, TRACKER_PAGE_SIZE)) {
  		return Result::Retry;
-@@ -2958,7 +3919,7 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
+@@ -2958,7 +3920,7 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
  		CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtySubtract);
  	}
  	for (const auto& range: dirty) {
@@ -5419,7 +5421,7 @@ index b8b4737a..9e4d4daa 100644
  		m_gpu_modified_ranges.Subtract(range.address, range.size);
  	}
  	m_memory_tracker.MarkReadbackPending(page, TRACKER_PAGE_SIZE);
-@@ -3079,9 +4040,25 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
+@@ -3079,9 +4041,25 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
  BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
  	EXIT_IF(m_scheduler.Current().IsInvalid());
  	const BufferLookupStats::PartScope stats_scope(BufferLookupStats::Part::CreateBuffer);
@@ -5445,20 +5447,30 @@ index b8b4737a..9e4d4daa 100644
  	const auto overlap = ResolveOverlaps(vaddr, size);
  
  	const auto id = m_slot_buffers.insert(
-@@ -3107,6 +4084,12 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+@@ -3107,14 +4085,21 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
  bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                      bool is_texel_buffer, BdaSyncStats* stats,
                                      const char* upload_reason) {
-+	RunStats::Note(RunStats::Event::BufferSync);
 +	// KYTY_SHARED_BUFFERS: the buffer is the guest memory: nothing to upload, nothing GPU-owned.
 +	if (buffer.IsShared()) {
++		RunStats::Note(RunStats::Event::BufferSync);
 +		SettleSharedPages(vaddr, size);
 +		return false;
 +	}
  	KYTY_GPU_OP_SITE("buffercache.upload");
  	// KYTY_TRACKER_RELAXED_QUERIES: a read-only synchronization of a range without a CPU-dirty
  	// page (hot pages are CPU-dirty too) collects and uploads nothing. Texel reads also download
-@@ -3179,17 +4162,33 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+ 	// GPU-written images; the BDA hot-pass verification scans in full.
+ 	if (!is_written && !is_texel_buffer && (stats == nullptr || stats->verify_fault_epoch == 0) &&
+ 	    RelaxedNothingToUpload(vaddr, size)) {
+-		return false;
++		return false; // a lock-free read-only check: not shared state (RunStats)
+ 	}
++	RunStats::Note(RunStats::Event::BufferSync);
+ 	// KYTY_WRITTEN_SYNC_SKIP (bufferCache.h): a range the GPU already owns entirely. (Only texel
+ 	// READS do more than the tracker work below.)
+ 	bool written_skip_verify = false;
+@@ -3179,17 +4164,33 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
  			Profiler::CountFrameEvent(Profiler::FrameEvent::FalseSharingUploadSplits);
  		}
  	};
@@ -5500,7 +5512,7 @@ index b8b4737a..9e4d4daa 100644
  	}
  	// Hot pages (MemoryTracker) stay CPU-dirty: they are reported separately and copied only when
  	// they differ from the shadow of the last copy this buffer received (CollectHotPages).
-@@ -3252,13 +4251,16 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+@@ -3252,13 +4253,16 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
  		}
  		if (reserved != nullptr && total_size <= reserved_size && guest_copies == copies.size()) {
  			for (auto& copy: copies) {
@@ -5520,7 +5532,7 @@ index b8b4737a..9e4d4daa 100644
  			reserved             = nullptr;
  			// KYTY_DEFER_PROTECTS=all: an upload with deferred protections goes to the worker
  			// whatever its size.
-@@ -3274,7 +4276,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+@@ -3274,7 +4278,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
  			                      host_base, defer_host ? &host_copies : nullptr);
  		}
  	};
@@ -5530,7 +5542,7 @@ index b8b4737a..9e4d4daa 100644
  		m_memory_tracker.ForEachWrittenUploadRange(
  		    vaddr, size,
  		    [&](uint64_t address, uint64_t bytes) noexcept { collect(address, bytes, false); },
-@@ -3294,7 +4297,18 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+@@ -3294,7 +4299,18 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
  			    late_source = UploadCopies(buffer, late_copies, late_size);
  		    });
  	} else {
@@ -5550,7 +5562,7 @@ index b8b4737a..9e4d4daa 100644
  	}
  	if (written_skip_verify) {
  		// Nothing a CPU access could have changed since the check: it waits for this thread.
-@@ -3697,13 +4711,41 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t
+@@ -3697,13 +4713,41 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t
  	    GuestGpu::IsGpuThread()) {
  		return ObtainReadBinding(vaddr, size, id);
  	}
@@ -5594,7 +5606,7 @@ index b8b4737a..9e4d4daa 100644
  uint64_t WrittenRangesKey(std::span<const GuestRange> written) {
  	uint64_t hash = 0xcbf29ce484222325ull;
  	for (const auto& range: written) {
-@@ -3716,24 +4758,73 @@ uint64_t WrittenRangesKey(std::span<const GuestRange> written) {
+@@ -3716,24 +4760,73 @@ uint64_t WrittenRangesKey(std::span<const GuestRange> written) {
  
  std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uint64_t size,
                                                               std::span<const GuestRange> written,
@@ -5675,7 +5687,7 @@ index b8b4737a..9e4d4daa 100644
  	if (key_match && structure != UINT64_MAX && slot.structure == structure &&
  	    slot.removals == removals && !ImageWritebackOnGpuWriteEnabled()) {
  		const auto signature = m_memory_tracker.RangeSignature(vaddr, size);
-@@ -3741,7 +4832,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
+@@ -3741,7 +4834,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
  		    m_slot_buffers[slot.id].IsInBounds(vaddr, size)) {
  			totals.hits++;
  			if (m_written_epoch_mode == 1) {
@@ -5685,7 +5697,7 @@ index b8b4737a..9e4d4daa 100644
  			}
  			// verify / exit: the full path decides; the accepted binding must equal it.
  			totals.verify_checks++;
-@@ -3799,22 +4891,38 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
+@@ -3799,22 +4893,38 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenEpoch(uint64_t vaddr, uin
  			}
  			RecordWrittenEpoch(slot, vaddr, size, key, narrowed, id, obtained, structure, removals,
  			                   written);
@@ -5728,7 +5740,7 @@ index b8b4737a..9e4d4daa 100644
  	TouchBuffer(buffer);
  	buffer.MarkContentWritten();
  	if (!narrowed) {
-@@ -3828,26 +4936,43 @@ std::pair<Buffer*, uint64_t> BufferCache::ApplyWrittenEpochHit(BufferId id, uint
+@@ -3828,26 +4938,43 @@ std::pair<Buffer*, uint64_t> BufferCache::ApplyWrittenEpochHit(BufferId id, uint
  			HangTrace::NoteGpuWrite(range.address, range.size);
  		}
  	}
@@ -5774,7 +5786,7 @@ index b8b4737a..9e4d4daa 100644
  		return;
  	}
  	const auto owned = [&](uint64_t address, uint64_t bytes) {
-@@ -3857,28 +4982,342 @@ void BufferCache::RecordWrittenEpoch(WrittenEpochMemo& slot, uint64_t vaddr, uin
+@@ -3857,28 +4984,342 @@ void BufferCache::RecordWrittenEpoch(WrittenEpochMemo& slot, uint64_t vaddr, uin
  	if (narrowed) {
  		for (const auto& range: written) {
  			if (!owned(range.address, range.size)) {
@@ -6127,7 +6139,7 @@ index b8b4737a..9e4d4daa 100644
  void BufferCache::PrintWrittenEpochSummary() {
  	auto&      totals = m_written_epoch_totals;
  	const auto now    = std::chrono::duration_cast<std::chrono::nanoseconds>(
-@@ -3906,6 +5345,17 @@ void BufferCache::PrintWrittenEpochSummary() {
+@@ -3906,6 +5347,17 @@ void BufferCache::PrintWrittenEpochSummary() {
  	            static_cast<unsigned long long>(totals.read_verify_checks),
  	            static_cast<unsigned long long>(totals.read_verify_mismatches),
  	            static_cast<unsigned long long>(totals.read_verify_races));
@@ -6145,7 +6157,7 @@ index b8b4737a..9e4d4daa 100644
  	std::fflush(stdout);
  	totals            = {};
  	totals.printed_ns = now;
-@@ -3979,9 +5429,90 @@ void PrintBindingMemoStats() {
+@@ -3979,9 +5431,117 @@ void PrintBindingMemoStats() {
  }
  } // namespace
  
@@ -6168,6 +6180,13 @@ index b8b4737a..9e4d4daa 100644
 +	std::unordered_set<uint64_t> frame_keys;
 +	std::unordered_set<uint64_t> frame_pages4;
 +	std::unordered_set<uint64_t> frame_pages64;
++	// By 1 GiB block of guest address (vaddr >> 30): copies, bytes, distinct 4 KiB pages per frame
++	// (which mappings feed the GPU with CPU-written data).
++	struct Block {
++		uint64_t copies = 0, bytes = 0, pages4 = 0;
++	};
++	std::map<uint64_t, Block>                       blocks;
++	std::unordered_map<uint64_t, std::unordered_set<uint64_t>> frame_block_pages;
 +};
 +
 +bool StreamCopyStatsEnabled() {
@@ -6187,6 +6206,10 @@ index b8b4737a..9e4d4daa 100644
 +			s.keys += s.frame_keys.size();
 +			s.pages4 += s.frame_pages4.size();
 +			s.pages64 += s.frame_pages64.size();
++			for (auto& [block, pages]: s.frame_block_pages) {
++				s.blocks[block].pages4 += pages.size();
++				pages.clear();
++			}
 +			if (s.frames % 600u == 0u) {
 +				const double f = static_cast<double>(s.frames);
 +				std::printf("StreamCopyStats %" PRIu64 " frames, per frame: %.0f copies, %.1f KiB, %.0f "
@@ -6195,6 +6218,15 @@ index b8b4737a..9e4d4daa 100644
 +				            s.frames, s.copies / f, s.bytes / f / 1024.0, s.keys / f, s.repeats / f,
 +				            s.pages4 / f, s.pages64 / f, s.sizes[0] / f, s.sizes[1] / f, s.sizes[2] / f,
 +				            s.sizes[3] / f, s.sizes[4] / f, s.sizes[5] / f);
++				std::string by_block;
++				for (const auto& [block, b]: s.blocks) {
++					char text[128];
++					std::snprintf(text, sizeof(text), " 0x%" PRIx64 "xxxxxxx %.0f copies %.1f KiB %.0f pages;",
++					              block << 2u, static_cast<double>(b.copies) / f,
++					              static_cast<double>(b.bytes) / f / 1024.0, static_cast<double>(b.pages4) / f);
++					by_block += text;
++				}
++				std::printf("StreamCopyStats by 1 GiB block, per frame:%s\n", by_block.c_str());
 +				std::fflush(stdout);
 +			}
 +		}
@@ -6205,6 +6237,13 @@ index b8b4737a..9e4d4daa 100644
 +	}
 +	s.copies++;
 +	s.bytes += size;
++	auto& block = s.blocks[vaddr >> 30u];
++	block.copies++;
++	block.bytes += size;
++	auto& block_pages = s.frame_block_pages[vaddr >> 30u];
++	for (uint64_t page = vaddr >> 12u; page <= (vaddr + size - 1u) >> 12u; page++) {
++		block_pages.insert(page);
++	}
 +	s.repeats += s.frame_keys.insert(vaddr * 0x9e3779b97f4a7c15ull ^ size).second ? 0u : 1u;
 +	for (uint64_t page = vaddr >> 12u; page <= (vaddr + size - 1u) >> 12u; page++) {
 +		s.frame_pages4.insert(page);
@@ -6236,7 +6275,7 @@ index b8b4737a..9e4d4daa 100644
  	if (!CommitStats::StepsEnabled()) [[likely]] {
  		return ObtainReadBindingMemo(vaddr, size, id);
  	}
-@@ -4025,10 +5556,20 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4025,10 +5585,20 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  	}
  	const auto sig_start = CommitStats::StepsEnabled() ? CommitStats::Now() : 0;
  	const auto epoch  = SyncEpoch::Current();
@@ -6257,7 +6296,7 @@ index b8b4737a..9e4d4daa 100644
  	const bool key    = memo.kind != BindingMemoKind::Empty && memo.vaddr == vaddr && memo.size == size;
  	BindingMemoStats* stats = nullptr;
  	if (BindingMemoStatsEnabled()) [[unlikely]] {
-@@ -4040,8 +5581,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4040,8 +5610,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  	if (BufferLookupStats::Enabled() && BufferLookupStats::KeysEnabled()) [[unlikely]] {
  		BufferLookupStats::NoteKey(vaddr, size, m_memory_tracker.Frame());
  	}
@@ -6270,7 +6309,7 @@ index b8b4737a..9e4d4daa 100644
  		if (stats != nullptr) {
  			(before == 0 ? stats->no_region
  			             : memo.kind == BindingMemoKind::Empty ? stats->empty : stats->other_key)++;
-@@ -4051,6 +5596,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4051,6 +5625,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  		                                                                  : LookupMiss::OtherKey);
  	} else if (memo.signature != before) {
  		Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoMissSignature);
@@ -6278,7 +6317,7 @@ index b8b4737a..9e4d4daa 100644
  		if (stats != nullptr) {
  			stats->signature++;
  		}
-@@ -4059,13 +5605,37 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4059,13 +5634,37 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  	           memo.guard != (stream ? m_scheduler.CurrentTick()
  	                                 : m_bda_structure_epoch.load(std::memory_order_acquire))) {
  		Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoMissGuard);
@@ -6317,7 +6356,7 @@ index b8b4737a..9e4d4daa 100644
  			// KYTY_BINDING_MEMO_CROSS_EPOCH (bufferCache.h): only a cache-buffer memo, and only
  			// once no page of the range is CPU-dirty while the signature still holds. The relaxed
  			// mirror answers "CPU-dirty" exactly on this thread (only it clears those bits); the
-@@ -4108,10 +5678,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4108,10 +5707,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  					}
  				}
  				if (cross && m_written_epoch_mode != 0) {
@@ -6330,7 +6369,7 @@ index b8b4737a..9e4d4daa 100644
  				if (stats != nullptr) {
  					stats->epoch++;
  				}
-@@ -4125,7 +5696,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4125,7 +5725,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  			} else {
  				Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoCrossHits);
  				m_binding_memo_totals.cross_hits++;
@@ -6339,7 +6378,7 @@ index b8b4737a..9e4d4daa 100644
  			}
  		}
  		if (memo.epoch == epoch) {
-@@ -4145,7 +5716,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4145,7 +5745,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  			if (stream) {
  				Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoStreamHits);
  				m_binding_memo_totals.stream_hits++;
@@ -6349,7 +6388,7 @@ index b8b4737a..9e4d4daa 100644
  				BufferLookupStats::SetOutcome(LookupOutcome::MemoStream);
  			} else {
  				Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoCachedHits);
-@@ -4158,7 +5730,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4158,7 +5759,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  					// KYTY_BINDING_MEMO_TOUCH (bufferCache.h).
  					if (memo.touched != m_gc_tick) {
  						TouchBuffer(*hit.first);
@@ -6360,7 +6399,7 @@ index b8b4737a..9e4d4daa 100644
  					} else {
  						m_binding_memo_totals.touch_skips++;
  					}
-@@ -4172,27 +5746,175 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+@@ -4172,27 +5775,175 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
  			return hit;
  		}
  	}
@@ -6540,7 +6579,7 @@ index b8b4737a..9e4d4daa 100644
  	if (before == 0 || !m_relaxed_queries || IsBufferInvalid(id) ||
  	    !m_slot_buffers[id].IsInBounds(vaddr, size)) {
  		return false;
-@@ -4236,7 +5958,7 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
+@@ -4236,7 +5987,7 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
  			}
  		}
  		result = normal;
@@ -6549,7 +6588,7 @@ index b8b4737a..9e4d4daa 100644
  		return true;
  	}
  	TouchBuffer(buffer);
-@@ -4251,7 +5973,7 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
+@@ -4251,7 +6002,7 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
  	entry.buffer    = &buffer;
  	entry.touched   = m_gc_tick;
  	entry.kind      = BindingMemoKind::Cached;
@@ -6558,7 +6597,7 @@ index b8b4737a..9e4d4daa 100644
  	if (m_binding_hot_enabled) {
  		BindingHotMemoSlot(vaddr, size) = entry;
  	}
-@@ -4260,9 +5982,12 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
+@@ -4260,9 +6011,12 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
  	return true;
  }
  
@@ -6573,7 +6612,7 @@ index b8b4737a..9e4d4daa 100644
  		return; // a tracker region did not exist yet (its creation made the range CPU-dirty)
  	}
  	BindingMemo entry;
-@@ -4274,16 +5999,22 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
+@@ -4274,16 +6028,22 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
  	if (result.first == &m_stream_buffer) {
  		// The decision and the copy saw one tracker state: no transition since `before`.
  		if (m_memory_tracker.RangeSignature(vaddr, size) != before) {
@@ -6598,7 +6637,7 @@ index b8b4737a..9e4d4daa 100644
  			return;
  		}
  		if (size <= CACHING_PAGESIZE) {
-@@ -4293,6 +6024,7 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
+@@ -4293,6 +6053,7 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
  			MemoryTracker::DirtyState state;
  			if (!m_memory_tracker.QueryDirtyRelaxed(vaddr, size, state) || (state.cpu && !state.gpu) ||
  			    m_memory_tracker.RangeSignature(vaddr, size) != after) {
@@ -6606,7 +6645,7 @@ index b8b4737a..9e4d4daa 100644
  				return;
  			}
  		}
-@@ -4302,7 +6034,7 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
+@@ -4302,7 +6063,7 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
  		entry.touched   = m_gc_tick;
  		entry.kind      = BindingMemoKind::Cached;
  	}
@@ -6615,7 +6654,7 @@ index b8b4737a..9e4d4daa 100644
  	if (m_binding_hot_enabled) {
  		BindingHotMemoSlot(vaddr, size) = entry;
  	}
-@@ -4330,7 +6062,7 @@ std::pair<Buffer*, uint64_t> BufferCache::VerifyBindingHit(const BindingMemo&
+@@ -4330,7 +6091,7 @@ std::pair<Buffer*, uint64_t> BufferCache::VerifyBindingHit(const BindingMemo&
  		if (!decides_stream) {
  			problem = "a stream-copy hit whose range is no longer copied";
  		} else if (fresh.first == &m_stream_buffer) {
@@ -6624,7 +6663,7 @@ index b8b4737a..9e4d4daa 100644
  			                   m_stream_buffer.Mapped().data() + fresh.second,
  			                   static_cast<size_t>(size)) != 0;
  		}
-@@ -4374,6 +6106,673 @@ std::pair<Buffer*, uint64_t> BufferCache::VerifyBindingHit(const BindingMemo&
+@@ -4374,6 +6135,673 @@ std::pair<Buffer*, uint64_t> BufferCache::VerifyBindingHit(const BindingMemo&
  	return fresh;
  }
  
@@ -7298,7 +7337,7 @@ index b8b4737a..9e4d4daa 100644
  bool StreamCopyDefer::Enabled() {
  	static const bool enabled = ParseEnvU64("KYTY_STREAM_COPY_DEFER", 0) != 0;
  	return enabled;
-@@ -4393,8 +6792,9 @@ void BufferCache::PruneDeferredCopies(const CommandRecorder& recorder) {
+@@ -4393,8 +6821,9 @@ void BufferCache::PruneDeferredCopies(const CommandRecorder& recorder) {
  }
  
  bool BufferCache::TryDeferStreamCopy(uint8_t* mapped, uint64_t vaddr, uint64_t size) {
@@ -7309,7 +7348,7 @@ index b8b4737a..9e4d4daa 100644
  	    !GuestGpu::IsGpuThread()) {
  		return false;
  	}
-@@ -4480,7 +6880,10 @@ void StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size) {
+@@ -4480,7 +6909,10 @@ void StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size) {
  std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64_t size,
                                                            bool is_written, bool is_texel_buffer,
                                                            BufferId id, BufferId* obtained) {
@@ -7321,7 +7360,7 @@ index b8b4737a..9e4d4daa 100644
  		// A small read of a CPU-dirty range that is not GPU-dirty is copied into the stream buffer.
  		// KYTY_BUFFER_RANGE_MEMO: the decision depends only on the range's tracker bits, so a
  		// Stream or Clean fact recorded under the current signature decides it without the two
-@@ -4555,6 +6958,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+@@ -4555,6 +6987,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
  				read = true;
  			} else if (mapped != nullptr && TryDeferStreamCopy(mapped, vaddr, size)) {
  				read = true; // KYTY_STREAM_COPY_DEFER: the recorder copies the bytes
@@ -7331,7 +7370,7 @@ index b8b4737a..9e4d4daa 100644
  			} else if (mapped != nullptr) {
  				// KYTY_CP_COMMIT=streamread: the reservation is committed only after a successful
  				// read, so the direct read may leave partial bytes in it when it fails.
-@@ -4568,6 +6974,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+@@ -4568,6 +7003,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
  			}
  			if (read) {
  				m_stream_buffer.Commit();
@@ -7339,7 +7378,7 @@ index b8b4737a..9e4d4daa 100644
  				return {&m_stream_buffer, offset};
  			}
  		}
-@@ -4590,7 +6997,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+@@ -4590,7 +7026,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
  		// dirty bytes are never cached clean. The tracker GPU bits that SynchronizeBuffer just
  		// set are only ever set together with this Add; clean-read verdicts never read them.
  		// A range already contained is left as it is (the Add would change nothing).
@@ -7349,7 +7388,7 @@ index b8b4737a..9e4d4daa 100644
  			CleanVerdict::Invalidate(vaddr, size, Coherence::Source::BufferDirtyAdd);
  			m_gpu_modified_ranges.Add(vaddr, size);
  		}
-@@ -4604,6 +7012,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+@@ -4604,6 +7041,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
  std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBuffer(uint64_t vaddr, uint64_t size,
                                                                std::span<const GuestRange> written,
                                                                BufferId                    id) {
@@ -7357,7 +7396,7 @@ index b8b4737a..9e4d4daa 100644
  	auto& command = m_scheduler.Current();
  	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
  		EXIT("BufferCache: buffer request requires a recording command buffer\n");
-@@ -4642,7 +7051,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr,
+@@ -4642,7 +7080,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr,
  		(void)SynchronizeBuffer(buffer, range.address, range.size, true, false, nullptr,
  		                        "written-binding");
  		PreserveImagesForGpuWrite(id, range.address, range.size);
@@ -7366,7 +7405,7 @@ index b8b4737a..9e4d4daa 100644
  			CleanVerdict::Invalidate(range.address, range.size, Coherence::Source::BufferDirtyAdd);
  			m_gpu_modified_ranges.Add(range.address, range.size);
  		}
-@@ -4959,10 +7368,12 @@ void BufferCache::CommitImageBytes(Buffer& buffer, const RangeSet& ranges) {
+@@ -4959,10 +7397,12 @@ void BufferCache::CommitImageBytes(Buffer& buffer, const RangeSet& ranges) {
  	buffer.MarkContentWritten();
  	ranges.ForEach([&](uint64_t begin, uint64_t end) {
  		const auto size = end - begin;
@@ -7382,7 +7421,7 @@ index b8b4737a..9e4d4daa 100644
  		NoteBufferContentWrite(begin, size);
  		ForgetKnownFills(begin, size);
  		HangTrace::NoteGpuWrite(begin, size);
-@@ -5257,7 +7668,9 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
+@@ -5257,7 +7697,9 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
  	size_t scanned = 0;
  	m_lru_cache.ForEachItemBelow(limit_tick, [&](BufferId id) {
  		const auto& buffer = m_slot_buffers[id];
@@ -7393,7 +7432,7 @@ index b8b4737a..9e4d4daa 100644
  			candidates[candidate_count++] = id;
  		}
  		return ++scanned >= 4096 || candidate_count >= candidates.size();
-@@ -5285,6 +7698,7 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
+@@ -5285,6 +7727,7 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
  }
  
  void BufferCache::RunGarbageCollector() {
@@ -7401,7 +7440,7 @@ index b8b4737a..9e4d4daa 100644
  	MaintainHotPages();
  	const auto tick = m_gc_tick++;
  	if (m_graphics.CanReportMemoryUsage()) {
-@@ -5937,11 +8351,12 @@ void BufferCache::PrepareBdaWrites() {
+@@ -5937,11 +8380,12 @@ void BufferCache::PrepareBdaWrites() {
  	std::vector<std::pair<BufferId, GuestRange>> overlaps;
  	{
  		std::scoped_lock lock {m_texture_cache.m_lock};
@@ -7419,7 +7458,7 @@ index b8b4737a..9e4d4daa 100644
  			const auto end   = image.info.data.End();
  			auto       it    = m_buffers.upper_bound(begin);
  			if (it != m_buffers.begin()) {
-@@ -6130,10 +8545,12 @@ void BufferCache::SettleBdaWrittenRange(uint64_t vaddr, uint64_t size, uint64_t
+@@ -6130,10 +8574,12 @@ void BufferCache::SettleBdaWrittenRange(uint64_t vaddr, uint64_t size, uint64_t
  		auto& buffer = m_slot_buffers[id];
  		(void)SynchronizeBuffer(buffer, start, bytes, true, false, nullptr, "bda-write");
  		buffer.MarkContentWritten();
@@ -25786,7 +25825,7 @@ index 45dc881a..0ebcd414 100644
 +    "rVjRvHJ0X6c"=kyty_gpu_nid_290
 +    "vSMAm3cxYTY"=kyty_gpu_nid_291
 diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
-index 6ea7c176..c6a60f02 100644
+index 6ea7c176..cbe657e1 100644
 --- a/src/kernel/memory.cpp
 +++ b/src/kernel/memory.cpp
 @@ -27,6 +27,7 @@
@@ -25957,6 +25996,22 @@ index 6ea7c176..c6a60f02 100644
  		reads.Fail(DrawPrepBackingFailure(*recorder, vaddr, size, caller));
  		return false;
  	}
+@@ -3979,6 +4082,15 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
+ 	     in_addr, out_addr, static_cast<uint64_t>(direct_memory_start), len,
+ 	     magic_enum::enum_name(mode), static_cast<uint32_t>(flags), alignment,
+ 	     magic_enum::enum_name(gpu_mode), shared_backing ? "yes" : "no", shared_reason);
++	// One line per direct mapping (a few a run): which views the CPU may write and the GPU may
++	// read or write, for deciding what needs CPU-write tracking.
++	std::printf("DirectMap: 0x%016" PRIx64 " +0x%" PRIx64 " phys 0x%" PRIx64
++	            " prot 0x%x (%.*s, gpu %.*s) flags 0x%x type %d\n",
++	            out_addr, len, static_cast<uint64_t>(direct_memory_start), static_cast<unsigned>(prot),
++	            static_cast<int>(magic_enum::enum_name(mode).size()), magic_enum::enum_name(mode).data(),
++	            static_cast<int>(magic_enum::enum_name(gpu_mode).size()),
++	            magic_enum::enum_name(gpu_mode).data(), static_cast<unsigned>(flags), type);
++	std::fflush(stdout);
+ 
+ 	if (out_addr == 0) {
+ 		return KERNEL_ERROR_ENOMEM;
 diff --git a/src/kernel/memory.h b/src/kernel/memory.h
 index d22ef90a..f8e810d4 100644
 --- a/src/kernel/memory.h
@@ -26113,7 +26168,7 @@ index 24f538d2..d76ce023 100644
  		auto       it  = m_mapped.upper_bound(vaddr);
  		if (it != m_mapped.begin()) {
 diff --git a/src/libs/agc.cpp b/src/libs/agc.cpp
-index 827ef3ca..d12e7f7d 100644
+index 827ef3ca..f1c30e83 100644
 --- a/src/libs/agc.cpp
 +++ b/src/libs/agc.cpp
 @@ -256,6 +256,8 @@ static RegisterDefaults* get_internal_register_defaults(uint32_t ver) {
@@ -26880,6 +26935,59 @@ index 827ef3ca..d12e7f7d 100644
  } // namespace Gen5
  
  namespace Gen5Driver {
+@@ -4324,7 +5065,42 @@ struct TessellationDriverState {
+ 
+ static TessellationDriverState g_tessellation_driver_state {};
+ 
++// KYTY_SUBMIT_STATS=1 (FastballX diagnostic, default off): every 10 s on stdout, guest submissions a
++// second (graphics and compute) and their size, for sizing work done once per submission.
++static bool SubmitStatsEnabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_SUBMIT_STATS");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	return enabled;
++}
++
++static void NoteSubmit(bool compute, uint32_t size_in_dwords) {
++	static std::mutex mutex;
++	static uint64_t   counts[2] {}, dwords[2] {};
++	static auto       start = std::chrono::steady_clock::now();
++	std::lock_guard   lock(mutex);
++	counts[compute ? 1 : 0]++;
++	dwords[compute ? 1 : 0] += size_in_dwords;
++	const auto   now     = std::chrono::steady_clock::now();
++	const double seconds = std::chrono::duration<double>(now - start).count();
++	if (seconds >= 10.0) {
++		std::printf("SubmitStats: %.1f graphics submissions/s (%.0f KiB each), %.1f compute/s (%.1f KiB "
++		            "each)\n",
++		            static_cast<double>(counts[0]) / seconds,
++		            counts[0] != 0 ? static_cast<double>(dwords[0]) * 4.0 / 1024.0 / static_cast<double>(counts[0]) : 0.0,
++		            static_cast<double>(counts[1]) / seconds,
++		            counts[1] != 0 ? static_cast<double>(dwords[1]) * 4.0 / 1024.0 / static_cast<double>(counts[1]) : 0.0);
++		std::fflush(stdout);
++		counts[0] = counts[1] = dwords[0] = dwords[1] = 0;
++		start = now;
++	}
++}
++
+ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
++	if (SubmitStatsEnabled()) [[unlikely]] {
++		NoteSubmit(false, size_in_dwords);
++	}
+ 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
+ 	EXIT_IF(g_renderer == nullptr);
+ 	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords}, {});
+@@ -4380,6 +5156,9 @@ static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
+ 	if (acb == nullptr || size_in_dwords == 0) {
+ 		return;
+ 	}
++	if (SubmitStatsEnabled()) [[unlikely]] {
++		NoteSubmit(true, size_in_dwords);
++	}
+ 
+ 	for (uint32_t i = 0; i < std::min<uint32_t>(size_in_dwords, 8); i++) {
+ 		AgcTrace("\t acb[%u] = 0x%08" PRIx32 "\n", i, acb[i]);
 diff --git a/src/libs/agc.h b/src/libs/agc.h
 index ac4337c9..3534fe51 100644
 --- a/src/libs/agc.h

@@ -37,6 +37,11 @@ STOPS = {
               | BIT["pipeline create"] | BIT["buffer create"],
     "images": BIT["image create"] | BIT["image upload"] | BIT["pipeline create"],
 }
+# Without the mirror: today's buffer cache, with memo lookups and stream copies made per recorder (the
+# relaxed tracker queries are lock-free, each recorder gets its own stream ring); buffer syncs (uploads that
+# change shared tracker state) and written bindings stop the chunk too.
+STOPS["nomirror"] = STOPS["strict"] | BIT["buffer sync"] | BIT["written"]
+STOPS["nomirror-images"] = STOPS["images"] | BIT["buffer sync"] | BIT["written"] | BIT["buffer create"]
 DRAW, DISPATCH, SOFT, HARD, IGNORE = range(5)
 
 
@@ -146,6 +151,8 @@ def main():
     parser.add_argument("--skip-s", type=float, default=0.0)
     # Frames analysed: every k-th, at most this many (the replay is pure Python).
     parser.add_argument("--max-frames", type=int, default=400)
+    parser.add_argument("--stops", default="strict,images", help="comma-separated stop sets")
+    parser.add_argument("--splits", default="hard,soft", help="comma-separated: hard, soft")
     args = parser.parse_args()
     folder = pathlib.Path(args.capture)
     records, names = read_trace(folder)
@@ -180,8 +187,8 @@ def main():
     print("work ops with the event: " + ", ".join(f"{EVENTS[i]} {100.0 * ev_ops[i] / max(work_ops, 1):.1f}%"
                                                 for i in range(len(EVENTS)) if ev_ops[i]))
 
-    for split in ("hard", "soft"):
-        for stop in ("strict", "images"):
+    for split in args.splits.split(","):
+        for stop in args.stops.split(","):
             print(f"\n== runs cut at {split} points, stops: {stop}, min run {args.min_run}, "
                   f"overhead {args.overhead_us:.0f} us")
             print("recorders  factor  ops ms (med)  wall ms med   p95   chunks/f  stopped")

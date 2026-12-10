@@ -25,17 +25,6 @@ Expected gain: <estimate, scene>
 
 ## Open
 
-### Sequencer and recorder threads spin most of their time (~1.5 cores)
-Status: Open
-Found: 2026-12-10, wide-shot capture cap-20261210-130914 (`thread-samples*.csv`, release DLL)
-Issue: CpSequencer uses 19.1 and the CP recorder 17.3 of 20 CPU-seconds, ~57 % and ~65 % of their samples in
-`Sequencer::WaitSlow` and `Ring::WaitPublished`. With the CP, two draw-prep workers at ~76 % and four at ~28 %, ~7
-cores are busy on a 6-core / 12-thread CPU, so spinners can share a physical core with the CP thread.
-Proposed fix: spin briefly, then block on an event (WaitOnAddress); or fold into the command-processor rework
-(`docs/command-processor-rework.md`), whose recorders replace these threads.
-Expected gain: unknown; frees ~1.5 cores and the CP's SMT sibling. Measure CP commit ms a frame with the waits
-blocking.
-
 ### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
 Status: Open
 Found: 2026-12-09, CP sampler on the census DLL, menu, tables on (hybrid-run527, `cp_profile.py --inline`)
@@ -122,4 +111,14 @@ Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-p
 
 ## Dropped
 
-(none yet)
+### Sequencer and recorder threads spin most of their time (~1.5 cores)
+Status: Dropped (2026-12-10)
+Found: 2026-12-10, wide-shot capture cap-20261210-130914 (`thread-samples*.csv`, release DLL)
+Issue: CpSequencer uses 19.1 and the CP recorder 17.3 of 20 CPU-seconds, ~57 % and ~65 % of their samples in
+`Sequencer::WaitSlow` and `Ring::WaitPublished`.
+Proposed fix: spin briefly, then block (shorter spin limits).
+Why dropped: menu A/B, alternating runs (hybrid-run530/532 defaults, 531/533 with `KYTY_CP_SEQ_SPIN_US=10
+KYTY_CP_RECORDER_SPIN_US=5 KYTY_DRAW_PREP_SPIN_US=2 KYTY_DRAW_PREP_COLD_SPIN_US=1`), last 40 s: process CPU
+6.27 / 6.52 vs 6.19 / 6.28 cores (no real saving: parked threads wake often), game frame p95 18.4 / 18.6 vs
+20.0 / 19.7 ms, double-vblank frames 8 / 12 vs 67 / 45. Spinning is what keeps the hand-offs fast; the threads go
+away only with the command-processor rework's recorders (`docs/command-processor-rework.md`).

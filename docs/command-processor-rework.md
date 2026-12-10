@@ -160,6 +160,62 @@ would run into the CPU's total throughput before 60 fps in the wide shot. The re
    (`KYTY_CP_SEQ_SPIN_US` 200, `KYTY_CP_RECORDER_SPIN_US` 30, `KYTY_DRAW_PREP_SPIN_US` 10) are a settings A/B.
 
 Order: Part A (mirror) -> GPU-resolved buffer descriptors -> Part B (parallel recording), each measured.
+(Superseded by the next section: Part A does not pay without write announcements; Part B goes first.)
+
+## Part A measured: the mirror does not pay without write announcements (2026-12-10)
+
+Four measurements, menu:
+
+1. **Where the CPU-written data comes from** (`KYTY_STREAM_COPY_STATS=1`, now split by 1 GiB block,
+   hybrid-run534). Stream copies per frame: 3,991 (3.1 MB, ~450 distinct 4 KiB pages). By block: 0x2_0000_0000
+   (1.8 GB, mapped once, prot 0xf2) 3,123 copies, 158 pages; 0x13_8000_0000 (3 GB) 692 copies, 189 pages;
+   0x14_8000_0000 116 copies, 81 pages; the double-mapped ring block at 0x10_8000_0000 only 10. So the double
+   mapping was not the obstacle.
+2. **The mappings' protections** (Kyty's `MapDirectMemory`, now one "DirectMap" line each on stdout): every GPU
+   block is CPU read-write and GPU read-write (prot 0xf2; 0x33 for the aliased view and a 2 MB block); two blocks
+   are GPU no-access (0x16_c000_0000 128 MB, 0x17_0000_0000 12 MB). Little memory is GPU-only by label.
+3. **Write-watch cost** (`tools/writewatch_bench.cpp`, private `MEM_WRITE_WATCH` memory, 10 GiB reserved, 4 GiB
+   touched): one `GetWriteWatch` take with reset over everything costs 5.0 ms (64 MiB windows) to 7.3 ms (4 MiB
+   windows), ~1 µs per resident MiB; over 30 known 4 MiB windows 0.12 ms. The first write to a watched page
+   after a take costs ~0.6 µs (a protection fault in Kyty: 30-80 µs). Guest memory is also a section here
+   (Kyty's `GuestBackingStore`, `CreateFileMappingA` + `MapViewOfFile3`, plus a whole-backing writable alias),
+   so write-watch would mean private memory without that alias.
+4. **How often CPU writes must reach the GPU** (`KYTY_SUBMIT_STATS=1`, hybrid-run535): ~2,720 graphics
+   submissions a second, ~45 a frame, 12 KiB each. A mirror must have each submission's CPU writes in it
+   before the submission runs. Per submission: a write-watch take of the right windows (~0.12 ms x 45 = 5.4 ms a
+   frame) or protection faults on ~450 ring pages a frame (the hot-pages lesson); re-uploading the ~450 volatile
+   pages each time is ~80 MB a frame. Today's per-binding stream copies (3.1 MB a frame, ~110 ns each) are
+   cheaper than any of these.
+
+Kyty's own coherence traffic is small (menu, cap-20261210-134218 counters, per frame): 22 guest write faults,
+~1,490 pages unprotected and protected again, 13.6 buffer uploads of 4.4 MB, plus the stream copies. The cost
+is the per-binding decision path, not the detection. A mirror becomes worth it only with LarpCity's model: the
+game's own allocator announces its writes (a `host/` hook on MLB's constant rings), so nothing is detected.
+That stays a later step, after the allocator is found.
+
+## Gate 1 without the mirror: parallel recording on today's buffer cache (2026-12-10, hybrid-run536)
+
+The trace's "buffer sync" event fired on every `SynchronizeBuffer` call, including the lock-free read-only
+check that uploads nothing; it now fires only past that check (12.6 % of ops -> 3.8 %). New menu trace
+(cap-20261210-140824, 196 frames), `run_trace_schedule.py --stops strict,nomirror --splits hard`:
+
+| Recorders | strict (buffer events private) | nomirror (real uploads and written bindings stop a chunk) |
+|---|---|---|
+| 1 (today) | ops 14.2 ms, wall 16.8 / 20.8 | same |
+| 2 | 9.6 ms, wall 12.3 / 14.7 | 12.4 ms, wall 15.0 / 18.6 |
+| 4 | 7.6 ms, wall 10.2 / 12.3 | 10.7 ms, wall 13.2 / 16.5 |
+| 6 | 6.8 ms, wall 9.4 / 11.1 | 10.1 ms, wall 12.3 / 15.7 |
+
+So Part B is worth building without the mirror: -25 % of the CP's op time with 4 recorders when uploads stay
+serial, -47 % when they are handled on the recorders too (an upload must reach the GPU before every earlier
+chunk's reads in GPU order, so a recorder cannot just clear the dirty state: uploads are hoisted to the start
+of the run from the draw-prep binding plans, or logged per chunk). The menu has only 55 % of its op time in
+runs of 64+ ops; the wide shot ~82 %, so its gain is larger. Part B is the same thing as
+`docs/parallel-commit.md` stage 5a ("commit workers for pure ops"), whose groundwork (stages 1-4: worker-readable
+memo and tracker, worker stream copies and hits, fragments, chunk edges, image logs, dispatch plans, written
+probes) is built; 5a itself is not. The draw-prep threads become the commit workers, so no threads are added.
+
+Next: build stage 5a behind a switch with a verify mode; then hoisted uploads.
 
 ## Gates (each a measurement, before the next build)
 
