@@ -30,6 +30,10 @@ do not.
   Otherwise commit when asked. Never push unasked.
 - Big gains first: go after what keeps the game from a stable 60 fps and drops heavy scenes to 10-15 fps
   (multi-millisecond and spike costs) before micro-costs of a few microseconds per call.
+- Never guess how long an implementation will take ("days", "weeks", "multi-week build") and never stop, pause or
+  hand an implementation back to the user because it looks long or large. Size is not a reason to stop: once a
+  plan is chosen, build it step by step (switch, verify mode, measurement) until it is done or the evidence says
+  it does not pay. Describe work by its steps and risks, not by an estimated duration.
 - Always write and edit files with the Edit and Write tools, never with shell or Python scripts (heredocs, sed,
   `open().write()`). Scripts passed through the shell turn `\n` inside C/C++ string literals into real newlines
   and break the build. Read the file first, then Edit; the Edit tool keeps the file's CRLF line endings.
