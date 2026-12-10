@@ -193,6 +193,16 @@ is the per-binding decision path, not the detection. A mirror becomes worth it o
 game's own allocator announces its writes (a `host/` hook on MLB's constant rings), so nothing is detected.
 That stays a later step, after the allocator is found.
 
+What the announcements would have to cover (hybrid-run538, menu, `StreamCopyWindow` lines: the copied pages of
+six consecutive frames as runs):
+- **Double-buffered frame heaps, ~280 pages a frame:** 0x2_0af6_3000-0x2_0b0x_xxxx and 0x2_0cd6_3000-0x2_0ce5_xxxx
+  alternate frame by frame (30 MB apart), as do 0x13_8641_8000.. and 0x13_8741_8000.. (16 MB apart). A linear
+  per-frame allocator, reset each frame: the natural hook point.
+- **~350 fixed pages rewritten in place every frame:** the same addresses each frame, scattered over
+  0x13_86.. -0x13_b7.., 0x14_8b.. -0x14_9c.., 0x2_4b0e.., 0x13_d3.. and 11 single pages at 0x10_834f.. -0x10_83a8..
+  (the double-mapped view). Persistent buffers updated where they live; no allocator call names those writes,
+  so they would need write-watch over their (known, fixed) windows or per-submission compares.
+
 ## Gate 1 without the mirror: parallel recording on today's buffer cache (2026-12-10, hybrid-run536)
 
 The trace's "buffer sync" event fired on every `SynchronizeBuffer` call, including the lock-free read-only
