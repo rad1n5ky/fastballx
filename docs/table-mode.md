@@ -278,6 +278,23 @@ Stages 1 + 3 together (census, start draw 10.59 -> 9.94 µs) removed the descrip
 draw is spread over many steps (buffers 2.06, emit 1.57, prepbind 1.35, commitbind 1.16, runrecord 1.10,
 programs 0.79, vtxidx 0.75). The largest is buffer resolution, stage 2's target.
 
+## Stage 2 groundwork: where buffer resolution goes (menu, stages 1 + 3 on)
+
+CP profile with line tables (hybrid-run511, census DLL, `KYTY_CP_SAMPLER=500`, `cp_profile.py --inline`): the
+CP is 95 % busy; draws 60 %, dispatches 20 %. No function above ~3 % self. Inclusive: RebindBuffers 15 %
+(ObtainReadBindingMemo 10.4 %, of which the memo slot's cache miss at the key check 1.9 %), CommitBindings 7.9 %,
+PrepareBindings 7.7 %, PrepareDrawRenderState 7.2 %, ReadyHead 6.9 % (3.2 % waiting for the draw-prep head),
+PrepareImageSet 6.3 % (ImageSetMembersHold 3.7 %), DrawRunRecordDraw 5.1 %, RefreshShaders 4.8 %, memcpy 5.6 %
+(guest backing reads for stream copies, shader-data vector copies and compares in UploadShaderData).
+
+Memo outcomes (`KYTY_BINDING_MEMO_STATS`, ~17,500 read lookups a frame, draws and dispatches): hits 64.6 %
+(stream 31.9, cached 32.7); misses other-key 14.5, signature 12.7, guard 5.1, epoch 3.1. With
+`KYTY_BINDING_MEMO_BITS=18` (hybrid-run513-516, alternating) other-key falls to 3.5 % but signature misses rise to
+21 %: the colliding keys were mostly ranges the CPU had rewritten anyway. Hits +2 %, frame time within noise. The
+misses are CPU-written constants (`KYTY_STREAM_COPY_STATS`: ~3,600 stream copies a frame, 2.9 MB, 80 % of them
+<= 256 bytes, ~700 ranges copied twice in a frame); a copy is needed for each, so a resolve cache's ceiling is the
+hit path plus the miss overhead around the copy (~1 ms a frame in the menu), not the whole 2 µs a draw.
+
 ## Risks
 
 - **Shader cache:** table variants are new SPIR-V; the first start after each stage recompiles them (the
