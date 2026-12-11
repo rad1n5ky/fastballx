@@ -46,6 +46,17 @@ GPU work writes the pages and why the eager readback (`KYTY_READBACK_EAGER_WRITE
 these reads from published bytes, or make the eager copy publish them after their writer completes.
 Expected gain: the 24 ms reads alone make one 2-vblank frame every 1-2 s in the idle pitching scene; removing the
 waits removes most fault-handler spikes (p95 frame time in the captures 22-27 ms against a 16.7 ms median).
+Result 1 (hybrid-run589, the verify and watch run): compute shader `0x9a088ba48cbe3047` writes `0x13b0b81000` +0x30
+(`ForEachWrittenUploadRange`); the game writes `+0x1010` itself (`+0x17b737f`). Serving published bytes would be
+wrong: they are stale every time (served `ac13f1b7`, waited `3d3da3a4` = 0.046).
+Result 2 (hybrid-run590, `KYTY_READBACK_EAGER_IDLE_FRAMES=100000`): no change, 8 reads of ~24 ms as before, not
+kept. Each read comes right after a GPU marking of the range (8 markings, 8 read faults), before the writer has run
+on the GPU, so no eager copy can be ready. The wait is the writer's GPU latency: the dispatch sits behind ~1.5
+frames of queued work.
+Next: find whether the game orders the read after that compute (a label or EOP wait; with `KYTY_LABEL_MODE=split`
+the label may pass before the GPU ran it). If it does, the fix is latency: submit such a writer at once (as
+`KYTY_READBACK_EAGER_FLUSHES` does for GPU-thread readers), or run it on a separate queue. If it does not, the game
+expects to read whatever is in memory, and the guest bytes (`ac13f1b7`) are what a PS5 would show.
 
 ### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
 Status: Open
