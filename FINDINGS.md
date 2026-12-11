@@ -67,6 +67,14 @@ instead; without EOP-ahead DrawSync itself would wait as long. Numbers: 30 reads
 (`gpu = waittick - 1`), so the one submission holding the writer takes ~23.7 ms of GPU time by itself, more than a
 whole normal gameplay frame (median 16.7 ms). So these burst frames carry heavy extra GPU work before the colour
 compute (a guess: probe or environment re-rendering whose average colour this compute produces).
+When: one burst after every pitch (`ATT_SCREEN: Pitch thrown.` -> `Gameplay_ready`, 7 of 7 pitches), not at
+`Batter walkup.`; the ported walk-up fix (`walkup_light`) is in the hybrid's exe (`0x18f2d15 call 0x18f2471`) and
+the walk-up freezes are gone. Per-element call `0x1bee720` is ELF `0x17ee720` (ELF = runtime - 0x400000), inside
+the lighting manager's code (request `0x17ed160`, runner `0x17fdf40`), so this is lighting work after each play,
+not the forced bake. Why Fastball never saw it: its frames already run game, GPU replay and GPU tail in series
+(`docs/frame-rate.md` there), so a mid-frame DrawSync only splits GPU time it waited for anyway. The hybrid
+overlaps a frame's game code with the previous frame's GPU work (`KYTY_EOP_AHEAD`); a mid-frame DrawSync cancels
+that overlap, so those 4 frames cost game time plus GPU time (~53 ms apart instead of ~17).
 Next: a gameplay capture with GPU time per pass in every frame (`KYTY_CAPTURE_GPU_OPS_FRAMES=60
 KYTY_CAPTURE_GPU_OPS_PERIOD=0.1 KYTY_GPU_OP_PROFILE_STAMPS=passes`) to name the work in that submission and see
 whether it is GPU cost to cut (the real fix) or a wait inside the GPU queue.
