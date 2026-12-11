@@ -31,9 +31,14 @@ Found: 2026-12-11, menu smoke runs, `KYTY_PACE_LOG`, last 45 s (hybrid-run568 vs
 Issue: with `KYTY_DRAW_PREP_WORKERS=6` (the default) the game frame was median 17.06 / p95 20.37 ms; with 3 it was
 16.65 / 18.67 ms (one run each). The menu capture shows the Kyty threads plus the game's using ~6.4 cores of the
 6-core / 12-thread CPU, so extra spinning workers share cores through SMT with the CP, sequencer and recorder.
-Proposed fix: measure 2/3/4/6 workers in the menu and in the tutorial gameplay (alternating runs, several each);
-set the default in `hybrid-env.cmd` to the best, or size it from the core count.
-Expected gain: ~0.4 ms median and ~1.7 ms p95 a frame in the menu; gameplay unknown.
+Menu, two alternating rounds (hybrid-run574 to run581, game frame median / p95 ms): 6 workers 16.77 / 19.64 and
+16.78 / 19.29; 4 workers 16.73 / 19.61 and 16.69 / 18.81; **3 workers 16.68 / 18.57 and 16.68 / 18.80**; 2 workers
+16.87 / 19.52 and 17.03 / 19.97. With 3, present p99 stayed at 17.1-17.3 ms (no 2-vblank frames in the top 1 %);
+with 6 it was 33 ms.
+Proposed fix: measure 3 against 6 in the tutorial gameplay (`GAMEPLAY_FOR=70`, alternating, two each; it needs the
+player to start the pitch). If gameplay agrees, set `KYTY_DRAW_PREP_WORKERS=3` in `tools/hybrid-env.cmd` (Kyty's
+built-in default is 6, `drawPrep.cpp`), or size it from the core count.
+Expected gain: menu p95 -0.5 to -0.8 ms, fewer 2-vblank frames; median about -0.1 ms. Gameplay unknown.
 
 ### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
 Status: Open
