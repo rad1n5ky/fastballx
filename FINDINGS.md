@@ -25,6 +25,28 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Gameplay spikes: game reads of GPU-written values wait for the whole GPU queue (~24 ms each)
+Status: Open
+Found: 2026-12-11, gameplay captures cap-20261211-161730 / -161905 (`cp-frames.csv`: frames with ~24 ms of
+fault-handler time from 9-12 faults, CP idle, 2 vblanks), fault map run hybrid-run588 (`KYTY_FAULT_MAP=1`,
+5 s windows, tutorial pitch, idle)
+Issue: three game read sites fault on GPU-owned pages and wait until the GPU has finished the work queued before
+them:
+- `mlb26.exe+0x17b76c4`, `vmovss (%rax,%rcx),%xmm0` (one float through a 48-bit pointer at `+0x34/+0x38` of a
+  struct, compared with a constant), page `0x13b0b81000`: 23.8-24.1 ms every time, in 10 of 16 windows.
+- `+0x2230150`, `vmovups (%rcx),%ymm0` (a 64-byte copy), `0x13b7b…-0x13b7c…`: 6-15 ms each.
+- `+0x186b695`, the half-float arrays known since 2026-12-03 (`0x2496…`): 1-17 ms each.
+Write faults also wait for flushes: 250-380 µs per fault on average in the slow windows (68-377 µs of it "flush").
+The near-constant 24 ms matches the GPU backlog (about 1.5 frames queued). On a PS5 such a read sees whatever is
+in memory at that moment, without waiting.
+Proposed fix: first a gameplay run with `ASTROHYBRID_GUEST_LOAD_FAULTS=1 KYTY_READ_FAULT_PUBLISHED=verify
+KYTY_GPU_WRITE_WATCH=0x13b0b81000,0x13b7c10000`. It shows whether the last published bytes equal the waited ones
+for these reads (the 2026-12-03 verify found differences only in 2-byte reads of the half-float arrays), and which
+GPU work writes the pages and why the eager readback (`KYTY_READBACK_EAGER_WRITES`) misses them. Then either serve
+these reads from published bytes, or make the eager copy publish them after their writer completes.
+Expected gain: the 24 ms reads alone make one 2-vblank frame every 1-2 s in the idle pitching scene; removing the
+waits removes most fault-handler spikes (p95 frame time in the captures 22-27 ms against a 16.7 ms median).
+
 ### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
 Status: Open
 Found: 2026-12-09, CP sampler on the census DLL, menu, tables on (hybrid-run527, `cp_profile.py --inline`)
