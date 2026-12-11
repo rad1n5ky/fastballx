@@ -75,6 +75,21 @@ not the forced bake. Why Fastball never saw it: its frames already run game, GPU
 (`docs/frame-rate.md` there), so a mid-frame DrawSync only splits GPU time it waited for anyway. The hybrid
 overlaps a frame's game code with the previous frame's GPU work (`KYTY_EOP_AHEAD`); a mid-frame DrawSync cancels
 that overlap, so those 4 frames cost game time plus GPU time (~53 ms apart instead of ~17).
+Result 4 (cap-20261211-165957, hybrid-run592, GPU time per pass in every frame, `tools/gpuops_ticks.py`): the
+waited tick is not frame work. It holds only 15-26 dispatches, no draws, and 23.4-23.8 ms of its GPU time is the
+writer itself, cs `0x9a088ba48cbe3047`, 7 dispatches per burst frame with grids of 128x128, 256x256 and 512x512
+workgroups: 0.49, 1.94 and 7.72 ms, ~29.5 ns per workgroup. The shader (`progcache.py extract`, spirv-cross from
+RenderDoc's `plugins/spirv`): 8x8 workgroup = one guest wave64; each lane reads a texel, masks it with a second
+image, converts linear to sRGB and stores it to LDS; lane 0 then sums the 64 entries in a 64-iteration loop and
+adds 5 values to the result with global atomics (the colour average for the CPU). Translated with split waves
+(`KYTY_WAVE64_WARPS=1`, one guest lane per host thread, two 32-wide warps), every iteration's loop decision is a
+cross-warp ballot through LDS: ~2 workgroup barriers per iteration, ~130 per workgroup, ~6 more ballots around it.
+On the PS5 it is one hardware wave and the loop needs no synchronization. Kyty's own comment on
+`KYTY_WAVE64_WARPS_SKIP` names this cost ("a branchy program pays a workgroup barrier for every wave-wide decision
+when split").
+Next: A/B with `KYTY_WAVE64_WARPS_SKIP=9a088ba48cbe3047` (two lanes per thread, native subgroup ballots) in the same
+capture setup; compare µs per workgroup of this shader and the read waits. If it pays, make the choice generic in
+the recompiler: keep a program unsplit when a wave-wide decision sits inside a loop (no hash list).
 Next: a gameplay capture with GPU time per pass in every frame (`KYTY_CAPTURE_GPU_OPS_FRAMES=60
 KYTY_CAPTURE_GPU_OPS_PERIOD=0.1 KYTY_GPU_OP_PROFILE_STAMPS=passes`) to name the work in that submission and see
 whether it is GPU cost to cut (the real fix) or a wait inside the GPU queue.
