@@ -936,6 +936,56 @@ Steps, each with a switch and a verify mode, in this order:
 4. **Uploads on the workers** (hoisted to the run's start from the binding plans), if step 3's stop reasons say
    so.
 
+## Stage 5 census: every reason a worker stops (2026-12-10, hybrid-run539, run541, run542)
+
+Gate 1 counted only cache events, so its ceiling was optimistic. The op trace (`KYTY_RUN_TRACE`) now has five more
+events (Kyty `drawPrep/runStats.h`). Each is counted only when it happens for real:
+
+- **direct window**: the recorder drained for a native handle.
+- **submit**: a submission inside the op.
+- **gpu wait**: a CPU wait on the GPU or the recorder. A scheduler `Wait` on a tick that is already done does not
+  count: the stream rings call it for every tick they pass. A `WaitRecorded` counts only when it blocks.
+- **defer**: a deferred operation queued.
+- **written epoch**: a written binding answered by the written-epoch memo, with its GPU-write marks.
+
+`tools/run_trace_schedule.py` adds stop sets for them:
+
+| Stop set | What stops a chunk |
+|---|---|
+| `worker` | `nomirror` + direct window, submit, gpu wait |
+| `worker-strict` | `worker` + defer, written epoch |
+| `none` | nothing (the ceiling) |
+| `set~event~...` | a set with those events removed |
+
+`KYTY_RUN_STOP_STACKS=<prefix>` writes the call stack of each stop event in a work op to
+`<prefix>-<event>.txt`, for `tools/cp_profile.py`.
+
+Menu, cap-20261210-201822, 4 recorders, runs of 32+ ops (the CP's op time today is 15.5 ms a frame: 1206 draws
+10.5 ms, 2084 dispatches 4.0 ms):
+
+| Stop set | Hard cuts, op ms | Soft cuts, op ms |
+|---|---|---|
+| `worker` | 11.6 (-25 %) | 10.9 (-30 %) |
+| `worker-strict` | 12.3 | 11.2 |
+| `worker-strict` without written epoch, written, buffer sync | 10.0 (-36 %) | 9.2 (-40 %) |
+| `none` | 7.6 (-51 %) | 8.6 |
+
+Where the stops come from (stacks of run542):
+
+- **Draws**: 7 % stop, holding 19 % of draw time. The causes are render-target and texture lookups
+  (`FindTargetImage`, `ResolveRender*Target`; image find 4.9 %) and layout changes (4.6 %), at target changes.
+  Nearly every draw has a memo miss and a stream copy (95 %), which a worker does with its own stream ring.
+- **Dispatches**: 11 % stop, holding 43 % of dispatch time. The causes are written storage buffers (written epoch
+  6.0 %, written 2.3 %, all from `NativeStorageBuffer`) and storage-buffer syncs (5.2 %, `ObtainBufferNow` ->
+  `SynchronizeBuffer`).
+- **Real GPU waits inside work ops**: none.
+- **Submits (0.3 %)**: from `CommandProcessor::BufferFlush`.
+- **Direct windows**: from MSAA resolves (`Image::Resolve`); defers from `TileManager::DeferRelease`. Both are rare.
+
+So the GPU-write marks (logged per chunk, 5b's `WriteTickLog`) and the storage-buffer syncs (step 4) are the two
+stops worth moving onto the workers: together -36 to -40 % of the CP's op time in the menu, against -25 to -30 %
+without them. The wide shot keeps more of its op time in long runs.
+
 ## Alternative kept in view
 
 The mirror bindings of A1 (big-gains-plan.md) would delete most of the buffer-cache work instead of spreading it.

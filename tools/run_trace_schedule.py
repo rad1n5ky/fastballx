@@ -30,7 +30,8 @@ import struct
 import sys
 
 EVENTS = ["memo miss", "stream copy", "buffer sync", "written", "buffer create", "image find",
-          "image create", "image upload", "layout change", "pipeline create"]
+          "image create", "image upload", "layout change", "pipeline create", "direct window", "submit",
+          "gpu wait", "defer", "written epoch"]
 BIT = {name: 1 << i for i, name in enumerate(EVENTS)}
 STOPS = {
     "strict": BIT["image find"] | BIT["image create"] | BIT["image upload"] | BIT["layout change"]
@@ -42,6 +43,22 @@ STOPS = {
 # change shared tracker state) and written bindings stop the chunk too.
 STOPS["nomirror"] = STOPS["strict"] | BIT["buffer sync"] | BIT["written"]
 STOPS["nomirror-images"] = STOPS["images"] | BIT["buffer sync"] | BIT["written"] | BIT["buffer create"]
+# Stage 5 census (traces from 2026-12-11 on): a commit worker with its own fragment also stops at a recorder
+# drain for a native handle, a submission and a CPU wait inside the op. "worker-strict" adds deferred
+# operations and written-epoch hits (GPU-write marks), which a chunk could otherwise log for the splice.
+STOPS["worker"] = STOPS["nomirror"] | BIT["direct window"] | BIT["submit"] | BIT["gpu wait"]
+STOPS["worker-strict"] = STOPS["worker"] | BIT["defer"] | BIT["written epoch"]
+# The ceiling: no op stops a chunk (only the run structure and the chunk overhead limit the gain).
+STOPS["none"] = 0
+
+
+def stop_mask(spec):
+    """A stop set by name, optionally minus events: "worker~buffer sync~image find"."""
+    base, *removed = spec.split("~")
+    mask = STOPS[base]
+    for name in removed:
+        mask &= ~BIT[name]
+    return mask
 DRAW, DISPATCH, SOFT, HARD, IGNORE = range(5)
 
 
@@ -151,7 +168,8 @@ def main():
     parser.add_argument("--skip-s", type=float, default=0.0)
     # Frames analysed: every k-th, at most this many (the replay is pure Python).
     parser.add_argument("--max-frames", type=int, default=400)
-    parser.add_argument("--stops", default="strict,images", help="comma-separated stop sets")
+    parser.add_argument("--stops", default="strict,images",
+                        help="comma-separated stop sets; \"set~event~event\" removes events from a set")
     parser.add_argument("--splits", default="hard,soft", help="comma-separated: hard, soft")
     args = parser.parse_args()
     folder = pathlib.Path(args.capture)
@@ -194,7 +212,7 @@ def main():
             print("recorders  factor  ops ms (med)  wall ms med   p95   chunks/f  stopped")
             for factor in (1.0, 0.7):
                 for r in range(1, args.recorders + 1):
-                    res, chunks, stopped, long_share = analyse(frames, split, STOPS[stop], r, args.min_run,
+                    res, chunks, stopped, long_share = analyse(frames, split, stop_mask(stop), r, args.min_run,
                                                                args.overhead_us * 1000, factor)
                     new_ops = [w - (wall - ops) for wall, ops, w in res]
                     print(f"{r:9d}  {factor:6.1f}  {ms(new_ops, 50):12.2f}  {ms([x[2] for x in res], 50):11.2f} "
