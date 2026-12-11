@@ -53,10 +53,23 @@ Result 2 (hybrid-run590, `KYTY_READBACK_EAGER_IDLE_FRAMES=100000`): no change, 8
 kept. Each read comes right after a GPU marking of the range (8 markings, 8 read faults), before the writer has run
 on the GPU, so no eager copy can be ready. The wait is the writer's GPU latency: the dispatch sits behind ~1.5
 frames of queued work.
-Next: find whether the game orders the read after that compute (a label or EOP wait; with `KYTY_LABEL_MODE=split`
-the label may pass before the GPU ran it). If it does, the fix is latency: submit such a writer at once (as
-`KYTY_READBACK_EAGER_FLUSHES` does for GPU-thread readers), or run it on a separate queue. If it does not, the game
-expects to read whatever is in memory, and the guest bytes (`ac13f1b7`) are what a PS5 would show.
+Result 3 (the game's code, and hybrid-run591 with `KYTY_READ_FAULT_DIAG=0x13b0b81000`): the read is ordered. The
+caller (`0x26a23d0` in the relinked exe) records a compute per element of a list (`0x1bee720`, with the struct's
+GPU address), submits (`0xb699e0(2)` -> `0xb66490`), then calls the game's DrawSync (`0xb69f30(0)`, profiler name
+"DrawSync": waits until a completed-frames counter reaches the submitted count; a game thread fills that counter
+from the label at `*[0x3ab00b8]` after each event-queue wake, 25 ms timeout), and only then reads the colour
+(`0x1ba76a0`: linear <-> sRGB conversions, stored into an object's `+0x210` with dirty flag `0x20`). The label is
+MLB's per-frame end-of-pipe label `0x20a4ca490`, which `KYTY_EOP_AHEAD=1` raises once the CP has recorded the
+submission (one ahead of the GPU at most), so DrawSync returns before the GPU ran the writer and the read waits
+instead; without EOP-ahead DrawSync itself would wait as long. Numbers: 30 reads in 70 s of gameplay, in bursts of
+4 consecutive frames every 7-15 s (frames ~53 ms apart during a burst), each waiting 23.3-24.1 ms, all of it
+"gpu" (the GPU completing the writer's tick): at each fault the GPU had completed the tick before the writer's
+(`gpu = waittick - 1`), so the one submission holding the writer takes ~23.7 ms of GPU time by itself, more than a
+whole normal gameplay frame (median 16.7 ms). So these burst frames carry heavy extra GPU work before the colour
+compute (a guess: probe or environment re-rendering whose average colour this compute produces).
+Next: a gameplay capture with GPU time per pass in every frame (`KYTY_CAPTURE_GPU_OPS_FRAMES=60
+KYTY_CAPTURE_GPU_OPS_PERIOD=0.1 KYTY_GPU_OP_PROFILE_STAMPS=passes`) to name the work in that submission and see
+whether it is GPU cost to cut (the real fix) or a wait inside the GPU queue.
 
 ### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
 Status: Open
