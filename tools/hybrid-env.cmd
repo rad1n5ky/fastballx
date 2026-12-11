@@ -49,6 +49,10 @@ if not defined KYTY_CP_PRIORITY set "KYTY_CP_PRIORITY=2"
 if not defined KYTY_DRAW_PREP_PRIORITY set "KYTY_DRAW_PREP_PRIORITY=2"
 if not defined KYTY_DRAW_PREP_SPIN_US set "KYTY_DRAW_PREP_SPIN_US=10"
 if not defined KYTY_DRAW_PREP_COLD_SPIN_US set "KYTY_DRAW_PREP_COLD_SPIN_US=5"
+rem Three draw-prep helpers instead of Kyty's six: on the 6-core dev PC six share cores with the command thread.
+rem Menu p95 18.6-18.8 ms vs 19.3-19.6 (2 rounds); gameplay capture: commit 5.22 vs 5.65 us a draw, head waits
+rem +0.28 ms, net about -0.4 ms of command thread a frame (FINDINGS.md).
+if not defined KYTY_DRAW_PREP_WORKERS set "KYTY_DRAW_PREP_WORKERS=3"
 set "FASTBALLX_PRIORITY=abovenormal"
 rem A deferred unprotect skips the region's host lock when its pages are already settled; texture binding
 rem memo of 32768 entries (common/astroHybrid.h).

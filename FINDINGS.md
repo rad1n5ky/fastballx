@@ -25,21 +25,6 @@ Expected gain: <estimate, scene>
 
 ## Open
 
-### Six draw-prep workers oversubscribe the 6-core CPU; three were faster in the menu
-Status: Open
-Found: 2026-12-11, menu smoke runs, `KYTY_PACE_LOG`, last 45 s (hybrid-run568 vs hybrid-run570)
-Issue: with `KYTY_DRAW_PREP_WORKERS=6` (the default) the game frame was median 17.06 / p95 20.37 ms; with 3 it was
-16.65 / 18.67 ms (one run each). The menu capture shows the Kyty threads plus the game's using ~6.4 cores of the
-6-core / 12-thread CPU, so extra spinning workers share cores through SMT with the CP, sequencer and recorder.
-Menu, two alternating rounds (hybrid-run574 to run581, game frame median / p95 ms): 6 workers 16.77 / 19.64 and
-16.78 / 19.29; 4 workers 16.73 / 19.61 and 16.69 / 18.81; **3 workers 16.68 / 18.57 and 16.68 / 18.80**; 2 workers
-16.87 / 19.52 and 17.03 / 19.97. With 3, present p99 stayed at 17.1-17.3 ms (no 2-vblank frames in the top 1 %);
-with 6 it was 33 ms.
-Proposed fix: measure 3 against 6 in the tutorial gameplay (`GAMEPLAY_FOR=70`, alternating, two each; it needs the
-player to start the pitch). If gameplay agrees, set `KYTY_DRAW_PREP_WORKERS=3` in `tools/hybrid-env.cmd` (Kyty's
-built-in default is 6, `drawPrep.cpp`), or size it from the core count.
-Expected gain: menu p95 -0.5 to -0.8 ms, fewer 2-vblank frames; median about -0.1 ms. Gameplay unknown.
-
 ### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
 Status: Open
 Found: 2026-12-09, CP sampler on the census DLL, menu, tables on (hybrid-run527, `cp_profile.py --inline`)
@@ -122,7 +107,20 @@ Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-p
 
 ## Fixed
 
-(none yet)
+### Six draw-prep workers oversubscribe the 6-core CPU
+Status: Fixed (2026-12-11, `KYTY_DRAW_PREP_WORKERS=3` in `tools/hybrid-env.cmd`, commit "perf: three draw-prep
+workers by default")
+Found: 2026-12-11, menu smoke runs (hybrid-run568 vs run570)
+Issue: the Kyty threads plus the game's use ~6.4 cores of the 6-core / 12-thread CPU; six spinning draw-prep workers
+share cores through SMT with the command thread, sequencer and recorder.
+Evidence: menu, two alternating rounds (hybrid-run574 to run581, game frame median / p95 ms): 6 workers
+16.77 / 19.64 and 16.78 / 19.29; 4 workers 16.73 / 19.61 and 16.69 / 18.81; 3 workers 16.68 / 18.57 and
+16.68 / 18.80; 2 workers 16.87 / 19.52 and 17.03 / 19.97. Present p99 17.1-17.3 ms with 3, 33 ms with 6.
+Gameplay frame times from separate runs vary with the scene more than with the setting (runs 582-585: p95 22.7
+and 26.9 with 6, 26.1 and 20.9 with 3), so gameplay was compared per draw instead (captures cap-20261211-161730
+and cap-20261211-161905, tutorial pitch, idle). With 3 workers, a draw commits in 5.22 µs (6 workers: 5.65 µs).
+The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.34 ms). Net: about 0.4 ms less
+command-thread time a frame.
 
 ## Dropped
 
