@@ -92,15 +92,24 @@ capture setup; compare µs per workgroup of this shader and the read waits. If i
 the recompiler: keep a program unsplit when a wave-wide decision sits inside a loop (no hash list).
 Result 5 (hybrid-run593, cap-20261211-170856, the skip): 29.5 -> 15.2 ns a workgroup (512x512 dispatch 7.72 ->
 3.99 ms, 256x256 1.94 -> 1.00 ms), read waits 23.3-24.1 -> 12.1-12.7 ms (34 reads, 8 pitches), burst frames ~53 ->
-~43 ms apart. Kept: `KYTY_WAVE64_WARPS_SKIP=9a088ba48cbe3047` in `tools/hybrid-env.cmd`. The "loops with wave
+~43 ms apart. Kept at first as `KYTY_WAVE64_WARPS_SKIP=9a088ba48cbe3047` (replaced by Result 6). The "loops with wave
 decisions" rule would be wrong: `17052baf`, the shader split waves made 2.8x faster, has 110 of its 211 barriers
 inside loops too; it runs 18 workgroups (GPU underfilled, split doubles its parallelism) where this one runs
 16k-262k (GPU full, barriers are pure cost). A generic rule must choose per dispatch by workgroup count (two
-compiled variants). Still open: the remaining ~12 ms a burst frame, linear in workgroups at 15.2 ns each; suspect
-the 5 same-address global atomics per workgroup (each followed by a device-scope memory barrier), ~3 ns each.
-Next: a gameplay capture with GPU time per pass in every frame (`KYTY_CAPTURE_GPU_OPS_FRAMES=60
-KYTY_CAPTURE_GPU_OPS_PERIOD=0.1 KYTY_GPU_OP_PROFILE_STAMPS=passes`) to name the work in that submission and see
-whether it is GPU cost to cut (the real fix) or a wait inside the GPU queue.
+compiled variants).
+
+Result 6 (2026-12-11, the generic rule replaces the hash skip): a compute dispatch of at least
+`KYTY_WAVE64_WARPS_WIDE_GROUPS` workgroups (default 1024, 0 = off) is marked wide in its input info (own shader
+cache key); a wide dispatch of a shader whose split form has a workgroup barrier or a non-local wave branch inside
+a loop (strongly connected blocks of its control flow) compiles unsplit, narrow dispatches stay split. Menu run
+594: four shaders get the unsplit variant (9a088ba4, c9e1411b, e2b0a639, f7c13e41). Menu A/B (hybrid-run595 on,
+596 =0): e2b0a639, 4096 workgroups a dispatch, 156.5 -> 94.1 us a dispatch. Gameplay A/B, 8 pitches each
+(hybrid-run597 on, 598 =0, cap-20261211-172558 / -172755, `tools/gpuops_shaders.py`): 9a088ba4 29.70 -> 15.42 ns
+a workgroup, e2b0a639 133.8 -> 83.2 us a dispatch, the game's read waits median 23.9 -> 12.4 ms; no device loss.
+The capture's frame p95 was 24.5 (on) vs 22.5 ms (off), all of it one 2 s window of cs:0x6aff9a78 work (narrow,
+still split, same 43 us a dispatch in both runs, 57k vs 47k dispatches): scene content, not the rule.
+Still open: the remaining ~12 ms a burst frame, linear in workgroups at 15.4 ns each; suspect the 5 same-address
+global atomics per workgroup (each followed by a device-scope memory barrier), ~3 ns each.
 
 ### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
 Status: Open

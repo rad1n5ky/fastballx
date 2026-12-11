@@ -14873,7 +14873,7 @@ index a761344d..79de96d7 100644
  #if defined(_M_X64) || defined(__x86_64__)
  	return __rdtsc();
 diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
-index e207ee4e..3b8741c3 100644
+index e207ee4e..6266f09b 100644
 --- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
 +++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
 @@ -14,12 +14,15 @@
@@ -14892,7 +14892,15 @@ index e207ee4e..3b8741c3 100644
  #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
  #include "graphics/host_gpu/renderer/drawPrep/repeatTrace.h"
  #include "graphics/host_gpu/renderer/drawPrep/window.h"
-@@ -89,16 +92,7 @@ Failure FromReadFailure(ReadFailure failure) {
+@@ -27,6 +30,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/xframeReuse.h"
+ #include "graphics/host_gpu/renderer/image/textureCommon.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/shader/recompiler/CodegenOptions.h"
+ #include "graphics/shader/shader.h"
+ #include "graphics/shader/shaderCompiler.h"
+ #include "kernel/memory.h"
+@@ -89,16 +93,7 @@ Failure FromReadFailure(ReadFailure failure) {
  // The same decisions RenderExecutor makes from the command buffer's registers
  // (DrawHasActivePixelShader, RefreshShaders); the commit compares both.
  bool HasActivePixelShader(const RegisterSnapshot& registers) {
@@ -14910,7 +14918,7 @@ index e207ee4e..3b8741c3 100644
  }
  
  void TargetExportMapping(const HW::Context&                              ctx,
-@@ -154,6 +148,18 @@ Totals g_totals;
+@@ -154,6 +149,18 @@ Totals g_totals;
  
  } // namespace
  
@@ -14929,7 +14937,34 @@ index e207ee4e..3b8741c3 100644
  Totals& GetTotals() {
  	return g_totals;
  }
-@@ -788,6 +794,18 @@ static bool CertificateHolds(PreparedDraw& prepared, Failure& failure) {
+@@ -482,6 +489,26 @@ void MakeComputeInputInfo(const HW::ComputeShaderInfo& cs, const DispatchArgs& a
+ 			info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
+ 		}
+ 	}
++	// KYTY_WAVE64_WARPS_WIDE_GROUPS (FastballX; default 1024, 0 off): with split waves on, a dispatch
++	// of a one-wave (64-thread wave64) workgroup program with at least that many workgroups is wide:
++	// the GPU is full without the split's doubled parallelism, so a program whose split form would
++	// synchronize its halves inside a loop (a workgroup barrier every iteration) is compiled unsplit
++	// for it (Spirv::SplitWaveSyncInLoop). Narrow dispatches keep the split form, which is what makes
++	// a latency-bound dispatch of a few workgroups fast. 1024: an RTX 3060 Ti holds 38 SMs x 16
++	// workgroups. The after-pitch colour average (cs 0x9a088ba48cbe3047, 16k-262k workgroups) halved.
++	static const uint64_t wide_groups = [] {
++		const auto* value = EnvValue("KYTY_WAVE64_WARPS_WIDE_GROUPS");
++		return value != nullptr ? std::strtoull(value, nullptr, 0) : 1024ull;
++	}();
++	if (wide_groups != 0 && ShaderRecompiler::GetCodegenOptions().wave64_warps &&
++	    cs.cs_regs.wave_size == 64u &&
++	    std::max(cs.cs_regs.num_thread_x, 1u) * std::max(cs.cs_regs.num_thread_y, 1u) *
++	            std::max(cs.cs_regs.num_thread_z, 1u) ==
++	        64u) {
++		const auto groups = static_cast<uint64_t>(info.workgroup_counts[0]) * info.workgroup_counts[1] *
++		                    info.workgroup_counts[2];
++		info.wide_dispatch = groups >= wide_groups;
++	}
+ }
+ 
+ void PrepareDispatch(PipelineCache& pipeline_cache, const RegisterSnapshot& registers,
+@@ -788,6 +815,18 @@ static bool CertificateHolds(PreparedDraw& prepared, Failure& failure) {
  			case ValidateResult::Changed: return fail(Failure::CertChanged);
  		}
  	}
@@ -14948,7 +14983,7 @@ index e207ee4e..3b8741c3 100644
  	return true;
  }
  
-@@ -865,13 +883,18 @@ bool ValidateDispatch(PreparedDraw& prepared, const ShaderComputeInputInfo& inpu
+@@ -865,13 +904,18 @@ bool ValidateDispatch(PreparedDraw& prepared, const ShaderComputeInputInfo& inpu
  	return true;
  }
  
@@ -14968,7 +15003,7 @@ index e207ee4e..3b8741c3 100644
  }
  
  bool SamePrep(const PipelineCache::StagePrep& a, const PipelineCache::StagePrep& b) {
-@@ -1028,6 +1051,18 @@ struct Engine::Slot {
+@@ -1028,6 +1072,18 @@ struct Engine::Slot {
  	bool              run_parts_valid = false;
  };
  
@@ -14987,7 +15022,7 @@ index e207ee4e..3b8741c3 100644
  namespace {
  
  // After Prepare, on the preparing thread: the repeat trace's hashes of this draw's inputs, and the
-@@ -1060,6 +1095,10 @@ void HashForRepeatTrace(Engine::Slot& slot) {
+@@ -1060,6 +1116,10 @@ void HashForRepeatTrace(Engine::Slot& slot) {
  // After Prepare, on the preparing thread (KYTY_DRAW_PREP_BINDINGS): the slot's binding plan.
  void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context) {
  	if (slot.kind == DrawKind::Dispatch) {
@@ -14998,7 +15033,7 @@ index e207ee4e..3b8741c3 100644
  		return;
  	}
  	if (context.pipelines->PipelinePrefetchEnabled()) {
-@@ -1085,9 +1124,10 @@ void PrepareSlot(PipelineCache& pipeline_cache, Engine::Slot& slot, bool exact)
+@@ -1085,9 +1145,10 @@ void PrepareSlot(PipelineCache& pipeline_cache, Engine::Slot& slot, bool exact)
  }
  
  BindingPlanContext MakeBindingPlanContext(RenderContext& renderer) {
@@ -15011,7 +15046,7 @@ index e207ee4e..3b8741c3 100644
  }
  
  // The DrawPrep#k thread's number k (0 on other threads): its busy time is FrameWait
-@@ -1270,6 +1310,7 @@ Engine::Engine(RenderContext& renderer, std::function<void()> service_commands,
+@@ -1270,6 +1331,7 @@ Engine::Engine(RenderContext& renderer, std::function<void()> service_commands,
  
  Engine::~Engine() {
  	// Pending draws at teardown are dropped with the stream (shutdown only).
@@ -15019,7 +15054,7 @@ index e207ee4e..3b8741c3 100644
  	m_workers.reset();
  }
  
-@@ -1640,6 +1681,46 @@ uint64_t Engine::PublishDispatch(const DispatchArgs& args, const HW::Context& co
+@@ -1640,6 +1702,46 @@ uint64_t Engine::PublishDispatch(const DispatchArgs& args, const HW::Context& co
  	return position;
  }
  
@@ -15066,7 +15101,7 @@ index e207ee4e..3b8741c3 100644
  void Engine::ExecuteDispatch(uint64_t position, const std::function<void()>& dispatch) {
  	EXIT_IF(!GuestGpu::IsGpuThread());
  	EXIT_IF(m_workers == nullptr || m_workers->window.Empty() ||
-@@ -1648,12 +1729,25 @@ void Engine::ExecuteDispatch(uint64_t position, const std::function<void()>& dis
+@@ -1648,12 +1750,25 @@ void Engine::ExecuteDispatch(uint64_t position, const std::function<void()>& dis
  	auto& executor = m_renderer.GetRenderExecutor();
  	EXIT_IF(slot.kind != DrawKind::Dispatch);
  	executor.m_prepared_dispatch = &slot.prepared;
@@ -15092,7 +15127,7 @@ index e207ee4e..3b8741c3 100644
  	m_workers->window.Retire();
  }
  
-@@ -1797,7 +1891,575 @@ void PrintDrawPrepSummary() {
+@@ -1797,7 +1912,575 @@ void PrintDrawPrepSummary() {
  }
  } // namespace
  
@@ -25114,7 +25149,7 @@ index fbd5f40d..f84994c1 100644
  
  // A function an S_SWAPPC_B64 call jumps to, as the dispatch's user data gives it: `address` is the
 diff --git a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
-index 75a6cb82..7ed40ae9 100644
+index 75a6cb82..9375b96c 100644
 --- a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
 +++ b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
 @@ -15,8 +15,11 @@
@@ -25321,6 +25356,45 @@ index 75a6cb82..7ed40ae9 100644
  				probe.split_wave        = true;
  				probe.lane_count        = 1;
  				probe.wave_probe        = true;
+@@ -660,15 +791,36 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program,
+ 				EmitProgram(probe);
+ 			}
+ 			state.wave_local_branches = SplitWaveLocalBranches(program, sync_blocks);
++			// KYTY_WAVE64_WARPS_WIDE_GROUPS (FastballX): a dispatch wide enough to fill the GPU
++			// gains nothing from the split's doubled parallelism, and a program whose halves meet
++			// inside a loop pays a workgroup rendezvous on every pass there (the after-pitch colour
++			// average cs 0x9a088ba48cbe3047: ~130 barriers a workgroup, 2x slower split). Such a
++			// dispatch gets the program unsplit, two lanes per invocation as without split waves.
++			const bool wide       = input_info.compute != nullptr && input_info.compute->wide_dispatch;
++			const auto loop_syncs = wide ? SplitWaveSyncInLoop(program, sync_blocks,
++			                                                    state.wave_local_branches)
++			                             : size_t {0};
+ 			static const bool log = std::getenv("KYTY_WAVE64_WARPS_LOG") != nullptr;
+ 			if (log) {
+ 				size_t branches = 0;
+ 				for (const auto& info: program.block_info) {
+ 					branches += info.terminator.kind == CFG::TerminatorKind::ConditionalBranch ? 1u : 0u;
+ 				}
+-				std::printf("SplitWave CS %016" PRIx64 ": %zu of %zu branches half-local, %zu sync blocks\n",
++				std::printf("SplitWave CS %016" PRIx64 ": %zu of %zu branches half-local, %zu sync blocks%s\n",
+ 				            program.shader_hash, state.wave_local_branches.size(), branches,
+-				            sync_blocks.size());
++				            sync_blocks.size(),
++				            !wide            ? ""
++				            : loop_syncs != 0 ? ", wide dispatch, syncs in loops: unsplit"
++				                              : ", wide dispatch, no syncs in loops: split");
++				if (wide && loop_syncs != 0) {
++					std::printf("SplitWave CS %016" PRIx64 ": %zu loop blocks meet both halves\n",
++					            program.shader_hash, loop_syncs);
++				}
++			}
++			if (loop_syncs != 0) {
++				state.split_wave = false;
++				state.lane_count = 2;
++				state.wave_local_branches.clear();
+ 			}
+ 		}
+ 	}
 diff --git a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
 index a7791780..1491ea00 100644
 --- a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
@@ -25343,7 +25417,7 @@ index a7791780..1491ea00 100644
  } // namespace Libs::Graphics::ShaderRecompiler::Spirv
  
 diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
-index cd6e9720..bc1904d1 100644
+index cd6e9720..519ef155 100644
 --- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
 +++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
 @@ -165,6 +165,15 @@ uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mi
@@ -25395,6 +25469,105 @@ index cd6e9720..bc1904d1 100644
  	const auto kind = IR::DescriptorBindingForImage(image);
  	EXIT_IF(!kind.has_value());
  	if (array_index == 0u) {
+@@ -406,4 +441,98 @@ std::unordered_set<const IR::Block*> SplitWaveLocalBranches(
+ 	return result;
+ }
+ 
++size_t SplitWaveSyncInLoop(const IR::Program&                          program,
++                           const std::unordered_set<const IR::Block*>& sync_blocks,
++                           const std::unordered_set<const IR::Block*>& local_branches) {
++	// Blocks on a cycle of the CFG: members of a strongly connected component of two or more
++	// blocks, or blocks that branch to themselves (Tarjan's algorithm, iterative).
++	const auto& blocks = program.blocks;
++	const auto  count  = blocks.size();
++	if (count == 0 || program.block_info.size() != count) {
++		return 0;
++	}
++	std::unordered_map<const IR::Block*, size_t> index;
++	for (size_t block = 0; block < count; block++) {
++		index.emplace(blocks[block], block);
++	}
++	std::vector<std::vector<size_t>> successors(count);
++	for (size_t block = 0; block < count; block++) {
++		for (const auto* successor: blocks[block]->ImmSuccessors()) {
++			if (const auto found = index.find(successor); found != index.end()) {
++				successors[block].push_back(found->second);
++			}
++		}
++	}
++	constexpr auto                         none = SIZE_MAX;
++	std::vector<size_t>                    order(count, none);
++	std::vector<size_t>                    low(count, 0);
++	std::vector<bool>                      on_stack(count, false);
++	std::vector<bool>                      cyclic(count, false);
++	std::vector<size_t>                    component;
++	std::vector<std::pair<size_t, size_t>> frames;
++	size_t                                 next_order = 0;
++	for (size_t root = 0; root < count; root++) {
++		if (order[root] != none) {
++			continue;
++		}
++		order[root] = low[root] = next_order++;
++		component.push_back(root);
++		on_stack[root] = true;
++		frames.emplace_back(root, 0);
++		while (!frames.empty()) {
++			auto& [node, next] = frames.back();
++			if (next < successors[node].size()) {
++				const auto child = successors[node][next++];
++				if (child == node) {
++					cyclic[node] = true;
++				}
++				if (order[child] == none) {
++					order[child] = low[child] = next_order++;
++					component.push_back(child);
++					on_stack[child] = true;
++					frames.emplace_back(child, 0); // invalidates node/next: the loop re-reads them
++				} else if (on_stack[child]) {
++					low[node] = std::min(low[node], order[child]);
++				}
++				continue;
++			}
++			const auto finished = node;
++			frames.pop_back();
++			if (!frames.empty()) {
++				low[frames.back().first] = std::min(low[frames.back().first], low[finished]);
++			}
++			if (low[finished] == order[finished]) {
++				auto first = component.size();
++				while (first > 0 && component[first - 1] != finished) {
++					first--;
++				}
++				first--; // the root `finished` itself
++				const auto members = component.size() - first;
++				for (auto member = first; member < component.size(); member++) {
++					on_stack[component[member]] = false;
++					if (members > 1) {
++						cyclic[component[member]] = true;
++					}
++				}
++				component.resize(first);
++			}
++		}
++	}
++	// Each pass through such a block costs the split halves a rendezvous: a block that
++	// synchronizes them (barrier, cross-lane exchange), or a whole-wave branch (its condition is
++	// a ballot over both halves).
++	size_t syncs = 0;
++	for (size_t block = 0; block < count; block++) {
++		if (!cyclic[block]) {
++			continue;
++		}
++		const auto* ir_block = blocks[block];
++		if (sync_blocks.contains(ir_block) ||
++		    (IsWaveBranch(program.block_info[block].terminator) && !local_branches.contains(ir_block))) {
++			syncs++;
++		}
++	}
++	return syncs;
++}
++
+ } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter
 diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp
 index 5481ab28..003e0e22 100644
 --- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp
@@ -25522,7 +25695,7 @@ index 03690011..d077fba0 100644
  inline constexpr auto EmitTessellationBase           = EmitUnreachable;
  inline constexpr auto EmitGetThreadBitScalarRegister = EmitUnreachable;
 diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
-index 55365145..9ae53c64 100644
+index 55365145..242b4b3b 100644
 --- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
 +++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
 @@ -19,6 +19,7 @@
@@ -25596,7 +25769,20 @@ index 55365145..9ae53c64 100644
  // The module declares 64-bit integers and physical storage buffer addresses.
  bool UsesPhysicalAddresses(const EmitterState& state);
  uint32_t TypePhysicalU64Pointer(EmitterState& state);
-@@ -524,6 +553,8 @@ Prospero::BufferFormat StorageBufferFormat(const EmitterState& state, const IR::
+@@ -511,6 +540,12 @@ uint32_t ReadHostSubgroupLane(EmitterState& state, uint32_t type, uint32_t value
+ // that stays whole-wave, and no such block ends the program.
+ std::unordered_set<const IR::Block*> SplitWaveLocalBranches(
+     const IR::Program& program, const std::unordered_set<const IR::Block*>& sync_blocks);
++// KYTY_WAVE64_WARPS_WIDE_GROUPS: how many blocks on a CFG cycle would make the split halves meet
++// on every pass (a block of sync_blocks, or a wave branch not in local_branches, which then is a
++// ballot over both halves). Non-zero: a wide dispatch of the program runs faster unsplit.
++size_t SplitWaveSyncInLoop(const IR::Program& program,
++                           const std::unordered_set<const IR::Block*>& sync_blocks,
++                           const std::unordered_set<const IR::Block*>& local_branches);
+ 
+ inline constexpr auto EmitAddU32 = EmitNative<spv::OpIAdd, IR::Type::U32, uint32_t, uint32_t>;
+ 
+@@ -524,6 +559,8 @@ Prospero::BufferFormat StorageBufferFormat(const EmitterState& state, const IR::
  uint32_t StorageBufferElementBits(const IR::Program& program, const IR::MemoryInfo& mem);
  
  void EmitMemoryOffsets(EmitterState& state);
@@ -25605,7 +25791,7 @@ index 55365145..9ae53c64 100644
  
  uint32_t LdsDwordCount(const EmitterState& state);
  void EnsureLdsStorage(EmitterState& state);
-@@ -543,15 +574,41 @@ struct MemoryResourceAccess {
+@@ -543,15 +580,41 @@ struct MemoryResourceAccess {
  	uint32_t              byte_offset      = 0;
  	uint32_t              element_bits     = 32;
  	spv::MemoryAccessMask memory_access    = spv::MemoryAccessMaskNone;
@@ -25648,7 +25834,7 @@ index 55365145..9ae53c64 100644
  
  uint32_t EmitMemoryElementInBounds(EmitterState& state, const MemoryResourceAccess& access,
                                     uint32_t index);
-@@ -559,8 +616,15 @@ uint32_t EmitMemoryElementInBounds(EmitterState& state, const MemoryResourceAcce
+@@ -559,8 +622,15 @@ uint32_t EmitMemoryElementInBounds(EmitterState& state, const MemoryResourceAcce
  uint32_t EmitMemoryElementPointer(EmitterState& state, const MemoryResourceAccess& access,
                                    uint32_t index);
  
@@ -27983,6 +28169,67 @@ index 158a2b7d..add91595 100644
  
  	std::vector<Interval> m_values;
  	const WriteRangeProgram* m_program = nullptr;
+diff --git a/src/graphics/shader/shader.cpp b/src/graphics/shader/shader.cpp
+index af7c7108..e90e4778 100644
+--- a/src/graphics/shader/shader.cpp
++++ b/src/graphics/shader/shader.cpp
+@@ -1242,11 +1242,13 @@ static void ShaderGetStaticInputInfoCS(const HW::ComputeShaderInfo& regs,
+                                        const HW::ShaderRegisters& /*sh*/,
+                                        const ShaderMappedData& data, ShaderComputeInputInfo& info) {
+ 	const bool async_compute             = info.async_compute;
++	const bool wide_dispatch              = info.wide_dispatch;
+ 	const bool dispatch_thread_dimensions = info.dispatch_thread_dimensions;
+ 	const auto host_subgroup_size         = info.host_subgroup_size;
+ 	const auto workgroup_counts           = std::to_array(info.workgroup_counts);
+ 	info                                  = {};
+ 	info.async_compute                    = async_compute;
++	info.wide_dispatch                    = wide_dispatch;
+ 	info.dispatch_thread_dimensions       = dispatch_thread_dimensions;
+ 	info.host_subgroup_size               = host_subgroup_size;
+ 	std::ranges::copy(workgroup_counts, info.workgroup_counts);
+diff --git a/src/graphics/shader/shader.h b/src/graphics/shader/shader.h
+index d210a7a9..7b701835 100644
+--- a/src/graphics/shader/shader.h
++++ b/src/graphics/shader/shader.h
+@@ -203,6 +203,12 @@ struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
+ 	// Last before the runtime field: the fields above keep the offsets older shader journals and
+ 	// pipeline lists stored.
+ 	bool               async_compute              = false;
++	// KYTY_WAVE64_WARPS_WIDE_GROUPS (FastballX, drawPrep.cpp MakeComputeInputInfo): a direct dispatch
++	// of a 64-thread wave64 program with that many workgroups or more, enough to fill the GPU. The
++	// emitter then keeps such a program unsplit when split waves would synchronize the halves
++	// inside a loop (Spirv::SplitWaveSyncInLoop). Part of the program key; in padding (sizeof
++	// unchanged), sanitized like async_compute.
++	bool               wide_dispatch              = false;
+ 	ShaderStageRuntime stage;
+ };
+ 
+@@ -273,6 +279,9 @@ inline void ShaderSanitizeStoredInputInfo(ShaderComputeInputInfo& info) {
+ 	uint8_t async = 0;
+ 	std::memcpy(&async, &info.async_compute, 1);
+ 	info.async_compute = async == 1;
++	uint8_t wide = 0;
++	std::memcpy(&wide, &info.wide_dispatch, 1);
++	info.wide_dispatch = wide == 1;
+ }
+ template <typename InputInfo>
+ inline void ShaderSanitizeStoredInputInfo(InputInfo& /*info*/) {}
+diff --git a/src/graphics/shader/shaderStaticKey.cpp b/src/graphics/shader/shaderStaticKey.cpp
+index f9a81969..6f19b2b1 100644
+--- a/src/graphics/shader/shaderStaticKey.cpp
++++ b/src/graphics/shader/shaderStaticKey.cpp
+@@ -150,8 +150,10 @@ void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_
+ 	key.push_back(info.lds_size_dwords | (info.lds_storage ? 0x80000000u : 0u));
+ 	key.push_back(info.scratch_size_dwords);
+ 	// Bit 1: an async compute queue (S_GETREG_B32 HW_ID2 answers only for graphics compute).
++	// Bit 2: a wide dispatch (KYTY_WAVE64_WARPS_WIDE_GROUPS): split waves only without loop syncs.
+ 	key.push_back(static_cast<uint32_t>(info.dispatch_thread_dimensions) |
+-	              (static_cast<uint32_t>(info.async_compute) << 1u));
++	              (static_cast<uint32_t>(info.async_compute) << 1u) |
++	              (static_cast<uint32_t>(info.wide_dispatch) << 2u));
+ 	for (int i = 0; i < 3; i++) {
+ 		key.push_back(info.threads_num[i]);
+ 		key.push_back(static_cast<uint32_t>(info.group_id[i]));
 diff --git a/src/hybrid/kytyGpuApi.h b/src/hybrid/kytyGpuApi.h
 index 295bdf38..47771855 100644
 --- a/src/hybrid/kytyGpuApi.h

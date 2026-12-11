@@ -146,13 +146,16 @@ rem match A/B, same scene, last 60 s (hybrid-run153 off, 152 on): 36.2 -> 53.0 f
 rem 24.4/43.8 -> 17.4/24.8 ms, GPU busy median 21.7 -> 15.3 ms. Changes the shader cache key: the first start
 rem after switching recompiles every shader. Set KYTY_WAVE64_WARPS=0 to turn it off.
 if not defined KYTY_WAVE64_WARPS set "KYTY_WAVE64_WARPS=1"
-rem Not split: cs:0x9a088ba48cbe3047, the lighting colour average the game reads back (DrawSync) in 4 frames
-rem after every pitch. Its lane 0 sums 64 LDS values in a loop, and split, every iteration's loop decision is a
-rem cross-warp ballot with workgroup barriers (~130 a workgroup), over 16k-262k workgroups a dispatch. Two lanes
-rem per thread (gameplay, hybrid-run592 -> 593, captures cap-20261211-165957 / -170856): 29.5 -> 15.2 ns a
-rem workgroup (512x512 dispatch 7.72 -> 3.99 ms), the game's read wait 23.3-24.1 -> 12.1-12.7 ms, frames in the
-rem burst ~53 -> ~43 ms apart. FINDINGS.md, "Gameplay spikes". Set KYTY_WAVE64_WARPS_SKIP=0 to split it again.
-if not defined KYTY_WAVE64_WARPS_SKIP set "KYTY_WAVE64_WARPS_SKIP=9a088ba48cbe3047"
+rem Wide dispatches (FastballX, Kyty patch 0001): splitting pays for a few latency-bound workgroups, but a
+rem shader whose split form puts a workgroup barrier inside a loop (each loop decision becomes a cross-warp
+rem ballot) loses on a dispatch of many workgroups, which fills the GPU anyway. A dispatch of at least
+rem KYTY_WAVE64_WARPS_WIDE_GROUPS workgroups (default 1024) gets an unsplit variant of such a shader (own cache
+rem key); its narrow dispatches stay split. Gameplay A/B (hybrid-run597 on, 598 =0, 8 pitches each, captures
+rem cap-20261211-172558 / -172755): cs:0x9a088ba48cbe3047, the lighting colour average the game reads back
+rem (DrawSync) after every pitch, 29.7 -> 15.4 ns a workgroup, the game's read wait median 23.9 -> 12.4 ms;
+rem cs:0xe2b0a639ae0b6a49 (4096 workgroups) 133.8 -> 83.2 us a dispatch. FINDINGS.md, "Gameplay spikes".
+rem Set KYTY_WAVE64_WARPS_WIDE_GROUPS=0 to split every dispatch again.
+if not defined KYTY_WAVE64_WARPS_WIDE_GROUPS set "KYTY_WAVE64_WARPS_WIDE_GROUPS=1024"
 rem End-of-frame interrupt ahead of the GPU (FastballX, Kyty patch 0001): MLB waits for the previous frame's
 rem end-of-pipe interrupt before submitting the next frame, so each frame cost the command thread plus the
 rem GPU's tail in series. The interrupt is raised once its submission is recorded, at most one frame ahead
