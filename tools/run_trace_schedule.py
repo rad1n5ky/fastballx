@@ -60,6 +60,8 @@ def stop_mask(spec):
         mask &= ~BIT[name]
     return mask
 DRAW, DISPATCH, SOFT, HARD, IGNORE = range(5)
+# --draws-only: every dispatch stops a chunk (commit workers for draws only).
+DRAWS_ONLY = False
 
 
 def read_trace(folder):
@@ -115,7 +117,72 @@ def schedule_run(durs, stops, recorders, min_run, overhead):
     return t, k - 1, stopped
 
 
-def analyse(frames, split, stop_mask, recorders, min_run, overhead, factor):
+def schedule_run_ro(durs, stops, recorders, min_run, overhead):
+    """--ro: read-only parallel phases. Every chunk, the CP's included, commits in worker mode up to its first
+    stop, so no thread changes shared state while others read it. Then the CP commits the first remaining op
+    (a stop) alone, and the remaining ops (the chunks' tails, in order) are scheduled the same way again."""
+    t = 0
+    chunks = stopped = 0
+    while durs:
+        n = len(durs)
+        if recorders <= 1 or n < min_run:
+            return t + sum(durs), chunks, stopped
+        k = min(recorders, n)
+        bounds = [n * j // k for j in range(k + 1)]
+        longest = 0
+        rest_d, rest_s = [], []
+        for j in range(k):
+            lo, hi = bounds[j], bounds[j + 1]
+            par = 0
+            for i in range(lo, hi):
+                if stops[i]:
+                    rest_d += durs[i:hi]
+                    rest_s += stops[i:hi]
+                    if j > 0:
+                        stopped += 1
+                    break
+                par += durs[i]
+            longest = max(longest, par)
+        chunks += k - 1
+        t += longest + overhead * 2
+        if not rest_d:
+            break
+        # The first remaining op is a stop: the CP commits it alone.
+        t += rest_d[0]
+        durs, stops = rest_d[1:], rest_s[1:]
+    return t, chunks, stopped
+
+
+def schedule_run_cut(durs, stops, recorders, min_run, overhead):
+    """--ro cut: as schedule_run_ro, but the first stop of a phase ends it for every chunk: the chunks after the
+    stopped one are dropped (their commits saw the state before the stop op changed it), the CP commits the stop
+    op alone, and the rest of the run, from the op after it, is scheduled again. Needs no splice validation."""
+    t = 0
+    chunks = stopped = 0
+    while durs:
+        n = len(durs)
+        if recorders <= 1 or n < min_run:
+            return t + sum(durs), chunks, stopped
+        k = min(recorders, n)
+        bounds = [n * j // k for j in range(k + 1)]
+        first = next((i for i in range(n) if stops[i]), n)
+        longest = 0
+        for j in range(k):
+            lo, hi = bounds[j], bounds[j + 1]
+            if lo > first:
+                break
+            longest = max(longest, sum(durs[lo:min(hi, first)]))
+        chunks += k - 1
+        t += longest + overhead * 2
+        if first == n:
+            break
+        stopped += 1
+        t += durs[first]
+        durs, stops = durs[first + 1:], stops[first + 1:]
+    return t, chunks, stopped
+
+
+def analyse(frames, split, stop_mask, recorders, min_run, overhead, factor, ro=False):
     out = []
     chunks = stops_hit = 0
     long_ops_ns = all_ops_ns = 0
@@ -127,7 +194,8 @@ def analyse(frames, split, stop_mask, recorders, min_run, overhead, factor):
         def close():
             nonlocal new_ops_ns, chunks, stops_hit, long_ops_ns
             if run_d:
-                t, c, s = schedule_run(run_d, run_s, recorders, min_run, overhead)
+                scheduler = {False: schedule_run, "ro": schedule_run_ro, "cut": schedule_run_cut}[ro]
+                t, c, s = scheduler(run_d, run_s, recorders, min_run, overhead)
                 new_ops_ns += t
                 chunks += c
                 stops_hit += s
@@ -141,6 +209,10 @@ def analyse(frames, split, stop_mask, recorders, min_run, overhead, factor):
             ops_ns += dur
             cut = kind == HARD or (split == "soft" and kind == SOFT)
             if cut:
+                close()
+                new_ops_ns += d
+            elif DRAWS_ONLY and kind == DISPATCH:
+                # Known in advance (the op's kind): ends the run like an ordering point.
                 close()
                 new_ops_ns += d
             else:
@@ -171,7 +243,13 @@ def main():
     parser.add_argument("--stops", default="strict,images",
                         help="comma-separated stop sets; \"set~event~event\" removes events from a set")
     parser.add_argument("--splits", default="hard,soft", help="comma-separated: hard, soft")
+    parser.add_argument("--ro", nargs="?", const="ro", default=False, choices=["ro", "cut"],
+                        help="read-only parallel phases (schedule_run_ro; \"cut\": schedule_run_cut) instead of "
+                             "the CP committing chunk 0 with its stops while the workers run")
+    parser.add_argument("--draws-only", action="store_true", help="every dispatch stops a chunk")
     args = parser.parse_args()
+    global DRAWS_ONLY
+    DRAWS_ONLY = args.draws_only
     folder = pathlib.Path(args.capture)
     records, names = read_trace(folder)
     frames = split_frames(records, names, int(args.skip_s * 1e9))
@@ -213,7 +291,7 @@ def main():
             for factor in (1.0, 0.7):
                 for r in range(1, args.recorders + 1):
                     res, chunks, stopped, long_share = analyse(frames, split, stop_mask(stop), r, args.min_run,
-                                                               args.overhead_us * 1000, factor)
+                                                               args.overhead_us * 1000, factor, args.ro)
                     new_ops = [w - (wall - ops) for wall, ops, w in res]
                     print(f"{r:9d}  {factor:6.1f}  {ms(new_ops, 50):12.2f}  {ms([x[2] for x in res], 50):11.2f} "
                           f"{ms([x[2] for x in res], 95):5.2f}  {chunks / len(res):8.1f}  "

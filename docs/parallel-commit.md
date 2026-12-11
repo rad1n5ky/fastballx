@@ -986,6 +986,67 @@ So the GPU-write marks (logged per chunk, 5b's `WriteTickLog`) and the storage-b
 stops worth moving onto the workers: together -36 to -40 % of the CP's op time in the menu, against -25 to -30 %
 without them. The wide shot keeps more of its op time in long runs.
 
+## Stage 5, commit phases (built, 2026-12-11): they work, and are slower
+
+`KYTY_COMMIT_WORKERS=1` (off by default). At a published direct draw, the resolver looks ahead for the published
+draws right behind it (consecutive window positions, no epoch advance, none inheriting instances or carrying a
+snapshot). With 8 or more of them prepared (`KYTY_COMMIT_WORKER_MIN`), `Engine::CommitPhase` does this:
+
+1. It ends the CP's rendering instance (`PhaseEdge`) and splits the draws into chunks: at least
+   `KYTY_COMMIT_WORKER_CHUNK` (4) each, run by `KYTY_COMMIT_WORKER_THREADS` (3) commit threads plus the CP.
+2. Each chunk commits in worker mode into a recorder pool fragment. On a stop it is cut back to the last draw
+   boundary where nothing was pending.
+3. Fragments are spliced in order up to the first stop, and the kept chunks' deferred effects are applied (image
+   touches, writes, ticks, stencil notes; buffer touches).
+4. The kept ops are retired, and the CP commits the stopped draw itself.
+
+A "CommitPhases" line every 10 s gives the phases, chunks, offered and kept draws, and the time of setup, chunks,
+apply, wake and work.
+
+Bugs fixed on the way:
+
+- The descriptor heap's pool is externally synchronized, so `Commit` locks while phases are on.
+- An image set's shared table is never replaced by a worker (stop `Descriptor`).
+- A worker executor forgets its descriptor-set reuse entries when its fragment is cut back or not spliced. The
+  recorder writes those sets from `UpdateDescriptorSets` packets, so a dropped packet left the set unwritten, and a
+  later bind of it crashed the recorder in the driver.
+- The worker ring has segments for the commit threads.
+- In the pool, a thread that started after the first `Run` waited forever: the CP spun in `CommitPhase` and the game
+  hung with "Kick failed". A thread that saw a phase late read the next phase's task count and called a null task.
+  Generation and task count are now one atomic ticket.
+
+Menu results (hybrid-run568 to run571, `KYTY_PACE_LOG`, last 45 s), game frame ms, median / p95:
+
+| Phases | Draw-prep workers | Commit threads | Game frame |
+|---|---|---|---|
+| off | 6 | - | 17.06 / 20.37 |
+| on | 3 | 3 | 17.71 / 21.86 |
+| off | 3 | - | 16.65 / 18.67 |
+| on | 3 | 2 | 17.53 / 21.35 |
+
+About 11 draws are kept a phase (of 16.6 offered, so a third is thrown away after a stop). A phase costs about
+95-110 µs of CP wall time, 8.5-10 µs a kept draw. The serial commit costs about 7.5 µs a draw (capture
+cap-20261211-011115: commit 9.0 ms a CP frame for 1,204 draws). The phase CP time shows up as "resolver" in the
+capture report (8.8 ms a frame with phases, against 0.5 ms without).
+
+Why: a worker-mode draw costs twice a serial one even on one thread. Shadow mode times the same draw both ways on the
+CP (a "ShadowTiming" line, hybrid-run572): 10.7 µs in worker mode against 5.3 µs for the real commit (draws that
+completed). The extra cost is:
+
+- the worker-ring copies, about 4 a draw, where the real commit gets binding-memo hits;
+- no draw-run reuse (`m_run_key` 0);
+- per-draw setup (in shadow; per-chunk in phases);
+- the C++ exception of every stop.
+
+On top of that, the dev PC has 6 cores, and the game's threads plus Kyty's (CP, sequencer, recorder, draw-prep
+workers) already use about 6.4 of its 12 hardware threads in the menu. Commit threads share cores through SMT.
+
+What phases need before they can pay:
+
+- a worker draw at about the serial cost (`ShadowTiming` is the check);
+- fewer thrown-away chunks (stops are 4-8 % of worker draws, but a stop throws away every later chunk);
+- CPU room: fewer or non-spinning draw-prep workers. See FINDINGS.md: 3 workers beat 6 with phases off.
+
 ## Alternative kept in view
 
 The mirror bindings of A1 (big-gains-plan.md) would delete most of the buffer-cache work instead of spreading it.

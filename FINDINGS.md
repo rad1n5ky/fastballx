@@ -25,6 +25,16 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Six draw-prep workers oversubscribe the 6-core CPU; three were faster in the menu
+Status: Open
+Found: 2026-12-11, menu smoke runs, `KYTY_PACE_LOG`, last 45 s (hybrid-run568 vs hybrid-run570)
+Issue: with `KYTY_DRAW_PREP_WORKERS=6` (the default) the game frame was median 17.06 / p95 20.37 ms; with 3 it was
+16.65 / 18.67 ms (one run each). The menu capture shows the Kyty threads plus the game's using ~6.4 cores of the
+6-core / 12-thread CPU, so extra spinning workers share cores through SMT with the CP, sequencer and recorder.
+Proposed fix: measure 2/3/4/6 workers in the menu and in the tutorial gameplay (alternating runs, several each);
+set the default in `hybrid-env.cmd` to the best, or size it from the core count.
+Expected gain: ~0.4 ms median and ~1.7 ms p95 a frame in the menu; gameplay unknown.
+
 ### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
 Status: Open
 Found: 2026-12-09, CP sampler on the census DLL, menu, tables on (hybrid-run527, `cp_profile.py --inline`)
