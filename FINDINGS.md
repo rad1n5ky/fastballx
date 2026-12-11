@@ -90,6 +90,14 @@ when split").
 Next: A/B with `KYTY_WAVE64_WARPS_SKIP=9a088ba48cbe3047` (two lanes per thread, native subgroup ballots) in the same
 capture setup; compare µs per workgroup of this shader and the read waits. If it pays, make the choice generic in
 the recompiler: keep a program unsplit when a wave-wide decision sits inside a loop (no hash list).
+Result 5 (hybrid-run593, cap-20261211-170856, the skip): 29.5 -> 15.2 ns a workgroup (512x512 dispatch 7.72 ->
+3.99 ms, 256x256 1.94 -> 1.00 ms), read waits 23.3-24.1 -> 12.1-12.7 ms (34 reads, 8 pitches), burst frames ~53 ->
+~43 ms apart. Kept: `KYTY_WAVE64_WARPS_SKIP=9a088ba48cbe3047` in `tools/hybrid-env.cmd`. The "loops with wave
+decisions" rule would be wrong: `17052baf`, the shader split waves made 2.8x faster, has 110 of its 211 barriers
+inside loops too; it runs 18 workgroups (GPU underfilled, split doubles its parallelism) where this one runs
+16k-262k (GPU full, barriers are pure cost). A generic rule must choose per dispatch by workgroup count (two
+compiled variants). Still open: the remaining ~12 ms a burst frame, linear in workgroups at 15.2 ns each; suspect
+the 5 same-address global atomics per workgroup (each followed by a device-scope memory barrier), ~3 ns each.
 Next: a gameplay capture with GPU time per pass in every frame (`KYTY_CAPTURE_GPU_OPS_FRAMES=60
 KYTY_CAPTURE_GPU_OPS_PERIOD=0.1 KYTY_GPU_OP_PROFILE_STAMPS=passes`) to name the work in that submission and see
 whether it is GPU cost to cut (the real fix) or a wait inside the GPU queue.
