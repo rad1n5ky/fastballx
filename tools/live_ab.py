@@ -19,10 +19,15 @@ time per frame, then the median of the slots of each state.
 Each slot's numbers are its means; the frame or two the command processor began under the old state
 are a small share of a 10 s slot. Slots under --min-frames (default 30) frames are left out. Every
 state lists the same keys, so each application line names exactly the keys that changed.
+
+For three states, --balanced on run and report uses six blocks, one for every order.
+Start with a state that changes all keys from their initial values. The last state
+is restored at the end. Pass it as --ref to compare each setting to that baseline.
 """
 
 import argparse
 import csv
+import itertools
 import os
 import re
 import statistics
@@ -52,8 +57,17 @@ def write_state(path, seq, pairs):
     os.replace(tmp, path)
 
 
+def balanced_schedule(states):
+    if len(states) != 3 or len({tuple(sorted(s)) for s in states}) != 3:
+        raise SystemExit("--balanced needs three distinct states")
+    # One warm-up, every possible order exactly once, then one cool-down.
+    # A repeat still gets a fresh live sequence number.
+    return [states[0], *itertools.chain.from_iterable(itertools.permutations(states)), states[-1]]
+
+
 def cmd_run(args):
     states = [parse_state(s) for s in args.state]
+    schedule = balanced_schedule(states) if args.balanced else None
     if args.wait_log:
         print(f"waiting for '{args.wait_text}' in {args.wait_log}", flush=True)
         while True:
@@ -67,8 +81,8 @@ def cmd_run(args):
     end = time.monotonic() + args.duration
     seq = int(time.time())
     index = 0
-    while time.monotonic() < end:
-        pairs = states[index % len(states)]
+    while (index < len(schedule) if schedule else time.monotonic() < end):
+        pairs = schedule[index] if schedule else states[index % len(states)]
         write_state(args.file, seq, pairs)
         print(f"seq {seq}: " + ", ".join(f"{k}={v}" for k, v in pairs), flush=True)
         seq += 1
@@ -77,6 +91,53 @@ def cmd_run(args):
     # Leave the last state given (the one under test), as after a normal start.
     write_state(args.file, seq, states[-1])
     print(f"seq {seq}: back to the last state (end)", flush=True)
+
+
+def report_blocks(rows, ref, min_frames):
+    """One distinct reference per adjacent three-slot block. Never reuse a distant slot."""
+    if len(rows) != 21:
+        print(f"Expected 21 live boundaries, got {len(rows)}. No balanced comparison.", file=sys.stderr)
+        return 1
+    totals = {}
+    blocks = []
+    orders = set()
+    for first in range(1, 19, 3):
+        block = {}
+        for i in range(first, first + 3):
+            flip, wall, cp, _, state = rows[i]
+            next_flip, next_wall, next_cp, _, _ = rows[i + 1]
+            count = next_flip - flip
+            if count < max(1, min_frames) or next_wall <= wall or next_cp < cp or "?" in state or state in block:
+                print(f"Incomplete block at slot {i}. No balanced comparison.", file=sys.stderr)
+                return 1
+            block[state] = ((next_wall - wall) / count / 1000, (next_cp - cp) / count / 1000)
+            totals.setdefault(state, []).append((count, next_wall - wall))
+        if ref not in block:
+            print("Reference missing from block.", file=sys.stderr)
+            return 1
+        orders.add(tuple(block))
+        blocks.append(block)
+    if len(totals) != 3 or len(orders) != 6:
+        print("Missing comparison orders.", file=sys.stderr)
+        return 1
+    print(f"\nSix balanced blocks against {ref}, excluding warm-up and cool-down")
+    def compare(state, baseline):
+        wall = [b[state][0] - b[baseline][0] for b in blocks]
+        cp = [b[state][1] - b[baseline][1] for b in blocks]
+        print(f", median change {statistics.median(wall):+.3f} ms, CP {statistics.median(cp):+.3f} ms, "
+              f"faster in {sum(x < 0 for x in wall)}/6")
+
+    for state, values in totals.items():
+        frames, micros = zip(*values)
+        print(f"{state}: {sum(frames)*1e6/sum(micros):.2f} FPS", end="")
+        if state != ref:
+            compare(state, ref)
+        else:
+            print()
+    first, second = (state for state in totals if state != ref)
+    print(f"{first} vs {second}", end="")
+    compare(first, second)
+    return 0
 
 
 def report_pace(path, rows, min_frames):
@@ -135,6 +196,11 @@ def cmd_report(args):
         gpu_text = f"{gpu:12.2f}" if gpu is not None else f"{'-':>12}"
         print(f"{i:4d} {frames:6d} {wall:9.2f} {cp:11.2f} {gpu_text}  {state}")
     print()
+    if args.balanced:
+        # Exclude the warm-up and cool-down from every summary.
+        if report_blocks(rows, args.ref or rows[1][-1], args.min_frames):
+            return 1
+        return report_pace(args.pace, rows, args.min_frames) if args.pace else 0
     for state, items in slots.items():
         walls = [x[0] for x in items]
         cps = [x[1] for x in items]
@@ -176,11 +242,13 @@ def main():
     run.add_argument("--state", action="append", required=True)
     run.add_argument("--period", type=float, default=10.0)
     run.add_argument("--duration", type=float, default=120.0)
+    run.add_argument("--balanced", action="store_true", help="three states in all six orders, 20 periods total, ignoring duration")
     run.add_argument("--wait-log")
     run.add_argument("--wait-text", default="Gameplay_ready")
     report = sub.add_parser("report")
     report.add_argument("log")
     report.add_argument("--pace", help="full KYTY_PACE_LOG CSV from the same launch, starting at flip zero")
+    report.add_argument("--balanced", action="store_true", help="pair each three-state block with its own reference")
     report.add_argument("--keys", required=True)
     report.add_argument("--min-frames", type=int, default=30)
     report.add_argument("--ref", help="reference state, as printed (default: the first in the log)")

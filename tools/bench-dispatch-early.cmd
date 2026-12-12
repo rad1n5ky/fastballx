@@ -21,17 +21,24 @@ set "KYTY_LIVE_FILE=%OUT%\live.txt"
 set "KYTY_PACE_LOG=%OUT%\pace.csv"
 set "KYTY_DISPATCH_PREP_LOG="
 set "KYTY_DISPATCH_EARLY=0"
+set "KYTY_DISPATCH_RUN_PREP=0"
 set "KYTY_GPU_TIMING=1"
 start "" /b cmd.exe /d /c run-hybrid\play-hybrid.cmd
 echo Set up a slow, repeatable wide shot. Return to this console and press a key.
-echo Then switch back to the game within 6 seconds and hold the same view for 36 seconds.
+echo Then switch back to the game within 6 seconds and hold the same view for 40 seconds.
 pause >nul
 timeout /t 6 /nobreak >nul
-"%PY%" -I tools\live_ab.py run --file "%KYTY_LIVE_FILE%" --state KYTY_DISPATCH_EARLY=1 --state KYTY_DISPATCH_EARLY=0 --period 3 --duration 36
+"%PY%" -I tools\live_ab.py run --file "%KYTY_LIVE_FILE%" --period 2 --balanced --state KYTY_DISPATCH_EARLY=1,KYTY_DISPATCH_RUN_PREP=1 --state KYTY_DISPATCH_EARLY=1,KYTY_DISPATCH_RUN_PREP=0 --state KYTY_DISPATCH_EARLY=0,KYTY_DISPATCH_RUN_PREP=0
 timeout /t 2 /nobreak >nul
 copy /y run-hybrid\logs\stdout.log "%OUT%\stdout.log" >nul
 :report
+findstr /c:"KYTY_DISPATCH_RUN_PREP=" "%OUT%\stdout.log" >nul
+if errorlevel 1 goto legacy
+"%PY%" -I tools\live_ab.py report "%OUT%\stdout.log" --pace "%OUT%\pace.csv" --balanced --keys KYTY_DISPATCH_EARLY,KYTY_DISPATCH_RUN_PREP --ref KYTY_DISPATCH_EARLY=0,KYTY_DISPATCH_RUN_PREP=0 --min-frames 12
+goto done
+:legacy
 "%PY%" -I tools\live_ab.py report "%OUT%\stdout.log" --pace "%OUT%\pace.csv" --keys KYTY_DISPATCH_EARLY --ref KYTY_DISPATCH_EARLY=0 --min-frames 12
+:done
 if /i "%~1"=="report" exit /b %errorlevel%
 echo Results in "%OUT%"
 echo Close the game normally when finished.
