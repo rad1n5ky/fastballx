@@ -1,0 +1,192 @@
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+index f1e1a4e7..05bb0faa 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+@@ -1536,6 +1536,151 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
+ 	}
+ }
+ 
++namespace {
++
++// Early preparation for the dispatch batcher's two layouts. Prove the layout from the
++// sealed IR once per worker. Only the recipe survives, never values or clean-read proofs.
++// Each descriptor is four adjacent user words or four words in one dense scalar table.
++struct DispatchRecipe {
++	struct Source {
++		uint32_t word = 0;
++		bool table = false;
++		bool operator==(const Source&) const = default;
++	};
++	uint64_t identity = 0;
++	std::array<Source, 6> buffers {};
++	std::array<uint32_t, 12> flat {};
++	uint32_t pointer = UINT32_MAX;
++	uint32_t user_words = 0;
++	uint32_t mask = 0;
++	bool valid = false;
++
++	bool User(const ResourcePlan& plan, Value value, uint32_t& word) {
++		const auto* op = value.Resolve().TryInstruction();
++		if (!op || op->GetOpcode() != ValueOpcode::GetUserData ||
++		    !op->Arg(0).IsImmediate() || op->Arg(0).GetType() != Type::ScalarReg) return false;
++		word = RegIndex(op->Arg(0).ScalarRegister()) - plan.user_data_base;
++		if (word >= plan.user_data_count) return false;
++		user_words = std::max(user_words, word + 1);
++		return true;
++	}
++
++	bool Table(const ResourcePlan& plan, Value value, uint32_t& word) {
++		const auto* op = value.Resolve().TryInstruction();
++		if (!op || op->GetOpcode() != ValueOpcode::LoadAddressU32 || op->NumArgs() != 4 ||
++		    op->Arg(2).Resolve() != Value(0u) || op->Arg(3).Resolve() != Value(true)) return false;
++		const auto index = op->Flags<MemoryFlags>().index;
++		if (index >= plan.memory_info.size()) return false;
++		const auto& mem = plan.memory_info[index];
++		const auto offset = op->Arg(1).Resolve();
++		const auto* base = op->Arg(0).Resolve().TryInstruction();
++		uint32_t lo, hi;
++		if (mem.kind != ResourceKind::ScalarAddress || mem.address_is_full ||
++		    !offset.IsImmediate() || offset.GetType() != Type::U32 ||
++		    !base || base->GetOpcode() != ValueOpcode::GetAddressResource || base->NumArgs() != 2 ||
++		    !User(plan, base->Arg(0), lo) || !User(plan, base->Arg(1), hi) || hi != lo + 1 ||
++		    (pointer != UINT32_MAX && lo != pointer)) return false;
++		const auto immediate = static_cast<int32_t>(mem.offset);
++		if (immediate < 0) return false;
++		word = (static_cast<uint32_t>(immediate) >> 2) + (offset.U32() >> 2);
++		if (word >= flat.size()) return false;
++		mask |= 1u << word;
++		pointer = lo;
++		return true;
++	}
++
++	bool Build(const ResourcePlan& plan) {
++		if (!plan.srt_plan_complete || !plan.resource_tracking_complete ||
++		    !plan.info.images.empty() || !plan.info.samplers.empty() ||
++		    plan.uniform_fill.fill.words || plan.srt_reads.size() > flat.size()) return false;
++		for (size_t i = 0; i < plan.srt_reads.size(); ++i) {
++			const auto& read = plan.srt_reads[i];
++			if (read.flat_offset != i || !Table(plan, read.value, flat[i])) return false;
++		}
++		for (size_t i = 0; i < plan.info.buffers.size(); ++i) {
++			const auto source = plan.info.buffers[i].source;
++			if (source >= plan.descriptor_sources.size()) return false;
++			const auto& descriptor = plan.descriptor_sources[source];
++			if (descriptor.indirect_descriptor || descriptor.dword_count != 4) return false;
++			for (uint32_t j = 0; j < 4; ++j) {
++				auto value = descriptor.dwords[j].Resolve();
++				const auto* op = value.TryInstruction();
++				if (!op) return false;
++				Source part;
++				if (op->GetOpcode() == ValueOpcode::ReadConst) {
++					const auto slot = op->Arg(1).Resolve();
++					if (!slot.IsImmediate() || slot.GetType() != Type::U32 ||
++					    slot.U32() >= plan.srt_reads.size()) return false;
++					part = {flat[slot.U32()], true};
++				} else if (!User(plan, value, part.word)) {
++					if (!Table(plan, value, part.word)) return false;
++					part.table = true;
++				}
++				if (j == 0) buffers[i] = part;
++				if (part != Source {buffers[i].word + j, buffers[i].table}) return false;
++			}
++		}
++		return mask == ((1u << ((plan.info.buffers.size() - 3) * 4)) - 1);
++	}
++};
++
++Live::Switch g_early_dispatch("KYTY_DISPATCH_EARLY", [](const char* v) -> int64_t {
++	return !v ? 0 : std::strcmp(v, "verify") == 0 ? 2 : std::strcmp(v, "1") == 0 ? 1 : 0;
++});
++
++static bool PrepareEarly(const ResourcePlan& plan, const SrtRuntime& runtime,
++                         EvaluationScratch& scratch, ResourceSnapshot& snapshot,
++                         ResourceSpecialization& specialization) {
++	const auto n = plan.info.buffers.size();
++	if ((n != 5 && n != 6) || !plan.evaluation_sealed || !plan.trace_identity ||
++	    !runtime.read_memory || runtime.read_memory != runtime.read_specialization_memory ||
++	    !runtime.try_read_clean_backing || runtime.try_read_specialization_backing ||
++	    runtime.observe_read) return false;
++	static thread_local std::array<DispatchRecipe, 64> recipes;
++	auto& recipe = recipes[plan.trace_identity % recipes.size()];
++	if (recipe.identity != plan.trace_identity) {
++		recipe = {};
++		recipe.identity = plan.trace_identity;
++		recipe.valid = recipe.Build(plan);
++	}
++	if (!recipe.valid || runtime.user_data.size() < recipe.user_words) return false;
++	if (!plan.control_flow.empty()) {
++		SrtWalker clean(plan, scratch, CleanRuntime(runtime));
++		const auto active = clean.FindActiveSources();
++		for (const auto& buffer: plan.info.buffers) {
++			if (buffer.source >= active.size() || !active[buffer.source]) return false;
++		}
++	}
++	const auto* user = runtime.user_data.data();
++	const auto p = recipe.pointer;
++	const uint64_t address = ((uint64_t {user[p + 1]} << 32) | user[p]) & AddressMask & ~uint64_t {3};
++	std::array<uint32_t, 12> words;
++	const size_t count = (n - 3) * 4;
++	// Same guarded read as the speculative SRT walker. Record the entire range in the
++	// slot's certificate. Decline dirty, unmapped or discontinuous ranges.
++	if (NeverMappedAddress(address, count * 4) ||
++	    !runtime.try_read_clean_backing(runtime.userdata, address, {words.data(), count})) return false;
++	snapshot.buffers.resize(n);
++	for (size_t i = 0; i < n; ++i) {
++		auto& out = snapshot.buffers[i];
++		const auto& from = recipe.buffers[i];
++		out = {};
++		out.dword_count = 4;
++		std::copy_n((from.table ? words.data() : user) + from.word, 4, out.dwords.begin());
++	}
++	snapshot.flattened_srt.resize(plan.srt_reads.size());
++	for (size_t i = 0; i < plan.srt_reads.size(); ++i) snapshot.flattened_srt[i] = words[recipe.flat[i]];
++	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
++	snapshot.uniform_fill = {};
++	snapshot.texture_heap = {};
++	snapshot.images.clear();
++	snapshot.samplers.clear();
++	specialization.images.clear();
++	return BuildResourceSpecialization(plan, snapshot, specialization, false);
++}
++
++} // namespace
++
+ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
+                           EvaluationScratch& scratch, ResourceSnapshot& snapshot,
+                           ResourceSpecialization& specialization) {
+@@ -1545,6 +1690,35 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
+ 		const auto* setting = std::getenv("KYTY_RESOURCE_MATERIALIZATION");
+ 		return setting != nullptr && std::strcmp(setting, "optimized") == 0;
+ 	}();
++	const auto early_mode = program.stage == ShaderType::Compute ? g_early_dispatch.Get() : 0;
++	if (early_mode != 0) {
++		if (early_mode == 1) {
++			if (PrepareEarly(program, runtime, scratch, snapshot, specialization)) return true;
++		} else {
++			ResourceSnapshot trial;
++			ResourceSpecialization spec;
++			if (PrepareEarly(program, runtime, scratch, trial, spec)) {
++				bool unused = false;
++				const bool ok = optimized
++				    ? MaterializeResourcesImpl<true>(program, runtime, scratch, snapshot, specialization, unused)
++				    : MaterializeResourcesImpl<false>(program, runtime, scratch, snapshot, specialization, unused);
++				const bool same = ok && trial.buffers == snapshot.buffers &&
++				    trial.flattened_srt == snapshot.flattened_srt && trial.user_data == snapshot.user_data &&
++				    trial.images == snapshot.images && trial.samplers == snapshot.samplers &&
++				    trial.uniform_fill == snapshot.uniform_fill && trial.texture_heap == snapshot.texture_heap &&
++				    spec == specialization;
++				static std::atomic<uint64_t> checks {0}, mismatches {0};
++				const auto number = checks.fetch_add(1, std::memory_order_relaxed) + 1;
++				if (!same) mismatches.fetch_add(1, std::memory_order_relaxed);
++				static thread_local std::unordered_set<uint64_t> reported;
++				if (!same || reported.insert(program.shader_hash).second || number % 65536 == 0) {
++					std::printf("DispatchEarly cs:%016" PRIx64 " checks=%" PRIu64 " mismatches=%" PRIu64 "\n",
++					            program.shader_hash, number, mismatches.load(std::memory_order_relaxed));
++				}
++				return ok;
++			}
++		}
++	}
+ 	bool       trace_used = false;
+ 	const bool ok =
+ 	    optimized
