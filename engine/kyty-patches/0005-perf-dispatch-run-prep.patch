@@ -1,0 +1,375 @@
+diff --git a/src/graphics/host_gpu/renderer/dispatchRunPrep.h b/src/graphics/host_gpu/renderer/dispatchRunPrep.h
+new file mode 100644
+index 00000000..bdbbba5f
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/dispatchRunPrep.h
+@@ -0,0 +1,31 @@
++#pragma once
++
++#include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
++
++namespace Libs::Graphics::DrawPrep {
++
++// Only a scheduling hint on the sequencer. Every op still owns its register snapshot.
++// A wrong prediction just leaves the resolver to do a normal serial lookup.
++int RunPrepMode();
++bool PredictContinuation(uint64_t address);
++
++// Resolver only. A run inherits the program and certificate of a committed window slot.
++// The owner's program cache keeps both the permutation and its source alive.
++struct DispatchRunPrep {
++	PreparedDraw anchor;
++	HW::CsStageRegisters registers {};
++	const PipelineCache::Permutation* permutation = nullptr;
++	ShaderRecompiler::IR::ResourceSnapshot buffers;
++	uint64_t checked_generation = 0;
++
++	void Remember(const HW::ComputeShaderInfo& cs, PreparedDraw& prepared,
++	              const PipelineCache::StagePrep& stage);
++	bool Refresh(const HW::ComputeShaderInfo& cs, const PipelineCache::StagePrep& stage,
++	             ShaderComputeInputInfo& info);
++};
++
++// Check that the source still accepts dispatches and refresh only the batch inputs.
++bool RefreshBatchStage(const PipelineCache::StagePrep& stage, const HW::ComputeShaderInfo& cs,
++                       const ShaderComputeInputInfo& info, ShaderRecompiler::IR::ResourceSnapshot& buffers);
++
++} // namespace Libs::Graphics::DrawPrep
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index e86ab694..8228ea19 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -19,6 +19,8 @@
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+ #include "graphics/host_gpu/renderer/cpCommit.h"
+ #include "graphics/host_gpu/renderer/debug.h"
++#include "graphics/host_gpu/renderer/dispatchBatch.h"
++#include "graphics/host_gpu/renderer/dispatchRunPrep.h"
+ #include "graphics/host_gpu/renderer/drawPrep/bindingPlan.h"
+ #include "graphics/host_gpu/renderer/drawPrep/commitStats.h"
+ #include "graphics/host_gpu/renderer/drawPrep/commitWorker.h"
+@@ -833,6 +835,81 @@ static bool CertificateHolds(PreparedDraw& prepared, Failure& failure) {
+ 	return true;
+ }
+ 
++namespace {
++Live::Switch g_run_prep("KYTY_DISPATCH_RUN_PREP", [](const char* value) -> int64_t {
++	return !value ? 0 : std::strcmp(value, "verify") == 0 ? 2 : std::strcmp(value, "1") == 0 ? 1 : 0;
++});
++std::array<std::atomic<uint64_t>, 8> g_run_addresses {};
++} // namespace
++
++int RunPrepMode() {
++	return static_cast<int>(g_run_prep.Get());
++}
++
++bool PredictContinuation(uint64_t address) {
++	static thread_local uint64_t previous = 0;
++	static thread_local unsigned length = 0;
++	// Periodically offer another full preparation even if a batch ended between two
++	// packets of the same shader. The GPU thread never waits for a predicted slot.
++	if (std::exchange(previous, address) != address || ++length >= 64) {
++		length = 0;
++		return false;
++	}
++	for (const auto& entry: g_run_addresses) {
++		if (entry.load(std::memory_order_relaxed) == address) return true;
++	}
++	return false;
++}
++
++void DispatchRunPrep::Remember(const HW::ComputeShaderInfo& cs, PreparedDraw& prepared,
++                               const PipelineCache::StagePrep& stage) {
++	// ValidateDispatch already accepted this exact snapshot. Keep the whole read set
++	// (including the first job's table) to retain every shader-code and metadata proof.
++	// The slot is about to be retired. Give it our previous vectors for reuse.
++	std::swap(anchor.reads, prepared.reads);
++	anchor.certificate.swap(prepared.certificate);
++	anchor.certificate_built = prepared.certificate_built;
++	anchor.reads_untouched = prepared.reads_untouched;
++	anchor.coherence_generation = prepared.coherence_generation;
++	anchor.shader_map_generation = prepared.shader_map_generation;
++	anchor.compute_info = prepared.compute_info;
++	anchor.compute_info.stage.resources = nullptr;
++	registers = cs.cs_regs;
++	permutation = stage.permutation;
++	checked_generation = 0;
++	static thread_local uint32_t replace = 0;
++	for (const auto& entry: g_run_addresses) {
++		if (entry.load(std::memory_order_relaxed) == registers.data_addr) return;
++	}
++	g_run_addresses[replace++ % g_run_addresses.size()].store(registers.data_addr, std::memory_order_relaxed);
++}
++
++bool DispatchRunPrep::Refresh(const HW::ComputeShaderInfo& cs, const PipelineCache::StagePrep& stage,
++                             ShaderComputeInputInfo& info) {
++	// ShaderGetStaticInputInfoCS depends only on the CS registers, shader mapping,
++	// device and the dispatch flags below. Varying counts feed the current SRT walk.
++	if (!permutation || permutation != stage.permutation ||
++	    std::memcmp(&registers, &cs.cs_regs, sizeof(registers)) != 0 ||
++	    info.wide_dispatch != anchor.compute_info.wide_dispatch ||
++	    info.dispatch_thread_dimensions || info.async_compute) return false;
++	// A validated log certificate applies to the whole uninterrupted run while
++	// no coherence transition has occurred. Unowned reads and value mode still
++	// recheck the bytes every time. Never retain a verdict across a generation.
++	const auto generation = Coherence::Generation();
++	if (checked_generation != generation || ShaderMapGeneration() != anchor.shader_map_generation) {
++		Failure failure = Failure::None;
++		if (!CertificateHolds(anchor, failure)) return false;
++		if (GetCertMode() == CertMode::Log && !anchor.reads.UnownedCount() &&
++		    generation == Coherence::Generation()) checked_generation = generation;
++	}
++	if (!RefreshBatchStage(stage, cs, info, buffers)) return false;
++	const auto counts = std::to_array(info.workgroup_counts);
++	info = anchor.compute_info;
++	std::ranges::copy(counts, info.workgroup_counts);
++	info.stage.resources = &buffers;
++	return true;
++}
++
+ static void CountCertificate(const PreparedDraw& prepared) {
+ 	const auto ranges = prepared.reads.Ranges();
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepCertRanges, ranges.size());
+@@ -1688,6 +1765,11 @@ uint64_t Engine::PublishDispatch(const DispatchArgs& args, const HW::Context& co
+                                  const HW::UserConfig& user_config, const HW::Shader& shaders,
+                                  const std::function<bool()>& wait_for_space) {
+ 	EXIT_IF(m_workers == nullptr);
++	if (RunPrepMode() != 0 && !args.indirect && args.y == 1 && args.z == 1 && args.x != 0 &&
++	    (args.mode & 0x28u) == 0 && DispatchBatch::Mode() != 0 &&
++	    shaders.GetCs().cs_regs.data_addr != 0 && PredictContinuation(shaders.GetCs().cs_regs.data_addr)) {
++		return UINT64_MAX;
++	}
+ 	auto& window = m_workers->window;
+ 	// Speculative slots are dropped (DropSpeculative) before a dispatch is published.
+ 	EXIT_IF(m_real_tail != window.Tail());
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index fcf2fef7..d03de3f9 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -19,6 +19,7 @@
+ #include "graphics/guest_gpu/hardwareContext.h"
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+ #include "graphics/host_gpu/renderer/debug.h"
++#include "graphics/host_gpu/renderer/dispatchRunPrep.h"
+ #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
+@@ -1516,8 +1517,28 @@ struct PipelineCache::Permutation {
+ 	ShaderProgram                                plain;
+ 	// Position in the owning source's PermutationList, fixed when it is published.
+ 	uint32_t                                     index = 0;
++	const ShaderRecompiler::IR::ResourcePlan*     batch_plan = nullptr;
++	const std::atomic<bool>*                      batch_skip = nullptr;
+ };
+ 
++bool DrawPrep::RefreshBatchStage(const PipelineCache::StagePrep& stage, const HW::ComputeShaderInfo& cs,
++                                 const ShaderComputeInputInfo& info, ShaderRecompiler::IR::ResourceSnapshot& buffers) {
++	const auto& perm = *stage.permutation;
++	if (!perm.batch_plan || perm.batch_skip->load(std::memory_order_relaxed) ||
++	    ResourceReuseEnabled() || cs.cs_regs.user_sgpr > HW::UserSgprInfo::SGPRS_MAX) return false;
++	// The CP reads the exact table now, under the render lock. No transfer or
++	// mapping fallback here. A rejected probe goes through GetComputeProgram.
++	const ShaderRecompiler::IR::SrtRuntime runtime {
++	    .user_data = std::span(cs.cs_user_sgpr.value).first(cs.cs_regs.user_sgpr),
++	    .shader_base = cs.cs_regs.data_addr,
++	    .read_memory = TryReadShaderCleanBacking,
++	    .read_specialization_memory = TryReadShaderCleanBacking,
++	    .try_read_clean_backing = TryReadShaderCleanBacking,
++	    .workgroup_counts = info.workgroup_counts,
++	};
++	return ShaderRecompiler::IR::PrepareBatchResources(*perm.batch_plan, runtime, stage.resources, buffers);
++}
++
+ // Program preparation is split into a shared lookup (FindSource), a pure per-draw
+ // materialization into caller-owned StagePrep (MaterializeStage), a lock-free permutation
+ // lookup (FindPermutation) and a compile path (CompileAndPublish) that takes m_programs_mutex
+@@ -3209,6 +3230,9 @@ struct PipelineCache::ProgramCache {
+ 		const char* reason = source->permutations.Size() == 0 ? "first"
+ 		                     : same_specialization            ? "push"
+ 		                                                      : "spec";
++		// ProgramCache owns both until destruction. Publish the pointers with the permutation.
++		compiled->batch_plan = &source->resource_plan;
++		compiled->batch_skip = &source->skip_dispatch;
+ 		const auto& permutation = source->permutations.Append(std::move(*compiled));
+ 		FinishInFlight(record);
+ 		lock.unlock();
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 799ae1bc..d61cc432 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -20,6 +20,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
+ #include "graphics/host_gpu/renderer/dispatchBatch.h"
+ #include "graphics/host_gpu/renderer/dispatchGroup.h"
++#include "graphics/host_gpu/renderer/dispatchRunPrep.h"
+ #include "graphics/host_gpu/renderer/image/imageInfo.h"
+ #include "graphics/host_gpu/renderer/passTrace.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+@@ -854,6 +855,50 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	// register snapshot, when its certificate holds; otherwise the serial lookup. Workers prepare
+ 	// graphics-queue dispatches only (MakeComputeInputInfo leaves async_compute false).
+ 	auto* const prepared = std::exchange(m_prepared_dispatch, nullptr);
++	const auto prep_mode = allow_batch && !async_compute ? DrawPrep::RunPrepMode() : 0;
++	static thread_local DrawPrep::DispatchRunPrep run;
++	// The sequencer may omit a window slot for a predicted follower. Only continue
++	// an open batch, before any cross-flush dependency, with the same permutation.
++	// Every accepted job still passes AppendDispatchBatch's shape, alias, shared
++	// descriptor, window and capacity checks. A miss takes the ordinary path.
++	bool continued_batch = false;
++	if (prep_mode && !prepared && !m_batch.jobs.empty() && !DispatchGroupAcrossFlush() &&
++	    m_batch.program == run.anchor.compute_info.stage.program && DispatchBatch::Mode() != 0) {
++		auto trial = input_info;
++		if (run.Refresh(cs_regs, m_compute_prep, trial)) {
++			const auto& candidate = *trial.stage.resources;
++			if (prep_mode == 2 || DrawPrep::VerifyMode() != 0) {
++				static thread_local PipelineCache::StagePrep serial;
++				auto reference = input_info;
++				const auto program = m_context.GetPipelineCache().GetComputeProgram(
++				    cs_regs, sh_regs, reference, serial);
++				const auto& expected = serial.resources;
++				const bool same = program && reference.stage.program == trial.stage.program &&
++				    serial.permutation == run.permutation && candidate.buffers == expected.buffers &&
++				    serial.specialization == m_compute_prep.specialization;
++				static thread_local uint64_t checks = 0;
++				if (!same) EXIT("DispatchRunPrep: mismatch at check %" PRIu64 "\n", checks + 1);
++				if (++checks == 1 || checks % 65536 == 0) {
++					std::printf("DispatchRunPrep: %" PRIu64 " checks, 0 mismatches (cs:%016" PRIx64 ")\n",
++					            checks, trial.stage.program->shader_hash);
++				}
++			}
++			program_stats.Set(*trial.stage.program, candidate);
++			CpGaps::Phase(CpGaps::Cat::DispatchOp);
++			if (AppendDispatchBatch(buffer, trial, cs_regs.cs_user_sgpr.value, thread_group_x,
++			                        thread_group_y, thread_group_z, mode, use_thread_dimensions)) {
++				if (DispatchBatch::Mode() == 1) {
++					ResetBindings();
++					return;
++				}
++				// Batch verification still records the original dispatch below.
++				continued_batch = true;
++			}
++		}
++	}
++	// A serial lookup or a new run cannot inherit a certificate from before a fence.
++	// Only a successful append below can arm it again.
++	if (!continued_batch) run.permutation = nullptr;
+ 	bool use_prepared = prepared != nullptr && !async_compute && DrawPrep::ValidateDispatch(*prepared, input_info);
+ 	// KYTY_DISPATCH_GROUP_ACROSS_FLUSH: pending jobs that wrote memory the preparation read are
+ 	// recorded first, and the dispatch is prepared again (the GPU-written path then syncs the reads).
+@@ -903,15 +948,19 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 		// recorded before them): AppendDispatchBatch records the groups its memory meets first (a job
+ 		// it refuses takes the direct path's check below). The run then ends at the next partial flush
+ 		// (AbsorbComputePartialFlush), before which the morph batch is recorded.
+-		const bool batched = AppendDispatchBatch(buffer, input_info, cs_regs.cs_user_sgpr.value,
+-		                                         thread_group_x, thread_group_y, thread_group_z,
+-		                                         mode, use_thread_dimensions);
++		const bool batched = continued_batch ||
++		    AppendDispatchBatch(buffer, input_info, cs_regs.cs_user_sgpr.value, thread_group_x,
++		                        thread_group_y, thread_group_z, mode, use_thread_dimensions);
+ 		if (!batched) {
+ 			FlushDispatchBatchLocked(buffer);
+-		} else if (DispatchBatch::Mode() == 1) {
+-			ResetBindings();
+-			return;
+ 		} else {
++			if (prep_mode && use_prepared && !DispatchGroupAcrossFlush()) {
++				run.Remember(cs_regs, *prepared, m_compute_prep);
++			}
++			if (DispatchBatch::Mode() == 1) {
++				ResetBindings();
++				return;
++			}
+ 			// Verify copies the reference output before pending groups are flushed. Record
+ 			// the reference now, even with KYTY_DISPATCH_GROUP enabled.
+ 			verify_batch = true;
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+index 05bb0faa..2122b09b 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+@@ -1628,9 +1628,9 @@ Live::Switch g_early_dispatch("KYTY_DISPATCH_EARLY", [](const char* v) -> int64_
+ 	return !v ? 0 : std::strcmp(v, "verify") == 0 ? 2 : std::strcmp(v, "1") == 0 ? 1 : 0;
+ });
+ 
+-static bool PrepareEarly(const ResourcePlan& plan, const SrtRuntime& runtime,
+-                         EvaluationScratch& scratch, ResourceSnapshot& snapshot,
+-                         ResourceSpecialization& specialization) {
++static bool ReadEarlyBuffers(const ResourcePlan& plan, const SrtRuntime& runtime,
++                             EvaluationScratch& scratch, ResourceSnapshot& snapshot,
++                             const ResourceSnapshot* reference) {
+ 	const auto n = plan.info.buffers.size();
+ 	if ((n != 5 && n != 6) || !plan.evaluation_sealed || !plan.trace_identity ||
+ 	    !runtime.read_memory || runtime.read_memory != runtime.read_specialization_memory ||
+@@ -1656,18 +1656,29 @@ static bool PrepareEarly(const ResourcePlan& plan, const SrtRuntime& runtime,
+ 	const uint64_t address = ((uint64_t {user[p + 1]} << 32) | user[p]) & AddressMask & ~uint64_t {3};
+ 	std::array<uint32_t, 12> words;
+ 	const size_t count = (n - 3) * 4;
+-	// Same guarded read as the speculative SRT walker. Record the entire range in the
+-	// slot's certificate. Decline dirty, unmapped or discontinuous ranges.
++	// Same guarded read as the speculative SRT walker. On a worker it enters the
++	// certificate. On the command thread the exact clean predicate runs now.
+ 	if (NeverMappedAddress(address, count * 4) ||
+ 	    !runtime.try_read_clean_backing(runtime.userdata, address, {words.data(), count})) return false;
+ 	snapshot.buffers.resize(n);
++	if (reference && reference->buffers.size() != n) return false;
+ 	for (size_t i = 0; i < n; ++i) {
+ 		auto& out = snapshot.buffers[i];
+ 		const auto& from = recipe.buffers[i];
+ 		out = {};
+ 		out.dword_count = 4;
+ 		std::copy_n((from.table ? words.data() : user) + from.word, 4, out.dwords.begin());
++		if (reference) {
++			// SpecializeBuffer depends only on the non-address bits of word 1 and
++			// word 3 after null handling. Addresses and record counts can move.
++			const auto& prior = reference->buffers[i];
++			if (prior.dword_count != 4 || ((prior.dwords[1] ^ out.dwords[1]) & 0xffff0000u) ||
++			    prior.dwords[3] != out.dwords[3]) return false;
++			ShaderBufferResource descriptor;
++			if (!DecodeBufferDescriptor(out, descriptor) || NullBufferDescriptor(descriptor, false)) return false;
++		}
+ 	}
++	if (reference) return true;
+ 	snapshot.flattened_srt.resize(plan.srt_reads.size());
+ 	for (size_t i = 0; i < plan.srt_reads.size(); ++i) snapshot.flattened_srt[i] = words[recipe.flat[i]];
+ 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+@@ -1675,12 +1686,25 @@ static bool PrepareEarly(const ResourcePlan& plan, const SrtRuntime& runtime,
+ 	snapshot.texture_heap = {};
+ 	snapshot.images.clear();
+ 	snapshot.samplers.clear();
++	return true;
++}
++
++static bool PrepareEarly(const ResourcePlan& plan, const SrtRuntime& runtime,
++                         EvaluationScratch& scratch, ResourceSnapshot& snapshot,
++                         ResourceSpecialization& specialization) {
++	if (!ReadEarlyBuffers(plan, runtime, scratch, snapshot, nullptr)) return false;
+ 	specialization.images.clear();
+ 	return BuildResourceSpecialization(plan, snapshot, specialization, false);
+ }
+ 
+ } // namespace
+ 
++bool PrepareBatchResources(const ResourcePlan& plan, const SrtRuntime& runtime,
++                           const ResourceSnapshot& reference, ResourceSnapshot& snapshot) {
++	return plan.stage == ShaderType::Compute &&
++	       ReadEarlyBuffers(plan, runtime, ThreadEvaluationScratch(), snapshot, &reference);
++}
++
+ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
+                           EvaluationScratch& scratch, ResourceSnapshot& snapshot,
+                           ResourceSpecialization& specialization) {
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h
+index bf10f267..c08bd27c 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h
+@@ -40,6 +40,11 @@ struct ResourceSpecialization {
+ // its values and is independent of the translated shader CFG.
+ ResourcePlan ExtractResourcePlan(const Program& program);
+ 
++// Refresh only the buffers consumed by the batch kernel. Decline a changed
++// specialization, mapping failure, or anything outside a dense compute layout.
++bool PrepareBatchResources(const ResourcePlan& plan, const SrtRuntime& runtime,
++                           const ResourceSnapshot& reference, ResourceSnapshot& snapshot);
++
+ // Refreshes cached resources and specialization in place. A failed refresh must not be used.
+ // Threads may refresh one sealed plan concurrently when each supplies its own scratch.
+ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
