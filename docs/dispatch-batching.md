@@ -232,3 +232,51 @@ the direct dispatch it replaces:
 
 What is left to win is in that per-job work, not in the number of host dispatches. The flat index and the
 morph-job hazard check stay, since they also make C cheaper.
+
+## 2026-12-11 – Reuse compute descriptor layouts during preparation
+
+The first experiment targets work before the command processor appends each job. It still publishes
+one slot per dispatch. `KYTY_DISPATCH_EARLY=1` (live, default off) lets a worker recognize a sealed
+compute plan with five or six buffers and a dense table of eight or twelve words. This includes both
+morph decoders and other shaders with these layouts. The worker remembers where the descriptor words
+come from. It reads current values on every job, checks active sources, uses the normal clean-memory
+certificate and builds the usual specialization. Unrecognized layouts and failed reads fall back.
+The shaders, dispatch counts and output formats stay the same.
+
+**Correctness.** With `KYTY_DISPATCH_BATCH=verify`, the grouping path deferred the reference dispatch
+until after the comparison. All 2,887 checks failed in `work/scratch/early-verify`. With grouping off,
+all 3,368 passed in `early-verify-solo`. Patch 0002 records the reference immediately during verification.
+With grouping back on, `early-checked` passed 4,115 GPU output checks. In that run
+`KYTY_DISPATCH_EARLY=verify` compared at least 196,608 snapshots and specializations with zero differences
+and returned the normal result. With the optimized result in use, `early-active-verify` also passed
+3,924 GPU output checks. These are menu tests.
+
+**Measurement.** Set `KYTY_DISPATCH_PREP_LOG=<path.csv>` for attribution. Run
+`py -3 -I tools/dispatch_prep.py <path.csv> --last 450` or select a range with `--first-flip` and
+`--last-flip`. The file covers window dispatches, grouped by prepared shader and completed CP flip.
+Failed preparations use hash zero. Preparation sums elapsed time across workers and any CP work on
+the slot, which can overlap. Head includes waiting and CP preparation. Execute includes validation,
+recording and in-call flushes. Later batch flushes are outside these timers.
+
+Same menu, alternating every two seconds for twelve slots per run. The per-frame figures exclude the
+first and last slots and four flips at each edge. The instrumented run (`work/scratch/early-ab`) had
+528 off and 547 on frames. Both settings had a median 994 morph jobs and 1,907 total dispatches per
+frame, with no morph failures. The separate pace run (`early-pace`) had the prep log and samplers off.
+
+| Menu measurement, ms per frame | Off median / p95 | On median / p95 |
+|---|---:|---:|
+| Morph preparation, summed | 1.250 / 1.449 | 0.714 / 0.873 |
+| Morph CP head + execute | 0.443 / 0.556 | 0.395 / 0.538 |
+| All dispatch preparation, summed | 4.125 / 4.761 | 3.302 / 3.915 |
+| All dispatch CP head + execute | 3.359 / 4.278 | 3.179 / 4.132 |
+| Present interval, 554 off and 555 on frames | 16.676 / 17.011 | 16.675 / 17.042 |
+
+The median paired CP saving in the pace run was 0.15 ms per frame. Menu FPS stayed at the cap.
+Leave the switch off until wide-shot measurements show whether the savings reach frame time.
+
+**Wide-shot test.** Start `tools/bench-dispatch-early.cmd` with the game closed. Get to a repeatable
+wide shot, press a key in the console, then return to the game within six seconds. Hold the view
+steady for 36 seconds without an F12 capture. The launcher alternates on and off every three seconds,
+ends off and saves the logs in `work/scratch/early-wide-*`. To repeat the report, run
+`tools/bench-dispatch-early.cmd report <run-folder>`. Use a full pace log from the same launch.
+If the camera changes during the comparison, repeat with a stable view.

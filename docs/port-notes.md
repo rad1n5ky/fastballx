@@ -2,6 +2,14 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-11 – Faster morph preparation, wide shot still to measure
+
+The two morph decoders used 43% less worker time in a same-process menu test. Present intervals
+were unchanged at the menu cap. `KYTY_DISPATCH_EARLY` stays off pending the player's wide shot.
+Run `tools/bench-dispatch-early.cmd` with the game closed to compare both settings in one launch.
+The test keeps the same jobs, shaders and graphics settings. Details and verification results are
+at the end of [dispatch batching](dispatch-batching.md).
+
 ## 2026-12-09 – Depth targets cleared whole are no longer uploaded first
 
 The image churn of the substitution screen (FINDINGS.md) also happens in the menu. A hang trace of the 20 MB block

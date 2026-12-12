@@ -22,6 +22,7 @@ state lists the same keys, so each application line names exactly the keys that 
 """
 
 import argparse
+import csv
 import os
 import re
 import statistics
@@ -76,6 +77,28 @@ def cmd_run(args):
     # Leave the last state given (the one under test), as after a normal start.
     write_state(args.file, seq, states[-1])
     print(f"seq {seq}: back to the last state (end)", flush=True)
+
+
+def report_pace(path, rows, min_frames):
+    # The process-wide pace log starts at launch. Its rows are presents in flip order.
+    # F12 captures start mid-run and cannot be indexed by the absolute CP flip.
+    with open(path, newline="", encoding="utf-8") as f:
+        presents = [int(r["present_us"]) for r in csv.DictReader(f) if None not in r.values()]
+    samples = {}
+    for start, end in zip(rows[1:-2], rows[2:-1]):
+        first, last, state = start[0], end[0], start[-1]
+        if "?" in state or last - first < max(min_frames, 9) or last > len(presents):
+            continue
+        samples.setdefault(state, []).extend((presents[i] - presents[i - 1]) / 1000
+                                             for i in range(first + 4, last - 4))
+    print("\nPresent intervals excluding first and last slots and four flips at each edge")
+    for state, values in samples.items():
+        p95 = sorted(values)[int(0.95 * len(values))]
+        print(f"{state}: {len(values)} frames, median {statistics.median(values):.3f} ms, p95 {p95:.3f} ms")
+    if len(samples) < 2:
+        print("Insufficient complete pace data for a comparison.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def cmd_report(args):
@@ -140,6 +163,8 @@ def cmd_report(args):
         for state, items in diffs.items():
             print(f"{state}: {len(items)} pairs; ms/frame median {statistics.median(x[0] for x in items):+.2f}, "
                   f"cp ms/frame median {statistics.median(x[1] for x in items):+.2f}")
+    if args.pace:
+        return report_pace(args.pace, rows, args.min_frames)
     return 0
 
 
@@ -155,6 +180,7 @@ def main():
     run.add_argument("--wait-text", default="Gameplay_ready")
     report = sub.add_parser("report")
     report.add_argument("log")
+    report.add_argument("--pace", help="full KYTY_PACE_LOG CSV from the same launch, starting at flip zero")
     report.add_argument("--keys", required=True)
     report.add_argument("--min-frames", type=int, default=30)
     report.add_argument("--ref", help="reference state, as printed (default: the first in the log)")
