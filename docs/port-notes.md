@@ -2,11 +2,30 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
-## 2026-12-11 – Faster morph preparation, wide shot still to measure
+## 2026-12-11 – Sharing morph preparation improved the wide shot from 43.54 to 45.53 FPS
+
+The player's `work/scratch/early-wide-18882-27409` tested all six orders of the three settings in one
+launch. Early descriptors alone reached 44.08 FPS. Both changes together won five of six blocks
+against each alternative. Mean command-processor time fell from 22.80 to 21.80 ms per frame.
+Present intervals spanning two refreshes fell from 37.8% to 32.1%, with p95 still around 33.55 ms.
+Both switches are now on in `hybrid-env.cmd`. Set `KYTY_DISPATCH_EARLY=0` and
+`KYTY_DISPATCH_RUN_PREP=0` to disable both. See [dispatch batching](dispatch-batching.md).
+
+## 2026-12-11 – Wide shot at 44.51 to 45.49 FPS with faster descriptor preparation
+
+The player's `work/scratch/early-wide-13154-16304` compared `KYTY_DISPATCH_EARLY` off and on over
+six three-second slots each. Average CP time fell from 22.30 to 21.82 ms. GPU busy time stayed
+near 15 ms. Present intervals barely moved (median 16.821 to 16.813 ms, p95 33.561 to 33.555 ms).
+The gain varied enough between pairs to leave the switch opt-in. The next comparison tests
+sharing preparation across consecutive morph dispatches with `KYTY_DISPATCH_RUN_PREP`. Its menu
+verification passed (`early-runverify2`), but the warm menu test (`early-runpace2`) gave 58.08 FPS
+with both switches on versus 58.52 FPS with both off. Both stayed off until the wide-shot test above.
+See [dispatch batching](dispatch-batching.md) for the checks and benchmark procedure.
+
+## 2026-12-11 – Faster morph preparation in the menu
 
 The two morph decoders used 43% less worker time in a same-process menu test. Present intervals
-were unchanged at the menu cap. `KYTY_DISPATCH_EARLY` stays off pending the player's wide shot.
-Run `tools/bench-dispatch-early.cmd` with the game closed to compare both settings in one launch.
+were unchanged at the menu cap.
 The test keeps the same jobs, shaders and graphics settings. Details and verification results are
 at the end of [dispatch batching](dispatch-batching.md).
 

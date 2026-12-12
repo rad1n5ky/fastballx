@@ -236,7 +236,7 @@ morph-job hazard check stay, since they also make C cheaper.
 ## 2026-12-11 – Reuse compute descriptor layouts during preparation
 
 The first experiment targets work before the command processor appends each job. It still publishes
-one slot per dispatch. `KYTY_DISPATCH_EARLY=1` (live, default off) lets a worker recognize a sealed
+one slot per dispatch. `KYTY_DISPATCH_EARLY=1` (live, enabled by the launcher) lets a worker recognize a sealed
 compute plan with five or six buffers and a dense table of eight or twelve words. This includes both
 morph decoders and other shaders with these layouts. The worker remembers where the descriptor words
 come from. It reads current values on every job, checks active sources, uses the normal clean-memory
@@ -272,11 +272,76 @@ frame, with no morph failures. The separate pace run (`early-pace`) had the prep
 | Present interval, 554 off and 555 on frames | 16.676 / 17.011 | 16.675 / 17.042 |
 
 The median paired CP saving in the pace run was 0.15 ms per frame. Menu FPS stayed at the cap.
-Leave the switch off until wide-shot measurements show whether the savings reach frame time.
+
+**Player's wide shot.** In `work/scratch/early-wide-13154-16304`, the original two-state launcher
+alternated every three seconds. The 792 off and 822 on frames gave 44.51 and 45.49 FPS respectively
+using total flips divided by elapsed time. Mean CP time was 22.30 and 21.82 ms. Mean GPU busy time
+was 14.96 and 14.99 ms. The trimmed present intervals had median / p95 of 16.821 / 33.561 ms off
+and 16.813 / 33.555 ms on. Comparing each on slot to the following off slot produced five wins in
+six pairs, with changes ranging from -1.42 to +0.94 ms. The default stayed off pending a repeat.
+
+## 2026-12-11 – Share preparation within a morph batch
+
+`KYTY_DISPATCH_RUN_PREP=1` (live, enabled by the launcher) lets the sequencer omit a draw-prep slot for
+consecutive direct dispatches of an address the resolver has already batched. Each dispatch keeps
+its own register snapshot and place in the command stream. The sequencer asks for a full preparation
+at least every 64 eligible jobs. A stale address hint can only force a serial lookup.
+
+The first validated job lends its read certificate to the open batch. The resolver checks the CS
+registers, program permutation, wide-dispatch flag, shader map and read certificate. In log mode
+it can share a successful check across jobs until the coherence generation changes. Unowned reads
+and value mode always recheck. Every job reads its current descriptor table through the exact clean
+backing check. Only buffer addresses and record counts may change without a new specialization.
+The existing batch append still checks aliases, shared bindings, shape, capacity and window bounds.
+Pending dependencies across partial flushes take the original path.
+
+`KYTY_DISPATCH_RUN_PREP=verify` repeats the serial lookup before accepting a continuation and checks
+the program, specialization and every buffer. Combine it with `KYTY_DISPATCH_BATCH=verify` to compare
+the GPU result against the original dispatches. Leave both verifiers off for timing.
+
+The first prototype (`early-runcost`, menu attribution) reduced morph slots from 978 to 36 per
+median frame. `KYTY_DISPATCH_PREP_LOG` only measures slots. It excludes the work moved onto the CP.
+With timers off (`early-runpace`), the two switches together cost 0.59 ms more CP time per frame
+than the baseline in the median block. The revised path shares the log check within a generation
+and reads only the buffers the kernel consumes.
+
+The revised path (`early-runverify2`, both switches enabled) passed at least 131,072 serial
+comparisons and 3,331 GPU output checks in the menu. Both decoder hashes appeared in the checks.
+The warm menu comparison (`early-runpace2`, 1.5 s slots, six balanced blocks, no samplers or
+verification) showed no consistent gain. Each configuration below used the same DLL.
+
+| Settings | FPS | Present median / p95 (ms) | Median CP change vs off (ms) |
+|---|---:|---:|---:|
+| Both off | 58.52 | 16.672 / 17.082 | 0 |
+| Early descriptors only | 57.06 | 16.709 / 32.721 | +0.151 |
+| Early descriptors and shared preparation | 58.08 | 16.672 / 17.142 | +0.324 |
+
+Both switches together beat the baseline in three of the six menu blocks.
+
+**Player's wide shot, `work/scratch/early-wide-18882-27409`.** All six orders completed.
+FPS and mean busy times use the 18 measured slots. Present intervals also exclude four flips
+at each slot edge. The last column counts intervals spanning two display refreshes.
+
+| Settings | Frames | FPS | Mean CP / GPU busy (ms) | Present median / p95 (ms) | Two refreshes |
+|---|---:|---:|---:|---:|---:|
+| Both off | 524 | 43.54 | 22.80 / 14.77 | 16.861 / 33.540 | 180/476 (37.8%) |
+| Early descriptors only | 532 | 44.08 | 22.52 / 14.79 | 16.808 / 33.601 | 175/484 (36.2%) |
+| Early descriptors and shared preparation | 547 | 45.53 | 21.80 / 14.71 | 16.804 / 33.551 | 160/499 (32.1%) |
+
+Both changes together beat each alternative in five of six blocks. The median within-block
+frame-time saving was 1.341 ms versus both off and 0.358 ms versus early descriptors alone.
+Omitting any one block left a gain of 1.41–2.80 FPS over both off. The command processor
+still limits throughput. The menu verification checks are separate from these timing runs.
+
+The hybrid launcher now enables both switches. Set both to 0 for the original behavior.
+To measure the full worker workload with `KYTY_DISPATCH_PREP_LOG`, set
+`KYTY_DISPATCH_RUN_PREP=0` so that every eligible job gets its own slot.
 
 **Wide-shot test.** Start `tools/bench-dispatch-early.cmd` with the game closed. Get to a repeatable
 wide shot, press a key in the console, then return to the game within six seconds. Hold the view
-steady for 36 seconds without an F12 capture. The launcher alternates on and off every three seconds,
-ends off and saves the logs in `work/scratch/early-wide-*`. To repeat the report, run
+steady for 40 seconds without an F12 capture. The launcher uses two-second slots. Each of six blocks
+tests both switches off, early descriptors alone and both switches on, in a different order.
+The report excludes one warm-up and one cool-down slot and compares within each block. The game
+ends the comparison with both switches off. Logs go in `work/scratch/early-wide-*`. To repeat the report, run
 `tools/bench-dispatch-early.cmd report <run-folder>`. Use a full pace log from the same launch.
 If the camera changes during the comparison, repeat with a stable view.

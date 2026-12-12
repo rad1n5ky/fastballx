@@ -139,6 +139,11 @@ rem (hybrid-run126) 45,921 batches of both, no mismatch; match A/B (hybrid-run12
 rem dispatch of it, dispatch gaps 6.9 -> 6.1 ms a frame, command thread a frame 23.2 -> 21.8 ms (median).
 if not defined KYTY_DISPATCH_BATCH set "KYTY_DISPATCH_BATCH=1"
 if not defined KYTY_DISPATCH_BATCH_SHADER set "KYTY_DISPATCH_BATCH_SHADER=e2dac2006a9b042f,fc2b8b59a055c172"
+rem Reuse dense compute descriptor layouts and share preparation across consecutive morph jobs.
+rem Wide shot early-wide-18882-27409 averaged 43.54 FPS off, 44.08 with early descriptors alone,
+rem 45.53 with both. Set both switches to 0 to restore the original preparation path.
+if not defined KYTY_DISPATCH_EARLY set "KYTY_DISPATCH_EARLY=1"
+if not defined KYTY_DISPATCH_RUN_PREP set "KYTY_DISPATCH_RUN_PREP=1"
 rem Split waves (EmK530's KYTY_WAVE64_WARPS, in Kyty): a wave64 compute workgroup of exactly one wave runs as
 rem 64 host threads, one guest lane each, instead of 32 threads doing two lanes. The heavy compute shader
 rem cs:0x17052baf (18 one-wave workgroups, bound by one wave's latency) went 0.489 -> 0.175 ms a dispatch;
