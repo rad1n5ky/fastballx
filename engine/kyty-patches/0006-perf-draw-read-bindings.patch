@@ -1,0 +1,376 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 713c4682..72ecfab1 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -199,6 +199,10 @@ public:
+ 	[[nodiscard]] bool TakeEagerFlushRequest(bool in_rendering);
+ 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
+ 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
++	// Sample once per graphics stage. Only plain read bindings without worker probes qualify.
++	[[nodiscard]] int DrawReadMode() const;
++	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainDrawRead(uint64_t vaddr, uint64_t size,
++	                                                         BufferId id, int mode);
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
+ 	                                                        bool     is_written,
+ 	                                                        bool     is_texel_buffer = false,
+@@ -755,6 +759,7 @@ private:
+ 	[[nodiscard]] bool TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
+ 	                                   uint64_t order, uint64_t before, BufferId id,
+ 	                                   std::pair<Buffer*, uint64_t>& result);
++	[[nodiscard]] bool CopyStreamRead(uint64_t vaddr, uint64_t size, uint64_t& offset);
+ 	// `epoch`, then `order` (SyncEpoch::CurrentExceptDispatches), both read before the binding.
+ 	void RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, uint64_t order,
+ 	                   uint64_t before, const std::pair<Buffer*, uint64_t>& result, BufferId id);
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 9e7521b7..ce7cc7f7 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -123,6 +123,7 @@ int64_t ParseOnVerifyExit(const char* value) {
+ Live::Switch g_binding_memo_touch("KYTY_BINDING_MEMO_TOUCH", Live::ParseDefaultOff);
+ // KYTY_BINDING_LEAN_MISS (BufferCache::TryLeanReadMiss): 0 (default) off, 1 on, verify (2), exit (3).
+ Live::Switch g_binding_lean_miss("KYTY_BINDING_LEAN_MISS", ParseOnVerifyExit);
++Live::Switch g_draw_reads("KYTY_DRAW_READS", ParseOnVerifyExit);
+ 
+ // KYTY_FAULT_AHEAD_ADAPT (live): the fault-ahead window of write faults
+ // (MemoryTracker::SetFaultAheadOverride, applied at every guest flip).
+@@ -5745,6 +5746,116 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(uint64_t vaddr, uint
+ 	return result;
+ }
+ 
++int BufferCache::DrawReadMode() const {
++	const int mode = static_cast<int>(g_draw_reads.Get());
++	if (mode == 0 || !m_binding_memo || !m_relaxed_queries || CommitWorker::Active() ||
++	    !GuestGpu::IsGpuThread() || m_binding_memo_verify || m_range_memo_verify ||
++	    m_stream_cross || m_stream_recheck_stats || g_binding_hot_memo.On() ||
++	    m_binding_hot_enabled || g_binding_lean_miss.Get() > 1 || RelaxedVerifyMode() ||
++	    BindingMemoStatsEnabled() || BufferLookupStats::Enabled() || CommitStats::StepsEnabled() ||
++	    StreamCopyStatsEnabled()) {
++		return 0;
++	}
++	return mode;
++}
++
++// Table-mode graphics reads only. Use the shared memo in binding order, including its normal
++// publication rules. A stream miss needs the current bytes, never the previous frame's bytes.
++// One dirty query replaces the clean-miss test followed by the small-read stream test.
++std::pair<Buffer*, uint64_t> BufferCache::ObtainDrawRead(uint64_t vaddr, uint64_t size,
++                                                      BufferId id, int mode) {
++	if (m_scheduler.Current().IsInvalid() || !GuestRange {vaddr, size}.Valid() ||
++	    size >= BindingMemoMaxSize || m_armed_probe != nullptr) [[unlikely]] {
++		return ObtainBuffer(vaddr, size, false, false, id);
++	}
++	auto& memo = BindingMemoSlot(vaddr, size);
++	const auto epoch = SyncEpoch::Current();
++	const auto order = SyncEpoch::CurrentExceptDispatches();
++	const auto before = m_memory_tracker.RangeSignature(vaddr, size);
++	if (before == 0 || memo.buffer == nullptr) {
++		return ObtainReadBindingMemo(vaddr, size, id);
++	}
++	const bool same = memo.signature == before && memo.vaddr == vaddr &&
++	                  memo.size == size;
++	const bool stream = same && memo.kind == BindingMemoKind::Stream &&
++	                    memo.guard == m_scheduler.CurrentTick() && memo.epoch == epoch;
++	const bool cached = same && memo.kind == BindingMemoKind::Cached &&
++	                    memo.guard == m_bda_structure_epoch.load(std::memory_order_acquire);
++	const bool hit = stream || (cached && (memo.epoch == epoch ||
++	                          (m_binding_memo_cross && memo.clean && m_written_epoch_mode == 1)));
++	MemoryTracker::DirtyState state;
++	// A cached entry from another epoch may require a locked clean check. Leave that, shared
++	// memory, unknown regions, GPU writes and uploads to the general resolver.
++	const bool copy = !hit && !cached && size <= CACHING_PAGESIZE &&
++	                  (m_shared_count.load(std::memory_order_relaxed) == 0 || !IsShared(vaddr, size)) &&
++	                  m_memory_tracker.QueryDirtyRelaxed(vaddr, size, state) && state.cpu && !state.gpu;
++	if (mode >= 2) [[unlikely]] {
++		// Keep the serial result. Snapshot before entering it: it can replace this very slot.
++		const std::pair<Buffer*, uint64_t> expected {memo.buffer, memo.offset};
++		m_last_read_hit = false;
++		const auto normal = ObtainReadBindingMemo(vaddr, size, id);
++		static thread_local uint64_t reads = 0, hits = 0, copies = 0, races = 0, bad = 0;
++		hits += hit;
++		copies += copy;
++		const bool mismatch = (hit && (!m_last_read_hit || normal != expected)) ||
++		                      (copy && (m_last_read_hit || normal.first != &m_stream_buffer));
++		if (mismatch) {
++			if (m_memory_tracker.RangeSignature(vaddr, size) != before) {
++				races++;
++			} else {
++				if (++bad <= 8) {
++					std::printf("DrawReads MISMATCH 0x%" PRIx64 "+%" PRIu64
++					            " hit=%d copy=%d normal_hit=%d normal_stream=%d\n",
++					            vaddr, size, hit, copy, m_last_read_hit, normal.first == &m_stream_buffer);
++					std::fflush(stdout);
++				}
++				if (mode == 3) {
++					EXIT("DrawReads: wrong read binding\n");
++				}
++			}
++		}
++		if ((++reads & 0x3ffffu) == 0) {
++			std::printf("DrawReads verify: %" PRIu64 " reads, %" PRIu64 " hits, %" PRIu64
++			            " copies, %" PRIu64 " fallback, %" PRIu64 " races, %" PRIu64 " MISMATCH\n",
++			            reads, hits, copies, reads - hits - copies, races, bad);
++			std::fflush(stdout);
++		}
++		return normal;
++	}
++	if (hit) {
++		if (cached) {
++			if (memo.epoch != epoch) {
++				SetBindingMemoEpoch(memo, epoch);
++				Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoCrossHits);
++				m_written_epoch_totals.read_fast++;
++				m_binding_memo_totals.cross_hits++;
++			}
++			if (!g_binding_memo_touch.On()) {
++				TouchBuffer(*memo.buffer);
++			} else if (memo.touched != m_gc_tick) {
++				TouchBuffer(*memo.buffer);
++				PokeField(memo.touched, m_gc_tick);
++			} else {
++				m_binding_memo_totals.touch_skips++;
++			}
++			m_binding_memo_totals.cached_hits++;
++			Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoCachedHits);
++		} else {
++			m_binding_memo_totals.stream_hits++;
++			Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoStreamHits);
++		}
++		return {memo.buffer, memo.offset};
++	}
++	uint64_t offset = 0;
++	if (copy && CopyStreamRead(vaddr, size, offset)) {
++		RunStats::Note(RunStats::Event::MemoMiss);
++		const std::pair<Buffer*, uint64_t> result {&m_stream_buffer, offset};
++		RecordBinding(vaddr, size, epoch, order, before, result, {});
++		return result;
++	}
++	return ObtainReadBindingMemo(vaddr, size, id);
++}
++
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, uint64_t size,
+                                                                 BufferId id) {
+ 	// KYTY_BINDING_EPOCH_MEMO (bufferCache.h).
+@@ -7096,6 +7207,40 @@ void StreamCopyDefer::NoteGuestWriteStream(uint64_t address, uint64_t size) {
+ 	cache->m_deferred_hi   = 0;
+ }
+ 
++// Both paths use the same reservation, deferred-copy ordering and failure handling.
++bool BufferCache::CopyStreamRead(uint64_t vaddr, uint64_t size, uint64_t& offset) {
++	const auto alignment = std::max<uint64_t>(
++	    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
++	auto [mapped, start] = m_stream_buffer.Map(size, alignment, false);
++	bool read = false;
++	if (mapped != nullptr && StreamDirectReadEnabled()) {
++		std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
++		read = true;
++	} else if (mapped != nullptr && TryDeferStreamCopy(mapped, vaddr, size)) {
++		read = true; // KYTY_STREAM_COPY_DEFER: the recorder copies the bytes
++		if (StreamCopyProbe()) {
++			StreamCopyProbeAdd(size, 0, vaddr);
++		}
++	} else if (mapped != nullptr) {
++		// KYTY_CP_COMMIT=streamread: the reservation is committed only after a successful
++		// read, so the direct read may leave partial bytes in it when it fails.
++		const uint64_t probe_t0 = StreamCopyProbe() ? __rdtsc() : 0;
++		read = CpCommit::Enabled(CpCommit::Part::StreamRead)
++		           ? Libs::LibKernel::Memory::TryReadBackingDirect(vaddr, mapped, size)
++		           : Libs::LibKernel::Memory::TryReadBacking(vaddr, mapped, size);
++		if (probe_t0 != 0) {
++			StreamCopyProbeAdd(size, __rdtsc() - probe_t0, vaddr);
++		}
++	}
++	if (read) {
++		m_stream_buffer.Commit();
++		RunStats::Note(RunStats::Event::StreamCopy);
++		offset = start;
++		return true;
++	}
++	return false;
++}
++
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64_t size,
+                                                           bool is_written, bool is_texel_buffer,
+                                                           BufferId id, BufferId* obtained) {
+@@ -7169,35 +7314,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+ 		} else {
+ 			stream = decide();
+ 		}
+-		if (stream) {
+-			const auto alignment = std::max<uint64_t>(
+-			    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
+-			auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
+-			bool read = false;
+-			if (mapped != nullptr && StreamDirectReadEnabled()) {
+-				std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
+-				read = true;
+-			} else if (mapped != nullptr && TryDeferStreamCopy(mapped, vaddr, size)) {
+-				read = true; // KYTY_STREAM_COPY_DEFER: the recorder copies the bytes
+-				if (StreamCopyProbe()) {
+-					StreamCopyProbeAdd(size, 0, vaddr);
+-				}
+-			} else if (mapped != nullptr) {
+-				// KYTY_CP_COMMIT=streamread: the reservation is committed only after a successful
+-				// read, so the direct read may leave partial bytes in it when it fails.
+-				const uint64_t probe_t0 = StreamCopyProbe() ? __rdtsc() : 0;
+-				read = CpCommit::Enabled(CpCommit::Part::StreamRead)
+-				           ? Libs::LibKernel::Memory::TryReadBackingDirect(vaddr, mapped, size)
+-				           : Libs::LibKernel::Memory::TryReadBacking(vaddr, mapped, size);
+-				if (probe_t0 != 0) {
+-					StreamCopyProbeAdd(size, __rdtsc() - probe_t0, vaddr);
+-				}
+-			}
+-			if (read) {
+-				m_stream_buffer.Commit();
+-				RunStats::Note(RunStats::Event::StreamCopy);
+-				return {&m_stream_buffer, offset};
+-			}
++		uint64_t offset = 0;
++		if (stream && CopyStreamRead(vaddr, size, offset)) {
++			return {&m_stream_buffer, offset};
+ 		}
+ 	}
+ 
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index d20cf122..06d0778d 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -214,6 +214,39 @@ static uint64_t StorageRangeCap(const GraphicContext& graphics) {
+ 	return on ? uint64_t {0x7ffffffc} : std::numeric_limits<uint64_t>::max();
+ }
+ 
++// Keep range rounding, offset packing and device addresses identical for both draw paths.
++static vk::DescriptorBufferInfo StorageView(Buffer* buffer, uint64_t offset, uint64_t address,
++                                            uint64_t size, uint64_t alignment, uint64_t max_range,
++                                            uint64_t cap, uint32_t& buffer_offset,
++                                            vk::DeviceAddress* device_address) {
++	const auto aligned_offset = Common::AlignDown(offset, alignment);
++	const auto adjustment     = offset - aligned_offset;
++	if (adjustment >= 256 || size > max_range - adjustment) {
++		EXIT("storage buffer offset adjustment is unsupported\n");
++	}
++	buffer_offset = static_cast<uint32_t>(adjustment);
++	// Shaders bounds-check storage buffers in whole dwords (OpArrayLength floors the range), and
++	// may leave plain dword loads to robustBufferAccess2 (HostBufferRobustness). NVIDIA then
++	// returns data for a dword that is only partly inside the range, so bind whole dwords: a
++	// no-op for every shader-side check, and it makes the device check match them.
++	const auto range =
++	    std::min(size + adjustment >= 4u ? Common::AlignDown(size + adjustment, uint64_t {4})
++	                                     : size + adjustment,
++	             cap);
++	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, range};
++	if (device_address != nullptr) {
++		// KYTY_TABLE_BUFFERS: the shader reads the same range through its device address.
++		const auto base = buffer->DeviceAddressOrZero();
++		if (base == 0) {
++			EXIT("table buffers: guest buffer 0x%016" PRIx64 " is bound from a host buffer without a "
++			     "device address\n",
++			     address);
++		}
++		*device_address = base + aligned_offset;
++	}
++	return result;
++}
++
+ static vk::DescriptorBufferInfo
+ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
+                     const ShaderRecompiler::IR::BufferResource& resource, ShaderType stage,
+@@ -268,32 +301,9 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 		                              BufferLookupStats::Now() - lookup_start);
+ 	}
+ 	BufferLookupStats::PartScope descriptor_scope(BufferLookupStats::Part::Descriptor);
+-	const auto aligned_offset = Common::AlignDown(offset, alignment);
+-	const auto adjustment     = offset - aligned_offset;
+-	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+-	if (adjustment >= 256 || size > max_range - adjustment) {
+-		EXIT("storage buffer offset adjustment is unsupported\n");
+-	}
+-	buffer_offset = static_cast<uint32_t>(adjustment);
+-	// Shaders bounds-check storage buffers in whole dwords (OpArrayLength floors the range), and
+-	// may leave plain dword loads to robustBufferAccess2 (HostBufferRobustness). NVIDIA then
+-	// returns data for a dword that is only partly inside the range, so bind whole dwords: a
+-	// no-op for every shader-side check, and it makes the device check match them.
+-	const auto range =
+-	    std::min(size + adjustment >= 4u ? Common::AlignDown(size + adjustment, uint64_t {4})
+-	                                     : size + adjustment,
+-	             StorageRangeCap(graphics));
+-	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, range};
+-	if (device_address != nullptr) {
+-		// KYTY_TABLE_BUFFERS: the shader reads the same range through its device address.
+-		const auto base = buffer->DeviceAddressOrZero();
+-		if (base == 0) {
+-			EXIT("table buffers: guest buffer 0x%016" PRIx64 " is bound from a host buffer without a "
+-			     "device address\n",
+-			     address);
+-		}
+-		*device_address = base + aligned_offset;
+-	}
++	const auto result = StorageView(buffer, offset, address, size, alignment,
++	                                graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange,
++	                                StorageRangeCap(graphics), buffer_offset, device_address);
+ 	descriptor_scope.Stop();
+ 	if (resource.written && BufferLookupStats::Enabled() && BufferLookupStats::KeysEnabled()) {
+ 		const auto tick = context.GetCommandScheduler().CurrentTick();
+@@ -3110,7 +3120,47 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	// (graphics programs only, so never a reused dispatch binding).
+ 	const bool buffer_table = layout.UsesBufferTable();
+ 	EXIT_IF(buffer_table && reuse != nullptr);
+-	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
++	const auto store_table = [&](uint32_t i, vk::DeviceAddress address) {
++		const auto& source = prepared.buffer_sources[i];
++		const bool bound = source.address != 0 && source.size != 0;
++		const auto entry = layout.BufferTableDword(i);
++		prepared.shader_data[entry]      = static_cast<uint32_t>(address);
++		prepared.shader_data[entry + 1u] = static_cast<uint32_t>(address >> 32u);
++		prepared.shader_data[entry + 2u] = bound ? static_cast<uint32_t>(prepared.buffers.back().range) : 0u;
++	};
++	// Decide once before the first binding. A mixed stage keeps the general loop in its entirety.
++	uint32_t first = 0;
++	const int draw_reads = buffer_table && probes == nullptr && uniform_binding == nullptr &&
++	                               program.stage != ShaderType::Compute && !program.info.buffers.empty()
++	                           ? cache.DrawReadMode()
++	                           : 0;
++	if (draw_reads != 0 && !Config::SyncRawImageBuffersEnabled() && !Config::GraphicsDebugDumpEnabled() &&
++	    std::ranges::none_of(program.info.buffers, [](const auto& b) { return b.written || b.formatted; })) {
++		const auto& graphics = m_context.GetGraphics();
++		const auto alignment = graphics.StorageMinAlignment();
++		const auto max_range = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
++		const auto cap = StorageRangeCap(graphics);
++		for (; first < prepared.buffer_sources.size(); first++) {
++			const auto& [address, size, id] = prepared.buffer_sources[first];
++			uint32_t adjustment = 0;
++			vk::DeviceAddress device_address = 0;
++			if (address == 0 || size == 0) {
++				const auto& null_buffer = cache.GetBuffer(NULL_BUFFER_ID);
++				device_address = null_buffer.DeviceAddressOrZero();
++				prepared.buffers.push_back({null_buffer.Handle(), 0, 16});
++			} else {
++				if (size > max_range) {
++					EXIT("storage buffer range is unsupported\n");
++				}
++				const auto [buffer, offset] = cache.ObtainDrawRead(address, size, id, draw_reads);
++				prepared.buffers.push_back(StorageView(buffer, offset, address, size, alignment, max_range,
++				                                      cap, adjustment, &device_address));
++			}
++			store_table(first, device_address);
++			pack_memory_offset(first, adjustment);
++		}
++	}
++	for (uint32_t i = first; i < program.info.buffers.size(); i++) {
+ 		if (reuse != nullptr && (*reuse)[i] != 0) {
+ 			prepared.buffers.push_back(m_dispatch_run.infos[i]);
+ 			pack_memory_offset(i, m_dispatch_run.offsets[i]);
+@@ -3157,13 +3207,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 		if (buffer_table) {
+ 			// Entry: address (low, high) and bytes; an unbound buffer gets 0 bytes (all accesses
+ 			// out of bounds, as the 16-byte null descriptor's are for the guest's ranges).
+-			const auto& source = prepared.buffer_sources[i];
+-			const bool  bound  = source.address != 0 && source.size != 0;
+-			const auto  entry  = layout.BufferTableDword(i);
+-			prepared.shader_data[entry]      = static_cast<uint32_t>(device_address);
+-			prepared.shader_data[entry + 1u] = static_cast<uint32_t>(device_address >> 32u);
+-			prepared.shader_data[entry + 2u] =
+-			    bound ? static_cast<uint32_t>(prepared.buffers.back().range) : 0u;
++			store_table(i, device_address);
+ 		}
+ 		const bool armed_unused = probed && cache.ProbeStillArmed();
+ 		if (probed) [[unlikely]] {
