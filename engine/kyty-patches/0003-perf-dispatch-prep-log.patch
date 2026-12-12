@@ -1,0 +1,130 @@
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index 6266f09b..e86ab694 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -6,6 +6,7 @@
+ #include "common/prepPhases.h"
+ #include "common/cpuPlacement.h"
+ #include "common/hangWatchdog.h"
++#include "common/liveSwitch.h"
+ #include "common/logging/log.h"
+ #include "common/profiler.h"
+ #include "common/threads.h"
+@@ -31,6 +32,7 @@
+ #include "graphics/host_gpu/renderer/image/textureCommon.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/shader/recompiler/CodegenOptions.h"
++#include "graphics/shader/recompiler/ir/ShaderIR.h"
+ #include "graphics/shader/shader.h"
+ #include "graphics/shader/shaderCompiler.h"
+ #include "kernel/memory.h"
+@@ -44,6 +46,7 @@
+ #include <memory>
+ #include <optional>
+ #include <thread>
++#include <unordered_map>
+ 
+ #if defined(_M_X64) || defined(__x86_64__)
+ #include <immintrin.h>
+@@ -1035,6 +1038,7 @@ bool VerifyDispatch(const PreparedDraw& prepared, const ShaderProgram& program,
+ // Engine
+ 
+ struct Engine::Slot {
++	uint64_t         dispatch_prep_ns = 0; // published with the slot, KYTY_DISPATCH_PREP_LOG only
+ 	DrawKind         kind      = DrawKind::Index;
+ 	uint64_t         submit_id = 0;
+ 	DrawIndexArgs    index_args {};
+@@ -1134,11 +1138,24 @@ void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context) {
+ 	                   slot.plan);
+ }
+ 
++uint64_t NowNs();
++
++// The worker owns the timing until the slot's release/acquire hand-off. Only the CP opens
++// the file or updates totals. No per-job clocks, locks or output when unset.
++static const char* DispatchPrepLog() {
++	static const char* const path = EnvValue("KYTY_DISPATCH_PREP_LOG");
++	return path;
++}
++
+ // A slot's preparation: a draw's programs (Prepare) or a dispatch's (PrepareDispatch).
+ void PrepareSlot(PipelineCache& pipeline_cache, Engine::Slot& slot, bool exact) {
+ 	if (slot.kind == DrawKind::Dispatch) {
++		const auto start = DispatchPrepLog() != nullptr ? NowNs() : 0;
+ 		PrepareDispatch(pipeline_cache, slot.registers, slot.dispatch_args, slot.eligible, exact,
+ 		                slot.prepared);
++		if (start != 0) {
++			slot.dispatch_prep_ns = NowNs() - start;
++		}
+ 	} else {
+ 		Prepare(pipeline_cache, slot.registers, slot.eligible, exact, slot.prepared);
+ 	}
+@@ -1742,11 +1759,58 @@ static void NoteDispatchPlan(bool offered, bool used) {
+ 	counts = {0, 0, 0, checks, bad};
+ }
+ 
++// Per completed CP flip and prepared shader. Zero hash covers failed preparations.
++// Prep is elapsed time summed across workers (including stolen work) and overlaps CP time.
++// Head includes ReadyHead's own work and stalls. Execute includes validation, any serial
++// fallback and dispatch recording. Neither includes sequencer time or later batch flushes.
++static void LogDispatchPrep(const Engine::Slot& slot, uint64_t head_ns, uint64_t execute_ns) {
++	struct Costs {
++		uint64_t count = 0, failures = 0, prep = 0, head = 0, execute = 0, self = 0;
++	};
++	static FILE* file = [] {
++		auto* out = std::fopen(DispatchPrepLog(), "w");
++		if (out == nullptr) {
++			std::perror("KYTY_DISPATCH_PREP_LOG");
++		} else {
++			std::fprintf(out, "flip,shader,jobs,failed,prep_ns,head_ns,execute_ns,self_prep_ns\n");
++		}
++		return out;
++	}();
++	if (file == nullptr) {
++		return;
++	}
++	static std::unordered_map<uint64_t, Costs> totals;
++	const auto flip = Live::Testing::CpFlips();
++	static auto previous = flip;
++	if (previous != flip) {
++		for (const auto& [key, c]: totals) {
++			std::fprintf(file, "%" PRIu64 ",%016" PRIx64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
++			                   ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
++			             previous, key, c.count, c.failures, c.prep, c.head, c.execute, c.self);
++		}
++		std::fflush(file);
++		totals.clear();
++		previous = flip;
++	}
++	const auto* program = slot.prepared.ok ? slot.prepared.compute_info.stage.program : nullptr;
++	auto& c = totals[program != nullptr ? program->shader_hash : 0];
++	c.count++;
++	c.failures += !slot.prepared.ok || slot.prepared.failure != Failure::None;
++	c.prep += slot.dispatch_prep_ns;
++	c.head += head_ns;
++	c.execute += execute_ns;
++	if (!slot.worker_prepared) {
++		c.self += slot.dispatch_prep_ns;
++	}
++}
++
+ void Engine::ExecuteDispatch(uint64_t position, const std::function<void()>& dispatch) {
+ 	EXIT_IF(!GuestGpu::IsGpuThread());
+ 	EXIT_IF(m_workers == nullptr || m_workers->window.Empty() ||
+ 	        m_workers->window.Head() != position);
++	const auto start = DispatchPrepLog() != nullptr ? NowNs() : 0;
+ 	auto& slot     = ReadyHead();
++	const auto ready = start != 0 ? NowNs() : 0;
+ 	auto& executor = m_renderer.GetRenderExecutor();
+ 	EXIT_IF(slot.kind != DrawKind::Dispatch);
+ 	executor.m_prepared_dispatch = &slot.prepared;
+@@ -1755,6 +1819,9 @@ void Engine::ExecuteDispatch(uint64_t position, const std::function<void()>& dis
+ 	executor.m_binding_plan        = slot.plan.valid ? &slot.plan : nullptr;
+ 	executor.m_binding_plan_active = false;
+ 	dispatch();
++	if (start != 0) {
++		LogDispatchPrep(slot, ready - start, NowNs() - ready);
++	}
+ 	if (executor.m_prepared_dispatch != nullptr) {
+ 		// The dispatch returned before its program lookup (no shader, zero groups).
+ 		executor.m_prepared_dispatch = nullptr;
