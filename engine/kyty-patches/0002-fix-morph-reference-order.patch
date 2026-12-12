@@ -1,0 +1,32 @@
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 0bf307f0..799ae1bc 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -897,6 +897,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	program_stats.Set(program, resources);
+ 	// KYTY_DISPATCH_BATCH (dispatchBatch.h): a dispatch of the batched decoder joins the pending
+ 	// batch (nothing recorded now); any other dispatch records the pending batch first.
++	bool verify_batch = false;
+ 	if (allow_batch && DispatchBatch::Mode() != 0 && DispatchBatch::IsBatchShader(program.shader_hash)) {
+ 		// After a partial flush the run went across, a morph job may depend on pending groups (it is
+ 		// recorded before them): AppendDispatchBatch records the groups its memory meets first (a job
+@@ -910,6 +911,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 		} else if (DispatchBatch::Mode() == 1) {
+ 			ResetBindings();
+ 			return;
++		} else {
++			// Verify copies the reference output before pending groups are flushed. Record
++			// the reference now, even with KYTY_DISPATCH_GROUP enabled.
++			verify_batch = true;
+ 		}
+ 	} else if (!m_batch.jobs.empty()) {
+ 		FlushDispatchBatchLocked(buffer);
+@@ -930,7 +935,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	}
+ 	// KYTY_DISPATCH_GROUP (dispatchGroup.h): a dispatch of a run the command processor ends with
+ 	// FlushDispatchBatch joins its program's group (nothing recorded now; verify records it too).
+-	const bool grouped = allow_batch && DispatchGroup::Mode() != 0 && !DispatchGroup::Paused() &&
++	const bool grouped = allow_batch && !verify_batch && DispatchGroup::Mode() != 0 && !DispatchGroup::Paused() &&
+ 	                     !use_thread_dimensions &&
+ 	                     !async_compute && (mode & (1u << 3u)) == 0 && DispatchOverlapEnabled() &&
+ 	                     AppendDispatchGroup(buffer, input_info, cs_regs, sh_regs, thread_group_x,
