@@ -89,6 +89,10 @@ if "%FASTBALLX_TABLE_MODE%"=="0" goto table_mode_done
 if not defined KYTY_TABLE_BUFFERS set "KYTY_TABLE_BUFFERS=1"
 if not defined KYTY_TABLE_IMAGES set "KYTY_TABLE_IMAGES=1"
 if not defined KYTY_DRAW_RUN set "KYTY_DRAW_RUN=0"
+rem Plain read-only buffer tables use one loop per graphics stage. Wide shot 47.24 to
+rem 48.92 FPS, faster in 7/8 pairs. Set 0 for the original path, verify to compare decisions.
+rem See docs/draw-read-bindings.md.
+if not defined KYTY_DRAW_READS set "KYTY_DRAW_READS=1"
 :table_mode_done
 rem Persistent shader, program and pipeline caches (run-hybrid\_PipelineCache): without a title ID the
 rem hybrid never opens them and recompiles shaders every start and during play. Derived from the game's
