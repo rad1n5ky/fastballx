@@ -2,6 +2,35 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-15 – Weave step 1: a worker draw costs ~0.75 µs less
+
+A draw committed by a worker cost about twice the CP's own commit (10.7 against 5.3 µs, menu, shadow mode). The
+sampler split the extra ~5.7 µs; two parts were pure waste and are gone (Kyty patch 0009): per-draw copies of the
+draw's preparation, and a second check of the draw-prep worker's memo hits. Alternating menu runs (hybrid-run614 to
+run617): extra 5.71 -> 4.97 µs, ratio 2.15 -> 1.99, same share of draws completing. About 2.2 µs of what is left is
+work moved from the recorder thread, not new work. Still open: the image-set copy (~0.65 µs) and stops as
+exceptions (~0.5 µs on stopped draws). No frame-rate change yet: worker commits run only in shadow mode or in
+`KYTY_COMMIT_WORKERS=1`, both off. Details: [parallel commit](parallel-commit.md), "Step 1, first part".
+
+## 2026-12-14 – The weave of DevList1454's KytyPS5 fork, modelled on the wide shot: CP 24.5 -> ~15 ms
+
+DevList1454's fork of chenxiao07's KytyPS5 (Demon's Souls 50 -> 82 fps in its heaviest area) spreads draw
+translation over workers that run ahead of the GPU thread. A draw a worker can't make becomes a hole the GPU thread
+fills. Its code doesn't port to int21, but its design answers why our commit phases lost. Replayed with
+`run_trace_schedule.py --weave` on the player's wide shot (`work/scratch/wide-weave-20261214`, CP 24.52 / 34.02 ms
+median / p95; the game waits for the CP), the draws-only variant with 2 workers gives 15.41 / 21.36 ms at 0.5 µs
+of CP time a spliced draw and 17.39 / 23.35 ms at 1.5 µs. That holds even at today's doubled worker-draw cost.
+Splicing the 7,947 dispatches a frame too loses at 1.5 µs. The splice cost was then measured. Commit phases of
+three sizes (menu, hybrid-run609 to run611, `KYTY_COMMIT_WORKERS=1`) plus the census's certificate check give
+0.32 µs a spliced draw and ~4 µs a parcel. With those, the model gives a CP frame of ~15 / ~21 ms with 2 workers,
+and dispatches (7.9 ms, staying on the CP) become the next limit.
+The other fork pieces don't help us:
+- core reservation: we have it (`KYTY_CPU_RESERVE=cp`);
+- hot constants: a chenxiao07-specific BDA sync cost;
+- result snapshots: they can't speed up our post-pitch readback, which waits for its writer on the GPU.
+
+Details: [parallel commit](parallel-commit.md), "The weave model".
+
 ## 2026-12-11 – Sharing morph preparation improved the wide shot from 43.54 to 45.53 FPS
 
 The player's `work/scratch/early-wide-18882-27409` tested all six orders of the three settings in one

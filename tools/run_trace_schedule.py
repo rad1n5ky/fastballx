@@ -21,6 +21,10 @@ Per frame: wall = flip to flip on the GPU thread; ops = the ops' time; other = w
 serial: sequencer hand-offs, submissions, waits). Predicted wall = wall - (ops' time saved). Factor
 0.7: work ops at 70 % of today's cost (the mirror's cheaper bindings), a guess to bracket.
 Median and p95 over frames, in ms.
+
+--weave replays the weave of DevList1454's KytyPS5 fork instead (weave_frame): workers make parcels ahead of the
+CP, a stop is a hole the CP fills without losing the rest, and the CP pays a splice per op. See
+docs/parallel-commit.md, "The weave model".
 """
 
 import argparse
@@ -224,6 +228,124 @@ def analyse(frames, split, stop_mask, recorders, min_run, overhead, factor, ro=F
     return out, chunks, stops_hit, long_ops_ns / max(all_ops_ns, 1)
 
 
+def weave_frame(wall, frame, split, mask, p):
+    """--weave: the weave of DevList1454's KytyPS5 fork (docs/WEAVE.md there), replayed on one frame.
+
+    The frame's runs (ops between two cut points) are split into parcels of up to p.calls ops. Parcels of at
+    least p.min_parcel ops go to p.workers workers in order (each to the first free worker), all of them
+    available at the frame's start (avail "flip": the frame's submissions are queued while the CP is the
+    limit) or at the first op's offset in today's frame (avail "trace": no earlier than today's CP reached it;
+    a pessimistic bound). A worker makes each op at worker_factor x its CP cost today and skips a stop op
+    (a hole). The CP walks the frame in order: an op outside a parcel at its cost; at a parcel, if the
+    worker is not done within p.late_us it makes the whole parcel itself (refused late, the worker's work
+    lost), else it waits for it, pays p.open_us, then per op p.splice_us, or for a hole hole_cost x the op's
+    cost plus p.strand_us at the next spliced op (the register compare after a hole). p.dispatch: "worker"
+    dispatches are made and spliced like draws; "hole" the CP makes them at today's cost inside the parcel;
+    "cut" the CP makes them and each ends the parcel. The rest of today's frame (wall - ops: sequencer
+    hand-offs, submissions, waits) stays serial, added at the end. Workers start each frame free.
+    Returns (new wall, CP ops time, worker CPU time, parcels, late parcels, holes), ns."""
+    frame_end = frame[-1][0] + frame[-1][1]
+    frame_start = frame_end - wall
+    ops_ns = 0
+    items = []  # ("op", dur) or ("parcel", [(dur, stop)], first op's offset in today's frame)
+    run = []
+
+    def close():
+        for lo in range(0, len(run), p.calls):
+            part = run[lo:lo + p.calls]
+            if len(part) >= p.min_parcel:
+                items.append(("parcel", part, part[0][2]))
+            else:
+                items.extend(("op", d, 0) for d, _, _ in part)
+        run.clear()
+
+    for start, dur, events, kind, _ in frame:
+        ops_ns += dur
+        cut = kind == HARD or (split == "soft" and kind == SOFT)
+        if cut or (kind == DISPATCH and p.dispatch == "cut"):
+            close()
+            items.append(("op", dur, 0))
+        elif kind == DISPATCH and p.dispatch == "hole":
+            # Made by the CP at today's cost inside the parcel (a hole that cuts nothing: dispatches already
+            # cost ~1 us each on the CP with dispatch grouping, about a splice).
+            run.append((dur, None, start - frame_start))
+        else:
+            run.append((dur, events & mask != 0, start - frame_start))
+    close()
+
+    free = [0.0] * p.workers
+    finish = []
+    worker_ns = 0.0
+    for item in items:
+        if item[0] != "parcel":
+            continue
+        avail = 0.0 if p.avail == "flip" else item[2]
+        w = min(range(p.workers), key=free.__getitem__)
+        cost = p.overhead_ns + sum(d * p.worker_factor for d, stop, _ in item[1] if stop is False)
+        free[w] = max(free[w], avail) + cost
+        worker_ns += cost
+        finish.append(free[w])
+
+    t = 0.0
+    parcels = late = holes = 0
+    for item in items:
+        if item[0] == "op":
+            t += item[1]
+            continue
+        fin = finish[parcels]
+        parcels += 1
+        if fin > t + p.late_ns:
+            late += 1
+            t += sum(d for d, _, _ in item[1])
+            continue
+        t = max(t, fin) + p.open_ns
+        after_hole = False
+        for d, stop, _ in item[1]:
+            if stop is None:
+                t += d
+            elif stop:
+                holes += 1
+                t += d * p.hole_cost
+                after_hole = True
+            else:
+                t += p.splice_ns + (p.strand_ns if after_hole else 0.0)
+                after_hole = False
+    return t + (wall - ops_ns), t, worker_ns, parcels, late, holes
+
+
+def weave_report(frames, args):
+    class P:
+        pass
+    for split in args.splits.split(","):
+        for stop in args.stops.split(","):
+            mask = stop_mask(stop)
+            print(f"\n== weave: runs cut at {split} points, holes at stops: {stop}, {args.weave_calls} calls a parcel, "
+                  f"min {args.weave_min} ops, avail {args.weave_avail}, dispatches {args.weave_dispatch}, "
+                  f"open {args.overhead_us:.0f} us, "
+                  f"late {args.weave_late_us:.0f} us, strand {args.weave_strand_us:.1f} us")
+            print("workers  wfactor  splice us  hole  wall med   p95  CP ops med  worker CPU ms/f  parcels/f  late %  holes/f")
+            for workers in range(1, args.recorders + 1):
+                for wf in (float(x) for x in args.weave_worker_factor.split(",")):
+                    for splice in (float(x) for x in args.weave_splice_us.split(",")):
+                        for hole in (float(x) for x in args.weave_hole_cost.split(",")):
+                            p = P()
+                            p.workers, p.worker_factor, p.hole_cost = workers, wf, hole
+                            p.calls, p.min_parcel, p.avail = args.weave_calls, args.weave_min, args.weave_avail
+                            p.dispatch = args.weave_dispatch
+                            p.overhead_ns = p.open_ns = args.overhead_us * 1000
+                            p.late_ns = args.weave_late_us * 1000
+                            p.splice_ns = splice * 1000
+                            p.strand_ns = args.weave_strand_us * 1000
+                            res = [weave_frame(wall, f, split, mask, p) for wall, f in frames]
+                            n = len(res)
+                            print(f"{workers:7d}  {wf:7.1f}  {splice:9.1f}  {hole:4.1f}  "
+                                  f"{ms([r[0] for r in res], 50):8.2f} {ms([r[0] for r in res], 95):5.2f}  "
+                                  f"{ms([r[1] for r in res], 50):10.2f}  {ms([r[2] for r in res], 50):15.2f}  "
+                                  f"{sum(r[3] for r in res) / n:9.1f}  "
+                                  f"{100.0 * sum(r[4] for r in res) / max(sum(r[3] for r in res), 1):6.1f}  "
+                                  f"{sum(r[5] for r in res) / n:7.1f}")
+
+
 def ms(values, q):
     values = sorted(values)
     if q == 50:
@@ -247,6 +369,23 @@ def main():
                         help="read-only parallel phases (schedule_run_ro; \"cut\": schedule_run_cut) instead of "
                              "the CP committing chunk 0 with its stops while the workers run")
     parser.add_argument("--draws-only", action="store_true", help="every dispatch stops a chunk")
+    parser.add_argument("--weave", action="store_true",
+                        help="replay the weave model instead (weave_frame); --recorders is the most workers, "
+                             "--overhead-us a parcel's open (CP) and setup (worker) cost")
+    parser.add_argument("--weave-dispatch", default="worker", choices=["worker", "hole", "cut"],
+                        help="dispatches made by the workers, by the CP inside the parcel, or by the CP "
+                             "ending the parcel")
+    parser.add_argument("--weave-calls", type=int, default=128, help="ops a parcel at most (KYTY_WEAVE_CALLS)")
+    parser.add_argument("--weave-min", type=int, default=8, help="smaller parcels are made by the CP")
+    parser.add_argument("--weave-avail", default="flip", choices=["flip", "trace"])
+    parser.add_argument("--weave-late-us", type=float, default=20.0,
+                        help="a parcel whose worker is not done within this is made by the CP")
+    parser.add_argument("--weave-strand-us", type=float, default=2.0)
+    parser.add_argument("--weave-worker-factor", default="1.0,2.0",
+                        help="a worker's op cost over today's CP cost (2.0: commit phases' ShadowTiming)")
+    parser.add_argument("--weave-splice-us", default="0.5,1.5", help="the CP's cost a spliced op")
+    parser.add_argument("--weave-hole-cost", default="1.0",
+                        help="the CP's cost of a hole over the op's cost today (below 1: a need, not a hole)")
     args = parser.parse_args()
     global DRAWS_ONLY
     DRAWS_ONLY = args.draws_only
@@ -282,6 +421,10 @@ def main():
           f"{kind_ns[4] / n / 1e6:.2f} ms; GPU-thread wall median {ms(walls, 50):.2f} ms")
     print("work ops with the event: " + ", ".join(f"{EVENTS[i]} {100.0 * ev_ops[i] / max(work_ops, 1):.1f}%"
                                                 for i in range(len(EVENTS)) if ev_ops[i]))
+
+    if args.weave:
+        weave_report(frames, args)
+        return 0
 
     for split in args.splits.split(","):
         for stop in args.stops.split(","):

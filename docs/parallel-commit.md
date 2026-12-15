@@ -1047,6 +1047,157 @@ What phases need before they can pay:
 - fewer thrown-away chunks (stops are 4-8 % of worker draws, but a stop throws away every later chunk);
 - CPU room: fewer or non-spinning draw-prep workers. See FINDINGS.md: 3 workers beat 6 with phases off.
 
+## The weave model (2026-12-14): DevList1454's KytyPS5 fork, replayed on the wide shot
+
+**Source.** DevList1454/KytyPS5, branch `weave-base`: 45 commits on chenxiao07's `216ce7f` (the commit of our
+`refs/KytyPS5-chenxiao07`, where it is fetched as remote `devlist`), described in its `docs/WEAVE.md`. It claims
+Demon's Souls' Inner Ward at 50 -> 82 fps on a Ryzen 7 9700X (8 cores / 16 threads) with 8 workers. Its code doesn't
+port: it sits on chenxiao07's table path, scout and Vulkan recording, which int21 doesn't have. Its design answers
+the three reasons commit phases lost (previous section):
+
+1. **Ahead, not in phases.** A reader thread walks the submissions ahead of the GPU thread and cuts parcels of up to
+   128 calls. Workers make them ahead. The GPU thread opens a finished parcel, or makes it itself if its worker
+   isn't done within ~20 µs, and otherwise only checks and splices.
+2. **Holes, not stops.** A draw a worker can't make is a hole, which the GPU thread makes. Later strands are still
+   spliced. Ours throws away every later chunk.
+3. **One code path.** Workers run the same functions compiled a second time under a worker policy (template). Where
+   shared state would change they note a "need" (upload, layout) for the GPU thread, with no exception.
+4. Shared containers change only inside safepoints: the GPU thread waits until no worker is inside a draw.
+
+**Model.** `py -3 -I tools/run_trace_schedule.py <capture> --weave` (`weave_frame`). The frame's runs are split into
+parcels, which go in order to the first free worker. All parcels are available at the frame's start
+(`--weave-avail flip`). A worker makes each op at `--weave-worker-factor` x its CP cost today and skips stop ops. The CP
+walks in order:
+- outside parcels it pays today's cost;
+- at a parcel whose worker is late by more than 20 µs, it makes the whole parcel;
+- otherwise it waits for the worker, pays 10 µs to open the parcel, then per op either a splice
+  (`--weave-splice-us`) or a hole (`--weave-hole-cost` x today's cost, plus 2 µs at the next splice).
+
+The rest of today's frame (sequencer hand-offs, submissions, waits: 2.7 ms) stays serial.
+
+Self-test: with parcels off (`--weave-min 100000000`) it reproduces today exactly (24.52 / 34.02 ms). With free
+workers and splices only the serial remainder is left (3.71 ms).
+
+**Trace.** The player's wide shot, cap-20261214-232956 (`work/scratch/wide-weave-20261214`), 383 frames. Per frame:
+2,075 draws 13.47 ms, 7,947 dispatches 7.89 ms (~1 µs each with dispatch grouping), CP wall 24.52 / 34.02 ms. The
+game's main thread is ~29 % busy and `Thread_Gpu` 99 %, so the game waits for the CP.
+
+CP frame wall, median / p95 ms. Stops: `worker`; runs cut at hard points; 2 workers (3 or 4 change nothing):
+
+| Variant | Splice 0.5 µs | 1.0 µs | 1.5 µs |
+|---|---|---|---|
+| Today | 24.52 / 34.02 | | |
+| Chunks as modelled so far (4 recorders, stops throw away the rest of the chunk) | 21.67 / 30.03 | | |
+| Weave, draws only; a dispatch is made by the CP and ends the parcel | **15.41 / 21.36** | | **17.39 / 23.35** |
+| Weave, dispatches made by the CP inside the parcel | 17.45 / 23.24 | 18.78 / 24.58 | 20.11 / 25.92 |
+| ... same, holes as needs (CP pays 0.3 x) | 15.26 / 20.62 | 16.60 / 21.94 | 17.93 / 23.27 |
+| Weave, dispatches made and spliced by workers too | 16.78 / 20.35 | | 26.85 / 30.41 |
+
+Worker factor 2.0 (today's `ShadowTiming`) gives the same walls with 2 workers. Only the workers' CPU grows: 21 ms
+of CPU a frame instead of 11 (draws-only variant), ~0.7-1.3 cores at 60 fps. In the menu
+(cap-20261210-201822, draws-only variant, 2 workers), the CP frame goes from 17.28 to 10.00 / 11.93 ms (factor 1.0,
+splice 0.5 µs) or 12.57 / 14.80 ms (factor 2.0, splice 1.5 µs).
+
+What it says:
+- **The CP's cost per spliced draw decides the result.** At 1.5 µs and with dispatches spliced too (10,000
+  splices a frame) the weave is slower than today. Dispatches already cost about one splice on the CP, so they stay
+  there, and each one ends a parcel (28 parcels a frame).
+- **Two workers are enough,** even at today's doubled worker cost. That fits the CPU budget if the draw-prep threads
+  become the workers and their spinning goes.
+- **It reaches the 60 fps edge, not past it:** a median of 15.4-17.4 ms and a p95 of 21-23 ms. What remains is the
+  serial 2.7 ms and ~63 holes a frame at full cost. The GPU (14.8 ms busy median in the same capture) becomes the
+  co-limit there.
+- **Assumption:** a frame's submissions are queued when the CP starts it. That holds today, since the game waits
+  for the CP. With no lead at all (`--weave-avail trace`: a parcel available only when today's CP reached it), every
+  parcel is late and nothing is gained. With a faster CP, the game's submission timing decides how much of the
+  gain remains. The recorder's replay isn't charged, since it runs on its own thread.
+
+### The splice cost, measured (2026-12-14, hybrid-run609 to run611)
+
+Commit phases already do everything a weave's CP does with a draw a worker made, except the check, which our CP
+already makes on every prepared draw. They splice the workers' fragments (`SpliceWorkerFragment`), apply the
+deferred image and buffer effects (`ApplyWorkerEffects`, `ApplyWorkerTouches`), forget state and retire the window
+slots. The `CommitPhases` line times this as "apply", and the gathering of slots and fragments as "setup". Three menu
+smoke runs with `KYTY_COMMIT_WORKERS=1` (current build, `AFTER_MENU=90`, first 10 s block left out) vary only the
+phase size:
+
+| Run | `KYTY_COMMIT_WORKER_MIN` / `_CHUNK` | Draws kept a phase | Fragments a phase | Setup µs | Apply µs |
+|---|---|---|---|---|---|
+| 609 | 8 / 4 | 9.71 | 3.42 | 0.76 | 2.98 |
+| 610 | 32 / 4 | 31.91 | 4.00 | 2.24 | 5.65 |
+| 611 | 32 / 32 | 31.92 | 1.00 | 2.00 | 4.70 |
+
+Fitted as phase + draws + fragments: apply 0.11 µs a draw, 0.32 µs a fragment, 0.8 µs a phase; setup 0.06 µs a draw,
+0.08 µs a fragment. The certificate check (`Validate`) costs 0.14 µs a draw in the wide shot (census
+`work/scratch/census-wide-20261212`, 0.189 ms a frame for 1,309 draws). The CP's next own draw after a phase edge
+starts a new rendering instance: 8.5 µs against 4-7 µs for other draws in the same census, ~2-3 µs a parcel.
+
+So a spliced draw costs the CP about **0.32 µs**, and a parcel about **4 µs**. Rerun (`--weave-dispatch cut
+--overhead-us 4`, splice 0.32 µs, and 0.64 µs as margin for wide-shot draws touching more images and buffers than
+menu draws; `weave-measured.txt` in the capture folder):
+
+| Workers | Worker factor | Splice 0.32 µs | Splice 0.64 µs |
+|---|---|---|---|
+| 1 | 1.0 | 14.93 / 20.83 | 15.53 / 21.47 |
+| 2 | 1.0 | 14.88 / 20.83 | 15.52 / 21.47 |
+| 2 | 2.0 | 14.99 / 21.10 | 15.58 / 21.47 |
+
+**CP frame 24.52 / 34.02 -> ~15 / ~21 ms with two workers.** Of the CP's remaining 12.2 ms of ops, 7.9 ms is
+dispatches, which stay on the CP. After the weave, dispatches are the next limit: the dispatch hazard index, about
+4-5 ms of `disp.other` (FINDINGS.md). The p95 of ~21 ms comes from the frames that are slow today.
+
+Build order, on the stage 1-4 groundwork, draws only, each step measured:
+1. A worker draw at serial cost: one code path compiled under a worker policy, needs instead of exceptions
+   (`ShadowTiming` is the check).
+2. Holes: a stop leaves the draw to the CP and the worker carries on, so later strands are kept.
+3. Parcels made ahead: the draw-prep threads become the weave's workers, and the CP opens finished parcels.
+
+### Step 1, first part: where a worker draw's extra cost goes, and two copies less (2026-12-15)
+
+A worker draw cost about twice its real commit (`ShadowTiming`, `KYTY_COMMIT_WORKERS=shadow`, menu: 10.7 µs
+against 5.3 µs, ~5.7 µs extra). The CP sampler on a build with line tables (hybrid-run613, `tools/cp_compare.py`
+and `tools/cp_callers.py --inline`: worker part of `ShadowCommit` against the real commit) splits the extra:
+
+| Part | µs a draw | Note |
+|---|---|---|
+| Stream copies into the worker ring | ~1.5 | Moved work: the real commit defers them to the recorder (`KYTY_STREAM_COPY_DEFER=1`) |
+| Probe + `CheckProbeHit` recheck of memo hits | ~0.9 | The draw-prep worker's probe was checked a second time |
+| `PreparedDraw` / `BindingPlan` copies a draw | ~0.9 | The shadow commit copied the slot's preparation so the real commit could take it after |
+| `WorkerUpload` / `Put` | ~0.7 | Moved work, like the stream copies |
+| Image-set copy (`PrepareImageSetWorker`, `prepared.images.assign`) | ~0.65 | Open, see below |
+| Exceptions of stopped draws | ~0.5 | Open: stops as returned needs |
+| `ShareCaches` | ~0.26 | Shadow mode only |
+
+The `Common::Once` / `StorageRangeCap` frames that the release profile showed at the top are an artefact: the
+sampled return address after the `ObtainBuffer` call resolves to the next inlined function.
+
+Changed (Kyty patch 0009):
+- Worker mode leaves the slot's preparation as it is: the shadow commit and the phase chunks bind the slot's own
+  `PreparedDraw` and `BindingPlan` (no per-draw copies); `PrepareBindings` copies the plan's shader data in worker
+  mode instead of taking it, `ApplyPreparedDraw` copies the stage preparations instead of swapping them, and the
+  slot's `failure` is put back after the worker commit.
+- `ObtainReadBindingInWorker` binds a memo or stream hit straight from the draw-prep worker's probe; its
+  certificate was already checked, so the `CheckProbeHit` recheck goes.
+
+A/B, menu, `KYTY_COMMIT_WORKERS=shadow`, no sampler, alternating DLLs (`work/scratch/weave-step1-dll-before` and
+`-after`):
+
+| Run | DLL | Worker µs | Real µs | Ratio | Extra µs | Draws completed |
+|---|---|---|---|---|---|---|
+| 614 | before | 10.87 | 5.13 | 2.12 | 5.74 | 92.14 % |
+| 615 | after | 9.74 | 4.87 | 2.00 | 4.87 | 92.15 % |
+| 616 | before | 10.52 | 4.85 | 2.17 | 5.68 | 92.09 % |
+| 617 | after | 10.18 | 5.13 | 1.99 | 5.06 | 91.98 % |
+
+**A worker draw costs ~0.75 µs less (extra 5.71 -> 4.97 µs, ratio 2.15 -> 1.99)**, with the same share of draws
+completing. Of the ~5 µs left, ~2.2 µs is work moved from the recorder thread (stream copies, uploads), which is
+not extra CPU once the worker's draws replace the CP's. The open parts:
+- The image-set copy (~0.65 µs). A worker can't just point at the set's bindings: `CommitBindings` rewrites each
+  binding's layout from the image's state at every commit without advancing the set's proof, and
+  `prepared.images` is a vector many consumers read. It needs a view of the bindings with the layout kept apart.
+- Stops as exceptions (~0.5 µs on the ~8 % of draws that stop): returned needs instead, which step 2 (holes) needs
+  anyway.
+
 ## Alternative kept in view
 
 The mirror bindings of A1 (big-gains-plan.md) would delete most of the buffer-cache work instead of spreading it.

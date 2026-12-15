@@ -1,0 +1,158 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 45222df6..810a7b41 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -5659,10 +5659,16 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingInWorker(uint64_t vad
+ 	switch (probe.kind) {
+ 		case Kind::HitCached:
+ 		case Kind::HitStream: {
+-			// The certificate CheckProbeHit checks for a draw-prep worker's hit, read now: the
+-			// signature, epoch, structure epoch and tick the hit was found under still hold.
+-			std::pair<Buffer*, uint64_t> binding {};
+-			if (CheckProbeHit(probe, vaddr, size, binding) != HitRefusal::None) {
++			// The probe decided the hit on its certificate's inputs, read just now and in
++			// ObtainReadBindingMemo's order (the epoch, the tracker snapshot's signature equal to the
++			// record's, the structure epoch or the tick): the command processor's own lookup reads
++			// them once too, so no second read (CheckProbeHit) is needed here.
++			const std::pair<Buffer*, uint64_t> binding {
++			    probe.kind == Kind::HitStream && probe.buffer == nullptr
++			        ? &m_stream_buffer
++			        : const_cast<Buffer*>(probe.buffer),
++			    probe.offset};
++			if (binding.first == nullptr) {
+ 				CommitWorker::Stop(Reason::MemoRecord);
+ 			}
+ 			if (probe.kind == Kind::HitCached) {
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index 8228ea19..430a38cc 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -1160,9 +1160,6 @@ struct Engine::WorkerCommit {
+ 	std::unique_ptr<CommandStream::Encoder> encoder;
+ 	CommandStream::Fragment                 fragment;
+ 	std::unique_ptr<CommandBuffer>          buffer;
+-	// Copies of the slot's preparation and plan (the commit consumes them).
+-	PreparedDraw                            prepared;
+-	BindingPlan                             plan;
+ };
+ 
+ namespace {
+@@ -2085,10 +2082,11 @@ bool Engine::ShadowCommit(Slot& slot) {
+ 	buffer.ResetWorker(main);
+ 	executor.ShareCaches(main_executor);
+ 	buffer.BindWorker(slot.registers.context, slot.registers.user_config, slot.registers.shaders);
+-	worker.prepared                = slot.prepared;
+-	worker.plan                    = slot.plan;
+-	executor.m_prepared_draw       = &worker.prepared;
+-	executor.m_binding_plan        = worker.plan.valid ? &worker.plan : nullptr;
++	// The slot's own preparation and plan: worker mode leaves them as they are (ApplyPreparedDraw and
++	// PrepareBindings copy what they would take) but a refused Validate's failure, put back below.
++	const auto failure             = slot.prepared.failure;
++	executor.m_prepared_draw       = &slot.prepared;
++	executor.m_binding_plan        = slot.plan.valid ? &slot.plan : nullptr;
+ 	executor.m_binding_plan_active = false;
+ 	executor.m_run_key             = 0; // no draw runs in worker mode
+ 	executor.m_run_targets_key     = 0;
+@@ -2115,6 +2113,7 @@ bool Engine::ShadowCommit(Slot& slot) {
+ 	executor.m_prepared_draw       = nullptr;
+ 	executor.m_binding_plan        = nullptr;
+ 	executor.m_binding_plan_active = false;
++	slot.prepared.failure          = failure;
+ 	if (completed) {
+ 		CommitWorker::NoteCompleted();
+ 	} else {
+@@ -2408,11 +2407,12 @@ void Engine::RunChunk(WorkerCommit& worker, ChunkRun& run, const CommandBuffer&
+ 		for (; i < run.count; i++) {
+ 			auto& slot = *run.slots[i];
+ 			buffer.BindWorker(slot.registers.context, slot.registers.user_config, slot.registers.shaders);
+-			// Copies: a draw that stops is committed again by the command processor from its slot.
+-			worker.prepared                = slot.prepared;
+-			worker.plan                    = slot.plan;
+-			executor.m_prepared_draw       = &worker.prepared;
+-			executor.m_binding_plan        = worker.plan.valid ? &worker.plan : nullptr;
++			// The slot's own preparation and plan: worker mode leaves them as they are (a draw that
++			// stops is committed again by the command processor from its slot) but a refused
++			// Validate's failure, put back below.
++			const auto failure             = slot.prepared.failure;
++			executor.m_prepared_draw       = &slot.prepared;
++			executor.m_binding_plan        = slot.plan.valid ? &slot.plan : nullptr;
+ 			executor.m_binding_plan_active = false;
+ 			executor.m_run_key             = 0; // no draw runs in worker mode
+ 			executor.m_run_targets_key     = 0;
+@@ -2426,10 +2426,12 @@ void Engine::RunChunk(WorkerCommit& worker, ChunkRun& run, const CommandBuffer&
+ 					executor.DrawAuto(slot.submit_id, buffer, slot.auto_args);
+ 				}
+ 			} catch (const CommitWorker::StopSignal& stop) {
+-				run.stopped = true;
+-				run.reason  = stop.reason;
++				slot.prepared.failure = failure;
++				run.stopped           = true;
++				run.reason            = stop.reason;
+ 				break;
+ 			}
++			slot.prepared.failure = failure;
+ 			CommitWorker::NoteCompleted();
+ 			if (buffer.WorkerMarkable()) {
+ 				mark(i + 1u);
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
+index 0281f665..391105e9 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
+@@ -396,8 +396,8 @@ private:
+ 	[[nodiscard]] WorkerCommit& CommitWorkerAt(uint32_t index, RenderExecutor& main_executor);
+ 
+ 	void Commit(Slot& slot);
+-	// KYTY_COMMIT_WORKERS=shadow: `slot`'s draw committed once in worker mode (on copies of its
+-	// preparation, into a throwaway fragment) before its real commit. True: it completed.
++	// KYTY_COMMIT_WORKERS=shadow: `slot`'s draw committed once in worker mode (from its preparation,
++	// which worker mode leaves as it is, into a throwaway fragment) before its real commit. True: it completed.
+ 	bool ShadowCommit(Slot& slot);
+ 	// `patch` (P3b): applied to the head once no other thread works on it, before its commit.
+ 	void CommitHead(const std::function<void(Slot&)>* patch = nullptr);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index cf55ca96..e514ad71 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -2263,7 +2263,13 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
+ 	const auto dwords = program.bindings.ShaderDataDwords();
+ 	if (plan != nullptr && plan->shader_data_valid && plan->shader_data.size() == dwords &&
+ 	    !verify) {
+-		prepared.shader_data.swap(plan->shader_data);
++		if (CommitWorker::Active()) [[unlikely]] {
++			// A commit worker binds the slot's own plan (a draw that stops is committed again from it):
++			// copied, not taken.
++			prepared.shader_data.assign(plan->shader_data.begin(), plan->shader_data.end());
++		} else {
++			prepared.shader_data.swap(plan->shader_data);
++		}
+ 		prepared.plan_shader_data = true;
+ 		OwnedCounters::Add(DrawPrep::GetBindingTotals().shader_data_used, 1);
+ 	} else {
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 7c457d5d..bb68cc03 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -2049,10 +2049,21 @@ static void ApplyPreparedDraw(DrawPrep::PreparedDraw& prepared, DrawRenderState&
+ 	state.programs = prepared.programs;
+ 	CopyPreparedVertexInfo(state.vertex_info[0], prepared.vertex_info);
+ 	state.ps_input_info = prepared.pixel_info;
+-	SwapPreparedStage(state.stage_preps.vertex[0], prepared.vertex_prep);
++	// A commit worker commits from the slot's own preparation (a draw that stops is committed again
++	// from it by the command processor): its stage preps are copied, not swapped.
++	const bool keep = CommitWorker::Active();
++	if (keep) [[unlikely]] {
++		state.stage_preps.vertex[0] = prepared.vertex_prep;
++	} else {
++		SwapPreparedStage(state.stage_preps.vertex[0], prepared.vertex_prep);
++	}
+ 	state.vertex_info[0].stage.resources = &state.stage_preps.vertex[0].resources;
+ 	if (prepared.pixel_active) {
+-		SwapPreparedStage(state.stage_preps.pixel, prepared.pixel_prep);
++		if (keep) [[unlikely]] {
++			state.stage_preps.pixel = prepared.pixel_prep;
++		} else {
++			SwapPreparedStage(state.stage_preps.pixel, prepared.pixel_prep);
++		}
+ 		state.ps_input_info.stage.resources = &state.stage_preps.pixel.resources;
+ 	}
+ }
