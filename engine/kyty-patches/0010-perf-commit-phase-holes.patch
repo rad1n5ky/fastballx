@@ -1,0 +1,963 @@
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h b/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h
+index 957762d..63cb862 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h
+@@ -53,6 +53,8 @@ enum class Reason : uint8_t {
+ 	PipelineCache,   // another pipeline-cache change
+ 	Descriptor,      // descriptor heap or set allocation
+ 	Occlusion,       // occlusion counters
++	LruTouch,        // a cache buffer's LRU touch (BufferCache::TouchBuffer: the eviction order only)
++	ImageStructure,  // an image registered, deleted or changed structurally (noted in watch mode only)
+ 	Feature,         // a path not supported in worker mode (DLSS, mesh indirect, MSAA resolve, ...)
+ 	Other,
+ 	Count,
+@@ -65,12 +67,20 @@ struct StopSignal {
+ };
+ 
+ namespace Detail {
++// This thread's mode: normal, worker mode (a Stop throws), or a watched normal commit (a Stop notes
++// its reason in t_watched; Watch below).
++enum class ThreadMode : uint8_t { Normal, Worker, Watch };
+ extern Mode                         g_mode;
+-extern thread_local bool            t_active;
++extern thread_local ThreadMode      t_mode;
++extern thread_local uint64_t        t_watched;
+ extern thread_local CommandBuffer*  t_buffer;
++// When this thread's last stop was thrown (steady clock, ns): shadow mode times the unwinding.
++extern thread_local uint64_t        t_throw_ns;
+ // Throws a StopSignal (returns only while another one unwinds). `site`: the Stop call's source
+ // line, for the stop stacks (KYTY_COMMIT_WORKERS_STACKS).
+ void                                Throw(Reason reason, const std::source_location& site);
++// A watched commit's change: noted in t_watched (and in the stop stacks, KYTY_COMMIT_WORKERS_STACKS).
++void                                NoteWatched(Reason reason, const std::source_location& site);
+ } // namespace Detail
+ 
+ [[nodiscard]] inline Mode GetMode() noexcept {
+@@ -81,15 +91,46 @@ void                                Throw(Reason reason, const std::source_locat
+ }
+ // This thread commits in worker mode.
+ [[nodiscard]] inline bool Active() noexcept {
+-	return Detail::t_active;
++	return Detail::t_mode == Detail::ThreadMode::Worker;
+ }
+-// A shared-state change about to happen: in worker mode the commit stops here.
++// This thread's normal-mode commit is watched (Watch): sites that check a stop's condition only in
++// worker mode check it here too, so the change is noted.
++[[nodiscard]] inline bool Watching() noexcept {
++	return Detail::t_mode == Detail::ThreadMode::Watch;
++}
++// A shared-state change about to happen: in worker mode the commit stops here; in a watched normal
++// commit the change's kind is noted.
+ inline void Stop(Reason reason, const std::source_location site = std::source_location::current()) {
+-	if (Detail::t_active) [[unlikely]] {
+-		Detail::Throw(reason, site);
++	if (Detail::t_mode != Detail::ThreadMode::Normal) [[unlikely]] {
++		if (Detail::t_mode == Detail::ThreadMode::Worker) {
++			Detail::Throw(reason, site);
++		} else {
++			Detail::NoteWatched(reason, site);
++		}
+ 	}
+ }
+ 
++// A normal-mode commit whose shared-state changes are noted while alive (a hole's commit inside a
++// phase, docs/parallel-commit.md "Step 2"): Changes() is the mask of their reasons (bit = Reason).
++class Watch {
++public:
++	Watch() noexcept: m_previous(Detail::t_mode), m_previous_watched(Detail::t_watched) {
++		Detail::t_mode    = Detail::ThreadMode::Watch;
++		Detail::t_watched = 0;
++	}
++	~Watch() {
++		Detail::t_mode    = m_previous;
++		Detail::t_watched = m_previous_watched;
++	}
++	Watch(const Watch&)            = delete;
++	Watch& operator=(const Watch&) = delete;
++	[[nodiscard]] static uint64_t Changes() noexcept { return Detail::t_watched; }
++
++private:
++	Detail::ThreadMode m_previous;
++	uint64_t           m_previous_watched;
++};
++
+ // The command buffer this thread records into in worker mode (CommandScheduler::Current() returns it).
+ [[nodiscard]] inline CommandBuffer* Buffer() noexcept {
+ 	return Detail::t_buffer;
+@@ -99,33 +140,33 @@ inline void Stop(Reason reason, const std::source_location site = std::source_lo
+ class Scope {
+ public:
+ 	explicit Scope(CommandBuffer& buffer) noexcept
+-	    : m_previous(Detail::t_active), m_previous_buffer(Detail::t_buffer) {
+-		Detail::t_active = true;
++	    : m_previous(Detail::t_mode), m_previous_buffer(Detail::t_buffer) {
++		Detail::t_mode   = Detail::ThreadMode::Worker;
+ 		Detail::t_buffer = &buffer;
+ 	}
+ 	~Scope() {
+-		Detail::t_active = m_previous;
++		Detail::t_mode   = m_previous;
+ 		Detail::t_buffer = m_previous_buffer;
+ 	}
+ 	Scope(const Scope&)            = delete;
+ 	Scope& operator=(const Scope&) = delete;
+ 
+ private:
+-	bool           m_previous;
+-	CommandBuffer* m_previous_buffer;
++	Detail::ThreadMode m_previous;
++	CommandBuffer*     m_previous_buffer;
+ };
+ 
+ // Normal mode on this thread while alive, inside a worker-mode scope (diagnostics that may change
+ // shared state on purpose).
+ class Suspend {
+ public:
+-	Suspend() noexcept: m_previous(Detail::t_active) { Detail::t_active = false; }
+-	~Suspend() { Detail::t_active = m_previous; }
++	Suspend() noexcept: m_previous(Detail::t_mode) { Detail::t_mode = Detail::ThreadMode::Normal; }
++	~Suspend() { Detail::t_mode = m_previous; }
+ 	Suspend(const Suspend&)            = delete;
+ 	Suspend& operator=(const Suspend&) = delete;
+ 
+ private:
+-	bool m_previous;
++	Detail::ThreadMode m_previous;
+ };
+ 
+ // Statistics (any thread): a draw committed in worker mode, finished or stopped.
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/commitWorker.cpp b/src/graphics/host_gpu/renderer/drawPrep/commitWorker.cpp
+index 86dd8b9..e01a37f 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/commitWorker.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/commitWorker.cpp
+@@ -41,7 +41,9 @@ Mode ParseMode() {
+ } // namespace
+ 
+ Mode                        g_mode   = ParseMode();
+-thread_local bool           t_active = false;
++thread_local ThreadMode     t_mode    = ThreadMode::Normal;
++thread_local uint64_t       t_watched = 0;
++thread_local uint64_t       t_throw_ns = 0;
+ thread_local CommandBuffer* t_buffer = nullptr;
+ 
+ void NoteStopStack(Reason reason, const std::source_location& site);
+@@ -53,9 +55,20 @@ void Throw(Reason reason, const std::source_location& site) {
+ 		return;
+ 	}
+ 	NoteStopStack(reason, site);
++	t_throw_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                       std::chrono::steady_clock::now().time_since_epoch())
++	                                       .count());
+ 	throw StopSignal {reason};
+ }
+ 
++void NoteWatched(Reason reason, const std::source_location& site) {
++	const auto bit = uint64_t {1} << static_cast<uint32_t>(reason);
++	if ((t_watched & bit) == 0) {
++		NoteStopStack(reason, site); // a reason's first note in this commit
++	}
++	t_watched |= bit;
++}
++
+ } // namespace Detail
+ 
+ namespace {
+@@ -69,7 +82,7 @@ constexpr std::array<const char*, ReasonCount> ReasonNames {
+     "gpu wait",      "defer",          "written epoch", "memo record",   "stream ring",
+     "worker ring full", "worker ring stale",
+     "scheduler",    "recorder",       "texture cache", "buffer cache",  "pipeline cache",
+-    "descriptor",    "occlusion",      "feature",       "other",
++    "descriptor",    "occlusion",      "lru touch",     "image structure", "feature",     "other",
+ };
+ 
+ constexpr size_t ItemCount = static_cast<size_t>(Item::Count);
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
+index 391105e..049119c 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
+@@ -317,9 +317,11 @@ public:
+ 	// positions [first, first + count) (the head first; their ops are consecutive, none inherits
+ 	// its instance count or advances the sync epoch) as one phase: chunks of them committed in
+ 	// worker mode at once by the commit threads and this one, each into a fragment, the fragments
+-	// spliced in order up to the first draw that stopped. Returns how many draws were committed
+-	// and retired (0: none; the caller commits the head as before). Only draws already prepared
+-	// take part.
++	// spliced in order up to the first draw that stopped. KYTY_COMMIT_HOLES=1: a draw that stops is
++	// a hole this thread commits in its place (watched, CommitWorker::Watch), and its worker carries
++	// on behind it in a new fragment; those are spliced unless the hole changed something they may
++	// have read. Returns how many draws were committed and retired (0: none; the caller commits the
++	// head as before). Only draws already prepared take part.
+ 	[[nodiscard]] uint32_t CommitPhase(uint64_t first, uint32_t count, uint64_t submit_id);
+ 	[[nodiscard]] static bool PhasesEnabled();
+ 
+@@ -392,7 +394,10 @@ private:
+ 	struct CommitPool;
+ 	struct ChunkRun;
+ 	void RunChunk(WorkerCommit& worker, ChunkRun& run, const CommandBuffer& main,
+-	              RenderExecutor& main_executor);
++	              RenderExecutor& main_executor, CommandRecorder& recorder);
++	// KYTY_COMMIT_HOLES: commits a phase's hole (watched) in its place; false: the hole changed
++	// something the fragments behind it may have read (they are dropped).
++	[[nodiscard]] bool CommitHole(Slot& slot, uint64_t submit_id);
+ 	[[nodiscard]] WorkerCommit& CommitWorkerAt(uint32_t index, RenderExecutor& main_executor);
+ 
+ 	void Commit(Slot& slot);
+@@ -418,6 +423,9 @@ private:
+ 	std::unique_ptr<WorkerCommit> m_worker_commit;
+ 	std::vector<std::unique_ptr<WorkerCommit>> m_commit_workers; // per committing thread (0: this one)
+ 	std::unique_ptr<CommitPool>                m_commit_pool;
++	// A phase's hole is being committed: Commit leaves m_after_commit to the phase's end (it may
++	// submit, and the fragments behind the hole belong to the current command buffer).
++	bool                                       m_in_hole = false;
+ 	uint64_t                 m_draws_since_fence = 0;
+ 	uint8_t                  m_stop_pending      = 0; // sequencer only (NoteStop)
+ 	// P3c, sequencer only: the window position of the real parse's next draw; the slots from here
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index 430a38c..e66bf53 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -2058,6 +2058,34 @@ void PrintDrawPrepSummary() {
+ }
+ } // namespace
+ 
++namespace {
++
++uint64_t SteadyNs() {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                 std::chrono::steady_clock::now().time_since_epoch())
++	                                 .count());
++}
++
++// Shadow mode's check of a stop known before the commit starts (docs/parallel-commit.md, "Step 2"):
++// no planned pipeline, where DrawIndex/DrawAuto would stop at the pipeline lookup. Not used by
++// phases: in the menu more than half of these draws return before that point and complete.
++template <typename SlotT>
++bool KnownStop(const SlotT& slot) {
++	return !slot.plan.valid || slot.plan.pipeline == nullptr;
++}
++
++// Shadow mode, printed with the "ShadowTiming" line: the unwinding of thrown stops (throw to catch)
++// and the stops known up front (KnownStop), with those that completed anyway.
++struct ShadowExtra {
++	uint64_t unwinds         = 0;
++	uint64_t unwind_ns       = 0;
++	uint64_t known           = 0;
++	uint64_t known_completed = 0;
++};
++ShadowExtra g_shadow_extra;
++
++} // namespace
++
+ bool Engine::ShadowCommit(Slot& slot) {
+ 	auto& scheduler     = m_renderer.GetCommandScheduler();
+ 	auto& main_executor = m_renderer.GetRenderExecutor();
+@@ -2095,6 +2123,7 @@ bool Engine::ShadowCommit(Slot& slot) {
+ 	executor.m_in_engine_commit    = true;
+ 	bool                 completed = false;
+ 	CommitWorker::Reason reason    = CommitWorker::Reason::Other;
++	const bool           known     = KnownStop(slot);
+ 	{
+ 		const CommitWorker::Scope scope(buffer);
+ 		try {
+@@ -2107,8 +2136,14 @@ bool Engine::ShadowCommit(Slot& slot) {
+ 			completed = true;
+ 		} catch (const CommitWorker::StopSignal& stop) {
+ 			reason = stop.reason;
++			g_shadow_extra.unwinds++;
++			g_shadow_extra.unwind_ns += SteadyNs() - CommitWorker::Detail::t_throw_ns;
+ 		}
+ 	}
++	if (known) {
++		g_shadow_extra.known++;
++		g_shadow_extra.known_completed += completed ? 1u : 0u;
++	}
+ 	executor.m_in_engine_commit    = false;
+ 	executor.m_prepared_draw       = nullptr;
+ 	executor.m_binding_plan        = nullptr;
+@@ -2205,12 +2240,16 @@ void NoteShadowTiming(uint64_t worker_ns, uint64_t real_ns, bool completed) {
+ 	const auto us = [](uint64_t ns, uint64_t n) {
+ 		return n != 0 ? static_cast<double>(ns) / 1000.0 / static_cast<double>(n) : 0.0;
+ 	};
++	auto& extra = g_shadow_extra;
+ 	std::printf("ShadowTiming: %" PRIu64 " completed draws: worker %.2f us, real %.2f us | %" PRIu64
+-	            " stopped: worker %.2f us (to the stop), real %.2f us\n",
++	            " stopped: worker %.2f us (to the stop), real %.2f us | unwinding %.2f us a thrown stop | "
++	            "%" PRIu64 " known up front (%" PRIu64 " completed)\n",
+ 	            done, us(done_worker, done), us(done_real, done), stopped, us(stopped_worker, stopped),
+-	            us(stopped_real, stopped));
++	            us(stopped_real, stopped), us(extra.unwind_ns, extra.unwinds), extra.known,
++	            extra.known_completed);
+ 	std::fflush(stdout);
+ 	done = stopped = done_worker = done_real = stopped_worker = stopped_real = 0;
++	extra = {};
+ }
+ PhaseTotals g_phase_totals;
+ 
+@@ -2331,17 +2370,30 @@ struct Engine::CommitPool {
+ };
+ 
+ struct Engine::ChunkRun {
++	// Draws committed into one fragment. Without holes a chunk is one strand. With holes
++	// (KYTY_COMMIT_HOLES) a stop ends the strand: the draws behind its kept ones, up to and including
++	// the one that stopped, are holes the command processor commits, and the next strand starts
++	// behind them.
++	struct Strand {
++		CommandStream::Fragment*          fragment = nullptr;
++		uint32_t                          first    = 0; // its first draw's index in `slots`
++		uint32_t                          kept     = 0;
++		uint32_t                          holes    = 0;
++		TextureCache::WorkerEffects       images;
++		TextureCache::WorkerEffects::Mark images_mark;
++		std::vector<Buffer*>              buffers;
++		size_t                            buffers_mark = 0;
++	};
++	static constexpr uint32_t MaxStrands = 8;
++
+ 	Slot**                           slots    = nullptr;
+ 	uint32_t                         count    = 0;
+-	CommandStream::Fragment*         fragment = nullptr;
+-	// Result.
+-	uint32_t                         kept    = 0;
+-	bool                             stopped = false;
+-	CommitWorker::Reason             reason  = CommitWorker::Reason::Other;
+-	TextureCache::WorkerEffects      images;
+-	TextureCache::WorkerEffects::Mark images_mark;
+-	std::vector<Buffer*>             buffers;
+-	size_t                           buffers_mark = 0;
++	CommandStream::Fragment*         fragment = nullptr; // the first strand's
++	// Result: the strands, in draw order. `stopped`: the draws behind the last strand's kept draws
++	// and holes are not committed (the phase ends there).
++	std::array<Strand, MaxStrands>   strands;
++	uint32_t                         strand_count = 0;
++	bool                             stopped      = false;
+ 	// Timing (CommitPhases line): chunk start, draws done, end.
+ 	uint64_t                         start_ns = 0;
+ 	uint64_t                         draws_ns = 0;
+@@ -2352,6 +2404,114 @@ bool Engine::PhasesEnabled() {
+ 	return CommitWorker::GetMode() == CommitWorker::Mode::On;
+ }
+ 
++namespace {
++
++// KYTY_COMMIT_HOLES=1 (with KYTY_COMMIT_WORKERS=1; off by default): a draw that stops in a phase is a
++// hole, not the phase's end (docs/parallel-commit.md, "Step 2").
++bool HolesEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_COMMIT_HOLES");
++		return value != nullptr && value[0] == '1';
++	}();
++	return enabled;
++}
++
++// The changes a hole may make with the fragments behind it still spliced: lookups and creations
++// those fragments did not use (a worker draw that needed one stopped there), and uploads of
++// CPU-dirty buffer pages (a worker draw that read such a page stopped there). Anything else (image
++// transitions, GPU-write marks, buffer joins, image creation and upload, submissions, waits,
++// deferred operations, occlusion queries, ...) may change what they read: they are dropped.
++constexpr uint64_t HoleSafeChanges = [] {
++	using R = CommitWorker::Reason;
++	uint64_t mask = 0;
++	for (const auto reason: {R::PipelineCache, R::PipelineCreate, R::ImageFind, R::TargetAcquire,
++	                         R::TextureAcquire, R::MemoRecord, R::StreamRing, R::BufferSync,
++	                         R::Descriptor, R::LruTouch}) {
++		mask |= uint64_t {1} << static_cast<uint32_t>(reason);
++	}
++	return mask;
++}();
++
++struct HoleTotals {
++	uint64_t                                                         holes   = 0;
++	uint64_t                                                         dropped = 0; // holes that ended their phase
++	uint64_t                                                         lost    = 0; // draws behind those
++	uint64_t                                                         guards  = 0; // ended by an epoch or tick
++	uint64_t                                                         hole_ns = 0;
++	uint64_t                                                         phases  = 0;
++	uint64_t                                                         by_worker = 0;
++	std::array<uint64_t, static_cast<size_t>(CommitWorker::Reason::Count)> changes {};
++};
++HoleTotals g_hole_totals;
++
++// KYTY_COMMIT_HOLES: a "CommitHoles" line every 10 s (command processor).
++void PrintHoleSummary() {
++	static uint64_t last_ns = 0;
++	if (!HolesEnabled()) {
++		return;
++	}
++	const auto now = PhaseNow();
++	if (last_ns == 0) {
++		last_ns = now;
++		return;
++	}
++	if (now - last_ns < 10'000'000'000ull) {
++		return;
++	}
++	last_ns  = now;
++	auto& t  = g_hole_totals;
++	std::printf("CommitHoles: %" PRIu64 " phases, %" PRIu64 " draws by workers, %" PRIu64
++	            " holes (%.2f us each), %" PRIu64 " ended their phase (%" PRIu64
++	            " draws behind; %" PRIu64 " by the tick/recorder guard) | changes in holes:",
++	            t.phases, t.by_worker, t.holes,
++	            t.holes != 0 ? static_cast<double>(t.hole_ns) / 1000.0 / static_cast<double>(t.holes) : 0.0,
++	            t.dropped, t.lost, t.guards);
++	for (uint32_t r = 0; r < static_cast<uint32_t>(CommitWorker::Reason::Count); r++) {
++		if (t.changes[r] != 0) {
++			std::printf(" %s%s %" PRIu64, CommitWorker::ReasonName(static_cast<CommitWorker::Reason>(r)),
++			            (HoleSafeChanges & (uint64_t {1} << r)) != 0 ? "" : "*", t.changes[r]);
++		}
++	}
++	std::printf(" (*: ends the phase)\n");
++	std::fflush(stdout);
++	t = {};
++}
++
++} // namespace
++
++bool Engine::CommitHole(Slot& slot, uint64_t submit_id) {
++	auto&      scheduler = m_renderer.GetCommandScheduler();
++	const auto tick      = scheduler.CurrentTick();
++	auto*      recorder  = scheduler.Current().Recorder();
++	slot.submit_id       = submit_id;
++	uint64_t changes     = 0;
++	m_in_hole            = true;
++	{
++		const CommitWorker::Watch watch;
++		Commit(slot);
++		changes = CommitWorker::Watch::Changes();
++	}
++	m_in_hole = false;
++	auto& totals = g_hole_totals;
++	totals.holes++;
++	for (uint32_t r = 0; r < static_cast<uint32_t>(CommitWorker::Reason::Count); r++) {
++		if ((changes & (uint64_t {1} << r)) != 0) {
++			totals.changes[r]++;
++		}
++	}
++	// The guard on top: the hole recorded into the same command buffer (no submission, same
++	// recorder). Image changes are this thread's notes (Image::NoteTextureHeapChange, its
++	// destructor, RegisterImage): the global image epochs also move by other threads' CPU-dirty
++	// marks, which are not the hole's.
++	const bool guards_hold = scheduler.Active() && !scheduler.Current().IsInvalid() &&
++	                         scheduler.CurrentTick() == tick && scheduler.Current().Recorder() == recorder;
++	const bool safe        = (changes & ~HoleSafeChanges) == 0;
++	if (safe && !guards_hold) {
++		totals.guards++;
++	}
++	return safe && guards_hold;
++}
++
+ Engine::WorkerCommit& Engine::CommitWorkerAt(uint32_t index, RenderExecutor& main_executor) {
+ 	if (m_commit_workers.size() <= index) {
+ 		m_commit_workers.resize(index + 1u);
+@@ -2367,21 +2527,16 @@ Engine::WorkerCommit& Engine::CommitWorkerAt(uint32_t index, RenderExecutor& mai
+ }
+ 
+ void Engine::RunChunk(WorkerCommit& worker, ChunkRun& run, const CommandBuffer& main,
+-                      RenderExecutor& main_executor) {
++                      RenderExecutor& main_executor, CommandRecorder& recorder) {
+ 	run.start_ns         = PhaseNow();
+ 	const bool cp_thread = GuestGpu::IsGpuThread();
+ 	if (!cp_thread) {
+ 		GuestGpu::SetCommitWorkerThread(true);
+ 	}
+-	auto& executor = *worker.executor;
+-	auto& buffer   = *worker.buffer;
+-	auto& fragment = *run.fragment;
+-	fragment.Reset();
+-	worker.encoder->Retarget(&fragment);
+-	buffer.ResetWorker(main);
+-	executor.ShareCaches(main_executor);
+-	Libs::Graphics::Detail::ClearWorkerMarks();
+-	// The last point the fragment may be cut back to: after `draws` draws.
++	auto&      executor = *worker.executor;
++	auto&      buffer   = *worker.buffer;
++	const bool holes    = HolesEnabled();
++	// The last point the strand's fragment may be cut back to: after `draws` of its draws.
+ 	struct Mark {
+ 		uint64_t                          bytes     = 0;
+ 		uint64_t                          packets   = 0;
+@@ -2390,90 +2545,123 @@ void Engine::RunChunk(WorkerCommit& worker, ChunkRun& run, const CommandBuffer&
+ 		size_t                            buffers = 0;
+ 		uint32_t                          draws   = 0;
+ 	};
+-	Mark       last;
+-	const auto mark = [&](uint32_t draws) {
+-		last = {fragment.Bytes(), fragment.Packets(), buffer.Rendering(),
+-		        TextureCache::MarkWorkerEffects(), BufferCache::MarkWorkerTouches(), draws};
++	Mark                     last;
++	CommandStream::Fragment* fragment = nullptr;
++	const auto               mark     = [&](uint32_t draws) {
++        last = {fragment->Bytes(), fragment->Packets(), buffer.Rendering(),
++		                       TextureCache::MarkWorkerEffects(), BufferCache::MarkWorkerTouches(), draws};
+ 	};
+ 	{
+ 		const CommitWorker::Scope scope(buffer);
+ 		const auto                draws_start = PhaseNow();
+-		uint32_t                  i           = 0;
+ 		struct DrawsTime {
+ 			ChunkRun& run;
+ 			uint64_t  start;
+ 			~DrawsTime() { run.draws_ns = PhaseNow() - start; }
+ 		} draws_time {run, draws_start};
+-		for (; i < run.count; i++) {
+-			auto& slot = *run.slots[i];
+-			buffer.BindWorker(slot.registers.context, slot.registers.user_config, slot.registers.shaders);
+-			// The slot's own preparation and plan: worker mode leaves them as they are (a draw that
+-			// stops is committed again by the command processor from its slot) but a refused
+-			// Validate's failure, put back below.
+-			const auto failure             = slot.prepared.failure;
+-			executor.m_prepared_draw       = &slot.prepared;
+-			executor.m_binding_plan        = slot.plan.valid ? &slot.plan : nullptr;
+-			executor.m_binding_plan_active = false;
+-			executor.m_run_key             = 0; // no draw runs in worker mode
+-			executor.m_run_targets_key     = 0;
+-			executor.m_run_swap_key        = 0;
+-			executor.m_run_parts           = nullptr;
+-			executor.m_in_engine_commit    = true;
+-			try {
+-				if (slot.kind == DrawKind::Index) {
+-					executor.DrawIndex(slot.submit_id, buffer, slot.index_args);
+-				} else {
+-					executor.DrawAuto(slot.submit_id, buffer, slot.auto_args);
++		uint32_t i = 0;
++		while (i < run.count) {
++			if (run.strand_count == ChunkRun::MaxStrands) {
++				run.stopped = true;
++				break;
++			}
++			// A strand starts at the fragment edge state, with this executor's per-chunk state reset.
++			auto& strand    = run.strands[run.strand_count++];
++			fragment        = run.strand_count == 1 ? run.fragment : recorder.AcquireWorkerFragment();
++			strand.fragment = fragment;
++			strand.first    = i;
++			fragment->Reset();
++			worker.encoder->Retarget(fragment);
++			buffer.ResetWorker(main);
++			executor.ShareCaches(main_executor);
++			Libs::Graphics::Detail::ClearWorkerMarks();
++			last                        = {};
++			bool                 stopped = false;
++			CommitWorker::Reason reason  = CommitWorker::Reason::Other;
++			for (; i < run.count; i++) {
++				auto& slot = *run.slots[i];
++				buffer.BindWorker(slot.registers.context, slot.registers.user_config, slot.registers.shaders);
++				// The slot's own preparation and plan: worker mode leaves them as they are (a draw that
++				// stops is committed again by the command processor from its slot) but a refused
++				// Validate's failure, put back below.
++				const auto failure             = slot.prepared.failure;
++				executor.m_prepared_draw       = &slot.prepared;
++				executor.m_binding_plan        = slot.plan.valid ? &slot.plan : nullptr;
++				executor.m_binding_plan_active = false;
++				executor.m_run_key             = 0; // no draw runs in worker mode
++				executor.m_run_targets_key     = 0;
++				executor.m_run_swap_key        = 0;
++				executor.m_run_parts           = nullptr;
++				executor.m_in_engine_commit    = true;
++				try {
++					if (slot.kind == DrawKind::Index) {
++						executor.DrawIndex(slot.submit_id, buffer, slot.index_args);
++					} else {
++						executor.DrawAuto(slot.submit_id, buffer, slot.auto_args);
++					}
++				} catch (const CommitWorker::StopSignal& stop) {
++					slot.prepared.failure = failure;
++					stopped               = true;
++					reason                = stop.reason;
++					break;
+ 				}
+-			} catch (const CommitWorker::StopSignal& stop) {
+ 				slot.prepared.failure = failure;
+-				run.stopped           = true;
+-				run.reason            = stop.reason;
+-				break;
++				CommitWorker::NoteCompleted();
++				if (buffer.WorkerMarkable()) {
++					mark(i + 1u - strand.first);
++				}
+ 			}
+-			slot.prepared.failure = failure;
+-			CommitWorker::NoteCompleted();
+-			if (buffer.WorkerMarkable()) {
+-				mark(i + 1u);
++			if (!stopped) {
++				try {
++					buffer.FinishWorker();
++					mark(i - strand.first);
++					last.rendering = false;
++				} catch (const CommitWorker::StopSignal& stop) {
++					stopped = true;
++					reason  = stop.reason;
++				}
+ 			}
+-		}
+-		if (!run.stopped) {
+-			try {
+-				buffer.FinishWorker();
+-				mark(run.count);
+-				last.rendering = false;
+-			} catch (const CommitWorker::StopSignal& stop) {
++			if (stopped) {
++				CommitWorker::NoteStopped(reason);
++				buffer.AbandonWorker();
++				fragment->Truncate(last.bytes, last.packets);
++				if (last.rendering) {
++					// End the instance the kept draws left open.
++					buffer.ReopenWorkerRendering();
++					try {
++						buffer.FinishWorker();
++					} catch (const CommitWorker::StopSignal&) {
++						buffer.AbandonWorker();
++						fragment->Reset();
++						last = {};
++					}
++				}
++				// Descriptor sets written by the dropped packets: never written (UpdateDescriptorSets).
++				executor.ForgetDescriptorSets();
++			}
++			strand.kept         = last.draws;
++			strand.images_mark  = last.images;
++			strand.buffers_mark = last.buffers;
++			TextureCache::TakeWorkerEffects(strand.images);
++			BufferCache::TakeWorkerTouches(strand.buffers);
++			if (!stopped) {
++				break; // the chunk's draws are done
++			}
++			if (!holes) {
+ 				run.stopped = true;
+-				run.reason  = stop.reason;
++				break;
+ 			}
++			// The draws behind the kept ones up to and including the one that stopped (none stopped:
++			// the chunk's last draws, whose instance could not be ended) are the command processor's.
++			const uint32_t end = std::min(i + 1u, run.count);
++			strand.holes       = end - (strand.first + strand.kept);
++			i                  = end;
+ 		}
+ 	}
+ 	executor.m_in_engine_commit    = false;
+ 	executor.m_prepared_draw       = nullptr;
+ 	executor.m_binding_plan        = nullptr;
+ 	executor.m_binding_plan_active = false;
+-	if (run.stopped) {
+-		CommitWorker::NoteStopped(run.reason);
+-		buffer.AbandonWorker();
+-		fragment.Truncate(last.bytes, last.packets);
+-		if (last.rendering) {
+-			// End the instance the kept draws left open.
+-			buffer.ReopenWorkerRendering();
+-			const CommitWorker::Scope scope(buffer);
+-			try {
+-				buffer.FinishWorker();
+-			} catch (const CommitWorker::StopSignal&) {
+-				buffer.AbandonWorker();
+-				fragment.Reset();
+-				last = {};
+-			}
+-		}
+-	}
+-	run.kept         = last.draws;
+-	run.images_mark  = last.images;
+-	run.buffers_mark = last.buffers;
+-	TextureCache::TakeWorkerEffects(run.images);
+-	BufferCache::TakeWorkerTouches(run.buffers);
+ 	Libs::Graphics::Detail::ClearWorkerMarks();
+ 	worker.encoder->Retarget(nullptr);
+ 	if (!cp_thread) {
+@@ -2537,7 +2725,7 @@ uint32_t Engine::CommitPhase(uint64_t first, uint32_t count, uint64_t submit_id)
+ 		(void)CommitWorkerAt(c, executor);
+ 	}
+ 	const std::function<void(uint32_t)> work = [&](uint32_t c) {
+-		RunChunk(*m_commit_workers[c], runs[c], main, executor);
++		RunChunk(*m_commit_workers[c], runs[c], main, executor, *recorder);
+ 	};
+ 	const auto run_start = PhaseNow();
+ 	m_commit_pool->Run(chunks, work);
+@@ -2559,40 +2747,88 @@ uint32_t Engine::CommitPhase(uint64_t first, uint32_t count, uint64_t submit_id)
+ 		    std::memory_order_relaxed);
+ 		g_phase_totals.run_ns.fetch_add(run_end - run_start, std::memory_order_relaxed);
+ 	}
+-	// The prefix up to the first stop: whole chunks, then the stopped chunk's kept draws.
+-	uint32_t kept       = 0;
+-	uint32_t keep_until = chunks;
+-	for (uint32_t c = 0; c < chunks; c++) {
+-		kept += runs[c].kept;
+-		if (runs[c].kept < runs[c].count) {
+-			keep_until = c + 1u;
+-			break;
+-		}
+-	}
+-	auto& textures = m_renderer.GetTextureCache();
+-	auto& buffers  = m_renderer.GetBufferCache();
++	// In draw order: each chunk's strands, a strand's kept draws (its fragment spliced) then its holes
++	// (committed here, watched). The first draw neither kept nor a hole (a chunk that stopped without
++	// holes), or a hole that changed what the fragments behind it may have read, ends the phase: the
++	// draws behind it are left to the normal commits.
++	auto&    textures  = m_renderer.GetTextureCache();
++	auto&    buffers   = m_renderer.GetBufferCache();
++	uint32_t kept      = 0; // retired from the first: worker draws and holes
++	uint32_t by_worker = 0;
++	uint32_t holes     = 0;
++	bool     live      = true;
++	// Fragments were spliced since this thread's own last commands: before it records again, it
++	// forgets what it had bound (ForgetAfterPhase). After a hole that ended the phase, the last
++	// commands are its own (and may leave a rendering instance open): nothing to forget.
++	bool spliced = false;
+ 	for (uint32_t c = 0; c < chunks; c++) {
+-		auto& run = runs[c];
+-		if (c < keep_until && run.kept != 0) {
+-			recorder->SpliceWorkerFragment(*run.fragment);
+-			textures.ApplyWorkerEffects(run.images, run.images_mark);
+-			buffers.ApplyWorkerTouches(run.buffers, run.buffers_mark);
+-		} else {
+-			recorder->ReturnWorkerFragment(*run.fragment);
++		auto& run     = runs[c];
++		bool  dropped = false;
++		for (uint32_t s = 0; s < run.strand_count; s++) {
++			auto& strand = run.strands[s];
++			if (!live || strand.kept == 0) {
++				recorder->ReturnWorkerFragment(*strand.fragment);
++				dropped = dropped || !live;
++				if (!live) {
++					continue;
++				}
++			} else {
++				recorder->SpliceWorkerFragment(*strand.fragment);
++				textures.ApplyWorkerEffects(strand.images, strand.images_mark);
++				buffers.ApplyWorkerTouches(strand.buffers, strand.buffers_mark);
++				for (uint32_t k = 0; k < strand.kept; k++) {
++					auto& slot = *run.slots[strand.first + k];
++					if (slot.plan.valid) {
++						slot.plan.Reset();
++					}
++					window.Retire();
++				}
++				kept += strand.kept;
++				by_worker += strand.kept;
++				spliced = true;
++			}
++			if (strand.holes == 0) {
++				continue;
++			}
++			// The fragments spliced so far changed the native state: nothing this thread bound before
++			// is assumed. Then the holes, each the window's head in turn.
++			if (spliced) {
++				executor.ForgetAfterPhase();
++				spliced = false;
++			}
++			for (uint32_t h = 0; h < strand.holes; h++) {
++				auto&      slot       = *run.slots[strand.first + strand.kept + h];
++				const auto hole_start = PhaseNow();
++				const bool clean      = CommitHole(slot, submit_id);
++				g_hole_totals.hole_ns += PhaseNow() - hole_start;
++				window.Retire();
++				kept++;
++				holes++;
++				if (!clean) {
++					g_hole_totals.dropped++;
++					g_hole_totals.lost += ready - kept;
++					live = false;
++					break;
++				}
++			}
++			if (live) {
++				// The next fragments assume the edge state (no rendering, no pending barriers, nothing
++				// bound), as at the phase's start.
++				main.BeginEmission();
++				executor.PhaseEdge();
++			}
+ 		}
+-		if (c >= keep_until || run.stopped) {
++		if (run.stopped || dropped) {
+ 			// Descriptor sets written by dropped packets: never written (UpdateDescriptorSets).
+ 			m_commit_workers[c]->executor->ForgetDescriptorSets();
+ 		}
++		live = live && !run.stopped;
+ 	}
+-	executor.ForgetAfterPhase();
+-	for (uint32_t i = 0; i < kept; i++) {
+-		auto& slot = *slots[i];
+-		if (slot.plan.valid) {
+-			slot.plan.Reset();
+-		}
+-		window.Retire();
++	if (spliced) {
++		executor.ForgetAfterPhase();
+ 	}
++	g_hole_totals.phases++;
++	g_hole_totals.by_worker += by_worker;
+ 	g_phase_totals.apply_ns.fetch_add(PhaseNow() - run_end, std::memory_order_relaxed);
+ 	g_phase_totals.phases.fetch_add(1, std::memory_order_relaxed);
+ 	g_phase_totals.offered.fetch_add(ready, std::memory_order_relaxed);
+@@ -2608,6 +2844,7 @@ uint32_t Engine::CommitPhase(uint64_t first, uint32_t count, uint64_t submit_id)
+ 		m_after_commit();
+ 	}
+ 	PrintPhaseSummary();
++	PrintHoleSummary();
+ 	CommitWorker::PrintSummary();
+ 	return kept;
+ }
+@@ -2686,7 +2923,7 @@ void Engine::Commit(Slot& slot) {
+ 		RepeatTrace::OnDraw(record);
+ 	}
+ 	scheduler.RestoreRegisters(previous);
+-	if (m_after_commit) {
++	if (m_after_commit && !m_in_hole) {
+ 		m_after_commit();
+ 	}
+ 	CommitStats::EndDraw();
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/runStats.h b/src/graphics/host_gpu/renderer/drawPrep/runStats.h
+index fed8285..3d3c9ca 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/runStats.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/runStats.h
+@@ -74,14 +74,15 @@ void        EndOp(uint64_t token, OpClass op_class, bool draw, const char* name)
+ }
+ 
+ // Commit workers (commitWorker.h): in worker mode, every event but the memo misses and stream copies
+-// (worker-safe where they happen, or stopped there) stops the draw before the change it announces.
++// (worker-safe where they happen, or stopped there) stops the draw before the change it announces;
++// in a watched normal commit (a phase's hole, CommitWorker::Watch) the change is noted.
+ void WorkerStop(Event event);
+ 
+ inline void Note(Event event) {
+ 	if (Detail::g_enabled) [[unlikely]] {
+ 		Detail::Note(event);
+ 	}
+-	if (CommitWorker::Active()) [[unlikely]] {
++	if (CommitWorker::Active() || CommitWorker::Watching()) [[unlikely]] {
+ 		WorkerStop(event);
+ 	}
+ }
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index d821580..7752f68 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -269,7 +269,7 @@ void CommandScheduler::Finish() {
+ 
+ void CommandScheduler::Wait(uint64_t tick) {
+ 	EXIT_IF(tick > CurrentTick());
+-	if ((RunStats::Enabled() || CommitWorker::Active()) &&
++	if ((RunStats::Enabled() || CommitWorker::Active() || CommitWorker::Watching()) &&
+ 	    (tick == CurrentTick() || !m_master.IsFree(tick))) {
+ 		// Only a real wait (the stream rings call this for every passed tick, mostly done).
+ 		RunStats::Note(RunStats::Event::GpuWait);
+diff --git a/src/graphics/host_gpu/renderer/occlusion.cpp b/src/graphics/host_gpu/renderer/occlusion.cpp
+index 268bfaa..557a939 100644
+--- a/src/graphics/host_gpu/renderer/occlusion.cpp
++++ b/src/graphics/host_gpu/renderer/occlusion.cpp
+@@ -442,13 +442,16 @@ void OcclusionCounter::RecoverBeforePrepare() {
+ }
+ 
+ void OcclusionCounter::Prepare(uint32_t control) {
+-	if (CommitWorker::Active()) [[unlikely]] {
++	if (CommitWorker::Active() || CommitWorker::Watching()) [[unlikely]] {
+ 		// A commit worker's rendering instance counts nothing: anything else stops it (the command
+-		// processor brought the counter to no open query before the phase).
++		// processor brought the counter to no open query before the phase). A watched commit (a
++		// phase's hole) notes it: the worker draws behind it assumed no query.
+ 		if (m_queries.Active() || m_queries.Full() || (Enabled() && ControlCounts(control))) {
+ 			CommitWorker::Stop(CommitWorker::Reason::Occlusion);
+ 		}
+-		return;
++		if (CommitWorker::Active()) {
++			return;
++		}
+ 	}
+ 	m_prepared = false;
+ 	if (m_queries.Active() || m_queries.Full()) {
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 4b39fdd..b768b2a 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1049,6 +1049,9 @@ void TextureCache::PoisonNonResidentLevels(Image& image) {
+ }
+ 
+ void TextureCache::RegisterImage(ImageId id) {
++	if (CommitWorker::Watching()) [[unlikely]] {
++		CommitWorker::Stop(CommitWorker::Reason::ImageStructure); // a phase's hole registers an image
++	}
+ 	auto& image = m_slot_images[id];
+ 	if (image.registered || image.info.data.Empty()) {
+ 		EXIT("TextureCache: invalid image registration\n");
+@@ -4390,6 +4393,11 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
+ 	}
+ 	auto& record = m_slot_images[association];
+ 	TouchImage(record);
++	// The same association again: no binding changes, the notes below only make image sets and
++	// heaps check the record again. A worker's repeated association (WorkerTarget) defers them to
++	// the phase's end; in a phase's hole (watched) they are not a change of the worker draws behind it.
++	const bool repeated = record.depth_id == depth_id &&
++	                      record.stencil_subresources == depth.stencil_subresources;
+ 	if (record.depth_id != depth_id) {
+ 		// A binding of this image now resolves to the depth image (TextureBindingMemo).
+ 		NoteStructureChange(record);
+@@ -4404,7 +4412,12 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
+ 	record.depth_id             = depth_id;
+ 	record.stencil_subresources = depth.stencil_subresources;
+ 	NoteImageStateChange();
+-	record.NoteTextureHeapChange();
++	if (repeated && CommitWorker::Watching()) [[unlikely]] {
++		const CommitWorker::Suspend unwatched;
++		record.NoteTextureHeapChange();
++	} else {
++		record.NoteTextureHeapChange();
++	}
+ 	return association;
+ }
+ 
+@@ -4723,6 +4736,13 @@ bool TextureCache::TryRepeatLookup(const ImageDesc& desc, bool exact_format,
+ 	if (!apply) {
+ 		return true;
+ 	}
++	if (CommitWorker::Watching() && desc.info.metadata.kind == ImageMetadataKind::Dcc &&
++	    (!SameMetadata(image->info.metadata, desc.info.metadata) ||
++	     m_surface_metas.contains(desc.info.metadata.range.address))) [[unlikely]] {
++		// A watched commit (a phase's hole): the assignment below changes what the worker draws
++		// behind it read.
++		CommitWorker::Stop(CommitWorker::Reason::TextureCache);
++	}
+ 	if (CommitWorker::Active()) [[unlikely]] {
+ 		// KYTY_COMMIT_WORKERS: the metadata assignment and erase below must already be no-ops (same
+ 		// metadata, no surface entry); the access tick and the touch are the command processor's
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 810a7b4..2d6a528 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -1445,7 +1445,7 @@ static bool BufferLruSkipEnabled() {
+ }
+ 
+ void BufferCache::TouchBuffer(const Buffer& buffer) {
+-	CommitWorker::Stop(CommitWorker::Reason::BufferCache);
++	CommitWorker::Stop(CommitWorker::Reason::LruTouch);
+ 	if (buffer.is_deleted) {
+ 		return;
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/image/image.h b/src/graphics/host_gpu/renderer/image/image.h
+index 7af787b..e0bf9c7 100644
+--- a/src/graphics/host_gpu/renderer/image/image.h
++++ b/src/graphics/host_gpu/renderer/image/image.h
+@@ -653,6 +653,12 @@ public:
+ 	// (registration, deletion, rebind request, stencil association, residency, CPU dirtiness, buffer
+ 	// modification: the set is resolved again), which also advances g_image_struct_changes.
+ 	void             NoteTextureHeapChange(bool state_only = false) const noexcept {
++		if (CommitWorker::Watching()) [[unlikely]] {
++			// A phase's hole made the change (this thread): the worker draws behind it may have read
++			// the image as it was. Other threads' changes (CPU dirtiness) are not the hole's.
++			CommitWorker::Stop(state_only ? CommitWorker::Reason::LayoutChange
++			                              : CommitWorker::Reason::ImageStructure);
++		}
+ 		if (texture_heap_member) {
+ 			g_texture_heap_epoch.fetch_add(1, std::memory_order_acq_rel);
+ 		}
+diff --git a/src/graphics/host_gpu/renderer/image/image.cpp b/src/graphics/host_gpu/renderer/image/image.cpp
+index 1099a7f..f031d3f 100644
+--- a/src/graphics/host_gpu/renderer/image/image.cpp
++++ b/src/graphics/host_gpu/renderer/image/image.cpp
+@@ -1151,6 +1151,9 @@ uint64_t Image::HashGuestEdges() const {
+ 
+ Image::~Image() {
+ 	KYTY_PROFILER_FUNCTION();
++	if (CommitWorker::Watching()) [[unlikely]] {
++		CommitWorker::Stop(CommitWorker::Reason::ImageStructure); // a phase's hole deletes an image
++	}
+ 	if (auto* log = ImageLog::Current(); log != nullptr) [[unlikely]] {
+ 		log->Forget(this); // KYTY_CP_IMAGE_LOG
+ 	}

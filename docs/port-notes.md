@@ -2,6 +2,21 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-15 – Weave step 2: holes keep 99.9 % of a commit phase's draws
+
+A draw a worker can't make no longer ends its commit phase. It becomes a hole: the CP commits it in place, and the
+worker carries on behind it in a new fragment (`KYTY_COMMIT_HOLES=1`, with `KYTY_COMMIT_WORKERS=1`; off by default,
+Kyty patch 0010). The fragments behind a hole are spliced only if the hole changed nothing they could have read.
+While the CP commits it, every place that would stop a worker notes its reason instead. Menu, per 10 s: phases keep
+444,377 of 444,738 draws (99.9 %) against 302,908 of 435,063 (69.6 %) without holes (hybrid-run627, run622).
+Recorder verify is clean (hybrid-run636, run637). Two findings on the way:
+- A thrown stop costs ~7.2 µs to unwind (hybrid-run619).
+- The "no planned pipeline" check can't be done up front: more than half of those draws complete.
+
+No frame-rate gain yet, as the model said: phases are still synchronous, and the CP spends ~0.9 ms a frame more
+with them (hybrid-run632 to run635). That comes with step 3, parcels made ahead. Details:
+[parallel commit](parallel-commit.md), "Step 2: holes".
+
 ## 2026-12-15 – Weave step 1: a worker draw costs ~0.75 µs less
 
 A draw committed by a worker cost about twice the CP's own commit (10.7 against 5.3 µs, menu, shadow mode). The

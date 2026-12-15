@@ -1198,6 +1198,97 @@ not extra CPU once the worker's draws replace the CP's. The open parts:
 - Stops as exceptions (~0.5 µs on the ~8 % of draws that stop): returned needs instead, which step 2 (holes) needs
   anyway.
 
+### Step 2: holes (2026-12-15)
+
+**Where stops come from.** Stop stacks of a shadow-mode menu run (hybrid-run618, `KYTY_COMMIT_WORKERS_STACKS`):
+
+| Reason | Share of stops | Site |
+|---|---|---|
+| pipeline cache | 43 % | 61 % no planned pipeline (`DrawIndex`, "a pipeline lookup without a plan"), 38 % a refused certificate (`RefreshShaders` after `Validate`), 1 % `NoteSkipTargets` |
+| image find | 36 % | `FindTargetImage` from `ResolveRenderColorTarget` (89 %) and `ResolveRenderDepthTarget`: a render-target lookup the CP never made |
+| buffer sync | 14 % | a storage buffer whose pages may be CPU-dirty (`ObtainReadBindingInWorker`, lean miss) |
+| layout change | 5 % | `Image::Transit` |
+
+Only the first looks knowable before the draw starts (the slot has no planned pipeline). Shadow mode measured both
+that check and the cost of a thrown stop (hybrid-run619, three 10 s blocks, "ShadowTiming" line):
+- **Unwinding a thrown stop costs ~7.2 µs** (throw to catch; 7.18 / 6.99 / 7.32). Averaged over all worker draws
+  that is the ~0.47 µs of step 1's profile, but each hole costs its worker ~7 µs. It is worker time, not CP time.
+- **The up-front check is wrong more often than right**: of ~21,500 draws a block with no planned pipeline,
+  ~12,600 complete in worker mode (they return before the pipeline lookup). Used by phases it would turn those
+  into holes, so phases don't use it; shadow mode keeps the count (`KnownStop`).
+
+So stops stay thrown for now. Returned values pay ~7 µs of worker time a hole, which matters once workers run ahead
+of the CP (step 3) and their CPU time is the limit; the sites to convert first are the target lookup in
+`ResolveRenderColorTarget` / `ResolveRenderDepthTarget` and the lean-miss buffer sync.
+
+**Design.** `KYTY_COMMIT_HOLES=1` (with `KYTY_COMMIT_WORKERS=1`, off by default):
+- A chunk is a list of strands. A stop ends the strand: its fragment is cut back to the last clean draw end as
+  before, and the draws behind the kept ones, up to and including the one that stopped, are holes. The worker starts
+  a new strand behind them, in a new fragment, from the edge state (`ResetWorker`, `ShareCaches`). At most 8
+  strands a chunk; more ends the chunk there, like a stop without holes.
+- The CP applies the phase in draw order: a strand's fragment is spliced and its draws retired, then its holes are
+  committed in place by the normal path (`Engine::Commit`, the same as `CommitPublished`), each the window's head in
+  turn. Before a hole the CP forgets its bound state (`ForgetAfterPhase`); after it, it returns to the edge state
+  (`BeginEmission`, `PhaseEdge`) for the next fragment.
+- A hole's commit is watched (`CommitWorker::Watch`): every place that would stop a worker notes its reason
+  instead. This reuses the worker-mode invariant: each shared-state change already calls `CommitWorker::Stop` or
+  `RunStats::Note`, which now also report in watch mode. The sites that checked their stop condition only in worker
+  mode (image transitions through `RunStats`, the GPU wait, occlusion `Prepare`, DCC metadata assignment) check it
+  in watch mode too.
+- The fragments behind a hole were made before it, so they stay valid only if the hole changed nothing they could
+  have read. Safe: lookups and creations they didn't use (a worker draw that needed one stopped there: pipeline
+  cache, pipeline creation, image and target lookups, memo records, stream-ring copies, descriptors), uploads of
+  CPU-dirty buffer pages (a worker draw reading such a page stopped there) and buffer LRU touches (eviction order
+  only; `TouchBuffer` now reports its own reason, `lru touch`). Anything else ends the phase behind the hole: image
+  transitions, structural image changes, GPU-write marks, buffer joins, image creation or upload, submissions, waits,
+  deferred operations, occlusion queries, other cache changes. Guard on top: the submission tick and the recorder
+  must not move during the hole.
+- Image changes are noted per thread, not by the global image epochs: those also move when other threads (the
+  fault handlers) mark images CPU-dirty, which happened during nearly every hole (hybrid-run624: 7,137 of 7,170
+  phase ends). In watch mode `Image::NoteTextureHeapChange` (every structural or state change of an image),
+  `Image::~Image` and `TextureCache::RegisterImage` note `image structure` (or `layout change`).
+- A repeated stencil association (`AssociateStencil`: found, same depth image, same subresources) changes no
+  binding; its notes only make image sets check the record again. A worker defers them to the phase's end
+  (`WorkerTarget`); in a hole they don't count as a change. Before this, nearly every hole ended its phase there
+  (hybrid-run626: `FindDepthTarget` -> `AssociateStencil` in 1,681 of 1,682 sampled structural notes).
+- A hole's commit does not run the after-commit hook (`MaybeFlushIdleGpu`, which may submit); the phase runs it once
+  at its end, as before.
+- Every 10 s a "CommitHoles" line: phases, draws by workers, holes (time each), holes that ended their phase and
+  the draws behind them, and the changes holes made by reason (`*`: ends the phase). With
+  `KYTY_COMMIT_WORKERS_STACKS` a watched change writes its stack too (first note of each reason in a hole).
+
+**Results, menu, per 10 s** (`KYTY_COMMIT_WORKERS=1`, same DLL):
+
+| Run | Holes | Draws offered | Committed by the phase | By workers | Holes | Phases ended by a hole |
+|---|---|---|---|---|---|---|
+| 622 | off | 435,063 | 302,908 (69.6 %) | 302,908 | – | – |
+| 621 | on, every change but the safe list ends | 494,894 | 396,926 (80.2 %) | 390,581 | 6,345 | 6,340 |
+| 627 | on, final rules | 444,738 | 444,377 (99.9 %) | 433,079 | 11,298 | 29 |
+
+With the final rules a phase loses only 0.1 % of its draws. What still ends one: image transitions (~30 a block),
+new image views and memo records (`texture cache`, ~10-20), image creation (~2). A hole takes 21-26 µs of CP time:
+the draws that stop are the expensive ones (refused certificates prepare their programs serially, new targets are
+looked up), plus a new rendering instance after each splice.
+
+**CP time, menu** (`KYTY_CP_GAP_STATS=1`, alternating, two 10 s blocks each; `resolver` holds the phases):
+
+| Run | Mode | `commit` ms/frame | `resolver` ms/frame | Sum |
+|---|---|---|---|---|
+| 632 | normal | 8.10 / 7.93 | 0.45 / 0.44 | ~8.4 |
+| 633 | phases + holes | 3.99 / 4.02 | 5.32 / 5.41 | ~9.4 |
+| 634 | normal | 7.83 / 7.76 | 0.42 / 0.41 | ~8.2 |
+| 635 | phases + holes | 4.26 / 4.32 | 4.77 / 4.89 | ~9.1 |
+
+As the model said, holes alone don't pay: phases are still synchronous (the CP wakes the workers, waits for every
+chunk, then splices and commits the holes in series), so the CP spends ~0.9 ms a frame more. The menu's frame time
+is capped at 60 fps either way (hybrid-run628 to run631: median 16.7 ms both, p95 19.1-20.0 ms). What step 2 gives
+step 3 is coverage: a parcel made ahead now loses 0.1 % of its draws instead of a third.
+
+**Checks.** `KYTY_CP_RECORDER_VERIFY=1` (sequence and digest of every spliced fragment's packets, ownership hooks)
+in two full menu runs with ~12,000 holes a block (hybrid-run636, and run637 on the final DLL): no mismatch, no
+ownership fault. Holes are off by default; nothing changes without `KYTY_COMMIT_WORKERS=1 KYTY_COMMIT_HOLES=1`.
+Not checked yet: the picture with holes on (menu and gameplay), and gameplay or the wide shot at all.
+
 ## Alternative kept in view
 
 The mirror bindings of A1 (big-gains-plan.md) would delete most of the buffer-cache work instead of spreading it.
