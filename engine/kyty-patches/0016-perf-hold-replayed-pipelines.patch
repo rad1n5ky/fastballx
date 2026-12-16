@@ -1,0 +1,273 @@
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index d8aee532..3b8987d8 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -4627,10 +4627,16 @@ struct PipelineCache::PrefetchState {
+ 			    Result result {std::make_unique<Pipeline>()};
+ 			    const auto begin = CompileClockNs();
+ 			    GraphicsPipelineCreateHook keyed_hook;
+-			    if (keyed && (cache.m_known != nullptr || cache.m_journal != nullptr)) {
++			    // The prefetch builder (which the command processor waits for) takes held pipelines
++			    // too (KYTY_PIPELINE_HOLD).
++			    if ((keyed && (cache.m_known != nullptr || cache.m_journal != nullptr)) || cache.m_held != nullptr) {
+ 				    keyed_hook = [&](const vk::GraphicsPipelineCreateInfo& info,
+ 				                     std::span<const uint32_t> layout_signature, vk::Pipeline* pipeline) {
+ 					    result.content    = DescribeGraphicsPipeline(info, layout_signature);
++					    if (const auto held = cache.TakeHeldPipeline(result.content.key); held != nullptr) {
++						    *pipeline = held;
++						    return vk::Result::eSuccess;
++					    }
+ 					    const auto made   = cache.m_graphics.device.createGraphicsPipelines(
+                             cache.m_driver_cache, 1, &info, nullptr, pipeline);
+ 					    if (made == vk::Result::eSuccess) cache.NoteKnownPipeline(result.content.key);
+@@ -5090,6 +5096,85 @@ struct PipelineCache::ComputePrewarm {
+ 	PipelineCompileQueue  queue; // last: joined before the rest goes
+ };
+ 
++// KYTY_PIPELINE_HOLD (pipelineCache.h, m_held): the journal replay's pipelines by content key until a
++// creation takes them.
++struct PipelineCache::HeldPipelines {
++	explicit HeldPipelines(uint64_t max): limit(max) {}
++
++	// False when the hold is full or already has the key: the caller keeps (destroys) its pipeline.
++	bool Hold(uint64_t key, vk::Pipeline pipeline) {
++		std::scoped_lock lock(mutex);
++		if (pipelines.size() >= limit) {
++			full.fetch_add(1, std::memory_order_relaxed);
++			return false;
++		}
++		if (!pipelines.emplace(key, pipeline).second) return false;
++		held.fetch_add(1, std::memory_order_relaxed);
++		return true;
++	}
++
++	vk::Pipeline Take(uint64_t key) {
++		std::scoped_lock lock(mutex);
++		const auto found = pipelines.find(key);
++		if (found == pipelines.end()) {
++			missed.fetch_add(1, std::memory_order_relaxed);
++			return nullptr;
++		}
++		const auto pipeline = found->second;
++		pipelines.erase(found);
++		taken.fetch_add(1, std::memory_order_relaxed);
++		return pipeline;
++	}
++
++	// The content keys creations already made themselves: the replay does not build them again.
++	void NoteCreated(uint64_t key) {
++		std::scoped_lock lock(mutex);
++		created.insert(key);
++	}
++	bool Created(uint64_t key) {
++		std::scoped_lock lock(mutex);
++		return created.contains(key);
++	}
++
++	std::vector<vk::Pipeline> TakeAll() {
++		std::scoped_lock lock(mutex);
++		std::vector<vk::Pipeline> all;
++		all.reserve(pipelines.size());
++		for (const auto& [key, pipeline]: pipelines) {
++			(void)key;
++			all.push_back(pipeline);
++		}
++		pipelines.clear();
++		return all;
++	}
++
++	size_t Count() {
++		std::scoped_lock lock(mutex);
++		return pipelines.size();
++	}
++
++	std::mutex                                   mutex;
++	std::unordered_map<uint64_t, vk::Pipeline>   pipelines;
++	std::unordered_set<uint64_t>                 created;
++	const uint64_t                               limit;
++	std::atomic<uint64_t>                        held {0}, taken {0}, missed {0}, full {0}, held_ns {0};
++};
++
++vk::Pipeline PipelineCache::TakeHeldPipeline(uint64_t content_key) {
++	if (m_held == nullptr || content_key == 0) return nullptr;
++	const auto pipeline = m_held->Take(content_key);
++	if (pipeline == nullptr) m_held->NoteCreated(content_key);
++	// At most every 10 s while creations happen (the exit line may not come).
++	static std::atomic<uint64_t> last_ns {0};
++	const auto now  = CompileClockNs();
++	auto       last = last_ns.load(std::memory_order_relaxed);
++	if (now - last >= 10'000'000'000ull && last_ns.compare_exchange_strong(last, now)) {
++		PipelineCacheLog("Pipeline hold: {} taken by creations, {} creations found none held, {} still held",
++		                 m_held->taken.load(), m_held->missed.load(), m_held->Count());
++	}
++	return pipeline;
++}
++
+ // KYTY_PIPELINE_LIST (default off): a KYPLST1 pipeline list (pipelineList.h) made from recorded runs,
+ // for players who never ran the game: =1 reads PipelineLists/<title>.kyplst (next to the emulator, the
+ // working directory), any other value is the file's path. The list must name this game's title and
+@@ -5258,6 +5343,12 @@ struct PipelineCache::JournalReplay {
+ 			                 static_cast<double>(g_compile_totals.journal_ns.load()) / 1e6, retargets.load(),
+ 			                 built_list.load(), skipped_known.load(), missing.load(), failed.load(),
+ 			                 skipped_full.load(), first_level, Level(), cache_bytes);
++			if (const auto* hold = cache.m_held.get(); hold != nullptr) {
++				PipelineCacheLog("Pipeline hold: {} pipelines held after the replay ({:.1f} ms building them), {} "
++				                 "already taken, {} skipped as a creation made them first, {} refused (hold full)",
++				                 hold->held.load(), static_cast<double>(hold->held_ns.load()) / 1e6,
++				                 hold->taken.load(), skipped_created.load(), hold->full.load());
++			}
+ 			items = {}; // the last worker: nothing reads the records any more
+ 		}
+ 	}
+@@ -5296,7 +5387,14 @@ struct PipelineCache::JournalReplay {
+ 			failed.fetch_add(1, std::memory_order_relaxed);
+ 			return;
+ 		}
+-		if (!force && !item.from_list && cache.IsKnownPipeline(record.key)) {
++		// KYTY_PIPELINE_HOLD: known keys are built too (from the driver cache) to be held, except
++		// those a creation already made.
++		auto* const hold = cache.m_held.get();
++		if (hold != nullptr && hold->Created(record.key)) {
++			skipped_created.fetch_add(1, std::memory_order_relaxed);
++			return;
++		}
++		if (!force && hold == nullptr && !item.from_list && cache.IsKnownPipeline(record.key)) {
+ 			skipped_known.fetch_add(1, std::memory_order_relaxed);
+ 			g_compile_totals.journal_skipped.fetch_add(1, std::memory_order_relaxed);
+ 			NoteReplayKey(record.key);
+@@ -5365,7 +5463,7 @@ struct PipelineCache::JournalReplay {
+ 			// The rebuilt create info must describe the journaled pipeline exactly.
+ 			const auto check = DescribeGraphicsPipeline(snapshot->Info(), signature.subspan(0));
+ 			if (check.key != 0) NoteReplayKey(check.key);
+-			if (retargeted && check.key != 0 && !force && cache.IsKnownPipeline(check.key)) {
++			if (retargeted && check.key != 0 && !force && hold == nullptr && cache.IsKnownPipeline(check.key)) {
+ 				skipped_known.fetch_add(1, std::memory_order_relaxed);
+ 				g_compile_totals.journal_skipped.fetch_add(1, std::memory_order_relaxed);
+ 				ok = true;
+@@ -5389,6 +5487,11 @@ struct PipelineCache::JournalReplay {
+ 					if (item.from_list) built_list.fetch_add(1, std::memory_order_relaxed);
+ 					cache.NoteKnownPipeline(check.key);
+ 					cache.NotePipelineCreated(ns);
++					// Held under the key a creation computes (check.key: the rebuilt create info's).
++					if (hold != nullptr && hold->Hold(check.key, pipeline)) {
++						hold->held_ns.fetch_add(ns, std::memory_order_relaxed);
++						pipeline = nullptr;
++					}
+ 				}
+ 			} else {
+ 				mismatched.fetch_add(1, std::memory_order_relaxed);
+@@ -5457,7 +5560,7 @@ struct PipelineCache::JournalReplay {
+ 	std::atomic<uint32_t>        running {0};
+ 	std::atomic<bool>            stop {false}, logged_exit {false}, stopped_once {false}, cache_full {false};
+ 	std::atomic<uint64_t> built {0}, built_list {0}, skipped_known {0}, missing {0}, failed {0}, mismatched {0},
+-	    retargets {0}, skipped_full {0};
++	    retargets {0}, skipped_full {0}, skipped_created {0};
+ 	const bool            retarget = EnvU64("KYTY_PIPELINE_JOURNAL_RETARGET", 1) != 0;
+ 	std::atomic<uint64_t> created {0}, unpredicted {0}, logged_misses {0};
+ 	std::mutex                   keys_mutex;
+@@ -5612,6 +5715,17 @@ void PipelineCache::InitializePipelineJournal() {
+ 	// With a pipeline list (a first start builds hundreds at once) 8: a cold spring_punch_sky_aztec
+ 	// stalled 5.5 s on 8 threads, 10.3 s on 4 (the level needs ~290 pipelines in its first 20 s).
+ 	const auto threads  = std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_JOURNAL_THREADS", prepare || list ? 8 : 4), 1, 16);
++	// KYTY_PIPELINE_HOLD: a held pipeline's layout must be the one its creation acquires, which only
++	// interning guarantees (the replay releases its own layout).
++	if (EnvU64("KYTY_PIPELINE_HOLD", 0) != 0 && !prepare) {
++		if (PipelineLayoutInterningEnabled()) {
++			m_held = std::make_unique<HeldPipelines>(EnvU64("KYTY_PIPELINE_HOLD_MAX", 4096));
++			PipelineCacheLog("Pipeline hold: on, the replay keeps up to {} pipelines for their first creation",
++			                 m_held->limit);
++		} else {
++			PipelineCacheLog("Pipeline hold: off, it needs interned pipeline layouts (KYTY_LAYOUT_INTERN)");
++		}
++	}
+ 	replay.Start(static_cast<uint32_t>(threads), force);
+ 	if (EnvU64("KYTY_PIPELINE_JOURNAL_WAIT", 0) != 0) replay.Wait();
+ }
+@@ -5988,6 +6102,14 @@ PipelineCache::~PipelineCache() {
+ 	};
+ 	destroy(m_graphics_pipelines);
+ 	destroy(m_compute_pipelines);
++	if (m_held != nullptr) {
++		// The replay is stopped (Save); held pipelines no creation took. Their layouts are interned.
++		const auto left = m_held->TakeAll();
++		PipelineCacheLog("Pipeline hold: {} held, {} taken by creations, {} creations found none held, {} "
++		                 "left unused",
++		                 m_held->held.load(), m_held->taken.load(), m_held->missed.load(), left.size());
++		for (const auto handle: left) m_graphics.device.destroyPipeline(handle, nullptr);
++	}
+ 	if (m_fast_first != nullptr) {
+ 		// Replaced unoptimized pipelines still waiting for their retirement age; the optimized
+ 		// builds that replaced them were destroyed with their entries above.
+@@ -7709,16 +7831,27 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	FastFirstState::GraphicsFast    fast_result;
+ 	GraphicsContent                 content;
+ 	const bool                      keyed = m_known != nullptr || m_journal != nullptr;
++	bool                            took_held = false;
+ 	if (m_fast_first != nullptr && !prefetched && !m_fast_first->scheduler.Stopped()) {
+ 		library_hook = [&](const vk::GraphicsPipelineCreateInfo& info,
+ 		                   std::span<const uint32_t> layout_signature, vk::Pipeline* pipeline) {
+ 			if (keyed) content = DescribeGraphicsPipeline(info, layout_signature);
++			if (const auto held = TakeHeldPipeline(content.key); held != nullptr) {
++				*pipeline = held;
++				took_held = true;
++				return vk::Result::eSuccess;
++			}
+ 			return m_fast_first->CreateGraphics(info, content, pipeline, fast_result);
+ 		};
+ 	} else if (keyed && !prefetched) {
+ 		library_hook = [&](const vk::GraphicsPipelineCreateInfo& info,
+ 		                   std::span<const uint32_t> layout_signature, vk::Pipeline* pipeline) {
+-			content           = DescribeGraphicsPipeline(info, layout_signature);
++			content = DescribeGraphicsPipeline(info, layout_signature);
++			if (const auto held = TakeHeldPipeline(content.key); held != nullptr) {
++				*pipeline = held;
++				took_held = true;
++				return vk::Result::eSuccess;
++			}
+ 			const auto result = m_graphics.device.createGraphicsPipelines(m_driver_cache, 1, &info, nullptr, pipeline);
+ 			if (result == vk::Result::eSuccess) NoteKnownPipeline(content.key);
+ 			return result;
+@@ -7792,7 +7925,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	}
+ 	auto* made = prefetched || library_result.path == GraphicsPipelineLibrary::Path::Linked
+ 	                 ? &totals.gfx_other
+-	             : fast_result.cache_hit || library_result.path == GraphicsPipelineLibrary::Path::CacheHit
++	             : fast_result.cache_hit || took_held ||
++	                       library_result.path == GraphicsPipelineLibrary::Path::CacheHit
+ 	                 ? &totals.gfx_hit
+ 	             : built_fast ? &totals.gfx_fast
+ 	                          : &totals.gfx_full;
+@@ -7816,8 +7950,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	RunStats::Note(RunStats::Event::PipelineCreate);
+ 	AddCompileStall(create_ns);
+ 	// A fast build left the driver cache untouched; its optimized build notes the creation. A probe
+-	// hit added nothing to it.
+-	if (!prefetched && !built_fast && !fast_result.cache_hit) NotePipelineCreated(create_ns);
++	// hit added nothing to it, nor did a held pipeline (the replay noted its build).
++	if (!prefetched && !built_fast && !fast_result.cache_hit && !took_held) NotePipelineCreated(create_ns);
+ 	if (content.key != 0 && (m_journal != nullptr || m_journal_replay != nullptr)) {
+ 		NoteJournalPipeline(content.key, content.words, content.snapshot_words, content.identities, guest);
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 44b0c5d6..369491f8 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -466,6 +466,18 @@ private:
+ 	std::unique_ptr<PipelineJournal> m_journal;
+ 	struct JournalReplay;
+ 	std::unique_ptr<JournalReplay> m_journal_replay;
++	// KYTY_PIPELINE_HOLD=1 (default off; needs the journal replay and interned layouts): the replay
++	// keeps the graphics pipelines it builds, by content key, instead of destroying them, and also
++	// builds those the driver cache already holds. The first creation of a held pipeline (a draw's,
++	// or a background builder's) takes the held object instead of calling the driver: from the driver
++	// cache such a call costs ~1 ms on the command thread, some ~200 ms. The content key covers the
++	// whole create info (GraphicsPipelineSnapshot refuses what it cannot record), the modules by
++	// content hash and the layout by its interned signature, so the held pipeline is the one the
++	// creation would make. KYTY_PIPELINE_HOLD_MAX (default 4096) caps how many are held.
++	struct HeldPipelines;
++	std::unique_ptr<HeldPipelines> m_held;
++	// The held pipeline with this content key, removed from the hold; null when none is held.
++	vk::Pipeline TakeHeldPipeline(uint64_t content_key);
+ 	// The loaded pipeline list (KYTY_PIPELINE_LIST) until the replays take its content; null when off.
+ 	struct ListState;
+ 	std::unique_ptr<ListState> m_list;

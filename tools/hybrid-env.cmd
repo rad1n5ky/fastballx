@@ -186,6 +186,13 @@ rem shader cs:0x3883335b (384-thread groups, spills to per-lane LDS) went 3.45 -
 rem screen's GPU frame 32.5 -> 26.8 ms (cap-194357 -> cap-213650, different sessions). Changes the shader cache
 rem key: the first start after switching recompiles every shader. Set KYTY_LANE_LOCAL=0 to turn it off.
 if not defined KYTY_LANE_LOCAL set "KYTY_LANE_LOCAL=1"
+rem Held pipelines (FastballX, Kyty patch 0016): the start-up pipeline journal replay keeps the graphics
+rem pipelines it builds (~440, ~0.2-0.4 s on background threads) instead of only warming the driver cache, so a
+rem draw's first use takes the ready pipeline instead of asking the NVIDIA driver on the command thread (~1 ms
+rem each, one took ~200 ms: the 233 ms hitch at 149 s of run-20261215-204107). Menu smoke runs: command-thread
+rem driver probes 303 (125 ms) -> 27 (3.8 ms, the compute ones), private memory unchanged. Set
+rem KYTY_PIPELINE_HOLD=0 to turn it off.
+if not defined KYTY_PIPELINE_HOLD set "KYTY_PIPELINE_HOLD=1"
 
 if exist "%~dp0kyty-preset.cmd" (
     call "%~dp0kyty-preset.cmd"
