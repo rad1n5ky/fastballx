@@ -141,6 +141,13 @@ before only groups that do not meet it. A program's repeated passes become one g
 that pass of every character. Verify (hybrid-run455): 0 mismatches in 132k spans. Verify covers fewer groups
 with layers, because larger groups more often span a submitted recording, which the harness skips.
 
+**Inside a run, meeting keeps only the recording order (2026-12-15, Kyty 0017).** Layers gave every group whose
+jobs met an earlier group a full barrier, and broke the overlap before a direct dispatch that met one. Inside a
+run the guest orders nothing, and the direct path overlaps those same dispatches, so those barriers only cost
+GPU time: 59 a frame in the menu, 87 in the runner pitch. Now only a run that went across a partial flush orders
+with a barrier (`KYTY_DISPATCH_GROUP_RUN_BARRIERS=1`, live, restores it everywhere). Menu GPU busy median 11.68 ->
+11.05 ms; verify 0 mismatches. Details: `docs/port-notes.md`, 2026-12-15.
+
 ## Across partial flushes, and the memory index (2026-12-09, hybrid-run467 to 492)
 
 **Why runs ended too early.** In the wide shot (cap-20261209-162021) the character chain is one stretch of

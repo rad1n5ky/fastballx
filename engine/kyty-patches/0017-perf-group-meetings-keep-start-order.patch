@@ -1,0 +1,98 @@
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.cpp b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+index 042be733..295e60a5 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+@@ -67,6 +67,15 @@ Live::Switch g_group_pause("KYTY_DISPATCH_GROUP_PAUSE", Live::ParseDefaultOff);
+ // measured it 0.5 ms a frame slower than runs ending at partial flushes, in the menu and in gameplay's
+ // heavy scenes alike.
+ Live::Switch g_group_across("KYTY_DISPATCH_GROUP_ACROSS_FLUSH", Live::ParseDefaultOff);
++// KYTY_DISPATCH_GROUP_RUN_BARRIERS (live, default off; layers): within a run, which no partial flush
++// crossed, the guest orders none of its dispatches, and the direct path records them back to back
++// without a barrier (KYTY_DISPATCH_OVERLAP: only their start order holds). A job placed after a group
++// its memory meets, and a direct dispatch recorded after such a group, keep that start order (they
++// are recorded after it) and now take the overlap like direct dispatches. Only a run that went across
++// a partial flush (AbsorbComputePartialFlush) makes them ordered: a full barrier first, no overlap.
++// On: every meeting orders, as the layers did before (one full compute barrier each; the runner
++// pitch had ~73 of them a frame, cap-20261215-205959).
++Live::Switch g_run_barriers("KYTY_DISPATCH_GROUP_RUN_BARRIERS", Live::ParseDefaultOff);
+ } // namespace
+ 
+ bool Paused() {
+@@ -1011,6 +1020,9 @@ struct DispatchGroupState {
+ 	GroupMemoryIndex                         memory;
+ 	uint32_t                                 pending  = 0;     // jobs in groups not recorded yet
+ 	bool                                     absorbed = false; // the run went across a partial flush
++	// Whether meeting memory orders (a barrier, no overlap) or only keeps the start order: only across
++	// a partial flush (KYTY_DISPATCH_GROUP_RUN_BARRIERS).
++	[[nodiscard]] bool MeetingOrders() const noexcept { return absorbed || DispatchGroup::g_run_barriers.On(); }
+ 	IR::ResourceSnapshot                     empty;
+ 	ShaderStageRuntime                       runtime;
+ 	PreparedBindings                         prepared;
+@@ -1445,8 +1457,9 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 			g.high[b]          = std::max(g.high[b], source.address + source.size);
+ 		}
+ 	}
+-	// Its jobs run after the groups they meet, which are recorded before it: a barrier first.
+-	g.ordered |= met >= 0;
++	// Its jobs run after the groups they meet, which are recorded before it: across a partial flush a
++	// barrier first; within a run only that start order, as direct dispatches (MeetingOrders).
++	g.ordered |= met >= 0 && s.MeetingOrders();
+ 
+ 	// The job's row: the shader data PrepareBindings would build (memory offsets stay zero; the
+ 	// variant reads its own from the row's tail at the flush).
+@@ -1585,8 +1598,11 @@ void RenderExecutor::FlushDispatchGroupsOnHazard(CommandBuffer& buffer, const Sh
+ 		t.hazard_unknown++;
+ 		if (s.open != 0) {
+ 			FlushDispatchGroupsThrough(buffer, s.open - 1);
+-			// The dispatch may depend on what they wrote (across a partial flush): no overlap.
+-			buffer.BreakDispatchOverlap();
++			// The dispatch may depend on what they wrote (across a partial flush): no overlap. Within
++			// a run they keep only their start order, as direct dispatches (MeetingOrders).
++			if (s.MeetingOrders()) {
++				buffer.BreakDispatchOverlap();
++			}
+ 		}
+ 		return;
+ 	}
+@@ -1609,8 +1625,11 @@ void RenderExecutor::FlushDispatchGroupsOnHazard(CommandBuffer& buffer, const Sh
+ 		if (met >= static_cast<int32_t>(s.live_from)) {
+ 			t.hazard_dispatches++;
+ 			FlushDispatchGroupsThrough(buffer, static_cast<uint32_t>(met));
+-			// The dispatch depends on what they wrote (or overwrites what they read): no overlap.
+-			buffer.BreakDispatchOverlap();
++			// Across a partial flush the dispatch depends on what they wrote (or overwrites what they
++			// read): no overlap. Within a run only the start order, as direct dispatches.
++			if (s.MeetingOrders()) {
++				buffer.BreakDispatchOverlap();
++			}
+ 		}
+ 		return;
+ 	}
+@@ -1642,7 +1661,9 @@ void RenderExecutor::FlushDispatchGroupsOnHazardRanges(CommandBuffer& buffer, co
+ 	if (met >= static_cast<int32_t>(s.live_from)) {
+ 		g_totals.hazard_dispatches++;
+ 		FlushDispatchGroupsThrough(buffer, static_cast<uint32_t>(met));
+-		buffer.BreakDispatchOverlap();
++		if (s.MeetingOrders()) {
++			buffer.BreakDispatchOverlap();
++		}
+ 	}
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.h b/src/graphics/host_gpu/renderer/dispatchGroup.h
+index 794f65df..5b551d98 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.h
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.h
+@@ -54,7 +54,11 @@ namespace Libs::Graphics {
+ // pending group after the last pending group its memory meets (an index of the pending groups'
+ // written and read ranges answers that), or opens a new group after every pending one; nothing is
+ // recorded early. A chain becomes one group per pass, each holding that pass of every character.
+-// A dispatch that is not grouped records the groups through the last one it meets.
++// A dispatch that is not grouped records the groups through the last one it meets. Within a run,
++// meeting keeps only that recording order: the group (or dispatch) after a group it meets joins the
++// dispatch-overlap chain like any direct dispatch, with no barrier. Only across a partial flush is it
++// ordered, with a full barrier (KYTY_DISPATCH_GROUP_RUN_BARRIERS=1, live: always, as before
++// 2026-12-15).
+ //
+ // KYTY_DISPATCH_GROUP_PAUSE=1 (live switch, common/liveSwitch.h; default 0): no new jobs while set
+ // (same-process A/B of grouping through KYTY_LIVE_FILE).

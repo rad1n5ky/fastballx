@@ -49,6 +49,16 @@ Kyty's barriers 186 -> 272 a frame (`batch.mixed`; around grouped dispatches 16 
 the likely reason compute time moved into the emulator segments. Next: why grouped dispatches need a barrier each
 (`KYTY_DISPATCH_GROUP_STATS`), and the biggest single draws (`vs:7cb55c88|ps:cf88ed5a` 1.42 ms, 1 draw;
 `vs:182c4863|ps:f75e82d8` 1.35 ms, 2 draws) with Nsight.
+Barriers fixed 2026-12-15 (Kyty 0017, `docs/port-notes.md`, "Grouped dispatches no longer take a full barrier"):
+dispatch-group layers ordered memory meetings inside one run with a full barrier; now only across a partial flush.
+Menu: 59 -> 2.5 such barriers a frame, GPU busy median 11.68 -> 11.05 ms. Runner scene not re-measured yet. Left
+after that (same capture, op-stamped, unchanged since 2026-12-05): `af6fd298` 16 dispatches of 16 workgroups,
+~110 µs each (split waves, 52 workgroup barriers and 83 ballots in its SPIR-V; never measured unsplit:
+`KYTY_WAVE64_WARPS_SKIP=af6fd29828468902`, recompiles every shader), `6aff9a78` 2.0 ms (measured faster split,
+2026-12-05), and fixed draws each frame: `vs:7cb55c88|ps:cf88ed5a` 1.41 ms (indirect, 1920x1080),
+`vs:182c4863|ps:f75e82d8` 1.12 ms and `vs:1a5a0739|ps:d9d039a2` 0.6 ms (2104x1184), `ps:a3f42e83` 0.69 ms
+(full-screen R16F). The steady ~7 ms `ReadbackSideWait` a frame (one read a frame) is the game waiting for the
+GPU: it follows the GPU time.
 
 ### Steady read faults while pitching with a runner on: ~8 ms a frame of readback waits
 Status: Open

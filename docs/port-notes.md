@@ -2,6 +2,42 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-15 – Grouped dispatches no longer take a full barrier where the guest orders nothing (Kyty 0017)
+
+The runner-on-base pitch is GPU-bound at 17.65 ms a frame (player capture cap-20261215-205959, 54 fps). Against
+the 59 fps capture of the same scene on 2026-12-05 (cap-20261205-191256), no shader grew. Kyty's own GPU work
+between guest ops did grow (`segment.emulator` 2.30 -> 2.89 ms), and so did its full compute barriers
+(`work/scratch/barrier_cmp.py`): 299 -> 366 a frame, of them `batch.mixed` in scope `dispatch.group` 14 -> 87.
+`work/scratch/group_ctx.py` shows them as chains: group, barrier, group, barrier.
+
+The cause is the dispatch-group layers (2026-12-09, `docs/dispatch-batching.md`). A job that meets memory of an
+earlier pending group goes into a later group marked "ordered": a full barrier first, and no dispatch overlap.
+A direct dispatch that meets a pending group records it and breaks the overlap. That rule was written for runs
+that go across a partial flush. Across-flush is off by default, though, so every such meeting happens inside one
+run, where the guest orders nothing. The direct path records those same dispatches back to back with no barrier
+(`KYTY_DISPATCH_OVERLAP`), and so did the grouping rule before layers. The layers A/B measured command-thread time
+only, not the GPU.
+
+Now meeting memory keeps only the recording order (the later group is recorded after the one it meets) and takes
+the overlap like any direct dispatch. Only a run that absorbed a partial flush still orders with a barrier
+(`MeetingOrders`, `dispatchGroup.cpp`). `KYTY_DISPATCH_GROUP_RUN_BARRIERS=1` (live) restores the barrier for every
+meeting.
+
+Menu smoke runs, same build, alternating old (`RUN_BARRIERS=1`) and new, a 20 s capture at 70 s each
+(`work/scratch/runbar-old-1`, `-new-2`, `-old-3`, `-new-4`):
+
+| per frame | old | new |
+|---|---:|---:|
+| full barriers in `dispatch.group` | 59.5 / 59.1 | 2.5 / 2.6 |
+| all barriers | 296.5 / 296.6 | 237.3 / 236.8 |
+| GPU busy, median | 11.68 / 11.68 ms | 11.07 / 11.04 ms |
+| `segment.emulator` (pass-stamped) | 2.26 ms | 1.71 ms |
+
+The menu is not GPU-bound (game frame 16.7 ms either way), so it shows the saving as GPU time only. Verify mode
+(`KYTY_DISPATCH_GROUP=verify`, `work/scratch/runbar-verify`): 184,560 spans checked, 0 mismatches, no errors. The
+runner scene had 87 of these barriers a frame against 59 in the menu, so it should gain at least the menu's 0.6 ms,
+which brings its GPU frame to ~17 ms. The player's runner capture will tell.
+
 ## 2026-12-15 – Held pipelines: a draw's first pipeline no longer asks the driver (`KYTY_PIPELINE_HOLD`, Kyty 0016)
 
 The 233 ms hitch at 149 s of the run profile below was a graphics pipeline created on the command thread from the
