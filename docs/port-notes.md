@@ -2,6 +2,101 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-15 – Held pipelines: a draw's first pipeline no longer asks the driver (`KYTY_PIPELINE_HOLD`, Kyty 0016)
+
+The 233 ms hitch at 149 s of the run profile below was a graphics pipeline created on the command thread from the
+NVIDIA driver cache. The pipeline journal replay at start-up only warmed that cache: it skipped the keys the cache
+held (1,533) and destroyed the pipelines it built. With `KYTY_PIPELINE_HOLD=1` (on in `hybrid-env.cmd`) it builds
+them all on its background threads and keeps them by content key. The first creation of such a pipeline, by a draw on
+the command thread or by the prefetch and skip builders, takes the held object. The content key is the whole create
+info (the snapshot refuses what it cannot record), shader modules by SPIR-V hash and the layout by its interned
+signature, so the held pipeline is the one the creation would make. Interning is required (checked at start).
+Pipelines still held at exit are destroyed after the replay stops.
+
+Menu smoke runs, alternating (`work/scratch/hold-off-2`, `hold-on-1`, `hold-on-2`, `mem_watch.sh`):
+
+| | hold off | hold on |
+|---|---:|---:|
+| replay at start-up | 0 built, 1,534 skipped as known | 442 built and held, 210-366 ms on 4 background threads |
+| command-thread driver probes (fast-first line) | 303, 125.4 ms | 27, 3.6-3.8 ms (compute pipelines, not held) |
+| peak private memory | 6,884 MB | 6,810 / 6,955 MB |
+
+1,187 journal records have modules no longer published (older translator revisions; `KYTY_PIPELINE_JOURNAL_RETARGET=0`
+in the preset) and can be neither held nor warmed. No errors or device losses.
+
+Player's match (2026-12-15 22:16, normal launcher): 428 held pipelines taken by creations, 18 creations found none
+held, 14 left unused. Over the whole match the command thread probed the driver for 32 new pipelines, 4.2 ms in
+total; the profile run before had 354 and 346 ms. The player saw a steadier 60 fps in the menu.
+
+## 2026-12-15 – First player run profile: a tutorial game, 184 s (`run-hybrid/profiles/run-20261215-204107`)
+
+The player played the tutorial game with `profile-run.cmd` and pressed F12 after four big stutters (57.9, 70.7, 145.1
+and 150.9 s). Whole run: 54.0 fps, game frame median 16.9 ms, p95 22.7, p99 30.0. 101 hitches cost 2.82 s over the
+pace (1.5 % of the run), plus one 5 s loading stall.
+
+**The closing scene (pitching with a runner on base, 150-184 s, 54 fps) is GPU-bound.** In pace.csv, 160-184 s
+against a 60 fps stretch (125-140 s):
+
+| median ms | 125-140 s | 160-184 s |
+|---|---:|---:|
+| game frame | 16.71 | 18.47 |
+| command processor | 15.30 | 14.92 |
+| GPU busy | 13.47 | 17.82 |
+| GPU idle / starved | 3.56 / 3.16 | 0.48 / 0.00 |
+| ready − reserve (GPU tail) | 0.39 | 20.49 |
+
+The GPU never waits for work, and the command thread has ~2 ms to spare. The same scene measured 16.3-17.1 ms of GPU
+on 2026-12-05 (cap-20261205-191256: 59 fps, cap-163714 and cap-163755). It now measures 17.8 ms. The run profile
+records no GPU time per pass (`KYTY_CAPTURE_GPU_OPS=0`), so the extra ~1 ms is not split yet. The 10 s counters of
+the same window also show 10.6 MB a frame of texture uploads from buffer-written memory (6.2 MB at 125-140 s).
+`wait.ReadMemory` is ~8 ms a frame summed over threads (0.4 ms before). The log's last fault-cost minute has 23 read
+faults a frame at 200 µs each in the handler, against 12 at 40 µs in the first gameplay minute.
+
+**Hitches by cause** (report section 3):
+- 680 ms: the command thread inside the NVIDIA driver. The worst, 233 ms at 149.09 s (just before the 150.9 s mark),
+  is a graphics pipeline built on the command thread: 91 of its 299 CP samples run
+  `CreatePipelineInternal <- PipelineCache::GetGraphicsPipelineImpl <- (draw) <- DrawIndex/DrawAuto <-
+  DrawPrep::Engine::Commit`, in `nvoglv64.dll`. The log at exit: 354 new pipelines, all driver-cache hits, 346 ms of
+  probes. The journal replay skipped 1,533 pipelines known to the driver cache, and destroys the ones it builds
+  (`pipelineCache.cpp` `JournalReplay::Replay`). So every first use pays a driver call on the command thread,
+  and one of them took ~200 ms. The 31.6 s hitch (358 ms, after the stadium load) has the same stack in 18 samples.
+- 482 ms: game thread 25184 in mlb26.exe at the attract scene (12.8-18.3 s).
+- 466 + 316 ms: frames where no stage grew alone, and command-processor commit growth (26 hitches, 31-43 ms each)
+  with large texture uploads (`TilerImageBlockUploadBytes`, `TextureUploadBytesAsync`).
+- 262 ms: thread 21284 in `nvgpucomp64.dll` (NVIDIA's shader compiler) at 97-100 s.
+- 209 ms: runs of 36-44 ms frames that wait on GPU readbacks (`wait.ReadMemory` / `ReadbackSideWait` 12-25 ms a
+  frame) at 55.7, 69.3 and 144.2 s, the marks' stutters: the colour read after each pitch (FINDINGS, "Gameplay
+  spikes").
+- `RTSSHooks64.dll` (RivaTuner) and `graphics-hook64.dll` (OBS) are injected into the game; one 44 ms hitch at
+  39.3 s ran in RTSS's hook.
+
+**Kyty function names in reports are partly wrong.** The Kyty build compiles without debug information (no `/Z7`
+or `-gline-tables-only`; the link writes `/DEBUG:FULL` from public symbols only). Functions that LTO made internal
+take the name of the public symbol before them. The report's "commit grew in `ImageOps::RenderTargetTransferFormat`"
+(a function that only returns a format) is the draw's pipeline lookup. Line-table debug information would name
+them; with clang it should not change the generated code (check the DLL's text section against a build without it).
+
+## 2026-12-15 – Whole-run hitch profile (`profile-run.cmd`, `KYTY_RUN_PROFILE=1`)
+
+Fastball profiles a whole session with `MLB_SAMPLER_SLOW`: a 1 ms sampler of every thread that dumps the stacks of
+each slow frame. We had the richer F12 capture, but only 20 s at a time and only when the key was pressed. Kyty patch
+0015 turns the F12 capture into a run profile: one capture from launch to exit. At every flip it judges the game's
+frame time (guest submission to submission). The presents are not used because the 60 Hz vblank steps a steady
+44 fps into 16.7/33.4 ms judder, and a present-based rule counted 156 "hitches" in 20 s of an ordinary F12 capture
+(19 with the game's frame time). A hitch is a frame time of at least 1.4 x the pace and the pace + 8 ms. The pace is
+the mean of the last 61 frames, each clipped to 2.5 x their median. Each hitch, one baseline frame a second and each
+F12 mark go into a shared window ring. The outside thread sampler runs for the whole session at 5 ms, keeps 8 s in
+memory and writes only those windows' samples. `tools/run_report.py` ranks the hitches by cause and time lost and
+lists each one's evidence: stages, command-thread categories and functions, counters scaled to the frame's length,
+guest waits, busy threads. A timeline and the steady cost of the slowest segments follow.
+
+Smoke runs to the menu (`work/scratch/runprof-smoke1`, `-smoke2`; 77-93 s): the files survive `taskkill /F`, the
+report takes under 1 s, and the folder grows about 5 MB a minute, logs included. smoke2 found 12
+hitches and a 4.9 s loading stall. The 3 worst after the stadium load (84-359 ms) were the "Texture staging copies"
+thread busy 41-77 ms in a memcpy inside `GuestBackingStore::TryTransferBacking`. Two at the attract scene (150 and
+261 ms) were an unnamed game thread in mlb26.exe. One was GPU work (GPU busy +129 ms). F12 marks and gameplay are not
+tested yet (the smoke script presses no keys).
+
 ## 2026-12-15 – Weave step 2: holes keep 99.9 % of a commit phase's draws
 
 A draw a worker can't make no longer ends its commit phase. It becomes a hole: the CP commits it in place, and the

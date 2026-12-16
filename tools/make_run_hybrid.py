@@ -13,8 +13,10 @@ run/ stays the working AnyPS5 layout and is only read. run-hybrid/ gets:
                                    capture_report.py names the stacks of a capture taken with an older build
   kyty_gpu_host.dll                copy of libKytyGpuHost.prx under the name kyty_gpu.dll loads
   tools/thread_sampler.exe         work/tools (built from tools/thread_sampler.cpp), for the F12 capture
+                                   and the run profile
   play-hybrid.cmd                  copy of tools/play-hybrid.cmd when missing (the player's launcher)
   profile-hybrid.cmd               copy of tools/profile-hybrid.cmd (opt-in profiling launcher)
+  profile-run.cmd                  copy of tools/profile-run.cmd (whole-run hitch profile, tools/run_report.py)
   hybrid-env.cmd                   copy of tools/hybrid-env.cmd (both launchers' switches and tuning)
   kyty-preset.cmd                  generated from refs/kyty-int21/tools/u59-preset.json, Kyty's release
                                    settings ("if not defined" each, so the launchers' values win)
@@ -169,6 +171,7 @@ def main():
     if not (OUT / "play-hybrid.cmd").exists():
         copy(ROOT / "tools" / "play-hybrid.cmd", OUT / "play-hybrid.cmd")
     copy(ROOT / "tools" / "profile-hybrid.cmd", OUT / "profile-hybrid.cmd")
+    copy(ROOT / "tools" / "profile-run.cmd", OUT / "profile-run.cmd")
     copy(ROOT / "tools" / "hybrid-env.cmd", OUT / "hybrid-env.cmd")
     preset_count = write_preset(OUT / "kyty-preset.cmd")
     rows = [re.match(r'KYTY_GPU_NID\(\d+, "([^"]+)", "([^"]+)"', line) for line in NIDS.read_text(encoding="utf-8").splitlines()]

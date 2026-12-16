@@ -16,7 +16,13 @@
 // "<id> module+offset;module+offset;..." (the instruction pointer, then up to 7 return-address-like
 // stack values inside loaded modules, innermost first: a heuristic, frames can be stale). The
 // thread names go to <samples.csv minus .csv>-threads.csv. The named event, when given and set,
-// ends the run early.
+// ends the run early ("-": none).
+//
+// Run profile (Kyty's KYTY_RUN_PROFILE, common/perfCapture.h): <seconds> 0 samples until the process
+// exits, and a last argument <windows mapping> names the game's shared window ring. Then the
+// running samples stay in memory for the last kRingUs (8 s) and only those inside a window the game
+// published (a hitch, a baseline frame, a player mark) go to <samples.csv>; the summary file is
+// still the whole run.
 #include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -25,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <string>
 #include <tuple>
@@ -110,11 +117,32 @@ struct ThreadState {
 
 constexpr std::size_t kRawFrames = 8;
 
+// The game's window ring (Kyty common/perfCapture.cpp, SharedWindows: same layout).
+constexpr std::uint32_t kWindowsMagic = 0x5750524bu;  // "KRPW"
+constexpr std::uint32_t kWindowsCapacity = 1024;
+struct SharedWindows {
+    std::uint32_t magic;
+    std::uint32_t capacity;
+    volatile LONG64 count;
+    struct {
+        std::uint64_t begin_ns;
+        std::uint64_t end_ns;
+    } windows[kWindowsCapacity];
+};
+
+// Run profile: running samples kept until no window can ask for them any more.
+constexpr std::uint64_t kRingUs = 8000000;
+struct RingSample {
+    std::uint64_t t_us;
+    DWORD tid;
+    std::string frames;
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 5 && argc != 7 && argc != 8) {
-        std::fprintf(stderr, "usage: thread_sampler <exe name | pid:N> <seconds> <interval ms> <out file> [<samples.csv> <origin ns> [<stop event>]]\n");
+    if (argc != 5 && argc != 7 && argc != 8 && argc != 9) {
+        std::fprintf(stderr, "usage: thread_sampler <exe name | pid:N> <seconds, 0 = until it exits> <interval ms> <out file> [<samples.csv> <origin ns> [<stop event | -> [<windows mapping>]]]\n");
         return 2;
     }
     const std::string exe = argv[1];
@@ -152,10 +180,54 @@ int main(int argc, char** argv) {
         if (rawBase.size() > 4 && rawBase.compare(rawBase.size() - 4, 4, ".csv") == 0) rawBase.resize(rawBase.size() - 4);
         origin = std::strtoull(argv[6], nullptr, 10);
     }
-    if (argc == 8) stop = OpenEventA(SYNCHRONIZE, FALSE, argv[7]);
+    if (argc >= 8 && std::strcmp(argv[7], "-") != 0) stop = OpenEventA(SYNCHRONIZE, FALSE, argv[7]);
+    // Run profile: the game's windows; samples wait in `ring` until a window covers them or they age out.
+    const SharedWindows* windows = nullptr;
+    if (argc == 9 && raw != nullptr) {
+        if (HANDLE mapping = OpenFileMappingA(FILE_MAP_READ, FALSE, argv[8]); mapping != nullptr) {
+            const auto* view = static_cast<const SharedWindows*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(SharedWindows)));
+            if (view != nullptr && view->magic == kWindowsMagic && view->capacity == kWindowsCapacity) windows = view;
+        }
+        if (windows == nullptr) std::fprintf(stderr, "thread_sampler: no window ring %s (error %lu); writing every sample\n", argv[8], GetLastError());
+    }
+    std::deque<RingSample> ring;
+    LONG64 windowsSeen = 0;
+    std::uint64_t writtenUntil = 0;  // t_us of the last sample written
+    std::uint64_t windowsLost = 0;
     std::unordered_map<std::string, std::uint32_t> stackIds;
     std::vector<const std::string*> stackOrder;
     std::unordered_map<std::uintptr_t, bool> afterSyscall;  // instruction pointer -> waiting
+    const auto writeRaw = [&](std::uint64_t t_us, DWORD tid, const std::string& frames) {
+        auto [it, added] = stackIds.try_emplace(frames, static_cast<std::uint32_t>(stackOrder.size()));
+        if (added) stackOrder.push_back(&it->first);
+        std::fprintf(raw, "%llu,%lu,%u\n", static_cast<unsigned long long>(t_us), tid, it->second);
+    };
+    // The windows published since the last round: their samples go to the file, then the ring
+    // forgets what is older than kRingUs.
+    const auto drainWindows = [&](std::uint64_t now_us) {
+        // A plain acquire load: the view is read-only, and a locked compare-exchange writes even when
+        // it changes nothing (an access violation here).
+        const LONG64 count = __atomic_load_n(&windows->count, __ATOMIC_ACQUIRE);
+        if (count - windowsSeen > static_cast<LONG64>(kWindowsCapacity)) {
+            windowsLost += static_cast<std::uint64_t>(count - windowsSeen - kWindowsCapacity);
+            windowsSeen = count - kWindowsCapacity;
+        }
+        bool wrote = false;
+        for (; windowsSeen < count; ++windowsSeen) {
+            const auto& w = windows->windows[static_cast<std::uint64_t>(windowsSeen) % kWindowsCapacity];
+            const std::uint64_t begin = w.begin_ns > origin ? (w.begin_ns - origin) / 1000 : 0;
+            const std::uint64_t end = w.end_ns > origin ? (w.end_ns - origin) / 1000 : 0;
+            for (const auto& sample : ring) {
+                if (sample.t_us < begin || (writtenUntil != 0 && sample.t_us <= writtenUntil)) continue;
+                if (sample.t_us > end) break;
+                writeRaw(sample.t_us, sample.tid, sample.frames);
+                wrote = true;
+            }
+            writtenUntil = std::max(writtenUntil, end);
+        }
+        if (wrote) std::fflush(raw);
+        while (!ring.empty() && ring.front().t_us + kRingUs < now_us) ring.pop_front();
+    };
 
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     auto modules = LoadModules(process);
@@ -167,8 +239,9 @@ int main(int argc, char** argv) {
     // Not preempted while a thread of the game is suspended.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     std::uint64_t rounds = 0;
-    while (SteadyNs() - start < static_cast<std::uint64_t>(seconds * 1e9)) {
+    while (seconds <= 0 || SteadyNs() - start < static_cast<std::uint64_t>(seconds * 1e9)) {
         const auto now = SteadyNs();
+        if (windows != nullptr) drainWindows(now > origin ? (now - origin) / 1000 : 0);
         if (now - lastRefresh >= 1000000000ull) {
             lastRefresh = now;
             modules = LoadModules(process);
@@ -254,9 +327,12 @@ int main(int argc, char** argv) {
                 frames += Describe(modules, value);
                 ++kept;
             }
-            auto [it, added] = stackIds.try_emplace(frames, static_cast<std::uint32_t>(stackOrder.size()));
-            if (added) stackOrder.push_back(&it->first);
-            std::fprintf(raw, "%llu,%lu,%u\n", static_cast<unsigned long long>(sampleNs > origin ? (sampleNs - origin) / 1000 : 0), id, it->second);
+            const std::uint64_t t_us = sampleNs > origin ? (sampleNs - origin) / 1000 : 0;
+            if (windows != nullptr) {
+                ring.push_back({t_us, id, std::move(frames)});
+            } else {
+                writeRaw(t_us, id, frames);
+            }
         }
         ++rounds;
         if (timer != nullptr) {
@@ -270,6 +346,9 @@ int main(int argc, char** argv) {
     }
     const auto elapsed = (SteadyNs() - start) / 1e9;
     if (raw != nullptr) {
+        // The windows of the last frames before the exit.
+        if (windows != nullptr) drainWindows(~0ull - kRingUs);
+        if (windowsLost != 0) std::fprintf(stderr, "thread_sampler: %llu windows lost (ring overrun)\n", static_cast<unsigned long long>(windowsLost));
         std::fclose(raw);
         if (FILE* file = std::fopen((rawBase + "-stacks.txt").c_str(), "w"); file != nullptr) {
             for (std::size_t index = 0; index < stackOrder.size(); ++index) std::fprintf(file, "%zu %s\n", index, stackOrder[index]->c_str());

@@ -1,0 +1,556 @@
+diff --git a/src/common/paceLog.cpp b/src/common/paceLog.cpp
+index 49d1d46d..c35a685d 100644
+--- a/src/common/paceLog.cpp
++++ b/src/common/paceLog.cpp
+@@ -234,10 +234,12 @@ void NotePresent(uint64_t request_id, uint64_t vblank, uint64_t tick_ns, uint64_
+ 	if (!Enabled()) {
+ 		return;
+ 	}
++	uint64_t framesub_ns = 0; // the guest's submission of the presented frame, for the run profile
+ 	{
+ 		std::lock_guard lock(g_mutex);
+ 		const auto&     e     = g_entries[request_id % g_entries.size()];
+ 		const bool      match = e.id == request_id;
++		framesub_ns           = match ? e.framesub_ns : 0;
+ 		ForEachSink([&](Sink& sink) {
+ 			std::fprintf(sink.file,
+ 			             "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+@@ -255,7 +257,7 @@ void NotePresent(uint64_t request_id, uint64_t vblank, uint64_t tick_ns, uint64_
+ 		});
+ 		g_done_wait_ns = 0;
+ 	}
+-	PerfCapture::NotePresent(tick_ns);
++	PerfCapture::NotePresent(tick_ns, framesub_ns);
+ }
+ 
+ } // namespace PaceLog
+diff --git a/src/common/perfCapture.cpp b/src/common/perfCapture.cpp
+index a9638581..e1d435ef 100644
+--- a/src/common/perfCapture.cpp
++++ b/src/common/perfCapture.cpp
+@@ -5,6 +5,7 @@
+ #include "common/threads.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <chrono>
+ #include <cinttypes>
+ #include <condition_variable>
+@@ -47,6 +48,34 @@ bool EnvOn(const char* name) {
+ 	return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+ }
+ 
++// Run profile: the windows the thread sampler keeps (perfCapture.h). The game is the only writer:
++// it fills slot count % capacity, then increments count; the sampler reads the slots it has not
++// seen yet (tools/thread_sampler.cpp has the same layout).
++constexpr uint32_t kWindowsMagic    = 0x5750524bu; // "KRPW"
++constexpr uint32_t kWindowsCapacity = 1024;
++struct SharedWindows {
++	uint32_t         magic;
++	uint32_t         capacity;
++	volatile int64_t count;
++	struct {
++		uint64_t begin_ns; // steady clock
++		uint64_t end_ns;
++	} windows[kWindowsCapacity];
++};
++
++// Hitch rule (perfCapture.h): the last 61 presented intervals give the pace: their mean, each
++// clipped to 2.5 x their median (one long stall does not lift it). The mean, not the median: frames
++// that alternate between one and two vblanks are the scene's steady rate, not hitches.
++constexpr size_t   kRecent          = 61;
++constexpr size_t   kRecentMin       = 15;   // no decision before this many intervals
++constexpr double   kClip            = 2.5;
++constexpr double   kHitchFactor     = 1.4;
++constexpr uint64_t kHitchFloorNs    = 8'000'000;
++constexpr uint64_t kHitchLeadNs     = 50'000'000;
++constexpr uint64_t kBaselineEveryNs = 1'000'000'000;
++constexpr uint64_t kMarkSpanNs      = 3'000'000'000;
++constexpr uint64_t kSumEveryNs      = 10'000'000'000;
++
+ // The capture thread owns starting and stopping; other threads only post requests.
+ struct State {
+ 	std::mutex              mutex;
+@@ -64,9 +93,25 @@ struct State {
+ 	uint32_t              counters_epoch = 0;
+ 	std::vector<uint64_t> counters_prev;
+ 	std::vector<uint64_t> counters_now;
++	// Run profile (under counters_mutex): the hitch detector, windows.csv, the 10 s counter sums.
++	std::array<uint64_t, kRecent> recent {};
++	size_t                        recent_n         = 0;
++	size_t                        recent_pos       = 0;
++	uint64_t                      last_frame_ns    = 0; // the last presented frame's guest submission
++	uint64_t                      last_baseline_ns = 0;
++	uint64_t                      hitch_ns         = 0; // KYTY_RUN_PROFILE_HITCH_MS, 0 = relative rule
++	uint64_t                      hitches          = 0;
++	FILE*                         windows_file     = nullptr;
++	FILE*                         sums_file        = nullptr;
++	std::vector<uint64_t>         sums;
++	uint64_t                      sums_start_ns = 0;
++	uint32_t                      sums_frames   = 0;
++	SharedWindows*                shared        = nullptr;
+ #ifdef _WIN32
+ 	HANDLE sampler_process = nullptr;
+ 	HANDLE sampler_stop    = nullptr;
++	HANDLE shared_map      = nullptr;
++	char   shared_name[64] {};
+ #endif
+ };
+ 
+@@ -121,6 +166,10 @@ bool CountersOn() {
+ 	return on;
+ }
+ 
++double ThreadSampleMs() {
++	return Option("THREAD_SAMPLE_MS", RunProfile() ? 5 : 20);
++}
++
+ void WriteInfo(const State& s, const char* reason, double seconds) {
+ 	FILE* file = std::fopen((s.dir + "info.txt").c_str(), "w");
+ 	if (file == nullptr) {
+@@ -134,10 +183,19 @@ void WriteInfo(const State& s, const char* reason, double seconds) {
+ #endif
+ 	std::fprintf(file, "capture %u\nreason %s\norigin_ns %" PRIu64 "\nseconds %.1f\nlocal_time %s\n",
+ 	             s.epoch, reason, s.origin_ns, seconds, LocalStamp().c_str());
+-	std::fprintf(file, "cp_sample_us %.0f\nthread_sample_ms %.0f\ncounters %d\ngpu_ops %d\n",
+-	             Option("CP_SAMPLE_US", 1000), Option("THREAD_SAMPLE_MS", 20),
+-	             CountersOn() ? 1 : 0,
++	std::fprintf(file, "cp_sample_us %.0f\nthread_sample_ms %g\ncounters %d\ngpu_ops %d\n",
++	             Option("CP_SAMPLE_US", 1000), ThreadSampleMs(), CountersOn() ? 1 : 0,
+ 	             EnvOn("KYTY_CAPTURE_GPU_OPS") ? 1 : 0);
++	if (RunProfile()) {
++		if (s.hitch_ns != 0) {
++			std::fprintf(file, "run_profile 1\nhitch_rule interval >= %.1f ms\n", static_cast<double>(s.hitch_ns) * 1e-6);
++		} else {
++			std::fprintf(file,
++			             "run_profile 1\nhitch_rule interval >= max(%.2f x pace, pace + %.1f ms); pace = mean of the "
++			             "last %zu intervals, each clipped to %.1f x their median\n",
++			             kHitchFactor, static_cast<double>(kHitchFloorNs) * 1e-6, kRecent, kClip);
++		}
++	}
+ #ifdef _WIN32
+ 	std::fprintf(file, "--- environment\n");
+ 	if (auto* block = GetEnvironmentStringsA(); block != nullptr) {
+@@ -162,9 +220,106 @@ void WriteInfo(const State& s, const char* reason, double seconds) {
+ 
+ // Every thread of the process sampled from outside (in-process samplers cannot walk guest stacks
+ // safely, AGENTS.md): <exe dir>/tools/thread_sampler.exe.
++// Run profile: the shared window ring the thread sampler reads (SharedWindows).
++void OpenSharedWindows(State& s) {
++#ifdef _WIN32
++	std::snprintf(s.shared_name, sizeof(s.shared_name), "Local\\kyty-run-windows-%lu",
++	              static_cast<unsigned long>(GetCurrentProcessId()));
++	s.shared_map = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
++	                                  static_cast<DWORD>(sizeof(SharedWindows)), s.shared_name);
++	if (s.shared_map == nullptr) {
++		s.shared_name[0] = '\0';
++		return;
++	}
++	auto* view = static_cast<SharedWindows*>(MapViewOfFile(s.shared_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedWindows)));
++	if (view == nullptr) {
++		CloseHandle(s.shared_map);
++		s.shared_map     = nullptr;
++		s.shared_name[0] = '\0';
++		return;
++	}
++	view->capacity = kWindowsCapacity;
++	view->count    = 0;
++	view->magic    = kWindowsMagic;
++	s.shared       = view;
++#else
++	(void)s;
++#endif
++}
++
++// Under counters_mutex: one window for the thread sampler and windows.csv.
++void PublishWindow(State& s, uint64_t begin_ns, uint64_t end_ns, const char* kind, uint64_t interval_ns,
++                   uint64_t pace_ns) {
++#ifdef _WIN32
++	if (s.shared != nullptr) {
++		const auto count = s.shared->count;
++		auto&      slot  = s.shared->windows[static_cast<uint64_t>(count) % kWindowsCapacity];
++		slot.begin_ns    = begin_ns;
++		slot.end_ns      = end_ns;
++		// Full barrier: the slot is written before the sampler can see the new count.
++		InterlockedIncrement64(reinterpret_cast<volatile LONG64*>(&s.shared->count));
++	}
++#endif
++	if (s.windows_file != nullptr) {
++		const auto origin = s.origin_ns;
++		std::fprintf(s.windows_file, "%" PRIu64 ",%" PRIu64 ",%s,%" PRIu64 ",%" PRIu64 "\n",
++		             begin_ns > origin ? (begin_ns - origin) / 1000u : 0, end_ns > origin ? (end_ns - origin) / 1000u : 0,
++		             kind, interval_ns / 1000u, pace_ns / 1000u);
++		std::fflush(s.windows_file);
++	}
++}
++
++// Under counters_mutex, at every presented flip of a run profile: the window that flip ends, if any
++// ("hitch" or "baseline", perfCapture.h), judged on the guest's frame-submission interval (frame_ns:
++// this frame's submission), with the pace it was judged against (pace_ns).
++const char* DetectWindow(State& s, uint64_t frame_ns, uint64_t& begin_ns, uint64_t& interval_ns, uint64_t& pace_ns) {
++	const auto last = s.last_frame_ns;
++	if (frame_ns == 0 || frame_ns <= last) {
++		return nullptr; // unknown, or the same frame flipped again
++	}
++	s.last_frame_ns = frame_ns;
++	if (last == 0) {
++		return nullptr;
++	}
++	interval_ns = frame_ns - last;
++	pace_ns     = 0;
++	if (s.recent_n >= kRecentMin) {
++		std::array<uint64_t, kRecent> sorted {};
++		std::copy_n(s.recent.begin(), s.recent_n, sorted.begin());
++		const auto mid = sorted.begin() + static_cast<std::ptrdiff_t>(s.recent_n / 2);
++		std::nth_element(sorted.begin(), mid, sorted.begin() + static_cast<std::ptrdiff_t>(s.recent_n));
++		const auto clip = static_cast<double>(*mid) * kClip;
++		double     sum  = 0;
++		for (size_t i = 0; i < s.recent_n; i++) {
++			sum += std::min(static_cast<double>(s.recent[i]), clip);
++		}
++		pace_ns = static_cast<uint64_t>(sum / static_cast<double>(s.recent_n));
++	}
++	s.recent[s.recent_pos] = interval_ns;
++	s.recent_pos           = (s.recent_pos + 1) % kRecent;
++	s.recent_n             = std::min(s.recent_n + 1, kRecent);
++	const bool hitch = s.hitch_ns != 0
++	                       ? interval_ns >= s.hitch_ns
++	                       : pace_ns != 0 &&
++	                             static_cast<double>(interval_ns) >= kHitchFactor * static_cast<double>(pace_ns) &&
++	                             interval_ns >= pace_ns + kHitchFloorNs;
++	if (hitch) {
++		begin_ns = last > kHitchLeadNs ? last - kHitchLeadNs : 0;
++		s.hitches++;
++		return "hitch";
++	}
++	if (pace_ns != 0 && frame_ns - s.last_baseline_ns >= kBaselineEveryNs &&
++	    static_cast<double>(interval_ns) <= 1.2 * static_cast<double>(pace_ns)) {
++		s.last_baseline_ns = frame_ns;
++		begin_ns           = last;
++		return "baseline";
++	}
++	return nullptr;
++}
++
+ void StartThreadSampler(State& s, double seconds) {
+ #ifdef _WIN32
+-	const auto interval_ms = Option("THREAD_SAMPLE_MS", 20);
++	const auto interval_ms = ThreadSampleMs();
+ 	if (interval_ms <= 0) {
+ 		return;
+ 	}
+@@ -177,11 +332,13 @@ void StartThreadSampler(State& s, double seconds) {
+ 	std::snprintf(event_name, sizeof(event_name), "Local\\kyty-capture-stop-%lu-%u",
+ 	              static_cast<unsigned long>(GetCurrentProcessId()), s.epoch);
+ 	s.sampler_stop = CreateEventA(nullptr, TRUE, FALSE, event_name);
++	// A run profile samples until the game exits (seconds 0) and writes only the published windows.
+ 	char command[2048];
+ 	std::snprintf(command, sizeof(command),
+-	              "\"%s\" pid:%lu %.1f %.0f \"%sthreads.txt\" \"%sthread-samples.csv\" %" PRIu64 " %s",
+-	              exe.c_str(), static_cast<unsigned long>(GetCurrentProcessId()), seconds + 1.0,
+-	              interval_ms, s.dir.c_str(), s.dir.c_str(), s.origin_ns, event_name);
++	              "\"%s\" pid:%lu %.1f %g \"%sthreads.txt\" \"%sthread-samples.csv\" %" PRIu64 " %s%s%s",
++	              exe.c_str(), static_cast<unsigned long>(GetCurrentProcessId()), seconds > 0 ? seconds + 1.0 : 0.0,
++	              interval_ms, s.dir.c_str(), s.dir.c_str(), s.origin_ns, event_name,
++	              s.shared_name[0] != '\0' ? " " : "", s.shared_name);
+ 	STARTUPINFOA        startup {};
+ 	PROCESS_INFORMATION info {};
+ 	startup.cb = sizeof(startup);
+@@ -218,17 +375,26 @@ void StopThreadSampler(State& s) {
+ #endif
+ }
+ 
++// A run profile's single capture lasts until the process ends (seconds 0).
++double CaptureSeconds() {
++	return RunProfile() ? 0.0 : std::max(1.0, Option("SECONDS", 20));
++}
++
+ void BeginCapture(State& s, const char* reason) {
+-	const double seconds = std::max(1.0, Option("SECONDS", 20));
++	const double seconds = CaptureSeconds();
++	const bool   run     = RunProfile();
+ 	std::string  base;
+ 	if (const auto* dir = std::getenv("KYTY_CAPTURE_DIR"); dir != nullptr && dir[0] != '\0') {
+ 		base = dir;
+ 	} else {
+ 		base = ExeDir() + "/captures";
+ 	}
+-	auto path = std::filesystem::path(base) / ("cap-" + LocalStamp());
++	auto path = std::filesystem::path(base) / ((run ? "run-" : "cap-") + LocalStamp());
++	if (const auto* exact = std::getenv("KYTY_RUN_PROFILE_DIR"); run && exact != nullptr && exact[0] != '\0') {
++		path = exact;
++	}
+ 	std::error_code error;
+-	if (std::filesystem::exists(path, error)) {
++	if (!run && std::filesystem::exists(path, error)) {
+ 		path += "-" + std::to_string(s.epoch + 1);
+ 	}
+ 	std::filesystem::create_directories(path, error);
+@@ -243,6 +409,16 @@ void BeginCapture(State& s, const char* reason) {
+ 		s.dir       = path.string() + "/";
+ 		s.origin_ns = NowNs();
+ 	}
++	if (run) {
++		std::lock_guard lock(s.counters_mutex);
++		const auto      hitch_ms = std::getenv("KYTY_RUN_PROFILE_HITCH_MS");
++		s.hitch_ns = hitch_ms != nullptr ? static_cast<uint64_t>(std::max(0.0, std::strtod(hitch_ms, nullptr)) * 1e6) : 0;
++		s.windows_file = std::fopen((s.dir + "windows.csv").c_str(), "w");
++		if (s.windows_file != nullptr) {
++			std::fputs("begin_us,end_us,kind,interval_us,pace_us\n", s.windows_file);
++		}
++		OpenSharedWindows(s);
++	}
+ 	WriteInfo(s, reason, seconds);
+ 	PaceLog::StartCapture((s.dir + "pace.csv").c_str(), s.origin_ns);
+ 	if (CountersOn()) {
+@@ -250,11 +426,17 @@ void BeginCapture(State& s, const char* reason) {
+ 	}
+ 	StartThreadSampler(s, seconds);
+ 	Detail::g_active.store(s.epoch, std::memory_order_release);
+-	PaceLog::NoteMarker("capture-start");
+-	std::printf("PerfCapture: capture %u started (%s), %.0f s into %s\n", s.epoch, reason, seconds,
+-	            s.dir.c_str());
++	PaceLog::NoteMarker(run ? "run-profile-start" : "capture-start");
++	if (run) {
++		std::printf("PerfCapture: run profile started (%s) into %s\n", reason, s.dir.c_str());
++	} else {
++		std::printf("PerfCapture: capture %u started (%s), %.0f s into %s\n", s.epoch, reason, seconds,
++		            s.dir.c_str());
++	}
+ 	std::fflush(stdout);
+-	Beep(1);
++	if (!run) {
++		Beep(1);
++	}
+ }
+ 
+ void EndCapture(State& s, const char* reason) {
+@@ -291,12 +473,16 @@ void Run() {
+ 		if (Detail::g_active.load(std::memory_order_relaxed) == 0) {
+ 			continue; // the folder could not be made
+ 		}
+-		const auto seconds = std::max(1.0, Option("SECONDS", 20));
++		const auto seconds = CaptureSeconds();
+ 		const auto until   = std::chrono::steady_clock::now() +
+ 		                   std::chrono::milliseconds(static_cast<int64_t>(seconds * 1000.0));
+ 		{
+ 			std::unique_lock lock(s.mutex);
+-			s.cv.wait_until(lock, until, [&] { return s.stop_requested; });
++			if (seconds <= 0) {
++				s.cv.wait(lock, [&] { return s.stop_requested; }); // a run profile: until the process ends
++			} else {
++				s.cv.wait_until(lock, until, [&] { return s.stop_requested; });
++			}
+ 			reason            = s.stop_requested ? s.reason : "time";
+ 			s.stop_requested  = false;
+ 			s.start_requested = false;
+@@ -315,11 +501,23 @@ void EnsureThread(State& s) {
+ 
+ } // namespace
+ 
++bool RunProfile() {
++	static const bool on = EnvOn("KYTY_RUN_PROFILE");
++	return on;
++}
++
+ bool Configured() {
+ 	static const bool configured = [] {
++		const bool run = RunProfile();
+ 		const bool key = EnvOn("KYTY_CAPTURE_KEY");
+-		const auto at  = Option("AT", 0);
+-		if (key || at > 0) {
++		const auto at  = run ? 0.0 : Option("AT", 0);
++		if (run) {
++			std::printf("PerfCapture: run profile from launch to exit (KYTY_RUN_PROFILE)%s\n",
++			            key ? ", F12 marks a moment" : "");
++			std::fflush(stdout);
++			// Not from this initializer: RequestStart calls Configured().
++			std::thread([] { RequestStart("KYTY_RUN_PROFILE"); }).detach();
++		} else if (key || at > 0) {
+ 			std::printf("PerfCapture: %s%s (KYTY_CAPTURE_SECONDS %.0f)\n", key ? "F12 captures" : "",
+ 			            at > 0 ? ", one capture at launch + KYTY_CAPTURE_AT" : "", Option("SECONDS", 20));
+ 			std::fflush(stdout);
+@@ -330,7 +528,7 @@ bool Configured() {
+ 				RequestStart("KYTY_CAPTURE_AT");
+ 			}).detach();
+ 		}
+-		return key || at > 0;
++		return run || key || at > 0;
+ 	}();
+ 	return configured;
+ }
+@@ -384,6 +582,23 @@ void RequestStop(const char* reason) {
+ }
+ 
+ void Toggle() {
++	if (RunProfile()) {
++		// A mark, not an end: the 3 s before the key go to the thread sampler as a window.
++		if (Active() == 0) {
++			return;
++		}
++		const auto now = NowNs();
++		PaceLog::NoteMarker("player-mark");
++		{
++			auto&           s = GetState();
++			std::lock_guard lock(s.counters_mutex);
++			PublishWindow(s, now > kMarkSpanNs ? now - kMarkSpanNs : 0, now, "mark", 0, 0);
++		}
++		std::printf("PerfCapture: player mark\n");
++		std::fflush(stdout);
++		std::thread([] { Beep(1); }).detach(); // not on the window's event thread
++		return;
++	}
+ 	if (Active() != 0) {
+ 		RequestStop("key");
+ 	} else {
+@@ -391,14 +606,30 @@ void Toggle() {
+ 	}
+ }
+ 
+-void NotePresent(uint64_t now_ns) {
++void NotePresent(uint64_t now_ns, uint64_t frame_ns) {
+ 	const auto epoch = Active();
+-	if (epoch == 0 || !CountersOn()) {
++	const bool run   = RunProfile();
++	if (epoch == 0 || (!CountersOn() && !run)) {
+ 		return;
+ 	}
+ 	auto&           s = GetState();
+ 	std::lock_guard lock(s.counters_mutex);
+-	const auto      count = Profiler::CaptureCounterCount();
++	// Run profile: does this flip end a window (a hitch or a baseline frame)?
++	const char* kind        = nullptr;
++	uint64_t    begin_ns    = 0;
++	uint64_t    interval_ns = 0;
++	uint64_t    pace_ns     = 0;
++	if (run) {
++		kind = DetectWindow(s, frame_ns, begin_ns, interval_ns, pace_ns);
++		if (kind != nullptr) {
++			// The window ends at the present: it covers the frame's command processing and GPU tail too.
++			PublishWindow(s, begin_ns, now_ns, kind, interval_ns, pace_ns);
++		}
++	}
++	if (!CountersOn()) {
++		return;
++	}
++	const auto count = Profiler::CaptureCounterCount();
+ 	if (s.counters_epoch != epoch) {
+ 		if (s.counters_file != nullptr) {
+ 			std::fclose(s.counters_file);
+@@ -412,6 +643,15 @@ void NotePresent(uint64_t now_ns) {
+ 		s.counters_prev.assign(count, 0);
+ 		s.counters_now.assign(count, 0);
+ 		Profiler::ReadCaptureCounters(s.counters_prev.data());
++		if (run && !dir.empty()) {
++			s.sums_file = std::fopen((dir + "counters-10s.csv").c_str(), "w");
++			if (s.sums_file != nullptr) {
++				std::fputs("t_us,frames,name,delta\n", s.sums_file);
++			}
++			s.sums.assign(count, 0);
++			s.sums_start_ns = now_ns;
++			s.sums_frames   = 0;
++		}
+ 		return;
+ 	}
+ 	if (s.counters_file == nullptr) {
+@@ -420,14 +660,40 @@ void NotePresent(uint64_t now_ns) {
+ 	Profiler::ReadCaptureCounters(s.counters_now.data());
+ 	const auto origin = OriginNs();
+ 	const auto t_us   = now_ns > origin ? (now_ns - origin) / 1000u : 0;
++	// A run profile keeps the rows of the frames that end a window, and 10 s sums of every frame.
++	const bool rows = !run || kind != nullptr;
+ 	for (size_t i = 0; i < count; i++) {
+ 		const auto delta = s.counters_now[i] - s.counters_prev[i];
+ 		if (delta != 0 && s.counters_now[i] >= s.counters_prev[i]) {
+-			std::fprintf(s.counters_file, "%" PRIu64 ",%s,%" PRIu64 "\n", t_us,
+-			             Profiler::CaptureCounterName(i), delta);
++			if (rows) {
++				std::fprintf(s.counters_file, "%" PRIu64 ",%s,%" PRIu64 "\n", t_us,
++				             Profiler::CaptureCounterName(i), delta);
++			}
++			if (run && i < s.sums.size()) {
++				s.sums[i] += delta;
++			}
+ 		}
+ 	}
+ 	s.counters_prev.swap(s.counters_now);
++	if (run && kind != nullptr) {
++		std::fflush(s.counters_file);
++	}
++	if (run && s.sums_file != nullptr) {
++		s.sums_frames++;
++		if (now_ns - s.sums_start_ns >= kSumEveryNs) {
++			std::fprintf(s.sums_file, "%" PRIu64 ",%u,frames,%u\n", t_us, s.sums_frames, s.sums_frames);
++			for (size_t i = 0; i < s.sums.size(); i++) {
++				if (s.sums[i] != 0) {
++					std::fprintf(s.sums_file, "%" PRIu64 ",%u,%s,%" PRIu64 "\n", t_us, s.sums_frames,
++					             Profiler::CaptureCounterName(i), s.sums[i]);
++				}
++			}
++			std::fflush(s.sums_file);
++			std::fill(s.sums.begin(), s.sums.end(), 0);
++			s.sums_start_ns = now_ns;
++			s.sums_frames   = 0;
++		}
++	}
+ }
+ 
+ } // namespace PerfCapture
+diff --git a/src/common/perfCapture.h b/src/common/perfCapture.h
+index 64a876b7..b63ebc05 100644
+--- a/src/common/perfCapture.h
++++ b/src/common/perfCapture.h
+@@ -43,10 +43,35 @@
+ // tools/capture_report.py reads the folder.
+ // KYTY_CAPTURE_AT=<s>: also start one capture that many seconds after launch (unattended runs).
+ // KYTY_CAPTURE_COUNTERS=0: no counters.csv (the profiler counters then stay off during a capture).
++//
++// Whole-run profile (KYTY_RUN_PROFILE=1; tools/profile-run.cmd, tools/run_report.py): one capture
++// from launch to exit, in KYTY_RUN_PROFILE_DIR (exact folder) or <capture dir>/run-YYYYMMDD-HHMMSS/.
++// Same files as above, with these differences:
++//   windows.csv         begin_us,end_us,kind,interval_us,pace_us: the frames kept in detail.
++//                       "hitch": a frame whose game interval (the guest's frame submission to
++//                       the next, pace.csv framesub_us: not the presents, which the 60 Hz vblank
++//                       quantizes into 16.7/33.4 ms judder at a steady rate) is at least 1.4 x the
++//                       pace and at least the pace + 8 ms (or at least KYTY_RUN_PROFILE_HITCH_MS
++//                       when set); the pace is the mean of the last 61 intervals, each clipped to
++//                       2.5 x their median. Its window runs from 50 ms before the previous frame's
++//                       submission to the present. "baseline": one ordinary frame (within 1.2 x
++//                       the pace) a second, for comparison. "mark": F12, which in a run profile
++//                       does not end the capture but marks the 3 s before the key (one beep).
++//   thread-samples.csv  only samples inside those windows: the thread sampler runs for the whole
++//                       run (every KYTY_CAPTURE_THREAD_SAMPLE_MS, default 5 in a run profile), keeps
++//                       the last 8 s in memory and writes a window's samples when the game
++//                       publishes it (shared memory "Local\kyty-run-windows-<pid>"); threads.txt is
++//                       the whole run's per-thread summary, written when the game exits
++//   counters.csv        only the frames that end a window (t_us = that present)
++//   counters-10s.csv    t_us,frames,name,delta: every counter summed over 10 s, for the whole run
++// The GPU op profiler is left to KYTY_CAPTURE_GPU_OPS (profile-run.cmd turns it off: its frames
++// are slower by design).
+ namespace PerfCapture {
+ 
+-// KYTY_CAPTURE_KEY=1 or KYTY_CAPTURE_AT set (evaluated once).
++// KYTY_CAPTURE_KEY=1, KYTY_CAPTURE_AT or KYTY_RUN_PROFILE set (evaluated once).
+ [[nodiscard]] bool Configured();
++// KYTY_RUN_PROFILE=1 (evaluated once).
++[[nodiscard]] bool RunProfile();
+ 
+ namespace Detail {
+ extern std::atomic<uint32_t> g_active;
+@@ -68,11 +93,13 @@ extern std::atomic<uint32_t> g_active;
+ void RequestStart(const char* reason);
+ // Ends the running capture early.
+ void RequestStop(const char* reason);
+-// The capture key: starts or ends.
++// The capture key: starts or ends (in a run profile: marks the last 3 s).
+ void Toggle();
+ 
+-// Presented flip (PaceLog::NotePresent's thread): writes the counters row while a capture runs.
+-void NotePresent(uint64_t now_ns);
++// Presented flip (PaceLog::NotePresent's thread): writes the counters row while a capture runs and,
++// in a run profile, judges the frame. frame_ns: when the guest submitted that frame (pace.csv
++// framesub_us; 0 when unknown).
++void NotePresent(uint64_t now_ns, uint64_t frame_ns);
+ 
+ } // namespace PerfCapture
+ 

@@ -25,6 +25,44 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Runner-on-base pitching: the GPU is the limit (17.8 ms a frame, 54 fps)
+Status: Open
+Found: 2026-12-15, player run profile `run-hybrid/profiles/run-20261215-204107`, 160-184 s (`docs/port-notes.md`,
+"First player run profile")
+Issue: GPU busy 17.8 ms a frame median, idle 0.5 ms, never starved; command processor 14.9 ms. Game frame 18.5 ms,
+54 fps. On 2026-12-05 the same scene measured 16.3-17.1 ms (cap-20261205-191256, 59 fps), so ~1 ms of GPU work is
+new or grew. The known GPU costs there (2026-12-05): `cs:0x6aff9a78` 1.4-1.9 ms (the runner doubles its dispatches),
+`cs:0x17052baf` ~1.0 ms, Kyty's own work between guest ops (`segment.emulator`) 2.1 ms, the crowd's
+`vs:fbe3d141` 1.4 ms. New in this run: 10.6 MB a frame of texture uploads from buffer-written memory
+(`TextureUploadBytesBuffer`; 6.2 MB in the 60 fps stretch before).
+Proposed fix: an F12 capture of this scene with the normal launcher (GPU ops on) and `tools/capture_report.py`
+section 9 against cap-20261205-163714 / -191256: which passes and shaders grew. Then go after the largest: the
+upload's source (the buffer write that forces a re-upload each frame), `6aff9a78`'s small dispatches, or
+`segment.emulator`.
+Expected gain: ~1.2 ms of GPU a frame gives 60 fps in this scene.
+Capture 2026-12-15 (player F12, `work/scratch/user-caps/cap-20261215-205959`; `work/scratch/pass_cmp.py` against
+cap-20261205-191256, 24 pass-stamped frames each): GPU 16.52 -> 17.65 ms a frame. Main 1920x1080 RGBA16F+D32S8
+passes 5.23 -> 5.82 ms (28-30 a frame; may be scene content, the captures are not the same moment), Kyty's own
+segments (`segment.emulator`) 2.30 -> 2.89, game compute segments 3.99 -> 3.49, 2104x1184 RGBA16F pass 1.61 ->
+1.77. No single shader grew (op-stamped: `6aff9a78` 2.0, `af6fd298` 1.76, `17052baf` 0.88 ms, the crowd 1.32).
+Kyty's barriers 186 -> 272 a frame (`batch.mixed`; around grouped dispatches 16 -> 92), each one draining the GPU:
+the likely reason compute time moved into the emulator segments. Next: why grouped dispatches need a barrier each
+(`KYTY_DISPATCH_GROUP_STATS`), and the biggest single draws (`vs:7cb55c88|ps:cf88ed5a` 1.42 ms, 1 draw;
+`vs:182c4863|ps:f75e82d8` 1.35 ms, 2 draws) with Nsight.
+
+### Steady read faults while pitching with a runner on: ~8 ms a frame of readback waits
+Status: Open
+Found: 2026-12-15, `run-hybrid/profiles/run-20261215-204107`, counters-10s.csv 160-184 s and the log's last
+fault-cost minute
+Issue: `wait.ReadMemory` sums ~8 ms a frame over all threads (0.4 ms in the 60 fps stretch before). The fault-cost
+line has 23 faults a frame at 200 µs each in the handler (4.7 ms a frame), against 12 at 40 µs in the first gameplay
+minute. Unknown which threads and ranges. If the game's main thread waits there, it is tied to the GPU's pace
+and will hold the frame even after the GPU work drops under 16.7 ms.
+Proposed fix: a run in this scene with `KYTY_FAULT_MAP=1` (ranges, threads) and `KYTY_READ_FAULT_DIAG` on the
+hottest page. Then the same choices as the "Gameplay spikes" entry: eager publication after the writer, or a
+cheaper writer.
+Expected gain: unknown until the sites are known; up to a few ms of game-thread time a frame.
+
 ### Gameplay spikes: game reads of GPU-written values wait for the whole GPU queue (~24 ms each)
 Status: Open
 Found: 2026-12-11, gameplay captures cap-20261211-161730 / -161905 (`cp-frames.csv`: frames with ~24 ms of
@@ -192,6 +230,21 @@ re-preparation on a worker could replace the CP's.
 Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-prep work).
 
 ## Fixed
+
+### First use of a pipeline costs up to ~200 ms on the command thread, even from the driver cache
+Status: Fixed (2026-12-15, Kyty patch 0016 `KYTY_PIPELINE_HOLD`, on in `tools/hybrid-env.cmd`, commit 4606e8d)
+Found: 2026-12-15, `run-hybrid/profiles/run-20261215-204107`: hitch at 149.09 s (233 ms, commit +226 ms), 91 of
+299 CP samples in `nvoglv64.dll` under `CreatePipelineInternal <- PipelineCache::GetGraphicsPipelineImpl <- draw
+<- DrawPrep::Engine::Commit`; 31.6 s hitch (358 ms) has the same stack. Log at exit: 354 new pipelines, all
+driver-cache hits, probes 346 ms in total.
+Issue: the pipeline journal replay only filled the driver cache (skipped 1,533 known keys, destroyed what it built),
+so each draw's first pipeline was created on the command thread from the driver cache: ~1 ms, one ~200 ms.
+Fix: the replay builds and keeps the pipelines by content key; the first creation takes the held object.
+Evidence: menu smoke runs (`docs/port-notes.md`, "Held pipelines"): command-thread driver probes 303 (125 ms) ->
+27 (3.8 ms, compute only), 442 pipelines held in 0.2-0.4 s of background work, private memory unchanged. Player's
+match 2026-12-15 22:16 (normal launcher, log at exit): 428 held pipelines taken, 18 creations found none held; the
+CP's driver probes for the whole match 32 new pipelines, 4.2 ms in total (profile run before: 354, 346 ms). The
+player saw a steadier 60 fps in the menu.
 
 ### Six draw-prep workers oversubscribe the 6-core CPU
 Status: Fixed (2026-12-11, `KYTY_DRAW_PREP_WORKERS=3` in `tools/hybrid-env.cmd`, commit "perf: three draw-prep
