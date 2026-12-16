@@ -82,6 +82,13 @@ A/B ub-A/B-1..4); 17052baf has 100 of 110 barrier blocks proven uniform, gain no
 a runner capture with it; then 17052baf's indexed registers (no flush/reload around relative moves inside a
 block: a relative read selects the block's dirty registers over the shared-array load, a relative write updates
 the cached registers with a select) if Nsight shows its shared-memory waits.
+Heavy scene 2026-12-16 (player F12 cap-20261216-022005, 47.9 fps; `docs/port-notes.md`, "Heavy runner scenes"):
+17052baf is per-character cloth, 36 dispatches a frame there (2.6 ms; 10 in the 60 fps scenes), run one at a time:
+cloth -> partial flush -> c453f32c -> partial flush per character. Grouping across the flushes measured +0.63 ms
+of GPU (live A/B, 36 pairs): every cloth job meets an earlier group because its buffer index comes from a
+constant-buffer load, which the write-range analysis treats as unknown (whole binding). Next: a diagnostic of each
+cloth dispatch's real base and count to learn whether the characters' ranges are disjoint (the gain's bound); if
+they are, write/read ranges through constant-buffer loads would let the chain overlap.
 
 ### Steady read faults while pitching with a runner on: ~8 ms a frame of readback waits
 Status: Open

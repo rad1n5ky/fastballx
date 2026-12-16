@@ -2,6 +2,39 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-16 – Heavy runner scenes: cloth simulation per character, run one at a time
+
+**What varies between runner scenes.** cs 0x17052baf is a cloth/hair step: each item reads a position (two
+buffers of 3 floats) and a record, loops over arrays of collision shapes (the `V_MOVRELS/D` arrays, counts read
+from memory) and writes 6 dwords; one dispatch is ~1,150 items in 18 workgroups, apparently one character.
+Dispatches a frame: 10 (cap-20261215-234726, 60 fps), 22 (cap-20261216-012354), 36 (cap-20261216-022005, the
+player's "very heavy" scene, 47.9 fps): 0.8, 1.8 and 2.6 ms of GPU. The game orders each character's chain: cloth
+(18 workgroups, ~74 µs) -> CS partial flush -> cs 0xc453f32c (106 workgroups, ~3 µs) -> partial flush -> next
+character, so the GPU runs one small dispatch at a time.
+
+**Uniform branches on 17052baf** (cap-20261216-022005 against -012354): 82.3 -> 73.6 µs a dispatch.
+
+**The 02:20 capture was also CPU-starved**: one thread spent 17.8 of 20 s in `nvgpucomp64.dll`; game frame 20.3
+ms, CP fault handler time 8.4 -> 32.7 ms a CP frame; GPU busy only 15.9 ms. `tools/thread_starts.ps1` (busiest
+threads with name and start address) in the next run: the thread starts at `nvoglv64.dll+0xa3d280` (a driver
+thread), ran at ~92 % from 80 to ~200 s into gameplay, then went idle. Kyty's log over the same time: a wave of
+new pipelines (114 queued, 18 s building, ~1,350 draws skipped while they built; the driver cache grew 315.5 ->
+324.0 MB, so it is not capped). A shader-codegen change (uniform branches) or new content makes the driver
+compile; it is a one-time cost per codegen version, not a steady drain.
+
+**Across partial flushes, live A/B in the heavy scene** (`work/scratch/liveab-stdout.log`, `tools/live_ab.py`, 10 s
+slots alternating, 36 pairs, KYTY_GPU_TIMING=1): `KYTY_DISPATCH_GROUP_ACROSS_FLUSH=1` costs +0.63 ms of GPU a frame
+(17.27 -> 17.90 median) and +0.69 ms of frame time. Stays off. Why: with it on, `KYTY_DISPATCH_GROUP_STATS` shows
+`program 0x17052baf: 11457 jobs in 11457 batches (1.0 each)`; every cloth job meets an earlier group, so the chain
+stays serial and only pays the grouped path's barriers. The meeting comes from the ranges: the cloth's buffer
+index is `S_BUFFER_LOAD` (a constant-buffer dword) + thread id, and `AnalyzeBufferWriteRanges` treats a memory
+load as unknown, so the whole binding counts as written (and read). Whether the characters' data is really
+disjoint is not known yet: a diagnostic that reads each dispatch's base from the constant buffer would tell, and
+bounds the gain (ceiling: most of the 2.6 ms chain in this scene).
+
+`6aff9a78` (2.1 ms, 61-76 dispatches) is refused by grouping for its images (4 images, 3 samplers; FINDINGS.md,
+"Compute chains with an image stay ungrouped").
+
 ## 2026-12-16 – Split-wave votes on branches both halves decide alike (`KYTY_WAVE64_WARPS_UNIFORM_BRANCHES=1`)
 
 **Runner scene with clone exits** (player F12 cap-20261216-012354, copied to `work/scratch/`): 55.4 fps, every
