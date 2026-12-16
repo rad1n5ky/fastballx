@@ -193,6 +193,14 @@ rem each, one took ~200 ms: the 233 ms hitch at 149 s of run-20261215-204107). M
 rem driver probes 303 (125 ms) -> 27 (3.8 ms, the compute ones), private memory unchanged. Set
 rem KYTY_PIPELINE_HOLD=0 to turn it off.
 if not defined KYTY_PIPELINE_HOLD set "KYTY_PIPELINE_HOLD=1"
+rem Shared exit copies (Kyty's KYTY_CFG_CLONE_EXITS): a small end block (export, s_endpgm) entered from inside
+rem nested selections gets one copy per entering branch, so the shader structures instead of falling back to the
+rem dispatcher loop (one loop around a switch over every guest block, where the driver cannot schedule loads
+rem early). fs 0xf75e82d8 (2104x1184 RGBA16F pass, menu and gameplay) jumps from its first selection straight to
+rem its export; it was 20 % of the menu's GPU samples (Nsight). Menu A/B, alternating (clone-A/B-1..4): its two
+rem draws ~1.0 -> ~0.02 ms a frame, GPU busy median 11.06/11.04 -> 9.09/9.06 ms. Changes the shader cache key:
+rem the first start after switching recompiles every shader. Set KYTY_CFG_CLONE_EXITS=0 to turn it off.
+if not defined KYTY_CFG_CLONE_EXITS set "KYTY_CFG_CLONE_EXITS=1"
 
 if exist "%~dp0kyty-preset.cmd" (
     call "%~dp0kyty-preset.cmd"

@@ -2,6 +2,49 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-16 – fs 0xf75e82d8 ran through the dispatcher loop: 2 ms of menu GPU a frame (`KYTY_CFG_CLONE_EXITS=1`)
+
+**Runner scene after Kyty 0017** (player F12 cap-20261215-234726 against cap-20261215-205959): 55.6 -> 58.9 fps,
+frame p95 33.3 -> 17.0 ms, frames over 25 ms 80 -> 21, GPU 17.65 -> 16.77 ms a pass-stamped frame, barriers 366
+-> 280 a frame. GPU busy median 16.43 ms: still the limit.
+
+**Nsight GPU Trace of the menu** (MCP `nsight`, `gpu_trace.launch_session` with the launchers' environment in
+`work/scratch/nsight-env-now.json`, timer trigger 90 s, 3 frames, real-time shader profiler; trace
+`work/scratch/nsight/menu-preload-on.ngfx-gputrace`). The top shader, 19.9 % of all samples, is the pixel shader
+of the 2104x1184 RGBA16F pass, fs 0xf75e82d8 (identified by its bindings 61/62/82/107; the trace's SPIR-V line
+count does not match the cache's, so `progcache.py find-lines` cannot name it). 74 % of its stalls are long
+scoreboard, and the hottest line (7 % of all GPU samples) is the branch of a loop around an 80-case `OpSwitch`:
+the **dispatcher fallback**, which emits an unstructurable program as one loop over a switch on its guest blocks.
+There the driver cannot schedule loads early or keep values in registers across blocks.
+
+**Why it fell back.** Its guest code (`ASTROHYBRID_SHADER_DUMP`, `work/scratch/shaderdump`) has a reducible CFG
+(`work/scratch/rdna_cfg.py`: 80 blocks, 3 loops). At 0x2a4, inside the first selection, `S_BRANCH 0x1ee0` jumps to
+the final export block (2 packs, exec restore, `exp`, `s_endpgm`), which the normal path also falls into. The
+structurizer cannot place a jump into a shared tail from inside a nested selection.
+`KYTY_CFG_CLONE_EXITS=1` (in Kyty, default off, written for Wolverine's discard tail) gives each entering branch
+its own copy of such a small terminal block and retries; with it the program has no switch, its 3 real loops,
+and validates (`tools/spvtool.cpp`, `work/tools/spvtool.exe val`).
+
+**Menu A/B**, alternating, separate warm caches (`work/scratch/env_ab.sh`, clone-A/B-1..4):
+
+| | off | on |
+|---|---|---|
+| GPU busy median | 11.06 / 11.04 ms | 9.09 / 9.06 ms |
+| GPU, pass-stamped frame | 11.49 / 11.33 ms | 9.41 / 9.34 ms |
+| fs 0xf75e82d8, 2 draws a frame | ~1.0 ms | ~0.02 ms |
+
+~55 µs a draw is about the time to write a 2104x1184 RGBA16F target, so most pixels take a short path; the
+dispatcher made that path cost ~0.5 ms. Frame time stays 16.7 ms (the menu is command-thread bound); frames over
+25 ms varied 7-34 per run on both sides, all command-thread frames. No errors or device losses. On in
+`hybrid-env.cmd`; changes the shader cache key (first start recompiles every shader). With it no program
+reaches the fallback in a menu run (`KYTY_CFG_FALLBACK_LOG=1 KYTY_PROGRAM_CACHE=0`, Kyty 0018, which prints each
+fallback program once with its CFG failure). The other "switch" programs in the cache are indexed-register
+switches (16 cases in 124 blocks), not dispatcher loops. In the runner scene that pass costs ~0.75 ms a frame
+(op-stamped), not re-measured with the fix yet.
+
+**Dead end on the way:** loading table-mode buffer entries once per invocation and NonWritable physical blocks
+(FINDINGS "Dropped"): no GPU change. Nsight's stall data, not SPIR-V size, picked the real cause.
+
 ## 2026-12-15 – Grouped dispatches no longer take a full barrier where the guest orders nothing (Kyty 0017)
 
 The runner-on-base pitch is GPU-bound at 17.65 ms a frame (player capture cap-20261215-205959, 54 fps). Against

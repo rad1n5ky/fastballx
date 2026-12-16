@@ -59,6 +59,16 @@ after that (same capture, op-stamped, unchanged since 2026-12-05): `af6fd298` 16
 `vs:182c4863|ps:f75e82d8` 1.12 ms and `vs:1a5a0739|ps:d9d039a2` 0.6 ms (2104x1184), `ps:a3f42e83` 0.69 ms
 (full-screen R16F). The steady ~7 ms `ReadbackSideWait` a frame (one read a frame) is the game waiting for the
 GPU: it follows the GPU time.
+Re-measured 2026-12-16 (player F12 cap-20261215-234726, with 0017): 55.6 -> 58.9 fps over 18 s, frame p95 33.3 ->
+17.0 ms, frames over 25 ms 80 -> 21, GPU 17.65 -> 16.77 ms a pass-stamped frame, barriers 366 -> 280 a frame. GPU
+busy median 16.43 ms: still the limit, on the edge of 60 fps. `segment.emulator` (2.3 ms) is mostly grouped guest
+dispatches (`dispatch.group` is not counted as a guest dispatch by the pass stamps), not Kyty overhead.
+Dispatcher-loop shader fixed 2026-12-16 (`docs/port-notes.md`, "fs 0xf75e82d8 ran through the dispatcher loop"):
+`KYTY_CFG_CLONE_EXITS=1` in `hybrid-env.cmd`; that pass's two draws ~0.75 ms a frame here (menu ~1.0 -> ~0.02 ms,
+menu GPU busy 11.05 -> 9.08 ms). Runner scene not re-measured with it yet. Left: `6aff9a78` ~1.1 ms (47
+dispatches), `af6fd298` ~1.0 ms (16 dispatches), `vs:7cb55c88|ps:cf88ed5a` ~0.76 ms, the crowd `fbe3d141` ~0.74
+ms (740 draws), `17052baf` ~0.46 ms, `ps:a3f42e83` ~0.38 ms (op-stamped, per frame). Nsight on the menu: the
+remaining heavy shaders wait mostly on memory (long scoreboard 30-74 %).
 
 ### Steady read faults while pitching with a runner on: ~8 ms a frame of readback waits
 Status: Open
@@ -272,6 +282,17 @@ The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.3
 command-thread time a frame.
 
 ## Dropped
+
+### Table-mode buffer reads: entry reloads and missing read-only declaration
+Status: Dropped (2026-12-16)
+Found: 2026-12-16, SPIR-V of fs 0xf75e82d8 (`tools/spvtool.cpp`, `work/scratch/prog-f75e82d8100e2987`)
+Issue: with `KYTY_TABLE_BUFFERS`, every buffer access reloads its table entry (address low/high, bytes; 821 entry
+loads for 294 data loads in that shader), and the physical-pointer blocks lose the NonWritable that
+`KYTY_READONLY_BUFFERS` gave descriptor buffers.
+Proposed fix: load the entries once at function entry; a NonWritable block for programs that write no buffer.
+Result: built and measured, menu A/B alternating (preload-off/on-1..4, table-A/B-1..4): GPU busy 11.35/11.34 ->
+11.07/11.25 ms with the preload alone, 9.11/9.18 -> 9.14/9.13 ms with both. The NVIDIA compiler already merges the
+repeated loads; SPIR-V 20.6k -> 13.6k instructions changed nothing on the GPU. Reverted.
 
 ### Sequencer and recorder threads spin most of their time (~1.5 cores)
 Status: Dropped (2026-12-10)

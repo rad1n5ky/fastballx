@@ -235,6 +235,12 @@ ReBAR on, no `VK_EXT_map_memory_placed`.
 
 - Inspect a cached GPU program offline with `py -3 -I tools/progcache.py extract HASH work/scratch/OUTDIR`.
   Use `list` to find shader hashes. Keep the extracted guest code and SPIR-V under `work/`.
+  `tools/build_spvtool.cmd` builds `work/tools/spvtool.exe` (`dis`, `val`, `opt` on a `.spv`, from Kyty's
+  SPIRV-Tools). A loop around one `OpSwitch` with a case per guest block is the dispatcher fallback (the CFG
+  did not structure); `KYTY_CFG_FALLBACK_LOG=1 KYTY_PROGRAM_CACHE=0` prints each such program and why, and
+  `ASTROHYBRID_SHADER_DUMP=<hash,...> ASTROHYBRID_SHADER_DUMP_DIR=<dir>` (with `KYTY_PROGRAM_CACHE=0`) dumps
+  its guest code. A GPU-bound shader needs Nsight's stall data first (MCP server `nsight`, `gpu_trace.*`): SPIR-V size alone
+  did not predict GPU time (FINDINGS "Dropped", table-mode reads).
 - Boot problems: the first `NotImplemented` or exception in the log names the library and function. Check
   `refs/mlb_pc/src/runtime_mlb.c` and `refs/fastball/runtime/mlb/services.c` for how the MLB engine expects that
   service to answer offline.
