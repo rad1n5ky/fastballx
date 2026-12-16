@@ -1,0 +1,231 @@
+diff --git a/src/graphics/host_gpu/renderer/dispatchProbe.cpp b/src/graphics/host_gpu/renderer/dispatchProbe.cpp
+new file mode 100644
+index 00000000..c7c1e4dd
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/dispatchProbe.cpp
+@@ -0,0 +1,171 @@
++#include "graphics/host_gpu/renderer/dispatchProbe.h"
++
++#include "common/perfCapture.h"
++#include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
++#include "graphics/shader/recompiler/ir/ShaderIR.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++namespace Libs::Graphics {
++
++namespace {
++
++namespace IR = ShaderRecompiler::IR;
++
++const std::vector<uint64_t>& ProbedShaders() {
++	static const std::vector<uint64_t> list = [] {
++		std::vector<uint64_t> hashes;
++		const char*           value = std::getenv("KYTY_DISPATCH_PROBE");
++		while (value != nullptr && *value != '\0') {
++			char*      end  = nullptr;
++			const auto hash = std::strtoull(value, &end, 16);
++			if (end == value) {
++				break;
++			}
++			hashes.push_back(hash);
++			value = *end == ',' ? end + 1 : end;
++		}
++		return hashes;
++	}();
++	return list;
++}
++
++uint32_t ProbeDwords() {
++	static const uint32_t dwords = [] {
++		const char* value = std::getenv("KYTY_DISPATCH_PROBE_DWORDS");
++		const auto  count = value != nullptr ? std::strtoul(value, nullptr, 10) : 16ul;
++		return static_cast<uint32_t>(std::min<unsigned long>(count, 1024ul));
++	}();
++	return dwords;
++}
++
++// The bytes [address, address + size) lie in committed, readable pages.
++bool Readable(uint64_t address, uint64_t size) {
++#ifdef _WIN32
++	uint64_t at = address;
++	while (at < address + size) {
++		MEMORY_BASIC_INFORMATION info {};
++		if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) != sizeof(info)) {
++			return false;
++		}
++		constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
++		                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++		if (info.State != MEM_COMMIT || (info.Protect & readable) == 0 || (info.Protect & PAGE_GUARD) != 0) {
++			return false;
++		}
++		at = reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
++	}
++	return true;
++#else
++	(void)address;
++	(void)size;
++	return false;
++#endif
++}
++
++struct ProbeFile {
++	uint32_t    epoch = 0;
++	std::FILE*  file  = nullptr;
++	uint64_t    seq   = 0;
++	uint64_t    origin_ns = 0;
++};
++
++ProbeFile g_probe; // command-processor thread
++
++} // namespace
++
++void ProbeDispatch(const IR::CompiledShaderInfo& program, const IR::ResourceSnapshot& resources,
++                   uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) {
++	const auto& shaders = ProbedShaders();
++	if (shaders.empty()) {
++		return;
++	}
++	const auto epoch = PerfCapture::Active();
++	if (epoch == 0) {
++		if (g_probe.file != nullptr) {
++			std::fclose(g_probe.file);
++			g_probe.file = nullptr;
++		}
++		return;
++	}
++	if (std::find(shaders.begin(), shaders.end(), program.shader_hash) == shaders.end()) {
++		return;
++	}
++	if (g_probe.epoch != epoch) {
++		if (g_probe.file != nullptr) {
++			std::fclose(g_probe.file);
++		}
++		g_probe       = {};
++		g_probe.epoch = epoch;
++		const auto dir = PerfCapture::Dir(epoch);
++		if (!dir.empty()) {
++			g_probe.file = std::fopen((dir + "dispatch-probe.csv").c_str(), "w");
++		}
++		g_probe.origin_ns = PerfCapture::OriginNs();
++		if (g_probe.file != nullptr) {
++			std::fprintf(g_probe.file, "kind,seq,t_us,shader,gx,gy,gz,index,written,d0,d1,d2,d3,base,stride,"
++			                           "records,data\n");
++		}
++	}
++	if (g_probe.file == nullptr) {
++		return;
++	}
++	auto* const file = g_probe.file;
++	const auto  seq  = g_probe.seq++;
++	const auto  now  = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                               std::chrono::steady_clock::now().time_since_epoch())
++                                               .count());
++	const auto  t_us = now > g_probe.origin_ns ? (now - g_probe.origin_ns) / 1000u : 0;
++	std::fprintf(file, "dispatch,%" PRIu64 ",%" PRIu64 ",%016" PRIx64 ",%u,%u,%u,,,,,,,,,,", seq, t_us,
++	             program.shader_hash, groups_x, groups_y, groups_z);
++	for (const auto word: resources.user_data) {
++		std::fprintf(file, " %08x", word);
++	}
++	std::fputc('\n', file);
++	const auto dwords = ProbeDwords();
++	for (size_t index = 0; index < resources.buffers.size(); index++) {
++		const auto& vsharp  = resources.buffers[index];
++		const bool  written = index < program.info.buffers.size() && program.info.buffers[index].written;
++		const auto  d0      = vsharp.dword_count > 0 ? vsharp.dwords[0] : 0u;
++		const auto  d1      = vsharp.dword_count > 1 ? vsharp.dwords[1] : 0u;
++		const auto  d2      = vsharp.dword_count > 2 ? vsharp.dwords[2] : 0u;
++		const auto  d3      = vsharp.dword_count > 3 ? vsharp.dwords[3] : 0u;
++		const uint64_t base    = uint64_t {d0} | (uint64_t {d1 & 0xffffu} << 32u);
++		const uint32_t stride  = (d1 >> 16u) & 0x3fffu;
++		const uint64_t bytes   = stride != 0 ? uint64_t {d2} * stride : uint64_t {d2};
++		std::fprintf(file, "buffer,%" PRIu64 ",%" PRIu64 ",%016" PRIx64 ",,,,%zu,%d,%08x,%08x,%08x,%08x,%012" PRIx64
++		                   ",%u,%u,",
++		             seq, t_us, program.shader_hash, index, written ? 1 : 0, d0, d1, d2, d3, base, stride, d2);
++		const uint64_t read_bytes = std::min<uint64_t>(bytes, uint64_t {dwords} * 4u) & ~uint64_t {3};
++		if (base != 0 && (base & 3u) == 0 && bytes != 0 && bytes <= 4096 && read_bytes != 0 &&
++		    Readable(base, read_bytes)) {
++			const auto* words = reinterpret_cast<const uint32_t*>(base);
++			for (uint64_t word = 0; word < read_bytes / 4u; word++) {
++				std::fprintf(file, " %08x", words[word]);
++			}
++		}
++		std::fputc('\n', file);
++	}
++	// A capture can end with the process (no later dispatch closes the file): keep it readable.
++	if (seq % 256u == 255u) {
++		std::fflush(file);
++	}
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/dispatchProbe.h b/src/graphics/host_gpu/renderer/dispatchProbe.h
+new file mode 100644
+index 00000000..b3e495f8
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/dispatchProbe.h
+@@ -0,0 +1,27 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHPROBE_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHPROBE_H_
++
++#include <cstdint>
++
++namespace Libs::Graphics {
++
++namespace ShaderRecompiler::IR {
++struct CompiledShaderInfo;
++struct ResourceSnapshot;
++} // namespace ShaderRecompiler::IR
++
++// KYTY_DISPATCH_PROBE=<hex hash>,... (FastballX, diagnostic, off by default): while an F12 performance
++// capture runs (common/perfCapture.h), every direct dispatch of those compute programs writes rows to
++// <capture>/dispatch-probe.csv: one "dispatch" row (sequence number among the probed dispatches, time,
++// shader, workgroups, user data) and one "buffer" row per buffer binding (written flag, the V# words,
++// and the first KYTY_DISPATCH_PROBE_DWORDS (default 16) dwords of a binding of at most 4 KiB, read
++// from guest memory when its pages are committed and readable: constant buffers that place a dispatch
++// in a shared buffer). For working out offline whether dispatches of a chain touch disjoint ranges.
++// Command-processor thread only; one relaxed load per dispatch when off.
++void ProbeDispatch(const ShaderRecompiler::IR::CompiledShaderInfo& program,
++                   const ShaderRecompiler::IR::ResourceSnapshot& resources, uint32_t groups_x,
++                   uint32_t groups_y, uint32_t groups_z);
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHPROBE_H_
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index d61cc432..94357ce9 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -19,6 +19,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
+ #include "graphics/host_gpu/renderer/dispatchBatch.h"
++#include "graphics/host_gpu/renderer/dispatchProbe.h"
+ #include "graphics/host_gpu/renderer/dispatchGroup.h"
+ #include "graphics/host_gpu/renderer/dispatchRunPrep.h"
+ #include "graphics/host_gpu/renderer/image/imageInfo.h"
+@@ -940,6 +941,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	const auto& program   = *input_info.stage.program;
+ 	const auto& resources = *input_info.stage.resources;
+ 	program_stats.Set(program, resources);
++	// KYTY_DISPATCH_PROBE (diagnostic): ranges of chosen programs while an F12 capture runs.
++	ProbeDispatch(program, resources, thread_group_x, thread_group_y, thread_group_z);
+ 	// KYTY_DISPATCH_BATCH (dispatchBatch.h): a dispatch of the batched decoder joins the pending
+ 	// batch (nothing recorded now); any other dispatch records the pending batch first.
+ 	bool verify_batch = false;
