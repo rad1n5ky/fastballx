@@ -1,0 +1,119 @@
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 6841ff95..d4c83e90 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -35,6 +35,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
+ #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+ #include "graphics/host_gpu/renderer/drawPrep/packetClass.h"
++#include "graphics/host_gpu/renderer/dispatchProbe.h"
+ #include "graphics/host_gpu/renderer/drawPrep/repeatTrace.h"
+ #include "graphics/host_gpu/renderer/drawPrep/runStats.h"
+ #include "graphics/host_gpu/renderer/eopTimestamps.h"
+@@ -5170,6 +5171,13 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
+ 		const bool absorbed = executor.HasDispatchBatch() && kind == OpKind::EventWrite &&
+ 		                      static_cast<const CpSeq::EventWriteOp*>(payload)->event_type == 0x07u &&
+ 		                      executor.AbsorbComputePartialFlush();
++		// KYTY_DISPATCH_PROBE (diagnostic): the ops inside a probed chain, and whether they end the run.
++		if (g_dispatch_probe_on) [[unlikely]] {
++			ProbeOpSlow(kind == OpKind::EventWrite
++			                ? EventWriteActivityName(static_cast<const CpSeq::EventWriteOp*>(payload)->event_type)
++			                : CpSeq::OpKindName(kind),
++			            executor.HasDispatchBatch(), executor.HasMorphBatch(), absorbed);
++		}
+ 		if (executor.HasDispatchBatch() && !absorbed) {
+ 			if (DispatchGroup::StatsEnabled()) [[unlikely]] {
+ 				DispatchGroup::NoteRunEnd(kind == OpKind::EventWrite
+diff --git a/src/graphics/host_gpu/renderer/dispatchProbe.cpp b/src/graphics/host_gpu/renderer/dispatchProbe.cpp
+index c7c1e4dd..9dab3852 100644
+--- a/src/graphics/host_gpu/renderer/dispatchProbe.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchProbe.cpp
+@@ -9,6 +9,7 @@
+ #include <cinttypes>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <string>
+ #include <vector>
+ 
+@@ -84,12 +85,34 @@ struct ProbeFile {
+ 	std::FILE*  file  = nullptr;
+ 	uint64_t    seq   = 0;
+ 	uint64_t    origin_ns = 0;
++	bool        window    = false; // a probed dispatch since the last draw: log the ops
+ };
+ 
+ ProbeFile g_probe; // command-processor thread
+ 
++uint64_t ProbeMicros() {
++	const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                           std::chrono::steady_clock::now().time_since_epoch())
++	                                           .count());
++	return now > g_probe.origin_ns ? (now - g_probe.origin_ns) / 1000u : 0;
++}
++
+ } // namespace
+ 
++const bool g_dispatch_probe_on = !ProbedShaders().empty();
++
++void ProbeOpSlow(const char* name, bool run_pending, bool morph_pending, bool absorbed) {
++	if (!g_probe.window || g_probe.file == nullptr || PerfCapture::Active() != g_probe.epoch) {
++		return;
++	}
++	// The first draw after a probed dispatch ends the stretch (its row is the last one logged).
++	if (name != nullptr && std::strncmp(name, "Draw", 4) == 0) {
++		g_probe.window = false;
++	}
++	std::fprintf(g_probe.file, "op,%" PRIu64 ",%" PRIu64 ",%s,%d,%d,%d,,,,,,,,,,\n", g_probe.seq, ProbeMicros(),
++	             name != nullptr ? name : "?", run_pending ? 1 : 0, morph_pending ? 1 : 0, absorbed ? 1 : 0);
++}
++
+ void ProbeDispatch(const IR::CompiledShaderInfo& program, const IR::ResourceSnapshot& resources,
+                    uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) {
+ 	const auto& shaders = ProbedShaders();
+@@ -128,10 +151,8 @@ void ProbeDispatch(const IR::CompiledShaderInfo& program, const IR::ResourceSnap
+ 	}
+ 	auto* const file = g_probe.file;
+ 	const auto  seq  = g_probe.seq++;
+-	const auto  now  = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+-                                               std::chrono::steady_clock::now().time_since_epoch())
+-                                               .count());
+-	const auto  t_us = now > g_probe.origin_ns ? (now - g_probe.origin_ns) / 1000u : 0;
++	const auto  t_us = ProbeMicros();
++	g_probe.window   = true;
+ 	std::fprintf(file, "dispatch,%" PRIu64 ",%" PRIu64 ",%016" PRIx64 ",%u,%u,%u,,,,,,,,,,", seq, t_us,
+ 	             program.shader_hash, groups_x, groups_y, groups_z);
+ 	for (const auto word: resources.user_data) {
+diff --git a/src/graphics/host_gpu/renderer/dispatchProbe.h b/src/graphics/host_gpu/renderer/dispatchProbe.h
+index b3e495f8..01ca0562 100644
+--- a/src/graphics/host_gpu/renderer/dispatchProbe.h
++++ b/src/graphics/host_gpu/renderer/dispatchProbe.h
+@@ -22,6 +22,16 @@ void ProbeDispatch(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                    const ShaderRecompiler::IR::ResourceSnapshot& resources, uint32_t groups_x,
+                    uint32_t groups_y, uint32_t groups_z);
+ 
++// Whether KYTY_DISPATCH_PROBE names any program (read once at load).
++extern const bool g_dispatch_probe_on;
++
++// With the probe on, the command processor's other operations from a probed dispatch up to and
++// including the next draw (the end of the compute stretch): one "op" row each (its name in the shader column; gx: dispatch grouping had a run or a morph
++// batch pending, gy: a morph batch (KYTY_DISPATCH_BATCH) was pending, gz: the run went on across this
++// partial flush (KYTY_DISPATCH_GROUP_ACROSS_FLUSH)). Shows what ends a grouping run inside a chain.
++// Callers test g_dispatch_probe_on first, so the op name is not even looked up when off.
++void ProbeOpSlow(const char* name, bool run_pending, bool morph_pending, bool absorbed);
++
+ } // namespace Libs::Graphics
+ 
+ #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHPROBE_H_
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 11004cca..22c45874 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1184,6 +1184,7 @@ public:
+ 	// processor calls FlushDispatchBatch before any other operation and when it leaves a submission;
+ 	// that also ends the group's run of dispatches.
+ 	[[nodiscard]] bool HasDispatchBatch() const noexcept { return !m_batch.jobs.empty() || m_group_open; }
++	[[nodiscard]] bool HasMorphBatch() const noexcept { return !m_batch.jobs.empty(); }
+ 	void               FlushDispatchBatch();
+ 	// KYTY_DISPATCH_GROUP_ACROSS_FLUSH (dispatchGroup.h): the command processor executes a CS partial
+ 	// flush while HasDispatchBatch(). True: the group's run goes on across it (nothing recorded; the

@@ -1,24 +1,26 @@
-"""Overlap report for a KYTY_DISPATCH_PROBE capture (Kyty patch 0019, dispatch-probe.csv).
+"""Chain report for a KYTY_DISPATCH_PROBE capture (Kyty patches 0019-0020, dispatch-probe.csv).
 
-Usage: py -3 -I tools/dispatch_probe_report.py <capture dir or dispatch-probe.csv> [--item-shader HASH]...
-       [--max-dispatches N]
+Usage: py -3 -I tools/dispatch_probe_report.py <capture dir or dispatch-probe.csv> [--chain-shader HASH]
+       [--max-dispatches N] [--stretches N]
 
-For every probed dispatch the probe wrote its buffer bindings (V# words, written flag) and the first
-dwords of small bindings (constant buffers). Kyty's dispatch grouping treats a binding as touched
-whole unless the address is bounded at record time; this report compares those whole ranges with the
-ranges a per-item shader really touches.
+The probe writes, while an F12 capture runs, every direct dispatch of the probed compute programs
+("dispatch" row: workgroups, user data; "buffer" rows: V# words, written flag, the first dwords of
+small bindings) and the command processor's other operations from a probed dispatch up to the next
+draw ("op" rows: name, whether dispatch grouping had a run pending, whether a morph batch was pending,
+whether the run went on across that partial flush).
 
-An "item shader" (--item-shader, default the cloth step cs 0x17052baf) indexes every strided binding
-with item = CB[0] + global thread id for global thread id < CB[1], where CB is its constant buffer
-(the 16-byte binding whose words 0 and 1 give base and count); guest code at 0x0..0x84 of
-cs_17052baf522a6f1b. Its precise range in a strided binding is [V# base + CB[0] * stride,
-V# base + (CB[0] + CB[1]) * stride). Other shaders keep their whole bindings.
+A V#'s range is [base, base + records * stride) (records bytes when the stride is 0). MLB's cloth
+(cs 0x17052baf) binds each character's buffers with exact sizes, so whole ranges are already precise.
 
 Output:
-  1. per shader: dispatches, bindings, how many distinct written bindings, whether dispatches share them;
-  2. for consecutive item-shader dispatches in the probe's order: does dispatch k's precise read or
-     write range meet the writes of any dispatch between dispatch k-1 and k (other shaders: whole
-     bindings) or of dispatch k-1 itself (precise)? "disjoint" chains could overlap on the GPU.
+  1. per shader: dispatches, bindings, distinct written bindings;
+  2. stretches (probed dispatches between two draws): dispatches, the dependency depth (a dispatch
+     runs after every earlier probed dispatch of the stretch whose writes its ranges meet, or whose
+     ranges its writes meet), the chains of the chain shader by written binding (one per character),
+     and what the most common stretch looks like. Dispatches of programs not probed are not seen:
+     their meetings are missing from the depth;
+  3. ops inside stretches: per op name, how often it came with a grouping run pending and did not
+     carry it on (it ended the run), and how often a run was carried across it.
 """
 
 import argparse
@@ -31,13 +33,14 @@ import sys
 def load(path):
     if os.path.isdir(path):
         path = os.path.join(path, "dispatch-probe.csv")
-    dispatches = []
+    events = []  # ("dispatch", dict) or ("op", dict)
     current = None
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
             if row.get("data") is None:
                 continue  # the last row of a file cut off when the game ended mid-capture
-            if row["kind"] == "dispatch":
+            kind = row["kind"]
+            if kind == "dispatch":
                 current = {
                     "seq": int(row["seq"]),
                     "t_us": int(row["t_us"]),
@@ -45,9 +48,8 @@ def load(path):
                     "groups": (int(row["gx"]), int(row["gy"]), int(row["gz"])),
                     "buffers": [],
                 }
-                dispatches.append(current)
-            elif row["kind"] == "buffer" and current is not None and int(row["seq"]) == current["seq"]:
-                data = [int(w, 16) for w in row["data"].split()]
+                events.append(("dispatch", current))
+            elif kind == "buffer" and current is not None and int(row["seq"]) == current["seq"]:
                 base = int(row["base"], 16)
                 stride = int(row["stride"])
                 records = int(row["records"])
@@ -56,62 +58,73 @@ def load(path):
                     "index": int(row["index"]),
                     "written": row["written"] == "1",
                     "base": base,
-                    "stride": stride,
-                    "records": records,
                     "size": size,
-                    "data": data,
                 })
-    return dispatches
+            elif kind == "op":
+                events.append(("op", {
+                    "name": row["shader"],
+                    "t_us": int(row["t_us"]),
+                    "run_pending": row["gx"] == "1",
+                    "morph_pending": row["gy"] == "1",
+                    "absorbed": row["gz"] == "1",
+                }))
+    return events
 
 
-def item_window(dispatch):
-    """(first item, count) from the item shader's constant buffer, or None."""
-    groups = dispatch["groups"][0] * dispatch["groups"][1] * dispatch["groups"][2]
-    for b in dispatch["buffers"]:
-        if b["written"] or len(b["data"]) < 2 or b["size"] > 64:
-            continue
-        first, count = b["data"][0], b["data"][1]
-        if 0 < count <= groups * 64 and count > (groups - 1) * 64:
-            return first, count
-    return None
-
-
-def ranges(dispatch, item_shaders):
-    """[(begin, end, written)] guest byte ranges the dispatch may touch."""
-    window = item_window(dispatch) if dispatch["shader"] in item_shaders else None
-    out = []
-    for b in dispatch["buffers"]:
-        if b["base"] == 0 or b["size"] == 0:
-            continue
-        if window is not None and b["stride"] != 0 and b["size"] > 64:
-            first, count = window
-            begin = b["base"] + first * b["stride"]
-            end = b["base"] + (first + count) * b["stride"]
-            out.append((begin, min(end, b["base"] + b["size"]), b["written"]))
-        else:
-            out.append((b["base"], b["base"] + b["size"], b["written"]))
-    return out, window
+def ranges(dispatch):
+    return [(b["base"], b["base"] + b["size"], b["written"]) for b in dispatch["buffers"]
+            if b["base"] != 0 and b["size"] != 0]
 
 
 def meets(a, b):
-    """a's ranges against b's written ranges (a read or write meets a write)."""
-    for begin, end, _ in a:
-        for wbegin, wend, written in b:
-            if written and begin < wend and wbegin < end:
+    """Either side's writes meet the other's ranges."""
+    for begin, end, aw in a:
+        for wbegin, wend, bw in b:
+            if (aw or bw) and begin < wend and wbegin < end:
                 return True
     return False
+
+
+def stretches(events, gap_us):
+    """Lists of events between draws (a stretch ends at its Draw op row). A probe without op rows
+    (patch 0019 alone) splits where probed dispatches are more than gap_us apart."""
+    with_ops = any(kind == "op" for kind, _ in events)
+    out = []
+    current = []
+    last_t = None
+    for kind, e in events:
+        if not with_ops and current and last_t is not None and e["t_us"] - last_t > gap_us:
+            out.append(current)
+            current = []
+        current.append((kind, e))
+        last_t = e["t_us"]
+        if kind == "op" and e["name"].startswith("Draw"):
+            out.append(current)
+            current = []
+    if current:
+        out.append(current)
+    return [s for s in out if any(kind == "dispatch" for kind, _ in s)]
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("path")
-    parser.add_argument("--item-shader", action="append", default=None)
+    parser.add_argument("--chain-shader", default="17052baf522a6f1b")
     parser.add_argument("--max-dispatches", type=int, default=0)
+    parser.add_argument("--stretches", type=int, default=3, help="example stretches to print")
+    parser.add_argument("--gap-us", type=int, default=1000, help="without op rows: stretch split")
     args = parser.parse_args()
-    item_shaders = set(s.lower().zfill(16) for s in (args.item_shader or ["17052baf522a6f1b"]))
-    dispatches = load(args.path)
+    chain_shader = args.chain_shader.lower().zfill(16)
+    events = load(args.path)
     if args.max_dispatches:
-        dispatches = dispatches[: args.max_dispatches]
+        kept, n = [], 0
+        for kind, e in events:
+            n += kind == "dispatch"
+            if n > args.max_dispatches:
+                break
+            kept.append((kind, e))
+        events = kept
+    dispatches = [e for kind, e in events if kind == "dispatch"]
     if not dispatches:
         print("no probed dispatches")
         return 1
@@ -126,48 +139,68 @@ def main():
             for b in d["buffers"]:
                 if b["written"]:
                     written[(b["index"], b["base"], b["size"])] += 1
-        shared = sum(1 for n in written.values() if n > 1)
         sizes = sorted(set(size for (_, _, size) in written))
         print(f"  cs:{shader}: {len(items)} dispatches, {len(items[0]['buffers'])} bindings, "
-              f"{len(written)} distinct written bindings ({shared} written by more than one dispatch), "
-              f"written sizes {sizes[:6]}{' ...' if len(sizes) > 6 else ''}")
-        if shader in item_shaders:
-            windows = [item_window(d) for d in items]
-            found = [w for w in windows if w is not None]
-            print(f"    item windows found in {len(found)} of {len(items)} dispatches; "
-                  f"first ones: {found[:6]}")
+              f"{len(written)} distinct written bindings, written sizes {sizes[:6]}"
+              f"{' ...' if len(sizes) > 6 else ''}")
 
-    print("2. item-shader chain: what each dispatch meets since the previous one")
-    previous = None
-    between = []
-    counts = collections.Counter()
-    examples = []
-    for d in dispatches:
-        if d["shader"] not in item_shaders:
-            between.append(d)
+    print("2. stretches between draws (probed dispatches only)")
+    shapes = collections.Counter()
+    examples = {}
+    for stretch in stretches(events, args.gap_us):
+        ds = [e for kind, e in stretch if kind == "dispatch"]
+        level = []
+        for i, d in enumerate(ds):
+            mine = ranges(d)
+            lv = 0
+            for j in range(i):
+                if level[j] >= lv and meets(mine, ranges(ds[j])):
+                    lv = level[j] + 1
+            level.append(lv)
+        chains = collections.Counter()
+        for d in ds:
+            if d["shader"] == chain_shader:
+                for b in d["buffers"]:
+                    if b["written"]:
+                        chains[b["base"]] += 1
+        chain_shape = tuple(sorted(chains.values(), reverse=True))
+        shape = (len(ds), max(level) + 1, chain_shape)
+        shapes[shape] += 1
+        examples.setdefault(shape, stretch)
+    print("  count  dispatches  depth  cloth steps per character (written binding)")
+    for (n, depth, chain_shape), count in shapes.most_common(12):
+        print(f"  {count:5d}  {n:10d}  {depth:5d}  {list(chain_shape)}")
+
+    print("3. ops inside stretches")
+    ops = collections.defaultdict(collections.Counter)
+    for kind, e in events:
+        if kind != "op":
             continue
-        mine, window = ranges(d, item_shaders)
-        if previous is not None:
-            prev_ranges, _ = ranges(previous, item_shaders)
-            whole_prev = [(b["base"], b["base"] + b["size"], b["written"]) for b in previous["buffers"]
-                          if b["base"] and b["size"]]
-            whole_mine = [(b["base"], b["base"] + b["size"], b["written"]) for b in d["buffers"]
-                          if b["base"] and b["size"]]
-            others = [r for o in between for r in ranges(o, item_shaders)[0]]
-            key = (
-                "whole:" + ("meets" if meets(whole_mine, whole_prev) or meets(whole_prev, whole_mine) else "apart"),
-                "precise-prev:" + ("meets" if meets(mine, prev_ranges) or meets(prev_ranges, mine) else "apart"),
-                "between:" + ("meets" if meets(mine, others) or meets(others, mine) else "apart"),
-            )
-            counts[key] += 1
-            if len(examples) < 5 and key[1].endswith("meets"):
-                examples.append((previous["seq"], d["seq"], window))
-        previous = d
-        between = []
-    for key, n in counts.most_common():
-        print(f"  {n:6d}  {'  '.join(key)}")
-    if examples:
-        print("  precise meetings with the previous item dispatch (seq, seq, window):", examples)
+        c = ops[e["name"]]
+        c["seen"] += 1
+        if e["run_pending"]:
+            c["absorbed" if e["absorbed"] else "ended a run"] += 1
+            if e["morph_pending"] and not e["absorbed"]:
+                c["ended (morph batch pending)"] += 1
+    for name, c in sorted(ops.items(), key=lambda kv: -kv[1]["seen"]):
+        print(f"  {name:28s} {c['seen']:7d} seen, {c['ended a run']:7d} ended a run "
+              f"({c['ended (morph batch pending)']} with a morph batch pending), {c['absorbed']:7d} carried across")
+
+    for shape, stretch in list(examples.items())[: args.stretches]:
+        if shape[2] == ():
+            continue
+        print(f"4. example stretch {shape[0]} dispatches, depth {shape[1]}, cloth {list(shape[2])}:")
+        line = []
+        for kind, e in stretch:
+            if kind == "dispatch":
+                w = [b for b in e["buffers"] if b["written"]]
+                line.append(f"{e['shader'][:4]}->{w[0]['base']:x}" if w else e["shader"][:4])
+            else:
+                flag = "" if not e["run_pending"] else ("~" if e["absorbed"] else "!")
+                line.append(f"[{e['name'].replace('EventWrite ', '')}{flag}]")
+        text = " ".join(line)
+        print("   ", text[:1500] + (" ..." if len(text) > 1500 else ""))
+        print("    ([op!] ended a pending grouping run, [op~] carried it across)")
     return 0
 
 
