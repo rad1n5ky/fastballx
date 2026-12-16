@@ -165,6 +165,14 @@ rem (DrawSync) after every pitch, 29.7 -> 15.4 ns a workgroup, the game's read w
 rem cs:0xe2b0a639ae0b6a49 (4096 workgroups) 133.8 -> 83.2 us a dispatch. FINDINGS.md, "Gameplay spikes".
 rem Set KYTY_WAVE64_WARPS_WIDE_GROUPS=0 to split every dispatch again.
 if not defined KYTY_WAVE64_WARPS_WIDE_GROUPS set "KYTY_WAVE64_WARPS_WIDE_GROUPS=1024"
+rem Uniform branches (Kyty's KYTY_WAVE64_WARPS_UNIFORM_BRANCHES): a split wave votes on every whole-wave branch
+rem (ballot exchange + workgroup barrier); a branch whose condition is proven the same in both halves skips the
+rem vote. Menu verify run (ub-verify): 0 mismatches in 3.8 billion checked decisions. Menu A/B alternating
+rem (ub-A/B-1..4): cs:0x6aff9a78 31.5 -> 28.2 us a dispatch (0.85 -> 0.77 ms a frame; 76 a frame in the
+rem runner scene). cs:0x17052baf (runner scene, 1.8 ms a frame) has 100 of its 110 barrier blocks proven
+rem uniform. Changes the shader cache key. Set KYTY_WAVE64_WARPS_UNIFORM_BRANCHES=0 to vote on every branch,
+rem =verify to vote and count decisions where a half's own value differed (SplitWaveVerify lines, must stay 0).
+if not defined KYTY_WAVE64_WARPS_UNIFORM_BRANCHES set "KYTY_WAVE64_WARPS_UNIFORM_BRANCHES=1"
 rem End-of-frame interrupt ahead of the GPU (FastballX, Kyty patch 0001): MLB waits for the previous frame's
 rem end-of-pipe interrupt before submitting the next frame, so each frame cost the command thread plus the
 rem GPU's tail in series. The interrupt is raised once its submission is recorded, at most one frame ahead

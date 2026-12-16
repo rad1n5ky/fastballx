@@ -69,6 +69,19 @@ menu GPU busy 11.05 -> 9.08 ms). Runner scene not re-measured with it yet. Left:
 dispatches), `af6fd298` ~1.0 ms (16 dispatches), `vs:7cb55c88|ps:cf88ed5a` ~0.76 ms, the crowd `fbe3d141` ~0.74
 ms (740 draws), `17052baf` ~0.46 ms, `ps:a3f42e83` ~0.38 ms (op-stamped, per frame). Nsight on the menu: the
 remaining heavy shaders wait mostly on memory (long scoreboard 30-74 %).
+Re-measured 2026-12-16 with clone exits (player F12 cap-20261216-012354, a heavier stretch: 6aff9a78 76 dispatches
+a frame instead of 69, 17052baf 22 instead of 10): 55.4 fps, GPU busy median 16.96 ms, every ~12th frame misses a
+vblank (84 of 1018 over 25 ms); game 18.0 ms and CP 13.7 ms are not the limit. `draw.auto` 4.53 -> 2.88 ms (the
+clone-exits gain), but compute segments 3.24 -> 4.77 ms with the heavier stretch: `6aff9a78` 2.08 ms, `17052baf`
+1.82 ms (82 µs a dispatch, ~18 workgroups each, latency-bound). Both run as split waves: 6aff9a78 has 48 workgroup
+barriers in its SPIR-V, 17052baf 211 plus its whole register file in a 40 KB shared array (`V_MOVRELS/D`,
+indexed VGPRs: every block reloads and stores back the registers it touches). Unsplit 6aff9a78 is slower (menu
+A/B skip6a: 30.5 -> 37.4 µs a dispatch). `KYTY_WAVE64_WARPS_UNIFORM_BRANCHES=1` (Kyty's, off by default) now on in
+`hybrid-env.cmd`: menu verify 0 mismatches in 3.8 billion decisions, 6aff9a78 31.5 -> 28.2 µs a dispatch (menu
+A/B ub-A/B-1..4); 17052baf has 100 of 110 barrier blocks proven uniform, gain not measured (gameplay only). Next:
+a runner capture with it; then 17052baf's indexed registers (no flush/reload around relative moves inside a
+block: a relative read selects the block's dirty registers over the shared-array load, a relative write updates
+the cached registers with a select) if Nsight shows its shared-memory waits.
 
 ### Steady read faults while pitching with a runner on: ~8 ms a frame of readback waits
 Status: Open

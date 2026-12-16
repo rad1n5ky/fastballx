@@ -2,6 +2,35 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-16 – Split-wave votes on branches both halves decide alike (`KYTY_WAVE64_WARPS_UNIFORM_BRANCHES=1`)
+
+**Runner scene with clone exits** (player F12 cap-20261216-012354, copied to `work/scratch/`): 55.4 fps, every
+~12th frame misses a vblank; GPU busy median 16.96 ms against 18.0 ms of game and 13.7 ms of CP, so the GPU is
+the limit by a hair. The stretch is heavier than cap-20261215-234726 (more dispatches of the two shaders below),
+so the frame rates are not comparable; per pass, `draw.auto` fell 4.53 -> 2.88 ms (clone exits) while compute
+rose 3.24 -> 4.77 ms. Top compute: `cs:0x6aff9a78` 2.08 ms a frame (76 dispatches of ~57 workgroups) and
+`cs:0x17052baf` 1.82 ms (22 dispatches of ~18 workgroups, 82 µs each). Both are one-wave workgroups run as split
+waves (two 32-lane host subgroups, a workgroup barrier for every whole-wave decision).
+
+**Unsplit is slower**: `KYTY_WAVE64_WARPS_SKIP=6aff9a78726acbd9`, menu A/B alternating (skip6a-A/B-1..4, cache
+titles PPSA30630A/B so the player's cache stays): 30.5 / 30.7 -> 37.3 / 37.5 µs a dispatch.
+
+**Uniform branches**: Kyty's `SplitWaveUniformBranches` proves a branch condition is the same value in both halves
+(forward divergence analysis over the SSA values), and such a branch skips the vote. Off by default until now.
+Verify run (`ub-verify`, `=verify`, menu + 60 s): `SplitWaveVerify: 0 mismatching of 3835599936`. With
+`KYTY_WAVE64_WARPS_LOG=1`: 17052baf 100 uniform branches (110 sync blocks), 6aff9a78 17 (31), b90542dc 145,
+f7c13e41 45, f5783d3c 41. Menu A/B alternating (ub-A/B-1..4): 6aff9a78 32.5 / 30.4 -> 28.5 / 27.8 µs a dispatch,
+0.84 / 0.85 -> 0.78 / 0.77 ms a frame; menu GPU busy 9.11 / 9.16 -> 9.03 / 9.07 ms. On in `hybrid-env.cmd`.
+17052baf runs only in gameplay: its gain needs a runner capture.
+
+**17052baf's indexed registers**: it uses `V_MOVRELS_B32`/`V_MOVRELD_B32` (skinning-style arrays at v0, v24,
+v49, v72 with stride 3, indices from loaded counts), so Kyty keeps registers v0-v156 in a workgroup array
+(`indexed_vgprs`, 10048 words = 40 KB) and the translator loads each register a block reads and stores each one it
+writes at the block's end, flushing everything before each relative move (`IREmitter::FlushIndexedVgprs`): 3540
+array accesses in the SPIR-V for 4240 guest instructions. Candidate: no flush around relative moves inside a block
+(a relative read selects the block's dirty cached registers over the array load; a relative write updates the
+cached registers with a select). Waiting on Nsight stall data from the runner scene.
+
 ## 2026-12-16 – fs 0xf75e82d8 ran through the dispatcher loop: 2 ms of menu GPU a frame (`KYTY_CFG_CLONE_EXITS=1`)
 
 **Runner scene after Kyty 0017** (player F12 cap-20261215-234726 against cap-20261215-205959): 55.6 -> 58.9 fps,
