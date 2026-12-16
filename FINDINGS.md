@@ -89,6 +89,13 @@ of GPU (live A/B, 36 pairs): every cloth job meets an earlier group because its 
 constant-buffer load, which the write-range analysis treats as unknown (whole binding). Next: a diagnostic of each
 cloth dispatch's real base and count to learn whether the characters' ranges are disjoint (the gain's bound); if
 they are, write/read ranges through constant-buffer loads would let the chain overlap.
+Probe result 2026-12-16 (cap-20261216-034216, cap-20261216-040514; `docs/port-notes.md`, "The characters' cloth
+chains cannot overlap"): disjoint, but not overlappable. A character is 12 iterations of copy -> cloth on its own
+exactly sized buffers (the constant-buffer guess was wrong: ranges are already precise), and the characters'
+chains are separated by each character's skinning, vertex-only indirect draws and a ReleaseMem, so the next chain
+comes after draws. Grouping cannot move compute past draws; dropped as a direction. Next: the cloth step itself
+(~70 µs, 12 a character), from Nsight stall data of the runner scene (`tools/hybrid_env_json.py` writes the
+launch environment).
 
 ### Steady read faults while pitching with a runner on: ~8 ms a frame of readback waits
 Status: Open

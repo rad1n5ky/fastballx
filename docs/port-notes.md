@@ -2,6 +2,30 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-16 – The characters' cloth chains cannot overlap: each sits in its character's own pass
+
+**Probe** (`KYTY_DISPATCH_PROBE`, Kyty 0019/0020, `tools/dispatch_probe_report.py`; player F12 captures
+cap-20261216-034216, 3 characters, and cap-20261216-040514, 2 characters, across-flush grouping on). A character's
+cloth is 12 iterations of copy (cs 0xc453f32c, 106 workgroups, copies the 26,928-byte output into the next
+iteration's input) -> cloth step (cs 0x17052baf, 18 workgroups), each step ordered by a CS partial flush. Every
+character binds its own exactly sized buffers (V# records = 1,122 items, strides 76/12/24/24, written 24), so whole
+ranges are already precise; only a read-only index buffer and the constants are shared. In theory 3 characters'
+72 steps fit in 24 dependency levels (ceiling ~1.8 ms of GPU in the 3-character scene).
+
+**Why they still run one after another.** With `KYTY_DISPATCH_GROUP_ACROSS_FLUSH=1` a character's whole chain
+stays in one grouping run (its 23 partial flushes carried across), but between characters the game runs that
+character's other work: skinning (cs 0x0e472476, 6 dispatches), vertex-only indirect draws (vs 0xb48c8d3d), a
+ReleaseMem, then the next character's cloth. The next chain comes after draws in the command stream; overlapping it
+needs compute moved past draws, which the grouping cannot do. Op rows over the capture: ReleaseMem ended 5,504
+pending runs, DrawIndirect 3,670, partial flushes 918 (all with a morph batch pending), 84,666 carried across.
+
+**Across-flush side cost:** a cloth step recorded as a one-job group runs the batched variant: ~78 µs against
+~70 µs direct (gpuops-4575.csv), part of the +0.63 ms measured for across-flush mode. It stays off.
+
+Next: the cloth step itself (2 characters 1.86 ms, 3 characters 2.5-2.7 ms a frame), from Nsight stall data. Its
+guest code has 44 waterfall loops (`V_READFIRSTLANE` + `V_CMPX_EQ` + `V_MOVRELS` per distinct index), 162
+`V_MOVRELS` and 21 `V_MOVRELD` over arrays in the 40 KB indexed-register block.
+
 ## 2026-12-16 – Heavy runner scenes: cloth simulation per character, run one at a time
 
 **What varies between runner scenes.** cs 0x17052baf is a cloth/hair step: each item reads a position (two
