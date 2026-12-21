@@ -2,6 +2,27 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-21 – Long hair stays under the helmet with standard geometry
+
+`hair_standard_geometry` in `patches/01.018.000.toml` takes the renderer's existing standard path for all
+hair groups. It retains the scalp pose, hat collision, and legacy motion when enabled. The tradeoff is
+loss of independent guide motion. Why the guide transforms become unstable is still open.
+
+**Replay evidence.** In `kyty_1797845402786739_capture.rdc`, Barger #47, events 4464–4485 use
+`af6fd29828468902` (18,226 curves), 4489–4495 use `260eda6e337436a1` (454), and only the last 767
+curves at 4499–4505 already use standard `6aff9a78726acbd9`. The first two read guide skinning matrices.
+Bypassing those transforms on the first shader alone clears the arm but leaves stray strands.
+RenderDoc's embedded Python accepts binary SPIR-V through BuildTargetShader. Replaying both dynamic
+variants with the standard shader, remapping the captured bindings and using standard flags 0x8f,
+clears the remaining strands at event 4964. Of 604,582 vertices read after event 4505, the count beyond
+0.9 units from the hat origin in collider space drops from 197,951 to 0. Maximum radius falls from
+1.649 to 0.734. The last 10,550 positions remain identical. The distance is a measurement only.
+
+**Build check.** The original and relinked hybrid executables differ only at file offset 0x16ea510
+(74 to eb). The version and input hash check passed. `work/scratch/hybrid-run729-hair` reached the menu
+and ran there for 12 s without a fatal error. Its early hair dispatches also used the standard shader
+in run728, so the visual comparison above comes from replay. Live gameplay still needs a visual check.
+
 ## 2026-12-21 – Activity proof no longer trusts conditions on GPU-read constant buffers (Kyty 0025); hair still open
 
 **Cause of the sleeves' "still open" question, found:** the game rewrites small per-object constant buffers after

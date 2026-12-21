@@ -345,3 +345,19 @@ va          = 0x17ed305
 expected    = "e96dffffff"
 value       = "e9a6000000"
 description = "walk-up lighting: quick switch end through the props check"
+
+# Hair geometry. In the hybrid the per-guide skinning matrices send long strands across the shoulders
+# and arms. Use the game's standard ComputeHairGeometry path with its matching flags, including hat
+# collision and the game's legacy motion when enabled. This bypasses independent guide motion.
+# At 0x16da505 edx already holds the standard flags and rax points to the standard technique slot
+# (0x3945528). Take the existing no-guide path to 0x16da580 before the switch can replace either.
+# The shared binding and dispatch code still runs for every group. Only the branch condition changes.
+#   0x16da510  je 0x16da580 -> jmp 0x16da580
+# RenderDoc evidence and limitations are in docs/port-notes.md, 2026-12-21.
+[[patch]]
+name        = "hair_standard_geometry"
+target      = "eboot.elf"
+va          = 0x16da510
+expected    = "746e"
+value       = "eb6e"
+description = "use standard hair geometry and hat collision instead of unstable guide transforms"
