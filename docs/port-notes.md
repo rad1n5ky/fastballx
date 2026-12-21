@@ -2,6 +2,52 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-21 – Spiky sleeves fixed: user-data descriptors stay real whatever the activity proof says (Kyty 0024)
+
+**Bug:** from time to time, players' sleeves (umpire, catcher) render as jagged spikes. It has been there since the
+start of the hybrid.
+
+**Trace** (user RenderDoc capture `kyty_1797834865650938`):
+- Draw 6218 (76,614 indices) draws the sleeves. About 280 of its 13,280 vertices sit far off the surface.
+- Its vertex shader, `0990814884b8903d` (found in the program cache by the SPIR-V id bound), adds sparse morph
+  offsets. It binary-searches a bit-packed vertex list read with `BUFFER_LOAD_DWORD v, v, s[20:23]` (idxen).
+- In the translated shader both reads were the constant 0. All 6 buffers coming straight from user data (s8, s12,
+  s16, s20, s24, s28) were specialized as stride 0 with bounds mode 0. Kyty's zero-stride rule (upstream HITMAN 3
+  fix) folds those reads to 0.
+- With reads of 0, a vertex equal to the list's base finds another vertex's entry and takes its offset: the spikes.
+
+**Cause:**
+- `KYTY_ZERO_STRIDE_LOG=0990814884b8903d` (diagnostic, hybrid-run707-709) showed the user data held real
+  descriptors. For example `s[20:23]` = `9d85ed00 00040013 0017b854 00005204`: stride 4, 1.55 M records.
+- The values used for the specialization were zero because Kyty's activity proof (`SrtWalker::FindActiveSources`)
+  zeroes sources that only blocks it proves inactive use.
+- The deciding condition is bit 0 of a word in a small per-frame buffer (found through the table at `s[32:33]`+32),
+  read from guest memory at preparation. When the bit says "skip", the morph block counts as inactive.
+- The GPU reads that word through the buffer's binding, and sometimes sees the morph on. It then runs the block
+  with zeroed descriptors.
+
+**Fix:** a descriptor whose words are all user-data registers is evaluated and specialized from its real words even
+when the proof calls it inactive. That needs no memory read, and those are exactly the values the GPU uses.
+`KYTY_ACTIVE_USER_DATA=0` restores the old behaviour.
+- With the fix, all 9 sleeve buffers arrive real (hybrid-run714).
+- Menu pace is unchanged: 59.7 fps, game frame median 16.68 ms, p95 18.82 ms, against 59.6 fps, 16.71 / 18.68 ms
+  without it (hybrid-run713, the same scene).
+- The user confirmed the sleeves stay right in gameplay.
+
+**Still open:** why the GPU's view of the flag word differs from guest memory at preparation. Either the binding
+serves a stale copy (a CPU write Kyty missed), or the word is written after preparation.
+- `KYTY_DRAW_PREP_VERIFY=1` found 0 mismatches in 276,080 menu checks (hybrid-run712), but the menu probably never
+  turns the morph on.
+- The same mismatch could hit any shader whose activity proof reads per-frame memory. The fix only covers
+  descriptors taken straight from user data.
+
+New diagnostics (off by default, free when off):
+- `KYTY_ZERO_STRIDE_LOG=1|<program hash>`: descriptors folded by the zero-stride rule and why; for one program,
+  its user data and each buffer's source.
+- `KYTY_ACTIVE_SOURCES=0`: no activity proof at all. Menu 49.7 fps in its run.
+- The corpus tool (`--corpus-spirv-stats`) dumps the guest code of a VS or PS too: `KYTY_CORPUS_DUMP_IR=1`, with a
+  file named `*_vs_*` / `*_ps_*`.
+
 ## 2026-12-21 – Black faces fixed: the skin tone palette is written back (Kyty 0023); RenderDoc launcher (Kyty 0022)
 
 **Bug:** players' faces rendered black, with eyes, beard and relief intact. Fastball had the same symptom with

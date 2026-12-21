@@ -1,0 +1,222 @@
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+index 2122b09..c4d52bc 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+@@ -24,6 +24,7 @@
+ #include <numeric>
+ #include <set>
+ #include <string>
++#include <tuple>
+ #include <unordered_set>
+ #include <utility>
+ 
+@@ -729,13 +730,129 @@ static bool SpecializeBuffer(const BufferResource& buffer, DescriptorValue& desc
+ 	return true;
+ }
+ 
++// KYTY_ZERO_STRIDE_LOG (diagnostic, off): V#s whose vector reads the zero-stride rule
++// (ApplyResourceSpecialization) folds to 0, with the words the game gave and why. "1": the first
++// non-zero V# of each (program, buffer, reason); "<program hash in hex>": every distinct V# of that
++// program, folded or not, all-zero ones included. Up to 256 lines. Reasons: all zero as given, nulled
++// by NullBufferDescriptor for no records, nulled for a base outside every guest mapping (or a
++// non-zero type), stride 0 with bounds mode 0 as given, or kept (not folded).
++static uint64_t ZeroStrideLogFilter() {
++	static const uint64_t filter = [] {
++		const char* value = std::getenv("KYTY_ZERO_STRIDE_LOG");
++		if (value == nullptr || value[0] == '\0' || (value[0] == '0' && value[1] == '\0')) {
++			return uint64_t {0};
++		}
++		if (value[0] == '1' && value[1] == '\0') {
++			return ~uint64_t {0}; // every program, one line per reason
++		}
++		const auto hash = static_cast<uint64_t>(std::strtoull(value, nullptr, 16));
++		std::fprintf(stderr, "Kyty zero-stride log: program %016" PRIx64 ", all-zero V#s included\n", hash);
++		return hash;
++	}();
++	return filter;
++}
++
++// With KYTY_ZERO_STRIDE_LOG=<program hash>: for each distinct set of all-zero buffer V#s of that
++// program, the user data the materialization saw and where each buffer came from (descriptor
++// source, first use, scalar/formatted), to tell user-data V#s from table reads. Up to 32 lines.
++static void LogZeroStrideContext(const ResourcePlan& program, const ResourceSnapshot& snapshot,
++                                 const std::vector<std::array<uint32_t, 8>>& given) {
++	const auto filter = ZeroStrideLogFilter();
++	if (filter == 0u || filter == ~uint64_t {0} || filter != program.shader_hash) {
++		return;
++	}
++	uint64_t zero_mask = 0;
++	for (size_t i = 0; i < given.size() && i < 64u; ++i) {
++		if ((given[i][0] | given[i][1] | given[i][2] | given[i][3]) == 0u) zero_mask |= uint64_t {1} << i;
++	}
++	static std::mutex              mutex;
++	static std::set<uint64_t>      seen;
++	const std::lock_guard          lock(mutex);
++	if (seen.size() >= 32u || !seen.insert(zero_mask).second) {
++		return;
++	}
++	std::string text = fmt::format("Kyty zero-stride context: program {:016x} zero buffers {:x}; user data (s{}..):",
++	                               program.shader_hash, zero_mask, program.user_data_base);
++	for (const auto word: snapshot.user_data) text += fmt::format(" {:08x}", word);
++	for (size_t i = 0; i < program.info.buffers.size(); ++i) {
++		const auto& buffer = program.info.buffers[i];
++		std::string origin = "?";
++		if (buffer.source < program.descriptor_sources.size()) {
++			const auto& source = program.descriptor_sources[buffer.source];
++			const auto  word0  = source.dwords[0].Resolve();
++			if (source.indirect_descriptor.has_value()) {
++				origin = "indirect table";
++			} else if (word0.IsImmediate()) {
++				origin = fmt::format("immediate {:08x}", word0.U32());
++			} else if (const auto* inst = word0.TryInstruction(); inst != nullptr) {
++				origin = inst->GetOpcode() == ValueOpcode::GetUserData
++				             ? fmt::format("user data s{}", RegIndex(inst->Arg(0).ScalarRegister()))
++				             : fmt::format("opcode {}", static_cast<uint32_t>(inst->GetOpcode()));
++			}
++		}
++		const auto& w = given[i];
++		text += fmt::format("\n  buffer {}: word 0 from {}, first use pc 0x{:x}{}{}{} ({:08x} {:08x} {:08x} {:08x})", i,
++		                    origin, buffer.first_use_pc, buffer.scalar ? " scalar" : "",
++		                    buffer.formatted ? " formatted" : "", buffer.read ? " read" : "", w[0], w[1], w[2], w[3]);
++	}
++	std::fprintf(stderr, "%s\n", text.c_str());
++}
++
++static void LogZeroStrideFold(uint64_t shader_hash, uint32_t buffer, bool folded, const std::array<uint32_t, 8>& given,
++                              const std::array<uint32_t, 8>& used) {
++	const auto filter = ZeroStrideLogFilter();
++	const bool every = filter != ~uint64_t {0};
++	const bool zero  = (given[0] | given[1] | given[2] | given[3]) == 0u;
++	if (filter == 0u || (every && filter != shader_hash) || (!every && (zero || !folded))) {
++		return;
++	}
++	ShaderBufferResource descriptor;
++	descriptor.fields[0] = given[0];
++	descriptor.fields[1] = given[1];
++	descriptor.fields[2] = given[2];
++	descriptor.fields[3] = given[3];
++	const bool  nulled = (used[0] | used[1] | used[2] | used[3]) == 0u;
++	const char* reason = !folded                         ? "kept"
++	                     : zero                          ? "all zero as given"
++	                     : !nulled                       ? "stride 0 bounds mode 0 as given"
++	                     : descriptor.NumRecords() == 0u ? "nulled: no records"
++	                                                     : "nulled: unmapped base or type";
++	static std::mutex mutex;
++	static std::set<std::tuple<uint64_t, uint32_t, const char*, uint32_t, uint32_t, uint32_t, uint32_t>> seen;
++	const std::lock_guard lock(mutex);
++	// One program: one line per shape (stride and flags of word 1, word 3, records or none), not per
++	// address, so moving buffers do not fill the log.
++	if (seen.size() >= 256u || !seen.emplace(shader_hash, buffer, reason, 0u, every ? given[1] & 0xffff0000u : 0u,
++	                                         every ? static_cast<uint32_t>(given[2] != 0u) : 0u,
++	                                         every ? given[3] : 0u)
++	                                .second) {
++		return;
++	}
++	std::fprintf(stderr,
++	             "Kyty zero-stride fold: program %016" PRIx64 " buffer %u %s, base 0x%012" PRIx64
++	             " stride %u records %u type %u (%08x %08x %08x %08x)\n",
++	             shader_hash, buffer, reason, descriptor.Base48(), descriptor.Stride(), descriptor.NumRecords(),
++	             descriptor.Type(), given[0], given[1], given[2], given[3]);
++}
++
+ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSnapshot& snapshot,
+                                         ResourceSpecialization& specialization, bool buffers_ready) {
+ 	if (!buffers_ready) {
+ 		specialization.buffers.clear();
+ 		specialization.buffers.reserve(program.info.buffers.size());
++		const bool logging = ZeroStrideLogFilter() != 0u;
++		std::vector<std::array<uint32_t, 8>> given;
+ 		for (uint32_t i = 0; i < program.info.buffers.size(); ++i) {
++			const auto words = snapshot.buffers[i].dwords;
+ 			if (!SpecializeBuffer(program.info.buffers[i], snapshot.buffers[i], specialization, i)) return false;
++			if (logging) {
++				LogZeroStrideFold(program.shader_hash, i, specialization.buffers.back().zero_stride_oob, words,
++				                  snapshot.buffers[i].dwords);
++				given.push_back(words);
++			}
++		}
++		if (logging) {
++			LogZeroStrideContext(program, snapshot, given);
+ 		}
+ 	}
+ 	for (uint32_t i = 0; i < specialization.images.size(); i++) {
+@@ -1325,6 +1442,33 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
+ 	return plan;
+ }
+ 
++// A descriptor whose every word is a user data register: the values the command buffer gave the
++// shader, read without guest memory. The activity proof (SrtWalker::FindActiveSources) decides from
++// guest memory read at preparation which blocks run, and a source only inactive blocks use is
++// zeroed. When the GPU's view of that memory differs (MLB The Show: a per-frame flag in a buffer the
++// GPU reads through its binding), the GPU runs a block the proof called inactive, with zeroed
++// descriptors, so its vector reads fold to 0 (ApplyResourceSpecialization's zero-stride rule) and the
++// shader computes garbage (MLB: morph lookups that pull other vertices' offsets, spiked sleeves).
++// User data descriptors cost no memory read and are exactly what the GPU would use, so they are
++// evaluated and specialized from their real words whatever the proof says (KYTY_ACTIVE_USER_DATA=0:
++// zeroed like the others, the old behaviour).
++static bool UserDataDescriptor(const DescriptorSource& source) {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_ACTIVE_USER_DATA");
++		return value == nullptr || value[0] != '0';
++	}();
++	if (!enabled || source.indirect_descriptor.has_value() || source.dword_count == 0u) {
++		return false;
++	}
++	for (uint32_t i = 0; i < source.dword_count && i < source.dwords.size(); ++i) {
++		const auto* inst = source.dwords[i].Resolve().TryInstruction();
++		if (inst == nullptr || inst->GetOpcode() != ValueOpcode::GetUserData) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ template <bool Optimize>
+ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& runtime,
+                                     EvaluationScratch& scratch, ResourceSnapshot& snapshot,
+@@ -1393,7 +1537,7 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
+ 		if (source >= program.descriptor_sources.size()) {
+ 			return false;
+ 		}
+-		if (active.empty() || active[source]) {
++		if (active.empty() || active[source] || UserDataDescriptor(program.descriptor_sources[source])) {
+ 			return walker.EvaluateDescriptor(source, value);
+ 		}
+ 		value = {};
+diff --git a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+index 3436e4e..7797ec2 100644
+--- a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+@@ -2438,6 +2438,16 @@ bool SrtWalker::EvaluateDescriptor(uint32_t source, DescriptorValue& result) {
+ }
+ 
+ std::span<const uint8_t> SrtWalker::FindActiveSources() {
++	// KYTY_ACTIVE_SOURCES=0 (diagnostic; default on): no activity proof, every descriptor source is
++	// active (evaluated, bound and specialized from its real words). An empty span means that to
++	// every caller.
++	static const bool proof = [] {
++		const char* value = std::getenv("KYTY_ACTIVE_SOURCES");
++		return value == nullptr || value[0] != '0';
++	}();
++	if (!proof) {
++		return {};
++	}
+ 	if (m_trace != nullptr && !m_program.control_flow.empty()) [[unlikely]] {
+ 		return m_trace->Active(*this);
+ 	}
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index dbc3dc1..947f7f9 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -2787,6 +2787,11 @@ const char *CompileCorpusShader(const char *path, ShaderRecompiler::CompileResul
+   } else {
+     return "skip";
+   }
++  // KYTY_CORPUS_DUMP_IR=1 for a PS or VS too (the CS branch above sets it as well).
++  if (const char *dump = std::getenv("KYTY_CORPUS_DUMP_IR"); dump != nullptr && *dump == '1') {
++    options.dump_ir = true;
++    options.early_dump = true;
++  }
+   const auto user_data = MakeNativeUserData(nullptr);
+   options.user_data = corpus_user_data_count != 0
+                           ? std::span<const u32>(user_data).first(corpus_user_data_count)
