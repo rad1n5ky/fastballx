@@ -96,6 +96,12 @@ chains are separated by each character's skinning, vertex-only indirect draws an
 comes after draws. Grouping cannot move compute past draws; dropped as a direction. Next: the cloth step itself
 (~70 µs, 12 a character), from Nsight stall data of the runner scene (`tools/hybrid_env_json.py` writes the
 launch environment).
+Lane-local cloth 2026-12-21 (Kyty 0021; `docs/port-notes.md`, "The cloth step runs lane-local"): the lane-local
+proof now takes relative moves, SGPR spill slots and waterfall loops that repeat on SCC, so 17052baf runs one guest
+lane per invocation without its 211 barriers. Per step 70.1 -> 61.5 µs (median, player captures
+cap-20261221-015221/-015321 against cap-20261216-034216), ~0.2 ms a frame at 22 steps, ~0.3 ms at 36. The heavier
+capture still runs 56.3 fps (p95 33.1 ms): the cloth was not the whole drop. Left in the cloth: wait stalls of
+dependent instructions and the indexed registers in shared memory (Nsight).
 
 ### Steady read faults while pitching with a runner on: ~8 ms a frame of readback waits
 Status: Open

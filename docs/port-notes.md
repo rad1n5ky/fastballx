@@ -2,6 +2,35 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-21 – The cloth step runs lane-local (Kyty 0021): 70 -> 61.5 µs a step
+
+cs 0x17052baf (the per-character cloth step) now passes Kyty's lane-local proof (`KYTY_LANE_LOCAL=1`, on): one
+guest lane per host invocation, each 32-lane subgroup a half wave with its own scalar state, instead of the split
+wave's two-subgroup exchanges. What the proof (`LaneLocal.cpp`) learned:
+
+- **Relative moves** (`V_MOVRELS/D`): a lane's own registers at the index in M0; accepted while M0 is not a lane
+  mask. A MOVRELD may write any VGPR from its base up (uniform and thread-ID facts cleared).
+- **SGPR spill slots** (`LaneSpillSlots`): a VGPR used only by `V_WRITELANE`/`V_READLANE` at constant lanes holds
+  scalars. Each (VGPR, lane) is scalar state of the half in the proof (liveness, the ways after a lane-mask branch;
+  a register spilled and restored there counts as unchanged), and a register of its own in the translation
+  (`IR::Program::lane_spill_slots`). A slot may hold a lane mask's word: in lane-local mode a half's mask bits sit
+  in word 0, so the copy stays one. Assumption: relative moves stay inside their arrays (a compiler's spill VGPR is
+  outside them); otherwise the guest itself has no defined result.
+- **Waterfall loops that repeat on SCC** (`s_andn2_b64 sX, sX, exec ... s_mov_b64 exec, sX ... s_cbranch_scc1`):
+  SCC from a 64-bit lane-mask operation holding EXEC's lanes is a branch on EXEC for a half; each half loops over
+  its own lanes' values. Also fixed: `S_*_SAVEEXEC` writes SCC from the new EXEC, which the proof did not mark.
+
+Tests: `lane_local_tests` 37/37 (8 new cases); offline compile valid, SPIR-V 206,938 -> 183,358 words, 211
+workgroup barriers -> 0. Menu smoke run (hybrid-run260-ll): 71 compute programs, only 17052baf and f7c13e41 changed
+verdict (both to lane-local). `shader_recompiler_compute_tests` builds again (27 `Image` constructions given an
+`ImageHot` record since the image-set change).
+
+**Gameplay** (player F12 captures in runner scenes, per-dispatch GPU time of 17052baf, median): before 70.1 µs
+(cap-20261216-034216, 1,080 dispatches; 71.3 in cap-20261216-022005), after 61.5 µs (cap-20261221-015221, light
+scene, 300 dispatches, 59.9 fps; cap-20261221-015321, heavier, 508 dispatches, 22 a frame, 56.3 fps, p95
+33.1 ms). -12 % a step, ~0.2 ms a frame at 22 steps. The Nsight ceiling (~25 %) was not reached: the dependent-
+instruction waits and the indexed registers in shared memory remain. The heavier scene still drops frames.
+
 ## 2026-12-16 – The characters' cloth chains cannot overlap: each sits in its character's own pass
 
 **Probe** (`KYTY_DISPATCH_PROBE`, Kyty 0019/0020, `tools/dispatch_probe_report.py`; player F12 captures
@@ -25,6 +54,22 @@ pending runs, DrawIndirect 3,670, partial flushes 918 (all with a morph batch pe
 Next: the cloth step itself (2 characters 1.86 ms, 3 characters 2.5-2.7 ms a frame), from Nsight stall data. Its
 guest code has 44 waterfall loops (`V_READFIRSTLANE` + `V_CMPX_EQ` + `V_MOVRELS` per distinct index), 162
 `V_MOVRELS` and 21 `V_MOVRELD` over arrays in the 40 KB indexed-register block.
+
+**Nsight GPU Trace of the runner scene** (MCP `nsight`, launch mode with `tools/hybrid_env_json.py`'s environment,
+manual trigger in the scene, 3 frames, real-time shader profiler; `work/scratch/nsight/runner-cloth.ngfx-gputrace`).
+The cloth is trace shader 126 (`indexed_vgprs` of 10,048 words), 5.7 % of all samples. Its stalls: wait (fixed
+latency of dependent instructions) 36.8 %, short scoreboard (shared memory: the indexed registers and the split-wave
+exchange) 20.5 %, selected 19.1 %, long scoreboard 11.5 %, barrier 5.6 %, constant-cache miss 2.5 %. One workgroup
+(2 warps) per SM on 18 SMs leaves nothing to hide latency behind. Line attribution covers only ~15 % of its samples
+(the intermediate-to-SASS map is poor). Ceiling of translation changes: the shared-memory and barrier stalls, ~25 %
+of a step (~0.5-0.7 ms in the 3-character scene). The top compute shader overall is 6aff9a78 (trace shader 48,
+10.0 %: long scoreboard 39 %, short scoreboard 16 %, wait 13 %, barrier 8.4 %).
+
+**Why the cloth was a split wave, not lane-local:** the proof refused `V_MOVRELS/D` (hybrid-run255 log), though a
+relative move reads and writes the lane's own registers at a scalar index, and the indexed-register array is already
+addressed by the lane's invocation index. Its 15 `V_READLANE`/8 `V_WRITELANE` all use lanes 0-6 of v112: the guest
+compiler's scalar spill slots (write s at a constant lane, read it back), not data exchange between lanes. Fixed
+2026-12-21 (entry above).
 
 ## 2026-12-16 – Heavy runner scenes: cloth simulation per character, run one at a time
 
