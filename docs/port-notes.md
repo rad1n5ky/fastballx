@@ -2,6 +2,31 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-21 – Restore guide motion by reading back the scalp map (Kyty 0026)
+
+Removed `hair_standard_geometry` from the game patch list. The hybrid executable again matches the
+pre-workaround binary byte for byte. The user confirmed the previous workaround corrected the shape,
+but it bypassed independent motion.
+
+The game copies a GPU-generated 512×512 triangle and weight map into its CPU table at ELF 0x39c89e8
+(copy at 0x1e02686). Guide setup at 0x16c8020 uses the table to locate the roots on the scalp.
+With the first two indices zero, it falls back to an identity frame at the origin. Kyty kept the
+image on the GPU, leaving the whole CPU table zero. The renderer can still see its higher-resolution
+1024×1024 scalp map, so a healthy map in a GPU capture alone cannot verify the CPU attachment points.
+
+Kyty 0026 adds an optional decimal Vulkan format to each `KYTY_READBACK_SIZES` entry. The hybrid
+default keeps the 256×512 skin palette and adds `512x512@95` (R16G16B16A16_UINT). Run 735 logged
+four matching 2 MiB images alongside the palette. Existing environment overrides still take priority.
+
+**Checks.** In `hybrid-run733-motion` the CPU map had 0 of 2,097,152 bytes set. In run 734 with
+both resolutions enabled and run 735 with only 512×512 enabled for hair, the two maps were identical
+with 1,998,388 nonzero bytes. Using the 23 guide UVs from event 4464 of the Barger capture below,
+valid root samples went from 0/23 to 23/23. Interpolating the captured scalp mesh with the CPU map
+and comparing with the 1024×1024 map at the same UVs gave a maximum separation below 0.005 world
+units. Dumps are in `work/scratch/hair/cpu-{733,734,735}.bin`. Run 735 reached the menu in 34 s.
+These checks cover the attachment data and selection of the original path. Motion in a match and
+side-by-side PS5 parity still need visual confirmation.
+
 ## 2026-12-21 – Long hair stays under the helmet with standard geometry
 
 `hair_standard_geometry` in `patches/01.018.000.toml` takes the renderer's existing standard path for all

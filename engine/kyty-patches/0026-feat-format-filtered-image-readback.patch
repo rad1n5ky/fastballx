@@ -1,0 +1,75 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index 98e1488..3e90aab 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -670,10 +670,14 @@ private:
+ 	uint64_t         m_dcc_decision_effects = 0;
+ 	bool             m_readback_linear_images = false;
+ 	bool             m_readback_tiled_images  = false;
+-	// KYTY_READBACK_SIZES=<W>x<H>[,<W>x<H>...] (default none): colour images of these extents are
+-	// written back to guest memory after every GPU write, whatever their tiling and size, for
+-	// titles whose CPU reads GPU-made tables (MLB The Show: the skin tone palette, 256x512).
+-	std::vector<std::pair<uint32_t, uint32_t>> m_readback_sizes;
++	// KYTY_READBACK_SIZES accepts comma-separated WxH or WxH@VkFormat (decimal).
++	// Restricting the format avoids downloading unrelated targets of the same size.
++	struct ReadbackSize {
++		uint32_t width;
++		uint32_t height;
++		uint32_t format; // 0 matches any colour format
++	};
++	std::vector<ReadbackSize> m_readback_sizes;
+ 	// Each such image's first write-back is logged with its nonzero bytes: addresses seen
+ 	// (m_lock), and those whose write-back is still to be reported (m_readback_report_mutex).
+ 	std::unordered_set<uint64_t>               m_readback_sizes_logged;
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index efee630..bf56b5c 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -410,7 +410,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
+ 	     AliasBytesEnabled() ? "ownership follows written bytes, owned bytes reach the buffer before "
+ 	                           "buffer reads and frees"
+ 	                         : "off (whole-image ownership)");
+-	// KYTY_READBACK_SIZES (textureCache.h): "256x512" or "256x512,64x64"; "0" off.
++	// KYTY_READBACK_SIZES (textureCache.h): "256x512" or "256x512,64x64@95"; "0" off.
+ 	if (const auto* sizes = std::getenv("KYTY_READBACK_SIZES");
+ 	    sizes != nullptr && *sizes != '\0' && std::strcmp(sizes, "0") != 0) {
+ 		std::string text;
+@@ -418,17 +418,21 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
+ 			char*      end    = nullptr;
+ 			const auto width  = std::strtoul(p, &end, 10);
+ 			const auto height = end != p && (*end == 'x' || *end == 'X') ? std::strtoul(end + 1, &end, 10) : 0;
+-			if (width == 0 || height == 0 || width > 16384 || height > 16384) {
++			const bool qualified = *end == '@';
++			const auto format    = qualified ? std::strtoul(end + 1, &end, 10) : 0;
++			if (width == 0 || height == 0 || width > 16384 || height > 16384 ||
++			    (qualified && (format == 0 || format > INT32_MAX)) || (*end != ',' && *end != '\0')) {
+ 				std::printf("Image readback sizes (KYTY_READBACK_SIZES=%s): cannot read '%s', ignored from there\n",
+ 				            sizes, p);
+ 				break;
+ 			}
+-			m_readback_sizes.emplace_back(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
++			m_readback_sizes.push_back({static_cast<uint32_t>(width), static_cast<uint32_t>(height),
++			                            static_cast<uint32_t>(format)});
+ 			text += (text.empty() ? "" : ", ") + std::to_string(width) + "x" + std::to_string(height);
+-			p = *end == ',' ? end + 1 : end;
+-			if (*end != ',' && *end != '\0') {
+-				break;
++			if (qualified) {
++				text += "@" + std::to_string(format);
+ 			}
++			p = *end == ',' ? end + 1 : end;
+ 		}
+ 		if (!m_readback_sizes.empty()) {
+ 			std::printf("Image readback sizes (KYTY_READBACK_SIZES): GPU-written colour images of %s are "
+@@ -1988,8 +1992,9 @@ bool TextureCache::WantsDownload(const ImageInfo& info) const {
+ 	if (m_readback_sizes.empty() || info.IsDepth() || info.HasStencil() || info.IsBlock()) {
+ 		return false;
+ 	}
+-	for (const auto& [width, height]: m_readback_sizes) {
+-		if (info.extent.width == width && info.extent.height == height) {
++	for (const auto& [width, height, format]: m_readback_sizes) {
++		if (info.extent.width == width && info.extent.height == height &&
++		    (format == 0 || static_cast<uint32_t>(info.pixel_format) == format)) {
+ 			return true;
+ 		}
+ 	}

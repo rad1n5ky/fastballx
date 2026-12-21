@@ -22,7 +22,9 @@ rem tone-scaled rendered black (eyes, beard and relief intact; mlb_pc found the 
 rem these sizes are written back to guest memory after each GPU write. Correctness, not tuning: set before
 rem FASTBALLX_KYTY_TUNING=0 skips the rest. Set KYTY_READBACK_SIZES=0 to turn it off. Menu with it on: 59.3 fps,
 rem the same as before (hybrid-run703; a 2 GB RenderDoc replay left open on the 8 GB card had made runs 28-34 fps).
-if not defined KYTY_READBACK_SIZES set "KYTY_READBACK_SIZES=256x512"
+rem Hair physics samples a 512x512 scalp map on the CPU to anchor the guides. Limit this readback to
+rem VK_FORMAT_R16G16B16A16_UINT (95, Kyty patch 0026) to skip unrelated render targets of this size.
+if not defined KYTY_READBACK_SIZES set "KYTY_READBACK_SIZES=256x512,512x512@95"
 rem Ctrl+F2 cycles a frame-rate cap (30, 35, ... 120 FPS, no limit) even when ASTROHYBRID_FPS_LIMIT
 rem is unset. A cap holds the game's flips to an even cadence; MLB steps its simulation by measured
 rem frame time (Fastball docs/frame-rate.md), so 30 FPS keeps normal game speed. Set
