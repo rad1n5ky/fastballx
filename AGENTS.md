@@ -148,6 +148,9 @@ Build (Kyty needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program F
 Run: the user starts `run-hybrid/play-hybrid.cmd` (logs in `run-hybrid/logs/`). Smoke run for agents, which stops at
 the main menu plus `AFTER_MENU` seconds and copies the logs:
 `AFTER_MENU=120 bash tools/hybrid_smoke.sh work/scratch/hybrid-runN 400`.
+Agents: start every smoke or game run itself as the background task (Bash `run_in_background`) and wait for its
+completion notification. Never launch a separate command to wait on a background task (`sleep`, polling its
+output file, a wait loop): the notification is the signal, and a waiting command only blocks or delays the reply.
 The game does not enter gameplay by itself: the user starts the tutorial pitch from the menu
 (`ATT_SCREEN: Gameplay_ready` in the log), so a gameplay run needs the user at the keyboard. Menu and gameplay costs
 differ a lot, so compare the same scene: `GAMEPLAY_FOR=70` (instead of `AFTER_MENU`) waits for gameplay and stops
