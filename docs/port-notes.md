@@ -2,6 +2,40 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-21 – Activity proof no longer trusts conditions on GPU-read constant buffers (Kyty 0025); hair still open
+
+**Cause of the sleeves' "still open" question, found:** the game rewrites small per-object constant buffers after
+Kyty's command processor has prepared the draws that read them.
+- `KYTY_STREAM_DEFER_CHECK=1` (new diagnostic, off by default) makes the CP copy each deferred stream copy at its
+  draw, and the recorder compare it with the bytes it copies later.
+- In the menu, 1 copy changed (hybrid-run717). In 90 s of tutorial gameplay, at least 64 did (hybrid-run718): 80-byte
+  buffers at `0x14_9c6a2880` and neighbours, with a flag at +0x1c going 0 -> 1 and 1 -> 0, and moving floats at
+  +0x20.
+- The GPU gets the later bytes (`KYTY_STREAM_COPY_DEFER` copies them on the recorder thread, as the PS5 GPU reads
+  them at execution). The activity proof decided from the earlier ones.
+
+**Hair (third capture, `kyty_1797834888484818`):** the hair strand VS `017a9ce478d11f5b` runs a physics block only
+when `s35 > 1` (pc 0x1ac). `s35` comes from `S_BUFFER_LOAD_DWORDX2` at +16 of a constant buffer whose descriptor is
+read from the table at `s[32:33]`+32.
+- The proof called the block inactive and zeroed buffer 3 (descriptor from that table at +16, the physics constants).
+  `KYTY_ZERO_STRIDE_LOG=017a9ce478d11f5b`: zero mask 8 (hybrid-run715, run718).
+- With the proof off (`KYTY_ACTIVE_SOURCES=0`, hybrid-run716), buffer 3 is real.
+
+**Fix (Kyty 0025):** a branch condition that depends on a scalar constant-buffer read (`ReadConstBuffer`) or a raw
+address read (`LoadAddressU32`) no longer decides the activity proof; both successors count as reachable.
+- Such reads are made by the GPU itself, through the buffer's binding, when the shader runs.
+- Table reads (`ReadConst`) stay trusted: the CP flattens them into the shader's flat SRT at preparation, so the GPU
+  uses exactly the value the proof saw.
+- The rule is decided once per program, when its plan is built: no per-draw cost.
+- `KYTY_ACTIVE_BUFFER_CONDITIONS=1` restores the old behaviour. 0024 (user-data descriptors) stays; this covers its
+  case too.
+- Results: the hair VS's 7 buffers all arrive real (hybrid-run719). Menu pace 59.6 fps, median 16.68 ms, p95
+  17.03 ms (hybrid-run720), against 59.7 / 16.68 / 18.82 before.
+
+**Not fixed by it:** the user's new capture with this build (`kyty_1797845402786739`, hair draws 4514/4523) still
+shows long hair fanned out in every direction. The hair VS now has its real constants, so the remaining cause is
+elsewhere, likely the strand simulation's data. Under investigation.
+
 ## 2026-12-21 – Spiky sleeves fixed: user-data descriptors stay real whatever the activity proof says (Kyty 0024)
 
 **Bug:** from time to time, players' sleeves (umpire, catcher) render as jagged spikes. It has been there since the

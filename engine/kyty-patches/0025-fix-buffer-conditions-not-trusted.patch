@@ -1,0 +1,178 @@
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+index c4d52bc..944e313 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+@@ -1072,6 +1072,54 @@ bool BuildSamplerPlan(const ShaderInfo& base, const Images& images, SamplerPlan&
+ 	return true;
+ }
+ 
++// Whether a branch condition depends on guest memory the GPU reads itself when the shader runs:
++// a scalar constant-buffer read (ReadConstBuffer, S_BUFFER_LOAD) or a raw address read
++// (LoadAddressU32). The activity proof (SrtWalker::FindActiveSources) evaluates a condition from
++// the bytes at preparation, but the GPU reads those through the buffer's binding: a stream copy the
++// recorder makes later (KYTY_STREAM_COPY_DEFER) or memory read in place. MLB The Show rewrites
++// small per-object constant buffers after the command processor has prepared the draws that read
++// them (KYTY_STREAM_DEFER_CHECK: flags at +0x1c going 0 -> 1, moving floats), so the GPU ran
++// blocks the proof called inactive with zeroed descriptors (spiked sleeves, hair strands bent by
++// zeroed physics constants). A table read (ReadConst) is safe: the command processor flattens it
++// into the shader's flat SRT at preparation, so the GPU uses exactly the value the proof saw.
++// KYTY_ACTIVE_BUFFER_CONDITIONS=1 trusts such conditions again (the old behaviour).
++static bool ConditionReadsShaderMemory(const Program& program, const Value& condition) {
++	static const bool trust = [] {
++		const char* value = std::getenv("KYTY_ACTIVE_BUFFER_CONDITIONS");
++		return value != nullptr && value[0] == '1';
++	}();
++	if (trust) {
++		return false;
++	}
++	std::vector<Value>       pending {condition};
++	std::vector<const Inst*> visited;
++	while (!pending.empty()) {
++		const auto value = pending.back().Resolve();
++		pending.pop_back();
++		const auto* inst = value.TryInstruction();
++		if (inst == nullptr || std::ranges::find(visited, inst) != visited.end()) {
++			continue;
++		}
++		visited.push_back(inst);
++		const auto op = inst->GetOpcode();
++		if (op == ValueOpcode::ReadConstBuffer || op == ValueOpcode::LoadAddressU32) {
++			return true;
++		}
++		if (op == ValueOpcode::ReadConst) {
++			const auto slot = inst->Arg(1).Resolve();
++			if (slot.IsImmediate() && slot.GetType() == Type::U32 &&
++			    slot.U32() < program.srt_reads.size()) {
++				pending.push_back(program.srt_reads[slot.U32()].value);
++			}
++			continue;
++		}
++		for (size_t arg = 0; arg < inst->NumArgs(); arg++) {
++			pending.push_back(inst->Arg(arg));
++		}
++	}
++	return false;
++}
++
+ static std::vector<ResourceBlock> ResourceControlFlow(const Program& program) {
+ 	// Any shader write may alias a scalar predicate read, including on a later loop visit.
+ 	if (program.blocks.size() != program.block_info.size() || HasShaderMemoryWrites(program)) {
+@@ -1093,7 +1141,8 @@ static std::vector<ResourceBlock> ResourceControlFlow(const Program& program) {
+ 			case CFG::TerminatorKind::Branch: successors.push_back(terminator.true_block); break;
+ 			case CFG::TerminatorKind::ConditionalBranch:
+ 				successors = {terminator.true_block, terminator.false_block};
+-				if (ValidateRuntimeValue(program, info.condition, RuntimeValueType::Integer)) {
++				if (ValidateRuntimeValue(program, info.condition, RuntimeValueType::Integer) &&
++				    !ConditionReadsShaderMemory(program, info.condition)) {
+ 					block.condition = info.condition;
+ 				}
+ 				break;
+diff --git a/src/graphics/host_gpu/renderer/commandRecorder.cpp b/src/graphics/host_gpu/renderer/commandRecorder.cpp
+index d5a4eff..50261d0 100644
+--- a/src/graphics/host_gpu/renderer/commandRecorder.cpp
++++ b/src/graphics/host_gpu/renderer/commandRecorder.cpp
+@@ -261,6 +261,50 @@ bool CommandRecorder::VerifyExits() {
+ 	return exits;
+ }
+ 
++bool StreamDeferCheck::Enabled() {
++	static const bool enabled = EnvFlag("KYTY_STREAM_DEFER_CHECK");
++	return enabled;
++}
++
++namespace {
++// KYTY_STREAM_DEFER_CHECK: `destination` holds the bytes the CP copied at its draw; `fresh` the
++// bytes the recorder reads now.
++void StreamDeferCheckCopy(const void* destination, const void* fresh, uint64_t source, uint64_t size) {
++	static std::atomic<uint64_t> copies {0};
++	static std::atomic<uint64_t> changed {0};
++	copies.fetch_add(1, std::memory_order_relaxed);
++	if (std::memcmp(destination, fresh, static_cast<size_t>(size)) == 0) {
++		return;
++	}
++	const auto n = changed.fetch_add(1, std::memory_order_relaxed) + 1;
++	if (n <= 64) {
++		const auto* a     = static_cast<const uint8_t*>(destination);
++		const auto* b     = static_cast<const uint8_t*>(fresh);
++		uint64_t    first = 0;
++		while (first < size && a[first] == b[first]) {
++			first++;
++		}
++		uint64_t last = size;
++		while (last > first && a[last - 1] == b[last - 1]) {
++			last--;
++		}
++		const auto word = first & ~uint64_t {3};
++		uint32_t   was  = 0;
++		uint32_t   now  = 0;
++		std::memcpy(&was, a + word, static_cast<size_t>(std::min<uint64_t>(4, size - word)));
++		std::memcpy(&now, b + word, static_cast<size_t>(std::min<uint64_t>(4, size - word)));
++		std::printf("StreamDeferCheck: copy [0x%016" PRIx64 ", +0x%" PRIx64 ") changed after the CP's "
++		            "draw: bytes +0x%" PRIx64 "..+0x%" PRIx64 ", dword +0x%" PRIx64 " %08x -> %08x\n",
++		            source, size, first, last, word, was, now);
++		std::fflush(stdout);
++	} else if (n % 1000 == 0) {
++		std::printf("StreamDeferCheck: %" PRIu64 " of %" PRIu64 " deferred copies changed\n", n,
++		            copies.load(std::memory_order_relaxed));
++		std::fflush(stdout);
++	}
++}
++} // namespace
++
+ // ------------------------------------------------------------------------------------------------
+ // Native executor: replays packets into the guest command buffer (recorder thread, or the CP in
+ // inline mode). Command-buffer begin/end and the queue hand-off happen here too.
+@@ -590,6 +634,15 @@ struct CommandRecorder::NativeExecutor {
+ 	}
+ 	// KYTY_STREAM_COPY_DEFER (BufferCache::ObtainBufferNow): the stream copy the CP reserved.
+ 	void hostCopy(void* destination, uint64_t source, uint64_t size) {
++		if (StreamDeferCheck::Enabled()) [[unlikely]] {
++			thread_local std::vector<uint8_t> fresh;
++			fresh.resize(static_cast<size_t>(size));
++			if (Libs::LibKernel::Memory::TryReadBackingDirect(source, fresh.data(), size)) {
++				StreamDeferCheckCopy(destination, fresh.data(), source, size);
++				std::memcpy(destination, fresh.data(), static_cast<size_t>(size));
++				return;
++			}
++		}
+ 		if (!Libs::LibKernel::Memory::TryReadBackingDirect(source, destination, size)) {
+ 			std::memset(destination, 0, static_cast<size_t>(size));
+ 		}
+diff --git a/src/graphics/host_gpu/renderer/commandRecorder.h b/src/graphics/host_gpu/renderer/commandRecorder.h
+index 77ad00b..b5f2ba2 100644
+--- a/src/graphics/host_gpu/renderer/commandRecorder.h
++++ b/src/graphics/host_gpu/renderer/commandRecorder.h
+@@ -37,6 +37,16 @@ struct GraphicContext;
+ class MasterSemaphore;
+ class GpuTimestampRing;
+ 
++// KYTY_STREAM_DEFER_CHECK=1 (diagnostic, off by default): with KYTY_STREAM_COPY_DEFER, the CP
++// also copies a deferred stream copy's bytes at its draw, and the recorder compares them with
++// the bytes it copies later. A difference means the guest rewrote memory a draw reads between
++// the CP's draw and the recorder's copy, so the GPU reads newer bytes than the CP's preparation
++// (activity proof, specialization) saw. A "StreamDeferCheck" line per changed copy (first 64),
++// a total every 1,000 changes.
++namespace StreamDeferCheck {
++[[nodiscard]] bool Enabled();
++} // namespace StreamDeferCheck
++
+ class CommandRecorder {
+ public:
+ 	enum class Mode : uint8_t { Off, Thread, Inline };
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 4ee300e..66d9817 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -7392,6 +7392,12 @@ bool BufferCache::TryDeferStreamCopy(uint8_t* mapped, uint64_t vaddr, uint64_t s
+ 		m_deferred_hi       = 0;
+ 		m_deferred_recorder = recorder;
+ 	}
++	if (StreamDeferCheck::Enabled()) [[unlikely]] {
++		// The recorder compares these CP-time bytes with the ones it copies.
++		if (!Libs::LibKernel::Memory::TryReadBackingDirect(vaddr, mapped, size)) {
++			return false;
++		}
++	}
+ 	if (!CommandSink(command).hostCopy(mapped, vaddr, size)) {
+ 		return false; // a direct window: the recorder is drained, copy now
+ 	}
