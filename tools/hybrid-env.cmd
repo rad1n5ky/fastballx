@@ -15,6 +15,14 @@ rem menu is enough). A walk through a guest frame faults inside its own __try, b
 rem sees the fault first and prints a FATAL report although the game goes on. Set before the preset, whose
 rem "auto" would turn it on.
 set "KYTY_HANG_WATCHDOG=0"
+rem Black faces (FastballX, Kyty patch 0023): the game fills its skin tone palette (SkinTonePalette2016,
+rem 256x512) on the GPU once, then its CPU copies the palette's memory into a table and looks skin colours up
+rem there. Kyty kept GPU-written images on the GPU, so the table held zeros and every face whose skin is
+rem tone-scaled rendered black (eyes, beard and relief intact; mlb_pc found the same on MLB 24). Images of
+rem these sizes are written back to guest memory after each GPU write. Correctness, not tuning: set before
+rem FASTBALLX_KYTY_TUNING=0 skips the rest. Set KYTY_READBACK_SIZES=0 to turn it off. Menu with it on: 59.3 fps,
+rem the same as before (hybrid-run703; a 2 GB RenderDoc replay left open on the 8 GB card had made runs 28-34 fps).
+if not defined KYTY_READBACK_SIZES set "KYTY_READBACK_SIZES=256x512"
 rem Ctrl+F2 cycles a frame-rate cap (30, 35, ... 120 FPS, no limit) even when ASTROHYBRID_FPS_LIMIT
 rem is unset. A cap holds the game's flips to an even cadence; MLB steps its simulation by measured
 rem frame time (Fastball docs/frame-rate.md), so 30 FPS keeps normal game speed. Set

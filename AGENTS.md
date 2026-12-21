@@ -245,6 +245,12 @@ ReBAR on, no `VK_EXT_map_memory_placed`.
   `refs/mlb_pc/src/runtime_mlb.c` and `refs/fastball/runtime/mlb/services.c` for how the MLB engine expects that
   service to answer offline.
 - Graphics: RenderDoc 1.43 (`C:\Users\Ariel Osvaldo\tools\renderdoc-1.43`) with the renderdoc MCP server, and
-  AnyPS5's frame capture/replay tools. Trace a wrong pixel to its draw before changing anything.
+  AnyPS5's frame capture/replay tools. Trace a wrong pixel to its draw before changing anything. The user starts
+  `run-hybrid/renderdoc-hybrid.cmd` and takes the captures (F1, two flips, `run-hybrid/_RenderDoc/`); agents only
+  analyze them. Close RenderDoc and stop the MCP replay before any game run: the replay holds ~2 GB of VRAM, and
+  with it open the game ran at 25-34 fps instead of 59 (port notes 2026-12-21).
+- CPU reads of GPU-made images: Kyty keeps GPU-written images on the GPU, so a table the CPU copies from one reads
+  zeros. `KYTY_READBACK_SIZES` (set in `hybrid-env.cmd`, `256x512` for the skin tone palette) writes images of the
+  listed sizes back to guest memory after each GPU write.
 - Performance claims: same scene, same machine, before and after, with `KYTY_PACE_LOG` summaries (section "Kyty
   hybrid"); give the median and the 95th percentile frame time, not one fps reading.

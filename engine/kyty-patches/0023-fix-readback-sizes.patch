@@ -1,0 +1,184 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index 0007dbc..98e1488 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -404,6 +404,9 @@ private:
+ 	void InvalidateCleanImageProofs(uint64_t address = 0, uint64_t size = UINT64_MAX,
+ 	                                Coherence::Source source = Coherence::Source::Universe);
+ 	void                      TrackImageDownload(ImageId id, Image& image);
++	// Whether a GPU write enrolls this image for the write-back at submit (ProcessDownloadImages):
++	// the readback options, or KYTY_READBACK_SIZES.
++	[[nodiscard]] bool        WantsDownload(const ImageInfo& info) const;
+ 	[[nodiscard]] static bool SameBacking(const ImageInfo& cached, const ImageInfo& requested,
+ 	                                      bool exact_format);
+ 	[[nodiscard]] static BindingType UploadBinding(const Image& image);
+@@ -667,6 +670,15 @@ private:
+ 	uint64_t         m_dcc_decision_effects = 0;
+ 	bool             m_readback_linear_images = false;
+ 	bool             m_readback_tiled_images  = false;
++	// KYTY_READBACK_SIZES=<W>x<H>[,<W>x<H>...] (default none): colour images of these extents are
++	// written back to guest memory after every GPU write, whatever their tiling and size, for
++	// titles whose CPU reads GPU-made tables (MLB The Show: the skin tone palette, 256x512).
++	std::vector<std::pair<uint32_t, uint32_t>> m_readback_sizes;
++	// Each such image's first write-back is logged with its nonzero bytes: addresses seen
++	// (m_lock), and those whose write-back is still to be reported (m_readback_report_mutex).
++	std::unordered_set<uint64_t>               m_readback_sizes_logged;
++	std::mutex                                 m_readback_report_mutex;
++	std::unordered_set<uint64_t>               m_readback_report;
+ 	// Texture streaming (see TextureCache constructor for the environment switches).
+ 	bool             m_partial_upload      = true;
+ 	bool             m_partial_bands       = true;
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index b768b2a..efee630 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -410,6 +410,32 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
+ 	     AliasBytesEnabled() ? "ownership follows written bytes, owned bytes reach the buffer before "
+ 	                           "buffer reads and frees"
+ 	                         : "off (whole-image ownership)");
++	// KYTY_READBACK_SIZES (textureCache.h): "256x512" or "256x512,64x64"; "0" off.
++	if (const auto* sizes = std::getenv("KYTY_READBACK_SIZES");
++	    sizes != nullptr && *sizes != '\0' && std::strcmp(sizes, "0") != 0) {
++		std::string text;
++		for (const char* p = sizes; *p != '\0';) {
++			char*      end    = nullptr;
++			const auto width  = std::strtoul(p, &end, 10);
++			const auto height = end != p && (*end == 'x' || *end == 'X') ? std::strtoul(end + 1, &end, 10) : 0;
++			if (width == 0 || height == 0 || width > 16384 || height > 16384) {
++				std::printf("Image readback sizes (KYTY_READBACK_SIZES=%s): cannot read '%s', ignored from there\n",
++				            sizes, p);
++				break;
++			}
++			m_readback_sizes.emplace_back(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
++			text += (text.empty() ? "" : ", ") + std::to_string(width) + "x" + std::to_string(height);
++			p = *end == ',' ? end + 1 : end;
++			if (*end != ',' && *end != '\0') {
++				break;
++			}
++		}
++		if (!m_readback_sizes.empty()) {
++			std::printf("Image readback sizes (KYTY_READBACK_SIZES): GPU-written colour images of %s are "
++			            "written back to guest memory after each write\n",
++			            text.c_str());
++		}
++	}
+ 	if (const auto* exact = std::getenv("KYTY_IMAGE_EXACT_RANGE_INVALIDATE");
+ 	    exact != nullptr && *exact != '\0' && std::strcmp(exact, "0") != 0) {
+ 		m_exact_range_mode =
+@@ -1945,15 +1971,34 @@ void TextureCache::UntrackImageTail(ImageId id) {
+ 	}
+ }
+ 
+-void TextureCache::TrackImageDownload(ImageId id, Image& image) {
++bool TextureCache::WantsDownload(const ImageInfo& info) const {
+ 	// Small tiled targets are written back too: games read GPU results such as reductions and
+ 	// simulation state from them on the CPU (PPSA04263 keeps the origin of its ocean wave grid
+ 	// in a 1x1 R32G32 target, and its water physics read it to sample the wave heights).
+-	const auto& info   = image.info;
+-	const auto  texels = static_cast<uint64_t>(info.extent.width) * info.extent.height *
+-	                     info.extent.depth * info.resources.layers;
+-	if (!info.data.Empty() && (info.IsTiled() ? m_readback_tiled_images && texels <= SmallTiledReadbackTexels
+-	                                         : m_readback_linear_images)) {
++	const auto texels = static_cast<uint64_t>(info.extent.width) * info.extent.height *
++	                    info.extent.depth * info.resources.layers;
++	if (info.IsTiled() ? m_readback_tiled_images && texels <= SmallTiledReadbackTexels
++	                   : m_readback_linear_images) {
++		return true;
++	}
++	// KYTY_READBACK_SIZES: colour images of the listed extents, any tiling. MLB The Show fills its
++	// skin tone palette (256x512 RGBA8, tiled) on the GPU once, then copies the palette's memory into
++	// a table its CPU code looks skin colours up in: without the write-back the table held zeros and
++	// every face whose skin is tone-scaled rendered black (eyes, beard and relief intact).
++	if (m_readback_sizes.empty() || info.IsDepth() || info.HasStencil() || info.IsBlock()) {
++		return false;
++	}
++	for (const auto& [width, height]: m_readback_sizes) {
++		if (info.extent.width == width && info.extent.height == height) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void TextureCache::TrackImageDownload(ImageId id, Image& image) {
++	const auto& info = image.info;
++	if (!info.data.Empty() && WantsDownload(info)) {
+ 		if (!image.IsGpuModified()) {
+ 			EXIT("TextureCache: cannot enroll a non-GPU-owned image for download\n");
+ 		}
+@@ -5211,16 +5256,9 @@ vk::ImageView TextureCache::WorkerTarget(ImageId id, const ImageDesc& desc, cons
+ 	} else if (AliasAgeByFrames() && !image.alias_owner) {
+ 		stop();
+ 	}
+-	{
+-		// TrackImageDownload's enrollment.
+-		const auto& info   = image.info;
+-		const auto  texels = static_cast<uint64_t>(info.extent.width) * info.extent.height *
+-		                     info.extent.depth * info.resources.layers;
+-		if ((info.IsTiled() ? m_readback_tiled_images && texels <= SmallTiledReadbackTexels
+-		                    : m_readback_linear_images) &&
+-		    !m_download_images.contains(id)) {
+-			stop();
+-		}
++	// TrackImageDownload's enrollment.
++	if (WantsDownload(image.info) && !m_download_images.contains(id)) {
++		stop();
+ 	}
+ 	const auto view = image.FindView(desc.view_info); // a new view stops
+ 	TouchImage(image);                                // deferred
+@@ -6595,6 +6633,23 @@ void TextureCache::NotePendingWritebackCpuWrite(uint64_t address, uint64_t size)
+ 
+ void TextureCache::WriteBackImageBytes(GuestRange range, const uint8_t* data,
+                                        const std::shared_ptr<PendingWriteback>& pending) {
++	if (!m_readback_sizes.empty()) {
++		// KYTY_READBACK_SIZES: the first write-back of an enrolled image (ProcessDownloadImages).
++		bool report = false;
++		{
++			std::scoped_lock lock {m_readback_report_mutex};
++			report = m_readback_report.erase(range.address) != 0;
++		}
++		if (report) {
++			uint64_t nonzero = 0;
++			for (uint64_t i = 0; i < range.size; i++) {
++				nonzero += data[i] != 0 ? 1 : 0;
++			}
++			std::printf("Image readback sizes: 0x%" PRIx64 " written back, %" PRIu64 " of %" PRIu64
++			            " bytes nonzero\n",
++			            range.address, nonzero, range.size);
++		}
++	}
+ 	if (pending == nullptr) {
+ 		LibKernel::Memory::WriteBacking(range.address, data, range.size);
+ 		return;
+@@ -7739,14 +7794,29 @@ void TextureCache::ReportVram() {
+ }
+ 
+ void TextureCache::ProcessDownloadImages() {
+-	if (!m_readback_linear_images && !m_readback_tiled_images) {
++	if (!m_readback_linear_images && !m_readback_tiled_images && m_readback_sizes.empty()) {
+ 		return;
+ 	}
+ 	std::scoped_lock lock {m_lock};
+ 	for (const auto id: m_download_images) {
+ 		const auto owner = m_slot_images.try_get(id);
+ 		if (owner != nullptr && owner->registered && owner->IsGpuModified()) {
+-			(void)DownloadImageMemory(id);
++			const auto info   = owner->info;
++			const auto format = static_cast<uint32_t>(owner->backing.format);
++			const bool ok     = DownloadImageMemory(id);
++			// KYTY_READBACK_SIZES: one line per image (address) at its first write-back, and one when
++			// that write-back has landed (WriteBackImageBytes: how many of its bytes are nonzero).
++			if (!m_readback_sizes.empty() && m_readback_sizes_logged.insert(info.data.address).second) {
++				std::printf("Image readback sizes: %ux%u format %u %s at 0x%" PRIx64 " (%" PRIu64
++				            " bytes) written by the GPU: %s\n",
++				            info.extent.width, info.extent.height, format,
++				            info.IsTiled() ? "tiled" : "linear", info.data.address, info.data.size,
++				            ok ? "write-back recorded" : "no write-back (refused)");
++				if (ok) {
++					std::scoped_lock report {m_readback_report_mutex};
++					m_readback_report.insert(info.data.address);
++				}
++			}
+ 		}
+ 	}
+ 	m_download_images.clear();

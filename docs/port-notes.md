@@ -2,6 +2,44 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-21 – Black faces fixed: the skin tone palette is written back (Kyty 0023); RenderDoc launcher (Kyty 0022)
+
+**Bug:** players' faces rendered black, with eyes, beard and relief intact. Fastball had the same symptom with
+NVN-specific causes. Here the cause was the one mlb_pc found on MLB 24:
+1. The game fills its skin tone palette (`SkinTonePalette2016`, 256x512 RGBA8, tiled) on the GPU once at startup.
+2. Its CPU then copies the palette's guest memory into a table and looks skin colours up there.
+3. Kyty keeps GPU-written images on the GPU. It writes them back only for linear images or tiled ones of 64x64
+   texels or less, and both switches are off in the hybrid, so the CPU's table held zeros.
+
+The user's RenderDoc capture showed the face drawn black in its pass with no 256x512 texture bound anywhere in the
+frame, consistent with a CPU-only reader.
+
+**Fix:** `KYTY_READBACK_SIZES=<W>x<H>[,...]` (`textureCache.cpp`, `WantsDownload`). Colour images of these extents
+are written back to guest memory after each GPU write, whatever their tiling. `hybrid-env.cmd` sets `256x512`
+before the tuning block, so `FASTBALLX_KYTY_TUNING=0` keeps it; `0` turns it off.
+- The first write-back of each image is logged. User run: one image at 0x150d583100, "524288 of 524288 bytes
+  nonzero".
+- The user confirmed the faces are right.
+
+**Cost:** none measured.
+- Menu smoke run with it on and nothing else on the GPU (hybrid-run703, cap-20261221-030313): 59.3 fps, median
+  16.7 ms, p95 17.0, 40 µs a fault.
+- Earlier runs at 25-34 fps (the user's run, run700, run702) all had my RenderDoc replay (`renderdoc-mcp.exe`) open,
+  holding 2,072 MB of the 3060 Ti's 8 GB. Under that pressure faults cost 1.4-3.3 ms instead of 40 µs, and one
+  compute shader (cs 0x8e625f40) took 18.7 ms a dispatch instead of 0.15 ms.
+- **Close RenderDoc captures and stop the MCP replay before any game run.**
+
+**RenderDoc on the hybrid** (`run-hybrid/renderdoc-hybrid.cmd`, Kyty 0022 `KYTY_RENDERDOC=1`):
+- The launcher starts the game under `renderdoccmd capture`. F1 captures two guest flips into `run-hybrid/_RenderDoc/`.
+- It turns sparse texture residency off: with it on, RenderDoc's replay lost the device as the title intro started.
+- RenderDoc's overlay is hidden, and the launcher warns when RivaTuner runs. RTSS's present hook stacked on
+  RenderDoc's layer hung the present thread in `NtDxgkSubmitPresentToHwQueue` (stacks:
+  `work/scratch/rdtest/hang-stacks.txt`).
+- RenderDoc has no `VK_EXT_external_memory_host`, so shared buffers are off under it.
+
+The user's other two captures of that session (`kyty_1797834865650938`, `kyty_1797834888484818`) show separate
+glitches, still to look at.
+
 ## 2026-12-21 – The cloth step runs lane-local (Kyty 0021): 70 -> 61.5 µs a step
 
 cs 0x17052baf (the per-character cloth step) now passes Kyty's lane-local proof (`KYTY_LANE_LOCAL=1`, on): one

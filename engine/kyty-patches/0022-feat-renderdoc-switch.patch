@@ -1,0 +1,31 @@
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index d316de3..0cb7927 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -694,6 +694,12 @@ void RendererThread() {
+ 			options.fullscreen_enabled  = true;
+ 			options.hide_cursor_enabled = true;
+ 		}
++		// KYTY_RENDERDOC=1: bind RenderDoc's in-app API (the game started under renderdoccmd, or an
++		// installed RenderDoc found through the registry); F1 captures two guest flips into
++		// _RenderDoc/ (renderDoc.cpp). Kyty's own --rd switch, which the hybrid has no command line for.
++		if (const char* renderdoc = std::getenv("KYTY_RENDERDOC"); renderdoc != nullptr && renderdoc[0] == '1') {
++			options.renderdoc_enabled = true;
++		}
+ 		if (const char* rumble = std::getenv("ASTROHYBRID_RUMBLE_SCALE"); rumble != nullptr && rumble[0] != '\0') {
+ 			options.controller_vibration_intensity =
+ 			    static_cast<uint32_t>(std::clamp(std::atoi(rumble), 0, 100));
+diff --git a/src/graphics/presentation/renderDoc.cpp b/src/graphics/presentation/renderDoc.cpp
+index ebd7c250..98908d25 100644
+--- a/src/graphics/presentation/renderDoc.cpp
++++ b/src/graphics/presentation/renderDoc.cpp
+@@ -60,6 +60,9 @@ static bool BindRenderDocApi(void* module) {
+ 
+ 	g_api = static_cast<RENDERDOC_API_1_6_0*>(api);
+ 	g_api->SetCaptureKeys(nullptr, 0);
++	// No overlay: RenderDoc draws it in every present, on top of other present hooks (FastballX:
++	// a present under RenderDoc + RivaTuner never returned). Captures are logged on stdout instead.
++	g_api->MaskOverlayBits(eRENDERDOC_Overlay_None, eRENDERDOC_Overlay_None);
+ 	g_api->UnloadCrashHandler();
+ 	CaptureStatus("API 1.6.0 bound");
+ 	return true;

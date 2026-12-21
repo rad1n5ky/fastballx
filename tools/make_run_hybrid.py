@@ -17,6 +17,7 @@ run/ stays the working AnyPS5 layout and is only read. run-hybrid/ gets:
   play-hybrid.cmd                  copy of tools/play-hybrid.cmd when missing (the player's launcher)
   profile-hybrid.cmd               copy of tools/profile-hybrid.cmd (opt-in profiling launcher)
   profile-run.cmd                  copy of tools/profile-run.cmd (whole-run hitch profile, tools/run_report.py)
+  renderdoc-hybrid.cmd             copy of tools/renderdoc-hybrid.cmd (the game under RenderDoc, F1 captures)
   hybrid-env.cmd                   copy of tools/hybrid-env.cmd (both launchers' switches and tuning)
   kyty-preset.cmd                  generated from refs/kyty-int21/tools/u59-preset.json, Kyty's release
                                    settings ("if not defined" each, so the launchers' values win)
@@ -172,6 +173,7 @@ def main():
         copy(ROOT / "tools" / "play-hybrid.cmd", OUT / "play-hybrid.cmd")
     copy(ROOT / "tools" / "profile-hybrid.cmd", OUT / "profile-hybrid.cmd")
     copy(ROOT / "tools" / "profile-run.cmd", OUT / "profile-run.cmd")
+    copy(ROOT / "tools" / "renderdoc-hybrid.cmd", OUT / "renderdoc-hybrid.cmd")
     copy(ROOT / "tools" / "hybrid-env.cmd", OUT / "hybrid-env.cmd")
     preset_count = write_preset(OUT / "kyty-preset.cmd")
     rows = [re.match(r'KYTY_GPU_NID\(\d+, "([^"]+)", "([^"]+)"', line) for line in NIDS.read_text(encoding="utf-8").splitlines()]
