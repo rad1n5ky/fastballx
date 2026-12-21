@@ -1,0 +1,530 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 2d6a5289..c5bfc9cf 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -1847,11 +1847,15 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 			// KYTY_DRAW_PREP_WORKERS, default 6) and the command processor (inline preparation,
+ 			// stealing). Split among all MaxSegments, a 64 MiB ring left 40 MiB unused while the
+ 			// six workers' segments ran full (texel-read copies, KYTY_TEXEL_READ_MEMO).
+-			// KYTY_COMMIT_WORKERS=1: plus the commit threads (KYTY_COMMIT_WORKER_THREADS, default 3).
+-			const auto commit_threads =
+-			    CommitWorker::GetMode() == CommitWorker::Mode::On
+-			        ? std::clamp<uint64_t>(ParseEnvU64("KYTY_COMMIT_WORKER_THREADS", 3), 1, 15)
+-			        : 0;
++			// KYTY_COMMIT_WORKERS=1: plus the commit threads (KYTY_COMMIT_WORKER_THREADS, default 3),
++			// or with KYTY_COMMIT_ON_PREP=1 a commit segment per draw-prep worker
++			// (WorkerStreamRing::SetCommitRole).
++			const char* on_prep        = std::getenv("KYTY_COMMIT_ON_PREP");
++			const auto  commit_threads =
++			    CommitWorker::GetMode() != CommitWorker::Mode::On ? 0
++			    : on_prep != nullptr && on_prep[0] == '1'
++			        ? std::clamp<uint64_t>(ParseEnvU64("KYTY_DRAW_PREP_WORKERS", 6), 1, 32)
++			        : std::clamp<uint64_t>(ParseEnvU64("KYTY_COMMIT_WORKER_THREADS", 3), 1, 15);
+ 			const auto segments = static_cast<uint32_t>(std::min<uint64_t>(
+ 			    std::clamp<uint64_t>(ParseEnvU64("KYTY_DRAW_PREP_WORKERS", 6), 1, 32) + 1 + commit_threads,
+ 			    WorkerStreamRing::MaxSegments));
+diff --git a/src/graphics/host_gpu/renderer/cache/workerStream.cpp b/src/graphics/host_gpu/renderer/cache/workerStream.cpp
+index 64b526ad..abe44f77 100644
+--- a/src/graphics/host_gpu/renderer/cache/workerStream.cpp
++++ b/src/graphics/host_gpu/renderer/cache/workerStream.cpp
+@@ -40,18 +40,28 @@ WorkerStreamRing::WorkerStreamRing(std::span<uint8_t> memory, uint64_t alignment
+ 	}
+ }
+ 
++namespace {
++thread_local bool t_commit_role = false;
++} // namespace
++
++void WorkerStreamRing::SetCommitRole(bool on) noexcept {
++	t_commit_role = on;
++}
++
+ uint8_t WorkerStreamRing::ThreadSegment() noexcept {
+ 	struct Assigned {
+ 		const WorkerStreamRing* ring    = nullptr;
+ 		uint8_t                 segment = NoSegment;
+ 	};
+-	thread_local Assigned t_assigned;
+-	if (t_assigned.ring != this) {
+-		const auto next     = m_next_segment.fetch_add(1, std::memory_order_relaxed);
+-		t_assigned.ring    = this;
+-		t_assigned.segment = next < m_segment_count ? static_cast<uint8_t>(next) : NoSegment;
+-	}
+-	return t_assigned.segment;
++	// [0]: the thread's own segment; [1]: its segment while it commits a phase's chunk.
++	thread_local Assigned t_assigned[2];
++	auto& assigned = t_assigned[t_commit_role ? 1 : 0];
++	if (assigned.ring != this) {
++		const auto next  = m_next_segment.fetch_add(1, std::memory_order_relaxed);
++		assigned.ring    = this;
++		assigned.segment = next < m_segment_count ? static_cast<uint8_t>(next) : NoSegment;
++	}
++	return assigned.segment;
+ }
+ 
+ bool WorkerStreamRing::Copy(BindingProbe& probe, ReadFunc read) noexcept {
+diff --git a/src/graphics/host_gpu/renderer/cache/workerStream.h b/src/graphics/host_gpu/renderer/cache/workerStream.h
+index 7cd61152..496bab18 100644
+--- a/src/graphics/host_gpu/renderer/cache/workerStream.h
++++ b/src/graphics/host_gpu/renderer/cache/workerStream.h
+@@ -90,6 +90,11 @@ public:
+ 
+ 	[[nodiscard]] uint64_t SegmentSize() const noexcept { return m_segment_size; }
+ 
++	// This thread commits a phase's chunk (KYTY_COMMIT_ON_PREP: a draw-prep thread): it uses a second
++	// segment while set. A draw-prep thread's own segment has the command processor as consumer
++	// (Take); a commit's copies are consumed by the thread itself (Put), so the two never share one.
++	static void SetCommitRole(bool on) noexcept;
++
+ 	struct Totals {
+ 		std::atomic<uint64_t> copies {0};
+ 		std::atomic<uint64_t> bytes {0};
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index 0e0e45ac..6da2163f 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -1551,6 +1551,70 @@ struct Engine::Workers {
+ 		Phases::End(Phases::Phase::Complete);
+ 	}
+ 
++	// KYTY_COMMIT_ON_PREP=1 (with KYTY_COMMIT_WORKERS=1): a commit phase's chunks, posted by the
++	// command processor and claimed in order by any thread (Engine::CommitPhase), so the draw-prep
++	// threads, which spin for work anyway, commit them instead of separate commit threads.
++	struct PhaseBoard {
++		// generation (bits 16+) | task count (bits 8-15) | next task to claim (bits 0-7)
++		alignas(64) std::atomic<uint64_t> word {0};
++		alignas(64) std::atomic<uint32_t> remaining {0}; // posted tasks not finished or closed
++		const std::function<void(uint32_t)>* task = nullptr;
++
++		[[nodiscard]] bool Pending() const noexcept {
++			const auto w = word.load(std::memory_order_relaxed);
++			return (w & 0xffu) < ((w >> 8u) & 0xffu);
++		}
++		// Any thread: runs the next task of the posted phase, if one is left.
++		bool TryRun() {
++			auto w = word.load(std::memory_order_acquire);
++			for (;;) {
++				const auto next  = static_cast<uint32_t>(w & 0xffu);
++				const auto count = static_cast<uint32_t>((w >> 8u) & 0xffu);
++				if (next >= count) {
++					return false;
++				}
++				// A stale word (an older phase) fails the exchange: claims never cross phases.
++				if (word.compare_exchange_weak(w, w + 1u, std::memory_order_acq_rel,
++				                               std::memory_order_acquire)) {
++					(*task)(next);
++					remaining.fetch_sub(1, std::memory_order_acq_rel);
++					return true;
++				}
++			}
++		}
++		// Command processor: posts `count` tasks (at most 255), after `work` is set up.
++		void Post(uint32_t count, const std::function<void(uint32_t)>& work) {
++			task = &work;
++			remaining.store(count, std::memory_order_relaxed);
++			const auto generation = (word.load(std::memory_order_relaxed) >> 16u) + 1u;
++			word.store((generation << 16u) | (uint64_t {count} << 8u), std::memory_order_seq_cst);
++		}
++		// Command processor: no further claims. Returns the first task nobody claimed (the count
++		// when all were), then waits for the claimed ones to finish.
++		uint32_t Close() {
++			auto     w     = word.load(std::memory_order_acquire);
++			uint32_t first = 0;
++			for (;;) {
++				const auto next  = static_cast<uint32_t>(w & 0xffu);
++				const auto count = static_cast<uint32_t>((w >> 8u) & 0xffu);
++				if (next >= count) {
++					first = count;
++					break;
++				}
++				if (word.compare_exchange_weak(w, (w & ~uint64_t {0xffu}) | count, std::memory_order_acq_rel,
++				                               std::memory_order_acquire)) {
++					remaining.fetch_sub(count - next, std::memory_order_acq_rel);
++					first = next;
++					break;
++				}
++			}
++			while (remaining.load(std::memory_order_acquire) != 0) {
++				_mm_pause();
++			}
++			return first;
++		}
++	};
++
+ 	void Run(uint32_t index) {
+ 		char name[32];
+ 		std::snprintf(name, sizeof(name), "DrawPrep#%u", index + 1u);
+@@ -1567,9 +1631,12 @@ struct Engine::Workers {
+ 				    Common::SamplePlacement(Common::ThreadRole::Host);
+ 			    }
+ 		    },
+-		    [] { Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepColdWakes); });
++		    [] { Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepColdWakes); },
++		    [this] { return board.Pending() && board.TryRun(); }, [this] { return board.Pending(); });
+ 	}
+ 
++	PhaseBoard               board;
++
+ 	PipelineCache&           pipeline_cache;
+ 	BindingPlanContext       plan_context; // set by the engine before the first Submit
+ 	Window<Slot>             window;
+@@ -2406,6 +2473,7 @@ struct PhaseTotals {
+ 	std::atomic<uint64_t> kept {0};     // committed by phases
+ 	std::atomic<uint64_t> empty {0};    // phases whose first draw stopped
+ 	std::atomic<uint64_t> chunks {0};
++	std::atomic<uint64_t> cancelled {0}; // KYTY_COMMIT_ON_PREP: chunks no thread claimed in time
+ 	std::atomic<uint64_t> phase_ns {0}; // CP time inside phases
+ 	// Where it goes: before the chunks start, the chunks (until the last ends), after them.
+ 	std::atomic<uint64_t> setup_ns {0};
+@@ -2478,15 +2546,16 @@ void PrintPhaseSummary() {
+ 	const auto offered = g_phase_totals.offered.exchange(0, std::memory_order_relaxed);
+ 	const auto kept    = g_phase_totals.kept.exchange(0, std::memory_order_relaxed);
+ 	const auto empty   = g_phase_totals.empty.exchange(0, std::memory_order_relaxed);
+-	const auto chunks  = g_phase_totals.chunks.exchange(0, std::memory_order_relaxed);
+-	const auto ns      = g_phase_totals.phase_ns.exchange(0, std::memory_order_relaxed);
++	const auto chunks    = g_phase_totals.chunks.exchange(0, std::memory_order_relaxed);
++	const auto cancelled = g_phase_totals.cancelled.exchange(0, std::memory_order_relaxed);
++	const auto ns        = g_phase_totals.phase_ns.exchange(0, std::memory_order_relaxed);
+ 	const auto us_per  = [](std::atomic<uint64_t>& value, uint64_t count) {
+         const auto total = value.exchange(0, std::memory_order_relaxed);
+         return count != 0 ? static_cast<double>(total) / 1000.0 / static_cast<double>(count) : 0.0;
+ 	};
+-	std::printf("CommitPhases: %" PRIu64 " phases (%" PRIu64 " chunks, %" PRIu64
++	std::printf("CommitPhases: %" PRIu64 " phases (%" PRIu64 " chunks, %" PRIu64 " unclaimed, %" PRIu64
+ 	            " empty), %" PRIu64 " draws offered, %" PRIu64 " committed (%.1f a phase, %.2f us a draw)\n",
+-	            phases, chunks, empty, offered, kept,
++	            phases, chunks, cancelled, empty, offered, kept,
+ 	            phases != 0 ? static_cast<double>(kept) / static_cast<double>(phases) : 0.0,
+ 	            kept != 0 ? static_cast<double>(ns) / 1000.0 / static_cast<double>(kept) : 0.0);
+ 	std::printf("CommitPhases: a phase %.1f us: setup %.1f, chunks %.1f, apply %.1f | a chunk: wake %.1f us, "
+@@ -2624,6 +2693,21 @@ bool HolesEnabled() {
+ 	return enabled;
+ }
+ 
++// KYTY_COMMIT_ON_PREP=1 (with KYTY_COMMIT_WORKERS=1; off by default): the phase's chunks run on the
++// draw-prep threads (Engine::Workers::PhaseBoard) instead of separate commit threads.
++bool OnPrepEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_COMMIT_ON_PREP");
++		const bool  on    = value != nullptr && value[0] == '1';
++		if (on) {
++			std::printf("CommitPhases: chunks on the draw-prep threads (KYTY_COMMIT_ON_PREP=1)\n");
++			std::fflush(stdout);
++		}
++		return on;
++	}();
++	return enabled;
++}
++
+ // The changes a hole may make with the fragments behind it still spliced: lookups and creations
+ // those fragments did not use (a worker draw that needed one stopped there), and uploads of
+ // CPU-dirty buffer pages (a worker draw that read such a page stopped there). Anything else (image
+@@ -2685,6 +2769,137 @@ void PrintHoleSummary() {
+ 	t = {};
+ }
+ 
++// KYTY_CP_WATCH_CENSUS=1 (diagnostic, off by default): every draw the command processor commits
++// normally (not a hole, not in worker mode) is watched, and its shared-state changes are counted
++// (docs/parallel-commit.md, "Step 3.3"). It says which changes a command processor committing its
++// share of a phase normally, while workers commit the draws behind it, would make under them.
++// Classes: none; light (memo record, stream ring, LRU touch only); hole-safe (HoleSafeChanges);
++// unsafe (anything else). Runs: consecutive census draws with no sync-epoch advance between them,
++// ended by an unsafe draw or an advance. Every 10 s a "WatchCensus" line. One branch a draw when off.
++bool WatchCensusEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_CP_WATCH_CENSUS");
++		return value != nullptr && value[0] == '1';
++	}();
++	return enabled;
++}
++
++constexpr uint64_t WatchLightChanges = [] {
++	using R = CommitWorker::Reason;
++	uint64_t mask = 0;
++	for (const auto reason: {R::MemoRecord, R::StreamRing, R::LruTouch}) {
++		mask |= uint64_t {1} << static_cast<uint32_t>(reason);
++	}
++	return mask;
++}();
++
++struct WatchCensusTotals {
++	static constexpr uint32_t Classes = 4; // none, light, hole-safe, unsafe
++	static constexpr uint32_t Runs    = 5; // run length < 4, < 8, < 16, < 32, more
++	uint64_t draws = 0;
++	std::array<uint64_t, Classes> count {};
++	std::array<uint64_t, Classes> ns {};
++	std::array<uint64_t, static_cast<size_t>(CommitWorker::Reason::Count)> changes {};
++	std::array<uint64_t, static_cast<size_t>(CommitWorker::Reason::Count)> unsafe_only {};
++	std::array<uint64_t, Runs> run_draws {}; // safe draws by the length of the run they ended in
++	uint64_t runs         = 0;
++	uint64_t run_by_epoch = 0; // runs ended by a sync-epoch advance (the others by an unsafe draw)
++	uint64_t run_length   = 0; // the current run
++	uint64_t run_epoch    = 0;
++};
++WatchCensusTotals g_watch_census;
++
++void EndWatchRun(bool by_epoch) {
++	auto& c = g_watch_census;
++	if (c.run_length == 0) {
++		return;
++	}
++	const auto n      = c.run_length;
++	const auto bucket = n < 4 ? 0u : n < 8 ? 1u : n < 16 ? 2u : n < 32 ? 3u : 4u;
++	c.run_draws[bucket] += n;
++	c.runs++;
++	c.run_by_epoch += by_epoch ? 1u : 0u;
++	c.run_length = 0;
++}
++
++void PrintWatchCensus() {
++	static uint64_t last_ns = 0;
++	const auto      now     = PhaseNow();
++	if (last_ns == 0) {
++		last_ns = now;
++		return;
++	}
++	if (now - last_ns < 10'000'000'000ull) {
++		return;
++	}
++	last_ns         = now;
++	auto&      c    = g_watch_census;
++	const auto pct  = [](uint64_t part, uint64_t whole) {
++        return whole != 0 ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0;
++	};
++	const auto us   = [](uint64_t ns, uint64_t n) {
++        return n != 0 ? static_cast<double>(ns) / 1000.0 / static_cast<double>(n) : 0.0;
++	};
++	constexpr const char* names[WatchCensusTotals::Classes] = {"none", "light", "hole-safe", "unsafe"};
++	std::printf("WatchCensus: %" PRIu64 " draws |", c.draws);
++	for (uint32_t k = 0; k < WatchCensusTotals::Classes; k++) {
++		std::printf(" %s %.1f%% (%.2f us)", names[k], pct(c.count[k], c.draws), us(c.ns[k], c.count[k]));
++	}
++	std::printf(" | safe draws by run length <4/<8/<16/<32/more:");
++	for (uint32_t b = 0; b < WatchCensusTotals::Runs; b++) {
++		std::printf(" %.1f%%", pct(c.run_draws[b], c.draws));
++	}
++	std::printf(" (%" PRIu64 " runs, %.1f%% ended by an epoch advance) | changes (only unsafe one):", c.runs,
++	            pct(c.run_by_epoch, c.runs));
++	for (uint32_t r = 0; r < static_cast<uint32_t>(CommitWorker::Reason::Count); r++) {
++		if (c.changes[r] != 0) {
++			std::printf(" %s%s %.1f%% (%.1f%%)", CommitWorker::ReasonName(static_cast<CommitWorker::Reason>(r)),
++			            (HoleSafeChanges & (uint64_t {1} << r)) != 0 ? "" : "*", pct(c.changes[r], c.draws),
++			            pct(c.unsafe_only[r], c.draws));
++		}
++	}
++	std::printf("\n");
++	std::fflush(stdout);
++	const auto run_length = c.run_length;
++	const auto run_epoch  = c.run_epoch;
++	c                     = {};
++	c.run_length          = run_length;
++	c.run_epoch           = run_epoch;
++}
++
++// A census draw's changes and commit time.
++void NoteWatchCensus(uint64_t changes, uint64_t ns) {
++	auto& c = g_watch_census;
++	c.draws++;
++	const auto epoch = SyncEpoch::Current();
++	if (c.run_length != 0 && epoch != c.run_epoch) {
++		EndWatchRun(true);
++	}
++	c.run_epoch = epoch;
++	const uint32_t k = changes == 0                          ? 0u
++	                   : (changes & ~WatchLightChanges) == 0 ? 1u
++	                   : (changes & ~HoleSafeChanges) == 0   ? 2u
++	                                                         : 3u;
++	c.count[k]++;
++	c.ns[k] += ns;
++	const uint64_t unsafe = changes & ~HoleSafeChanges;
++	for (uint32_t r = 0; r < static_cast<uint32_t>(CommitWorker::Reason::Count); r++) {
++		const auto bit = uint64_t {1} << r;
++		if ((changes & bit) != 0) {
++			c.changes[r]++;
++			if (unsafe == bit) {
++				c.unsafe_only[r]++;
++			}
++		}
++	}
++	if (k == 3) {
++		EndWatchRun(false);
++	} else {
++		c.run_length++;
++	}
++	PrintWatchCensus();
++}
++
+ } // namespace
+ 
+ bool Engine::CommitHole(Slot& slot, uint64_t submit_id) {
+@@ -2738,8 +2953,14 @@ void Engine::RunChunk(WorkerCommit& worker, ChunkRun& run, const CommandBuffer&
+                       RenderExecutor& main_executor, CommandRecorder& recorder) {
+ 	run.start_ns         = PhaseNow();
+ 	const bool cp_thread = GuestGpu::IsGpuThread();
++	// A draw-prep thread (KYTY_COMMIT_ON_PREP) commits as a commit thread does: not marked as a
++	// preparation worker (which must never reach the scheduler), with its commit segment of the
++	// worker ring.
++	const bool prep_thread = t_worker_thread;
+ 	if (!cp_thread) {
+ 		GuestGpu::SetCommitWorkerThread(true);
++		t_worker_thread = false;
++		WorkerStreamRing::SetCommitRole(true);
+ 	}
+ 	auto&      executor = *worker.executor;
+ 	auto&      buffer   = *worker.buffer;
+@@ -2874,6 +3095,8 @@ void Engine::RunChunk(WorkerCommit& worker, ChunkRun& run, const CommandBuffer&
+ 	worker.encoder->Retarget(nullptr);
+ 	if (!cp_thread) {
+ 		GuestGpu::SetCommitWorkerThread(false);
++		t_worker_thread = prep_thread;
++		WorkerStreamRing::SetCommitRole(false);
+ 	}
+ 	run.end_ns = PhaseNow();
+ }
+@@ -2905,7 +3128,8 @@ uint32_t Engine::CommitPhase(uint64_t first, uint32_t count, uint64_t submit_id)
+ 	if (recorder == nullptr) {
+ 		return 0;
+ 	}
+-	if (m_commit_pool == nullptr) {
++	const bool on_prep = OnPrepEnabled();
++	if (!on_prep && m_commit_pool == nullptr) {
+ 		m_commit_pool = std::make_unique<CommitPool>(PhaseThreads());
+ 	}
+ 	const auto start = std::chrono::steady_clock::now();
+@@ -2920,8 +3144,9 @@ uint32_t Engine::CommitPhase(uint64_t first, uint32_t count, uint64_t submit_id)
+ 		slot.submit_id = submit_id;
+ 		slots[i]       = &slot;
+ 	}
+-	const uint32_t threads = 1u + m_commit_pool->Size();
+-	const uint32_t chunk   = std::max(PhaseMinChunk(), (ready + threads - 1u) / threads);
++	const uint32_t threads =
++	    1u + (on_prep ? static_cast<uint32_t>(m_workers->threads.size()) : m_commit_pool->Size());
++	const uint32_t chunk = std::max(PhaseMinChunk(), (ready + threads - 1u) / threads);
+ 	const uint32_t chunks  = (ready + chunk - 1u) / chunk;
+ 	std::array<ChunkRun, 16> runs;
+ 	for (uint32_t c = 0; c < chunks; c++) {
+@@ -2936,7 +3161,23 @@ uint32_t Engine::CommitPhase(uint64_t first, uint32_t count, uint64_t submit_id)
+ 		RunChunk(*m_commit_workers[c], runs[c], main, executor, *recorder);
+ 	};
+ 	const auto run_start = PhaseNow();
+-	m_commit_pool->Run(chunks, work);
++	if (on_prep) {
++		// The draw-prep threads claim chunks in order while this thread commits one. Chunks nobody
++		// claimed by then are not committed by the phase: the phase ends before them, and their
++		// draws stay in the window for the normal commits.
++		auto& board = m_workers->board;
++		board.Post(chunks, work);
++		m_workers->gate.WakeHot();
++		(void)board.TryRun();
++		const uint32_t claimed = board.Close();
++		for (uint32_t c = claimed; c < chunks; c++) {
++			runs[c].stopped = true;
++			recorder->ReturnWorkerFragment(*runs[c].fragment);
++		}
++		g_phase_totals.cancelled.fetch_add(chunks - claimed, std::memory_order_relaxed);
++	} else {
++		m_commit_pool->Run(chunks, work);
++	}
+ 	const auto run_end = PhaseNow();
+ 	{
+ 		uint64_t wake = 0, chunk_work = 0, draws = 0;
+@@ -3103,11 +3344,24 @@ void Engine::Commit(Slot& slot) {
+ 	executor.m_in_engine_commit = true;
+ 	CommitStats::StepMark(CommitStats::Step::BindRegs);
+ 	CommitStats::StepMark(CommitStats::Step::Calib);
++	// KYTY_CP_WATCH_CENSUS: this normal commit watched (not a hole's, already watched).
++	std::optional<CommitWorker::Watch> census_watch;
++	uint64_t                           census_start = 0;
++	if (WatchCensusEnabled() && !m_in_hole && !CommitWorker::Watching() && !CommitWorker::Active())
++	    [[unlikely]] {
++		census_watch.emplace();
++		census_start = PhaseNow();
++	}
+ 	if (slot.kind == DrawKind::Index) {
+ 		executor.DrawIndex(slot.submit_id, scheduler.Current(), slot.index_args);
+ 	} else {
+ 		executor.DrawAuto(slot.submit_id, scheduler.Current(), slot.auto_args);
+ 	}
++	if (census_watch.has_value()) [[unlikely]] {
++		const auto census_ns = PhaseNow() - census_start;
++		NoteWatchCensus(CommitWorker::Watch::Changes(), census_ns);
++		census_watch.reset();
++	}
+ 	executor.m_in_engine_commit = false;
+ 	executor.m_run_key          = 0;
+ 	executor.m_run_targets_key  = 0;
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/workerGate.h b/src/graphics/host_gpu/renderer/drawPrep/workerGate.h
+index f6f611ff..b2ab32b1 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/workerGate.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/workerGate.h
+@@ -141,6 +141,16 @@ public:
+ 		m_cold_wake_pending.store(false, std::memory_order_release);
+ 	}
+ 
++	// Side work posted (KYTY_COMMIT_ON_PREP), after the post's seq_cst store: wakes parked hot
++	// workers, whose park predicate re-checks the post. Cold workers are not woken: only spinning
++	// ones take part.
++	void WakeHot() noexcept {
++		if (m_hot_sleepers.load(std::memory_order_seq_cst) != 0) {
++			m_hot_signal.fetch_add(1, std::memory_order_seq_cst);
++			m_hot_signal.notify_all();
++		}
++	}
++
+ 	// Shutdown: after `stop` is set.
+ 	void WakeAll() noexcept {
+ 		m_hot_signal.fetch_add(1, std::memory_order_seq_cst);
+@@ -205,15 +215,23 @@ inline void WorkerRelax() noexcept {
+ // One preparation worker (Engine::Workers::Run; the unit tests run the same loop). `prepare` gets
+ // each claimed slot and its sequence number and must complete it; `on_cold_wake` is called after
+ // this worker woke a cold one. Workers look at the clock only every 256 idle spins.
+-template <typename WindowT, typename Prepare, typename OnColdWake>
++// `side_work` (KYTY_COMMIT_ON_PREP: a commit phase's chunks) runs before each claim and returns
++// true when it did something; `side_pending` says side work is waiting, so a worker does not park
++// past it (the poster wakes parked hot workers after its seq_cst post).
++template <typename WindowT, typename Prepare, typename OnColdWake, typename SideWork, typename SidePending>
+ void RunPreparationWorker(WorkerGate& gate, WindowT& window, uint32_t index, uint64_t hot_spin_ns,
+                           uint64_t cold_spin_ns, const std::atomic<bool>& stop, Prepare&& prepare,
+-                          OnColdWake&& on_cold_wake) {
++                          OnColdWake&& on_cold_wake, SideWork&& side_work, SidePending&& side_pending) {
+ 	const bool hot        = gate.Hot(index);
+ 	const auto spin_limit = hot ? hot_spin_ns : cold_spin_ns;
+ 	auto       idle_start = spin_limit != 0 ? WorkerNowNs() : uint64_t {0};
+ 	uint32_t   spins      = 0;
+ 	while (!stop.load(std::memory_order_acquire)) {
++		if (side_work()) {
++			idle_start = spin_limit != 0 ? WorkerNowNs() : uint64_t {0};
++			spins      = 0;
++			continue;
++		}
+ 		uint64_t seq = 0;
+ 		if (auto* slot = window.TryClaim(seq); slot != nullptr) {
+ 			if (gate.HasCold() && gate.MaybeWakeCold(window.Unclaimed())) {
+@@ -231,15 +249,24 @@ void RunPreparationWorker(WorkerGate& gate, WindowT& window, uint32_t index, uin
+ 			}
+ 		}
+ 		if (hot) {
+-			gate.ParkHot([&window] { return window.HasClaimable(); }, stop);
++			gate.ParkHot([&window, &side_pending] { return side_pending() || window.HasClaimable(); }, stop);
+ 		} else {
+-			gate.ParkCold([&window, &gate] { return window.Unclaimed() >= gate.WakeBacklog(); },
+-			              stop);
++			gate.ParkCold([&window, &gate, &side_pending] {
++				return side_pending() || window.Unclaimed() >= gate.WakeBacklog();
++			}, stop);
+ 		}
+ 		idle_start = spin_limit != 0 ? WorkerNowNs() : uint64_t {0};
+ 	}
+ }
+ 
++template <typename WindowT, typename Prepare, typename OnColdWake>
++void RunPreparationWorker(WorkerGate& gate, WindowT& window, uint32_t index, uint64_t hot_spin_ns,
++                          uint64_t cold_spin_ns, const std::atomic<bool>& stop, Prepare&& prepare,
++                          OnColdWake&& on_cold_wake) {
++	RunPreparationWorker(gate, window, index, hot_spin_ns, cold_spin_ns, stop, prepare, on_cold_wake,
++	                     [] { return false; }, [] { return false; });
++}
++
+ // When the producer steals (KYTY_DRAW_PREP_STEAL, KYTY_DRAW_PREP_STEAL_AFTER_US). A stolen
+ // preparation that outlasts the head delays the head's commit, and every commit after it, so the
+ // producer steals only while the head is likely to take long and the workers are behind.

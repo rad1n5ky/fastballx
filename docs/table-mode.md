@@ -320,6 +320,53 @@ check 1.25, commit binding 0.98, programs 0.45, vertex/index 0.69, acquisition 0
 Open: the wide shot, where draw runs continued 37 % of the draws (cap-20261209-130150). If it loses there, the fix
 is a record that keeps the image set entries and their state counters instead of per-member marks.
 
+## Wide-shot census with tables, draw reads, runs off (2026-12-12)
+
+Player's wide shot on the census DLL (`tools/build_kyty_variant.cmd census`, current queue 0001-0006 + 0007 off),
+`KYTY_CP_COMMIT_STATS=steps`, `KYTY_CP_GAP_STATS=1`, F12 capture cap-20261212-022631; evidence in
+`work/scratch/census-wide-20261212` (logs, capture, DLL + PDB, `cp-profile.txt`, `cp-focus-*.txt`). Census timing
+inflates every number (MakeCommitShape 5.7 %, CommitStats ~5 %, XXH3 1.7 % of CP samples are its own); scale by
+about 0.75 for the release DLL. `py -3 -I tools/commit_steps.py <stdout.log> --min-draws 1500` (the six blocks with
+1,580 draws a frame):
+
+| Draw kind (runs off) | Draws a frame | µs a draw | ms a frame |
+|---|---:|---:|---:|
+| pipeline change | 897 | 6.58 | 5.91 |
+| structure change | 193 | 7.17 | 1.38 |
+| instance | 161 | 8.75 | 1.41 |
+| shape-equal, no run (runmiss) | 293 | 4.30 | 1.26 |
+| dynamic | 35 | 3.91 | 0.14 |
+
+Draw commit 10.09 ms a frame (capture: CP wall 23.4 ms median, commit 12.9, all dispatch phases 6.6). By subsystem:
+buffers 2.90, textures/images 1.42, render targets 1.32, descriptors 1.08, vertex/index 0.99, target resolution
+("draw runs" group: with runs off `markbindings` is `DrawRunTargets`, `runcandidate` the programs tail) 0.87,
+setup 0.70, certificate 0.47, draw command 0.19, pipeline 0.16. Largest steps: `rbbindings` 1.90, `prepstages` 1.32,
+`acquire` 0.92, `vertexacquire` 0.60, `markbindings` 0.44, `findbuffers` 0.44.
+
+A pipeline-change draw (7.05 µs, block 14): buffers 1.64 (7.4 memo hits 0.40, 4.3 stream copies 0.79, signatures
+0.10), image preparation 1.26 (11 textures from a current image set 1.07, 6.5 samplers), binding commit 1.08
+(descriptor build 0.30, member transitions 0.25), vertex/index 0.55, acquisition 0.49 (depth 0.26, colour 0.15),
+programs 0.41, emission 0.33, FindBuffers 0.31, setup 0.30, target resolution 0.27. Items: 1.47 targets a draw are
+the previous draw's (`target-repeat`), 0.05 looked up; image sets: 93 % of stage preparations are the current set
+(515k of 552k in 10 s), slow paths 2 %.
+
+Profile with line tables, `PrepareGraphicsBindings` 13 % of CP samples: `RebindBuffers` 78 % of it
+(`ObtainReadBindingMemo` 12.5, `UploadShaderData` 8.6, memcpy 6.7, `NativeStorageBuffer` 5.1, `CopyStreamRead`
+3.6), `FindBuffers` 11.5 %. `PrepareBindings` (images) 4.5 %: the set hit path itself (word compare, per-member
+serial check, `MarkImageBound`, touches), `ResolveTexture` 17 % of it for the slow 7 %.
+
+What is removable (release estimates):
+
+- **Repeated targets: ~0.8-1.0 ms.** Target resolution plus acquisition (~0.8 µs a draw) are redone for targets
+  that are the previous draw's. `KYTY_DRAW_RUN_ACQUIRE`/`_TARGETS` skip them only inside draw runs, which are off.
+- **Image-set hit path: ~0.5-0.7 ms.** Already O(members) on dense records (~90 ns a texture, memory latency);
+  the members' serial check, marks and transitions are repeated for every draw of a set that did not change.
+- **Buffers: ~0.3-0.5 ms.** Stream copies (4.3 a draw) are CPU-written constants and needed; batching them
+  (patch 0007) stayed within run-to-run spread; what remains is memo-hit overhead and FindBuffers.
+
+Together ~2 ms a frame. Draw commit alone cannot take the CP (about 20.3 ms in the release wide shot) under
+16.67 ms; the other large block is dispatch grouping's hazard index (`disp.other` 4-5 ms, FINDINGS.md).
+
 ## Risks
 
 - **Shader cache:** table variants are new SPIR-V; the first start after each stage recompiles them (the

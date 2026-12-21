@@ -68,7 +68,7 @@ do not.
 | Path | What | Tracked |
 |---|---|---|
 | `PPSA30630/` | The user's dump (`PPSA30630-app/`: `eboot.bin`, `sce_module/`, `sce_sys/`, `PS5/`, `PS4/`, `CROSS/`, `BOOT/`, `FLUX/`) | no |
-| `refs/` | Reference checkouts: AnyPS5, Regaliant, DemonsSoulsPC, pcportastrobot, fastball, mlb_pc, VIctory-xmem (UMA pager on patched RADV), larp (LarpCity, Xbox Series layer on D3D12: write announcements from engine hooks, `docs/command-processor-rework.md`), KytyPS5-chenxiao07 (DemonsSoulsPC's engine; read `.claude/skills/ps5-emu-optimization/references/general.md` for measured wins and dead ends before any memory or GPU work) | no |
+| `refs/` | Reference checkouts: AnyPS5, Regaliant, DemonsSoulsPC, pcportastrobot, fastball, mlb_pc, VIctory-xmem (UMA pager on patched RADV), larp (LarpCity, Xbox Series layer on D3D12: write announcements from engine hooks, `docs/command-processor-rework.md`), KytyPS5-chenxiao07 (DemonsSoulsPC's engine; read `.claude/skills/ps5-emu-optimization/references/general.md` for measured wins and dead ends before any memory or GPU work), show26-pc (another port of this game: scripts, local DD server, game patches) and anykyty (its runtime, simnJS/AnyPS5 branch `AnyKyty`, KytyPS5 `main` core built in; `docs/show26-pc.md`) | no |
 | `engine/` | `ANYPS5_COMMIT` (the pinned commit), `anyps5-patches/NNNN-*.patch` (our patch queue); `engine/anyps5/` is the checkout. `KYTY_BASE` (Kyty tag + AstroHybrid series) and `kyty-patches/NNNN-*.patch` (our Kyty queue) for `refs/kyty-int21` | patches yes, checkouts no |
 | `refs/kyty-int21/` | The hybrid's GPU stack: Kyty int21 + AstroHybrid series (branch `hybrid-mlb`) + our queue, uncommitted on top. `tools/setup_kyty.sh` rebuilds it | no |
 | `patches/` | Game byte patches for the relinker (TOML, `format = 1`, one file per game version) | yes |
@@ -247,8 +247,10 @@ ReBAR on, no `VK_EXT_map_memory_placed`.
 - Graphics: RenderDoc 1.43 (`C:\Users\Ariel Osvaldo\tools\renderdoc-1.43`) with the renderdoc MCP server, and
   AnyPS5's frame capture/replay tools. Trace a wrong pixel to its draw before changing anything. The user starts
   `run-hybrid/renderdoc-hybrid.cmd` and takes the captures (F1, two flips, `run-hybrid/_RenderDoc/`); agents only
-  analyze them. Close RenderDoc and stop the MCP replay before any game run: the replay holds ~2 GB of VRAM, and
-  with it open the game ran at 25-34 fps instead of 59 (port notes 2026-12-21).
+  analyze them. **Always close RenderDoc when you finish working with the MCP**: close the capture and stop the
+  `renderdoc-mcp.exe` replay process you started (check `tasklist`), before ending the task and before any game
+  run. The replay holds ~2 GB of VRAM, and with it open the game ran at 25-34 fps instead of 59 (port notes
+  2026-12-21).
 - CPU reads of GPU-made images: Kyty keeps GPU-written images on the GPU, so a table the CPU copies from one reads
   zeros. `KYTY_READBACK_SIZES` (set in `hybrid-env.cmd`, `256x512` for the skin tone palette) writes images of the
   listed sizes back to guest memory after each GPU write.

@@ -116,6 +116,21 @@ hottest page. Then the same choices as the "Gameplay spikes" entry: eager public
 cheaper writer.
 Expected gain: unknown until the sites are known; up to a few ms of game-thread time a frame.
 
+### The draw-prep window's depth costs CP commit time
+Status: Open
+Found: 2026-12-15, menu smoke runs hybrid-run642 to run649 and wide-shot runs `work/scratch/lead-base-3235` /
+`lead-lead-3907` (`KYTY_CP_GAP_STATS=1`, `docs/parallel-commit.md`, "Step 3.1: lead")
+Issue: a deeper draw-prep window (`KYTY_DRAW_PREP_WINDOW`) makes every commit slower: menu commit +0.45 ms a frame
+at 256 slots and +1.1 ms at 1024 (from ~7.5 ms at 32); wide shot +9 % per draw and +10 % per dispatch at 256. The
+cost grows with depth, so today's 32 slots probably pay part of it too. Not profiled; candidates: slots prepared
+earlier are colder in cache when the CP reads them, the slot array's stride, or the draw-prep threads competing
+with the CP for its core or L3 while they run further ahead.
+Proposed fix: CP sampler (`KYTY_CP_SAMPLER`) on 32 against 256 slots in the menu to find which reads grew; then
+either a smaller default window (16, if the lead it loses costs nothing) or a slot layout the CP reads warm
+(prefetch the next slot while committing the current one).
+Expected gain: unknown until profiled; if 32 slots carry a share of the 256-slot cost, a few tenths of a ms of CP
+time a frame in the wide shot.
+
 ### Gameplay spikes: game reads of GPU-written values wait for the whole GPU queue (~24 ms each)
 Status: Open
 Found: 2026-12-11, gameplay captures cap-20261211-161730 / -161905 (`cp-frames.csv`: frames with ~24 ms of
@@ -201,6 +216,12 @@ The capture's frame p95 was 24.5 (on) vs 22.5 ms (off), all of it one 2 s window
 still split, same 43 us a dispatch in both runs, 57k vs 47k dispatches): scene content, not the rule.
 Still open: the remaining ~12 ms a burst frame, linear in workgroups at 15.4 ns each; suspect the 5 same-address
 global atomics per workgroup (each followed by a device-scope memory barrier), ~3 ns each.
+Lead checked (2026-12-15, `docs/show26-pc.md`): show26-pc's `KYTY_READBACK_COPY_QUEUE_FIX` (their source,
+`bufferCache.cpp` `ReadMemoryAsyncTimed` / `StartReadbackQueueRead`) waits on the CPU for the writer's tick, then
+copies on a transfer queue. Before it, their path flushed the open batch and waited for it. Our path already does
+the same: side copies wait only for the producing recording (`ReadMemory`, AstroHybrid series), and Result 3 shows
+the waited tick holds only the writer. Nothing to gain for us. The player also still saw big stutters between pitches
+in their build. What is left for us is the writer's own GPU time (above).
 
 ### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
 Status: Open
@@ -214,6 +235,17 @@ Proposed fix: a page- or bucket-indexed hazard index for the open group (jobs no
 lookup reads one bucket) instead of sorted range maps rebuilt per job; a flat, page-indexed tick table (or a small
 sorted vector with a last-hit cursor) instead of the `std::map` in `WriteTickMap`.
 Expected gain: ~0.8-1 ms a frame of CP in the menu, more in the wide shot.
+Measured 2026-12-11 (wide shots, `tools/cp_frame_breakdown.py` on cp-frames.csv): `disp.other`, a dispatch op's
+time outside the named phases, is 6.5 ms a frame median in cap-20261210-130914 (754 frames) and 6.6 ms in
+cap-20261211-162911, two thirds of the dispatch time. With grouping and batching on it holds the whole op of every
+grouped or batched dispatch (~1 µs each, ~6,200 a frame), the group flushes and the CP's packet handling, so the
+hazard index is only part of it. Split with `KYTY_DISPATCH_GROUP_STATS=1` (player's wide shot, 2026-12-11 23:49,
+`work/scratch/wide-groupstats-20261211`), per CP frame: group append 2.00 ms (1.1 µs a call), of it memory index
+note 0.69 ms and query 0.36 ms, write proofs 0.24 ms; group flush 1.42 ms (341 groups, 4.2 µs each, 56 % with
+one job); hazard 0.13 ms; the rest (~1.8 ms) the morph batch path and dispatch-op handling. So the index this entry
+proposes to replace costs ~1.05 ms a frame in the wide shot. (`KYTY_CP_REPEAT_TRACE` turns off the sequencer and
+with it grouping: never combine it with this measurement.) See `docs/command-processor-rework.md`, "Execution
+plans for repeated draw groups".
 
 ### Compute chains with an image stay ungrouped (~1.5 ms of CP a frame in the wide shot)
 Status: Open

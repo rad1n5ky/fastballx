@@ -1,0 +1,415 @@
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.cpp b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+index 9f882683..042be733 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+@@ -187,6 +187,70 @@ struct PartTimer {
+ 	uint64_t m_start;
+ };
+ 
++// KYTY_DISPATCH_GROUP_STATS: programs refused for their images or samplers (FINDINGS.md, "Compute
++// chains with an image stay ungrouped"): per shader, its dispatches, how many had the same T# and S#
++// words as the shader's previous dispatch in the same run (one image binding could serve a group of
++// them), and how many were not the shader's first in their run.
++struct ImageProgramStat {
++	uint64_t jobs       = 0;
++	uint64_t same_words = 0;
++	uint64_t repeated   = 0; // not the first of the shader in its run
++	uint64_t segment    = UINT64_MAX;
++	uint64_t words_hash = 0;
++	uint32_t buffers = 0, images = 0, samplers = 0, written_images = 0;
++};
++std::unordered_map<uint64_t, ImageProgramStat> g_image_programs;
++
++void NoteImageProgram(const IR::CompiledShaderInfo& program, const IR::ResourceSnapshot& snapshot, uint64_t segment) {
++	auto&    stat = g_image_programs[program.shader_hash];
++	uint64_t hash = 0xcbf29ce484222325ull;
++	const auto mix = [&hash](const IR::DescriptorValue& value) {
++		for (uint32_t i = 0; i < value.dword_count && i < value.dwords.size(); i++) {
++			hash = (hash ^ value.dwords[i]) * 0x100000001b3ull;
++		}
++		hash = (hash ^ 0xffu) * 0x100000001b3ull;
++	};
++	for (const auto& value: snapshot.images) {
++		mix(value);
++	}
++	for (const auto& value: snapshot.samplers) {
++		mix(value);
++	}
++	stat.jobs++;
++	if (stat.segment == segment) {
++		stat.repeated++;
++		stat.same_words += stat.words_hash == hash ? 1u : 0u;
++	}
++	stat.segment        = segment;
++	stat.words_hash     = hash;
++	stat.buffers        = static_cast<uint32_t>(program.info.buffers.size());
++	stat.images         = static_cast<uint32_t>(program.info.images.size());
++	stat.samplers       = static_cast<uint32_t>(program.info.samplers.size());
++	stat.written_images = 0;
++	for (const auto& image: program.info.images) {
++		stat.written_images += image.written || image.atomic ? 1u : 0u;
++	}
++}
++
++void PrintImagePrograms() {
++	if (g_image_programs.empty()) {
++		return;
++	}
++	std::vector<std::pair<uint64_t, ImageProgramStat>> listed(g_image_programs.begin(), g_image_programs.end());
++	std::ranges::sort(listed, [](const auto& x, const auto& y) { return x.second.jobs > y.second.jobs; });
++	std::printf("  image programs (refused):");
++	for (size_t i = 0; i < listed.size() && i < 12; i++) {
++		const auto& [hash, st] = listed[i];
++		std::printf(" 0x%016" PRIx64 " %" PRIu64 " (again in run %" PRIu64 ", same T#/S# %" PRIu64
++		            "; %u buffers, %u images (%u storage), %u samplers);",
++		            hash, st.jobs, st.repeated, st.same_words, st.buffers, st.images, st.written_images, st.samplers);
++	}
++	std::printf("\n");
++	for (auto& [hash, st]: g_image_programs) {
++		st.jobs = st.same_words = st.repeated = 0;
++	}
++}
++
+ // Returns true when it printed the summary.
+ bool PrintTotals() {
+ 	auto&      t   = g_totals;
+@@ -249,6 +313,7 @@ bool PrintTotals() {
+ 		t.last_print_tsc = tsc;
+ 		t.part_ticks     = {};
+ 		t.part_calls     = {};
++		PrintImagePrograms();
+ 	}
+ 	if (!g_run_ends.empty()) {
+ 		std::printf("  runs ended by:");
+@@ -526,6 +591,194 @@ private:
+ 	std::vector<Piece>                      m_out;
+ };
+ 
++// The same question answered through 64 KiB buckets (KYTY_DISPATCH_GROUP_INDEX=bucket). Each
++// bucket a noted range touches gets a node in that bucket's list (newest first), found through an
++// open-addressing table whose slots carry the run's stamp, so Clear costs no sweep. A range that
++// would touch more than MaxNoteBuckets buckets goes to a short list of its own, which every query
++// scans. A note is a table probe and a short walk for an exact repeat per bucket; a query walks the
++// lists of the buckets it touches. Exact: the answer is the highest group noted over any part of
++// the range, as RangeMaxMap's (groups below the floor may differ; callers ignore them).
++class BucketRangeMax {
++public:
++	BucketRangeMax() { m_table.resize(1024); }
++
++	void Clear() {
++		m_nodes.clear();
++		m_large.clear();
++		m_used = 0;
++		if (++m_stamp == 0) {
++			std::ranges::fill(m_table, Slot {});
++			m_stamp = 1;
++		}
++	}
++	[[nodiscard]] size_t Ranges() const { return m_nodes.size() + m_large.size(); }
++
++	uint64_t notes = 0, repeats = 0;
++
++	void Note(uint64_t address, uint64_t end, int32_t group) {
++		notes++;
++		const auto first = address >> Shift;
++		const auto last  = (end - 1u) >> Shift;
++		if (last - first >= MaxNoteBuckets) {
++			for (auto& range: m_large) {
++				if (range.low == address && range.high == end) {
++					range.group = std::max(range.group, group);
++					repeats++;
++					return;
++				}
++			}
++			m_large.push_back({address, end, group, None});
++			return;
++		}
++		bool repeated = false;
++		for (auto bucket = first; bucket <= last; bucket++) {
++			auto& slot = Insert(bucket);
++			// An exact repeat of one of the bucket's newest nodes only raises its group.
++			bool found = false;
++			for (uint32_t i = slot.head, seen = 0; i != None && seen < RepeatWalk; i = m_nodes[i].next, seen++) {
++				auto& node = m_nodes[i];
++				if (node.low == address && node.high == end) {
++					node.group = std::max(node.group, group);
++					found      = true;
++					break;
++				}
++			}
++			if (!found) {
++				m_nodes.push_back({address, end, group, slot.head});
++				slot.head = static_cast<uint32_t>(m_nodes.size() - 1u);
++			}
++			repeated = repeated || found;
++		}
++		repeats += repeated ? 1u : 0u;
++	}
++
++	[[nodiscard]] int32_t Last(uint64_t address, uint64_t end) const {
++		int32_t best = -1;
++		for (const auto& range: m_large) {
++			if (range.group > best && range.low < end && range.high > address) {
++				best = range.group;
++			}
++		}
++		const auto first = address >> Shift;
++		const auto last  = (end - 1u) >> Shift;
++		if (last - first >= MaxQueryBuckets) {
++			// A huge range: every node (a range noted in several buckets is met more than once).
++			for (const auto& node: m_nodes) {
++				if (node.group > best && node.low < end && node.high > address) {
++					best = node.group;
++				}
++			}
++			return best;
++		}
++		for (auto bucket = first; bucket <= last; bucket++) {
++			const auto* slot = Find(bucket);
++			if (slot == nullptr) {
++				continue;
++			}
++			for (uint32_t i = slot->head; i != None; i = m_nodes[i].next) {
++				const auto& node = m_nodes[i];
++				if (node.group > best && node.low < end && node.high > address) {
++					best = node.group;
++				}
++			}
++		}
++		return best;
++	}
++
++private:
++	static constexpr uint32_t Shift           = 16;
++	static constexpr uint64_t MaxNoteBuckets  = 4;
++	static constexpr uint64_t MaxQueryBuckets = 64;
++	static constexpr uint32_t RepeatWalk      = 8;
++	static constexpr uint32_t None            = UINT32_MAX;
++
++	struct Node {
++		uint64_t low   = 0;
++		uint64_t high  = 0;
++		int32_t  group = -1;
++		uint32_t next  = None;
++	};
++	struct Slot {
++		uint64_t key   = 0;
++		uint32_t head  = None;
++		uint32_t stamp = 0;
++	};
++
++	[[nodiscard]] static size_t Hash(uint64_t key) {
++		return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 32u);
++	}
++	[[nodiscard]] const Slot* Find(uint64_t key) const {
++		const auto mask = m_table.size() - 1u;
++		for (size_t i = Hash(key) & mask;; i = (i + 1u) & mask) {
++			const auto& slot = m_table[i];
++			if (slot.stamp != m_stamp) {
++				return nullptr;
++			}
++			if (slot.key == key) {
++				return &slot;
++			}
++		}
++	}
++	Slot& Insert(uint64_t key) {
++		if ((m_used + 1u) * 2u > m_table.size()) {
++			Grow();
++		}
++		const auto mask = m_table.size() - 1u;
++		for (size_t i = Hash(key) & mask;; i = (i + 1u) & mask) {
++			auto& slot = m_table[i];
++			if (slot.stamp != m_stamp) {
++				slot = {key, None, m_stamp};
++				m_used++;
++				return slot;
++			}
++			if (slot.key == key) {
++				return slot;
++			}
++		}
++	}
++	void Grow() {
++		std::vector<Slot> old(m_table.size() * 2u);
++		old.swap(m_table);
++		const auto mask = m_table.size() - 1u;
++		for (const auto& slot: old) {
++			if (slot.stamp != m_stamp) {
++				continue;
++			}
++			size_t i = Hash(slot.key) & mask;
++			while (m_table[i].stamp == m_stamp) {
++				i = (i + 1u) & mask;
++			}
++			m_table[i] = slot;
++		}
++	}
++
++	std::vector<Node> m_nodes;
++	std::vector<Node> m_large;
++	std::vector<Slot> m_table;
++	size_t            m_used  = 0;
++	uint32_t          m_stamp = 1;
++};
++
++// KYTY_DISPATCH_GROUP_INDEX: 0 (default) the sorted pieces (RangeMaxMap), "bucket" the bucketed
++// index (BucketRangeMax), "verify" both: every query is answered by both and compared (above the
++// floor; a "Kyty dispatch group index verify" count with KYTY_DISPATCH_GROUP_STATS=1, and the first
++// mismatches printed). Results unchanged in verify mode (the sorted pieces answer).
++int GroupIndexMode() {
++	static const int mode = [] {
++		const char* value = std::getenv("KYTY_DISPATCH_GROUP_INDEX");
++		const int   parsed = value == nullptr ? 0
++		                     : std::strcmp(value, "bucket") == 0 ? 1
++		                     : std::strcmp(value, "verify") == 0 ? 2
++		                                                          : 0;
++		if (parsed != 0) {
++			std::printf("Kyty dispatch group index: %s\n", parsed == 1 ? "bucket" : "verify");
++			std::fflush(stdout);
++		}
++		return parsed;
++	}();
++	return mode;
++}
++
+ // The pending groups' memory in one run (KYTY_DISPATCH_GROUP_LAYERS): the highest index of a group
+ // whose jobs write, and of one whose jobs read, each guest range. It answers "the last pending
+ // group this access meets" in O(log n + ranges met) instead of a scan over every pending job, which
+@@ -535,20 +788,39 @@ private:
+ class GroupMemoryIndex {
+ public:
+ 	void Clear() {
+-		m_written.Clear();
+-		m_read.Clear();
++		if (m_mode != 1) {
++			m_written.Clear();
++			m_read.Clear();
++		}
++		if (m_mode != 0) {
++			m_bucket_written.Clear();
++			m_bucket_read.Clear();
++		}
++		m_floor = -1;
++	}
++	[[nodiscard]] size_t Ranges() const {
++		return m_mode == 1 ? m_bucket_written.Ranges() + m_bucket_read.Ranges()
++		                   : m_written.Ranges() + m_read.Ranges();
+ 	}
+-	[[nodiscard]] size_t Ranges() const { return m_written.Ranges() + m_read.Ranges(); }
+ 	void SetFloor(int32_t floor) {
+-		m_written.SetFloor(floor);
+-		m_read.SetFloor(floor);
++		m_floor = std::max(m_floor, floor);
++		if (m_mode != 1) {
++			m_written.SetFloor(floor);
++			m_read.SetFloor(floor);
++		}
+ 	}
+ 
+ 	// Group `group` writes (or reads) [address, address + size).
+ 	void Note(uint64_t address, uint64_t size, bool written, int32_t group) {
+-		if (size != 0) {
++		if (size == 0) {
++			return;
++		}
++		if (m_mode != 1) {
+ 			(written ? m_written : m_read).Note(address, address + size, group);
+ 		}
++		if (m_mode != 0) {
++			(written ? m_bucket_written : m_bucket_read).Note(address, address + size, group);
++		}
+ 	}
+ 
+ 	// The highest group that writes [address, address + size), or with `writes`, that reads or
+@@ -557,13 +829,42 @@ public:
+ 		if (size == 0) {
+ 			return -1;
+ 		}
+-		const auto best = m_written.Last(address, address + size);
+-		return writes ? std::max(best, m_read.Last(address, address + size)) : best;
++		const auto end = address + size;
++		if (m_mode == 1) {
++			const auto best = m_bucket_written.Last(address, end);
++			return writes ? std::max(best, m_bucket_read.Last(address, end)) : best;
++		}
++		const auto best   = m_written.Last(address, end);
++		const auto answer = writes ? std::max(best, m_read.Last(address, end)) : best;
++		if (m_mode == 2) {
++			const auto bucket_best = m_bucket_written.Last(address, end);
++			const auto bucket = writes ? std::max(bucket_best, m_bucket_read.Last(address, end)) : bucket_best;
++			const auto a      = answer >= m_floor ? answer : -1;
++			const auto b      = bucket >= m_floor ? bucket : -1;
++			verify_checks++;
++			if (a != b) {
++				verify_mismatches++;
++				if (verify_mismatches <= 10) {
++					std::printf("Kyty dispatch group index verify MISMATCH: 0x%" PRIx64 "+0x%" PRIx64
++					            " %s: pieces %d, buckets %d (floor %d)\n",
++					            address, size, writes ? "writes" : "reads", answer, bucket, m_floor);
++					std::fflush(stdout);
++				}
++			}
++		}
++		return answer;
+ 	}
+ 
+ 	// Diagnostic counts since the last call: notes, repeats, merges, pieces after merges (written,
+ 	// read).
+ 	[[nodiscard]] std::array<uint64_t, 8> TakeCounts() {
++		if (m_mode == 1) {
++			const std::array<uint64_t, 8> counts {m_bucket_written.notes, m_bucket_written.repeats, 0, 0,
++			                                      m_bucket_read.notes,    m_bucket_read.repeats,    0, 0};
++			m_bucket_written.notes = m_bucket_written.repeats = 0;
++			m_bucket_read.notes = m_bucket_read.repeats = 0;
++			return counts;
++		}
+ 		const std::array<uint64_t, 8> counts {m_written.notes,  m_written.repeats, m_written.merges,
+ 		                                      m_written.merged, m_read.notes,      m_read.repeats,
+ 		                                      m_read.merges,    m_read.merged};
+@@ -572,9 +873,17 @@ public:
+ 		return counts;
+ 	}
+ 
++	// KYTY_DISPATCH_GROUP_INDEX=verify: queries compared and mismatches since the last call.
++	mutable uint64_t verify_checks     = 0;
++	mutable uint64_t verify_mismatches = 0;
++
+ private:
+-	RangeMaxMap m_written;
+-	RangeMaxMap m_read;
++	int            m_mode  = GroupIndexMode();
++	int32_t        m_floor = -1;
++	RangeMaxMap    m_written;
++	RangeMaxMap    m_read;
++	BucketRangeMax m_bucket_written;
++	BucketRangeMax m_bucket_read;
+ };
+ 
+ } // namespace
+@@ -848,6 +1157,11 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 		            " merges, %.1f pieces each)\n",
+ 		            counts[0], counts[1], counts[2], each(counts[3], counts[2]), counts[4], counts[5], counts[6],
+ 		            each(counts[7], counts[6]));
++		if (GroupIndexMode() == 2) {
++			std::printf("  Kyty dispatch group index verify: %" PRIu64 " queries compared, %" PRIu64 " MISMATCH\n",
++			            s.memory.verify_checks, s.memory.verify_mismatches);
++			s.memory.verify_checks = s.memory.verify_mismatches = 0;
++		}
+ 		std::ranges::sort(listed, [](const auto* x, const auto* y) { return x->stat_jobs > y->stat_jobs; });
+ 		for (const auto* program: listed) {
+ 			std::printf("  program 0x%016" PRIx64 ": %" PRIu64 " jobs in %" PRIu64 " batches (%.1f each)\n",
+@@ -874,7 +1188,12 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 		return false;
+ 	};
+ 	if (key == nullptr) return reject(0);
+-	if (!program.info.images.empty() || !program.info.samplers.empty()) return reject(1);
++	if (!program.info.images.empty() || !program.info.samplers.empty()) {
++		if (GroupStatsEnabled()) {
++			NoteImageProgram(program, snapshot, s.segment);
++		}
++		return reject(1);
++	}
+ 	if (program.info.buffers.empty()) return reject(2);
+ 	if (input.lds_storage || program.info.uses_dma || program.info.bda_writes || program.info.uses_bvh ||
+ 	    program.has_address_writes) {

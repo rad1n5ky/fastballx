@@ -1,0 +1,528 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 72ecfab1..18163778 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -14,6 +14,7 @@
+ #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+ #include "graphics/host_gpu/renderer/cache/workerStream.h"
++#include "graphics/host_gpu/renderer/commandStream.h"
+ #include "graphics/host_gpu/renderer/drawPrep/commitWorker.h"
+ #include "graphics/host_gpu/writeTickMap.h"
+ 
+@@ -201,8 +202,10 @@ public:
+ 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
+ 	// Sample once per graphics stage. Only plain read bindings without worker probes qualify.
+ 	[[nodiscard]] int DrawReadMode() const;
++	[[nodiscard]] int DrawCopyMode() const;
++	void FlushDrawCopies(int mode);
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainDrawRead(uint64_t vaddr, uint64_t size,
+-	                                                         BufferId id, int mode);
++	                                                         BufferId id, int mode, int copies);
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
+ 	                                                        bool     is_written,
+ 	                                                        bool     is_texel_buffer = false,
+@@ -1509,6 +1512,11 @@ private:
+ 	// After the staging ring: destroyed first, waiting for its copies that read the ring.
+ 	std::unique_ptr<UploadDma>                        m_upload_dma;
+ 	StreamBuffer                                      m_stream_buffer;
++	// CP only, confined to one read-only stage. No cache slow path may run with a Map open.
++	std::array<CommandStream::HostCopyPacket, 16> m_draw_copies;
++	uint32_t m_draw_copy_count = 0;
++	[[nodiscard]] bool QueueDrawCopy(uint64_t vaddr, uint64_t size, uint64_t& offset, int mode);
++	void VerifyDrawCopies(CommandRecorder& recorder);
+ 	// KYTY_STREAM_COPY_DEFER: copies encoded for the recorder that it may not have executed yet
+ 	// (ring position after each), in encoding order from m_deferred_head; [lo, hi) bounds them.
+ 	struct DeferredCopy {
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index ce7cc7f7..d1d8635a 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -19,6 +19,7 @@
+ #include "graphics/host_gpu/memoryStats.h"
+ #include "graphics/host_gpu/readFaultDiag.h"
+ #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
++#include "graphics/host_gpu/renderer/cache/drawCopyCheck.h"
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+ #include "graphics/host_gpu/renderer/cache/uploadDma.h"
+ #include "graphics/host_gpu/renderer/commandRecorder.h"
+@@ -124,6 +125,7 @@ Live::Switch g_binding_memo_touch("KYTY_BINDING_MEMO_TOUCH", Live::ParseDefaultO
+ // KYTY_BINDING_LEAN_MISS (BufferCache::TryLeanReadMiss): 0 (default) off, 1 on, verify (2), exit (3).
+ Live::Switch g_binding_lean_miss("KYTY_BINDING_LEAN_MISS", ParseOnVerifyExit);
+ Live::Switch g_draw_reads("KYTY_DRAW_READS", ParseOnVerifyExit);
++Live::Switch g_draw_copies("KYTY_DRAW_COPIES", ParseOnVerifyExit);
+ 
+ // KYTY_FAULT_AHEAD_ADAPT (live): the fault-ahead window of write faults
+ // (MemoryTracker::SetFaultAheadOverride, applied at every guest flip).
+@@ -5759,13 +5761,169 @@ int BufferCache::DrawReadMode() const {
+ 	return mode;
+ }
+ 
++int BufferCache::DrawCopyMode() const {
++	const int mode = static_cast<int>(g_draw_copies.Get());
++	if (mode == 0 || !StreamCopyDefer::Enabled() || !m_stream_buffer.IsCoherent() ||
++	    !CpCommit::Enabled(CpCommit::Part::StreamRead) || StreamDirectReadEnabled() || StreamCopyProbe()) {
++		return 0;
++	}
++	return mode;
++}
++
++namespace {
++struct DrawCopyVerification {
++	struct Sample {
++		std::array<uint8_t, BufferCache::CACHING_PAGESIZE> before;
++		std::array<uint8_t, BufferCache::CACHING_PAGESIZE> single;
++		bool readable;
++	};
++	std::vector<Sample> samples;
++	uint64_t packets = 0;
++	uint64_t moved = 0;
++	bool Sampling() const { return (packets + 1) % 64 == 0; }
++};
++
++DrawCopyVerification& DrawCopyChecks() {
++	static thread_local DrawCopyVerification checks;
++	return checks;
++}
++} // namespace
++
++// Append in binding order. Only the first range needs a full Map. A wrap or a new wait
++// boundary closes the packet first, so Map handles both exactly as for individual copies.
++bool BufferCache::QueueDrawCopy(uint64_t vaddr, uint64_t size, uint64_t& offset, int mode) {
++	const auto alignment = std::max<uint64_t>(
++	    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
++	if (m_draw_copy_count != 0 && (m_draw_copy_count == m_draw_copies.size() ||
++	                              !m_stream_buffer.ExtendMapped(size, alignment, offset))) {
++		FlushDrawCopies(mode);
++	}
++	if (m_draw_copy_count == 0) {
++		const auto& command = m_scheduler.Current();
++		const auto* recorder = command.Recorder();
++		// Let TryDeferStreamCopy establish a new recorder and drain its predecessor.
++		if (!command.CanBatchHostCopies() || recorder == nullptr || recorder != m_deferred_recorder ||
++		    recorder->GetMode() != CommandRecorder::Mode::Thread) {
++			return false;
++		}
++		const auto reservation = m_stream_buffer.Map(size, alignment, false);
++		if (reservation.first == nullptr) {
++			return false;
++		}
++		offset = reservation.second;
++	}
++	const auto destination = reinterpret_cast<uintptr_t>(m_stream_buffer.Mapped().data() + offset);
++	if (mode >= 2) [[unlikely]] {
++		auto& checks = DrawCopyChecks();
++		if (checks.Sampling()) {
++			// Queue the original operation at its normal binding point. Allocate the whole
++			// packet's scratch up front so all pointers stay valid until the recorder drains.
++			if (checks.samples.empty()) {
++				checks.samples.resize(m_draw_copies.size());
++			}
++			auto& s = checks.samples[m_draw_copy_count];
++			EXIT_IF(size > s.single.size());
++			s.readable = Libs::LibKernel::Memory::TryReadBackingDirect(vaddr, s.before.data(), size);
++			m_deferred_recorder->Encoder().hostCopy(s.single.data(), vaddr, size);
++		}
++	}
++	m_draw_copies[m_draw_copy_count++] = {destination, vaddr, size};
++	RunStats::Note(RunStats::Event::StreamCopy);
++	return true;
++}
++
++void BufferCache::FlushDrawCopies(int mode) {
++	const auto count = m_draw_copy_count;
++	if (count == 0) {
++		return;
++	}
++	auto& recorder = *m_deferred_recorder;
++	// Until this flush only memo operations and additional reads can follow the first Map.
++	// Publish every pending source at the same ring position so a guest write drains the
++	// complete packet. Preserve the exact ranges, never the gaps between unrelated sources.
++	recorder.Encoder().hostCopies(m_draw_copies.data(), count);
++	const auto position = recorder.RingWritePosition();
++	g_defer_cache = this;
++	PruneDeferredCopies(recorder);
++	for (uint32_t i = 0; i < count; ++i) {
++		const auto& p = m_draw_copies[i];
++		m_deferred.push_back({p.source, p.source + p.size, position});
++		m_deferred_lo = std::min(m_deferred_lo, p.source);
++		m_deferred_hi = std::max(m_deferred_hi, p.source + p.size);
++	}
++	m_stream_buffer.Commit();
++	if (mode >= 2) [[unlikely]] {
++		VerifyDrawCopies(recorder);
++	}
++	m_draw_copy_count = 0;
++}
++
++void BufferCache::VerifyDrawCopies(CommandRecorder& recorder) {
++	// Reconstruct offsets on every packet. Both sampled copies have completed after Drain.
++	static thread_local uint64_t copies = 0, single = 0, checked = 0, bytes = 0, bad = 0;
++	auto& checks = DrawCopyChecks();
++	const auto alignment = std::max<uint64_t>(
++	    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
++	const auto base = reinterpret_cast<uintptr_t>(m_stream_buffer.Mapped().data());
++	const bool sample = checks.Sampling();
++	const auto packets = ++checks.packets;
++	single += m_draw_copy_count == 1;
++	copies += m_draw_copy_count;
++	if (sample) {
++		recorder.Drain(nullptr, false);
++	}
++	uint64_t next = m_draw_copies[0].destination - base;
++	for (uint32_t i = 0; i < m_draw_copy_count; ++i) {
++		const auto& p = m_draw_copies[i];
++		next = Common::AlignUp(next, alignment);
++		const bool layout = next <= m_stream_buffer.Size() && p.size <= m_stream_buffer.Size() - next &&
++		                    p.destination == base + next;
++		const char* failure = layout ? nullptr : "layout";
++		if (layout && sample) {
++			static thread_local std::array<uint8_t, CACHING_PAGESIZE> after;
++			const auto& s = checks.samples[i];
++			const bool readable = Libs::LibKernel::Memory::TryReadBackingDirect(p.source, after.data(), p.size);
++			using DrawCopyCheck::Result;
++			const auto result = DrawCopyCheck::Compare(s.single.data(), m_stream_buffer.Mapped().data() + next,
++			                                           s.readable ? s.before.data() : nullptr,
++			                                           readable ? after.data() : nullptr, p.size);
++			switch (result) {
++				case Result::Same: break;
++				case Result::SourceChanged: checks.moved++; break;
++				case Result::Unreadable: failure = s.readable ? "read-after" : "read-before"; break;
++				case Result::CopiesDiffer: failure = "single-vs-batch"; break;
++				case Result::NeitherSnapshot: failure = "neither-snapshot"; break;
++			}
++			checked++;
++			bytes += p.size;
++		}
++		if (failure != nullptr && ++bad <= 8) {
++			std::printf("DrawCopies MISMATCH source=0x%" PRIx64 " size=%" PRIu64
++			            " reason=%s packet=%" PRIu64 " item=%u/%u\n",
++			            p.source, p.size, failure, packets, i + 1, m_draw_copy_count);
++			std::fflush(stdout);
++		}
++		next += p.size;
++	}
++	if ((packets & 32767u) == 0) {
++		std::printf("DrawCopies verify: %" PRIu64 " copies, %" PRIu64 " packets, %" PRIu64
++		            " single, %" PRIu64 " compared, %" PRIu64 " bytes, %" PRIu64
++		            " MISMATCH, %" PRIu64 " source changes\n",
++		            copies, packets, single, checked, bytes, bad, checks.moved);
++		std::fflush(stdout);
++	}
++}
++
+ // Table-mode graphics reads only. Use the shared memo in binding order, including its normal
+ // publication rules. A stream miss needs the current bytes, never the previous frame's bytes.
+ // One dirty query replaces the clean-miss test followed by the small-read stream test.
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainDrawRead(uint64_t vaddr, uint64_t size,
+-                                                      BufferId id, int mode) {
++                                                      BufferId id, int mode, int copies) {
+ 	if (m_scheduler.Current().IsInvalid() || !GuestRange {vaddr, size}.Valid() ||
+ 	    size >= BindingMemoMaxSize || m_armed_probe != nullptr) [[unlikely]] {
++		if (copies != 0) {
++			FlushDrawCopies(copies);
++		}
+ 		return ObtainBuffer(vaddr, size, false, false, id);
+ 	}
+ 	auto& memo = BindingMemoSlot(vaddr, size);
+@@ -5773,6 +5931,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainDrawRead(uint64_t vaddr, uint64_
+ 	const auto order = SyncEpoch::CurrentExceptDispatches();
+ 	const auto before = m_memory_tracker.RangeSignature(vaddr, size);
+ 	if (before == 0 || memo.buffer == nullptr) {
++		if (copies != 0) {
++			FlushDrawCopies(copies);
++		}
+ 		return ObtainReadBindingMemo(vaddr, size, id);
+ 	}
+ 	const bool same = memo.signature == before && memo.vaddr == vaddr &&
+@@ -5847,12 +6008,16 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainDrawRead(uint64_t vaddr, uint64_
+ 		return {memo.buffer, memo.offset};
+ 	}
+ 	uint64_t offset = 0;
+-	if (copy && CopyStreamRead(vaddr, size, offset)) {
++	if (copy && ((copies != 0 && QueueDrawCopy(vaddr, size, offset, copies)) ||
++	             CopyStreamRead(vaddr, size, offset))) {
+ 		RunStats::Note(RunStats::Event::MemoMiss);
+ 		const std::pair<Buffer*, uint64_t> result {&m_stream_buffer, offset};
+ 		RecordBinding(vaddr, size, epoch, order, before, result, {});
+ 		return result;
+ 	}
++	if (copies != 0) {
++		FlushDrawCopies(copies);
++	}
+ 	return ObtainReadBindingMemo(vaddr, size, id);
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 06d0778d..cf55ca96 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -3140,6 +3140,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 		const auto alignment = graphics.StorageMinAlignment();
+ 		const auto max_range = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+ 		const auto cap = StorageRangeCap(graphics);
++		const int copies = draw_reads == 1 ? cache.DrawCopyMode() : 0;
+ 		for (; first < prepared.buffer_sources.size(); first++) {
+ 			const auto& [address, size, id] = prepared.buffer_sources[first];
+ 			uint32_t adjustment = 0;
+@@ -3152,13 +3153,16 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 				if (size > max_range) {
+ 					EXIT("storage buffer range is unsupported\n");
+ 				}
+-				const auto [buffer, offset] = cache.ObtainDrawRead(address, size, id, draw_reads);
++				const auto [buffer, offset] = cache.ObtainDrawRead(address, size, id, draw_reads, copies);
+ 				prepared.buffers.push_back(StorageView(buffer, offset, address, size, alignment, max_range,
+ 				                                      cap, adjustment, &device_address));
+ 			}
+ 			store_table(first, device_address);
+ 			pack_memory_offset(first, adjustment);
+ 		}
++		if (copies != 0) {
++			cache.FlushDrawCopies(copies);
++		}
+ 	}
+ 	for (uint32_t i = first; i < program.info.buffers.size(); i++) {
+ 		if (reuse != nullptr && (*reuse)[i] != 0) {
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.h b/src/graphics/host_gpu/renderer/cache/streamBuffer.h
+index 8aa0fd2e..aaeeb405 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.h
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.h
+@@ -144,6 +144,24 @@ public:
+ 	[[nodiscard]] std::pair<uint8_t*, uint64_t> Map(uint64_t size, uint64_t alignment = 0,
+ 	                                                bool allow_wait = true);
+ 	void                                        Commit();
++	// Extend an uncommitted coherent Map without wrapping or crossing a watch that Map
++	// has not retired. On refusal the original reservation can still be committed.
++	[[nodiscard]] bool ExtendMapped(uint64_t size, uint64_t alignment, uint64_t& offset) {
++		const auto mask = alignment - 1;
++		if (!IsCoherent() || alignment == 0 || (alignment & mask) != 0) {
++			return false;
++		}
++		const auto end = m_offset + m_mapped_size;
++		const auto next = (end + mask) & ~mask;
++		const auto limit = m_invalidation_mark && m_wait_cursor < *m_invalidation_mark
++		                       ? m_wait_bound : Size();
++		if (next < end || next > limit || size > limit - next) {
++			return false;
++		}
++		m_mapped_size = next + size - m_offset;
++		offset = next;
++		return true;
++	}
+ 	[[nodiscard]] uint64_t Copy(const void* source, uint64_t size, uint64_t alignment = 0);
+ 
+ private:
+diff --git a/src/graphics/host_gpu/renderer/commandStream.h b/src/graphics/host_gpu/renderer/commandStream.h
+index 2e7ca87b..253858c4 100644
+--- a/src/graphics/host_gpu/renderer/commandStream.h
++++ b/src/graphics/host_gpu/renderer/commandStream.h
+@@ -513,6 +513,14 @@ uint64_t Viewports(uint32_t count, const vk::Viewport* viewports);
+ uint64_t Scissors(uint32_t count, const vk::Rect2D* scissors);
+ uint64_t Value(Op op, uint64_t a, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0, uint64_t e = 0,
+                uint64_t f = 0);
++inline uint64_t HostCopies(const HostCopyPacket* copies, uint32_t count) {
++	if (count == 1) {
++		return Value(Op::HostCopy, copies->destination, copies->source, copies->size);
++	}
++	Hasher hash(Op::HostCopy);
++	hash.AddBytes(copies, count * sizeof(HostCopyPacket));
++	return hash.Value();
++}
+ uint64_t Floats(Op op, const float* values, uint32_t count);
+ uint64_t ColorWriteEnable(uint32_t count, const vk::Bool32* enables);
+ uint64_t ClearColorImage(vk::Image image, vk::ImageLayout layout, const vk::ClearColorValue& color,
+@@ -881,6 +889,7 @@ public:
+ 	                          vk::QueryResultFlags flags);
+ 	void writeTimestamp2(vk::PipelineStageFlags2 stage, vk::QueryPool pool, uint32_t query);
+ 	void hostCopy(void* destination, uint64_t source, uint64_t size);
++	void hostCopies(const HostCopyPacket* copies, uint32_t count);
+ 	void writeBufferMarkerAMD(vk::PipelineStageFlagBits stage, vk::Buffer buffer, vk::DeviceSize offset,
+ 	                          uint32_t marker);
+ 	void clearColorImage(vk::Image image, vk::ImageLayout layout, const vk::ClearColorValue* color,
+@@ -957,6 +966,7 @@ public:
+ 	Reader(const Header* header, uint32_t offset)
+ 	    : m_base(reinterpret_cast<const uint8_t*>(header)), m_size(header->size), m_offset(offset) {
+ 	}
++	[[nodiscard]] uint32_t Remaining() const { return m_size - m_offset; }
+ 	template <typename T>
+ 	const T& Get() {
+ 		EXIT_IF(m_offset + sizeof(T) > m_size);
+diff --git a/src/graphics/host_gpu/renderer/commandStream.cpp b/src/graphics/host_gpu/renderer/commandStream.cpp
+index e228e316..ed224a36 100644
+--- a/src/graphics/host_gpu/renderer/commandStream.cpp
++++ b/src/graphics/host_gpu/renderer/commandStream.cpp
+@@ -1418,6 +1418,13 @@ void Encoder::writeTimestamp2(vk::PipelineStageFlags2 stage, vk::QueryPool pool,
+ 	             : 0);
+ }
+ 
++void Encoder::hostCopies(const HostCopyPacket* copies, uint32_t count) {
++	EXIT_IF(count == 0);
++	auto w = Open(Op::HostCopy, Arr<HostCopyPacket>(count), false);
++	w.PutArray(copies, count);
++	Close(w, m_options.verify ? VerifyHash::HostCopies(copies, count) : 0);
++}
++
+ void Encoder::hostCopy(void* destination, uint64_t source, uint64_t size) {
+ 	const auto destination_bits = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(destination));
+ 	auto       w                = Open(Op::HostCopy, Sz<HostCopyPacket>(), false);
+diff --git a/src/graphics/host_gpu/renderer/commandStreamReplay.inl b/src/graphics/host_gpu/renderer/commandStreamReplay.inl
+index 7f0da9c9..06856df6 100644
+--- a/src/graphics/host_gpu/renderer/commandStreamReplay.inl
++++ b/src/graphics/host_gpu/renderer/commandStreamReplay.inl
+@@ -524,10 +524,20 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			break;
+ 		}
+ 		case Op::HostCopy: {
+-			const auto& p = reader.Get<HostCopyPacket>();
+-			check(VerifyHash::Value(op, p.destination, p.source, p.size));
+-			exec.hostCopy(reinterpret_cast<void*>(static_cast<uintptr_t>(p.destination)), p.source,
+-			              p.size);
++			// One or more complete records. The single-copy packet has the same layout and hash.
++			static_assert(sizeof(HostCopyPacket) == 24);
++			const auto bytes = reader.Remaining();
++			EXIT_IF(bytes == 0 || bytes % sizeof(HostCopyPacket) != 0);
++			const auto count = static_cast<uint32_t>(bytes / sizeof(HostCopyPacket));
++			const auto* copies = reader.GetArray<HostCopyPacket>(count);
++			if (verify != nullptr) {
++				check(VerifyHash::HostCopies(copies, count));
++			}
++			for (uint32_t i = 0; i < count; ++i) {
++				const auto& p = copies[i];
++				exec.hostCopy(reinterpret_cast<void*>(static_cast<uintptr_t>(p.destination)), p.source,
++				              p.size);
++			}
+ 			break;
+ 		}
+ 		case Op::WriteBufferMarker: {
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 8733395f..11004cca 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -284,6 +284,8 @@ public:
+ 	[[nodiscard]] vk::CommandBuffer Identity() const noexcept { return m_buffer; }
+ 	// The recorder of this buffer's scheduler (null with KYTY_CP_RECORDER off).
+ 	[[nodiscard]] CommandRecorder* Recorder() const noexcept { return m_recorder; }
++	// A batched host copy must go straight into the recorder ring, never into a fragment.
++	[[nodiscard]] bool CanBatchHostCopies() const noexcept { return Encoding() && !m_fragment_open; }
+ 
+ 	// Queues a global memory dependency (synchronization2 masks).
+ 	void RequestMemoryBarrier(vk::PipelineStageFlags2 src_stages, vk::AccessFlags2 src_access,
+diff --git a/tests/CpRecorderTests.cpp b/tests/CpRecorderTests.cpp
+index 49be1209..b6c36262 100644
+--- a/tests/CpRecorderTests.cpp
++++ b/tests/CpRecorderTests.cpp
+@@ -8,6 +8,7 @@
+ // `cp_recorder_tests --bench` also prints the producer's encode cost per typical draw.
+ 
+ #include "graphics/host_gpu/renderer/commandStream.h"
++#include "graphics/host_gpu/renderer/cache/drawCopyCheck.h"
+ 
+ #include <array>
+ #include <atomic>
+@@ -950,6 +951,60 @@ void TestRoundTrip(bool verify) {
+ 	Check(ring.Consumed() == ring.WritePosition(), "round trip: everything consumed");
+ }
+ 
++void TestDrawCopyCheck() {
++	using namespace DrawCopyCheck;
++	std::array<uint8_t, 80> a {}, b {}, c {};
++	b.back() = 1;
++	c.back() = 2;
++	const auto* x = a.data();
++	const auto* y = b.data();
++	const auto* z = c.data();
++	Check(Compare(x, x, x, x, a.size()) == Result::Same, "stable packet");
++	Check(Compare(x, x, x, y, a.size()) == Result::SourceChanged, "write after both copies");
++	Check(Compare(y, y, x, y, a.size()) == Result::SourceChanged, "write before both copies");
++	Check(Compare(x, y, x, y, a.size()) == Result::CopiesDiffer, "write between copies must fail");
++	Check(Compare(x, y, x, x, a.size()) == Result::CopiesDiffer, "last byte differs");
++	Check(Compare(z, z, x, y, a.size()) == Result::NeitherSnapshot, "unconfirmed value");
++	Check(Compare(x, x, y, y, a.size()) == Result::NeitherSnapshot, "shared wrong value");
++	Check(Compare(x, x, nullptr, x, a.size()) == Result::Unreadable, "first guest read failed");
++	Check(Compare(x, x, x, nullptr, a.size()) == Result::Unreadable, "last guest read failed");
++}
++
++void TestHostCopies(bool verify) {
++	Ring ring(64u << 10u);
++	Encoder::Options options;
++	options.verify = verify;
++	Encoder encoder(ring, options);
++	LogExecutor exec;
++	ReplayState state;
++	state.verify = verify;
++	MismatchLog mismatches;
++	WaitStats stats;
++	// Force wraps, mix ordinary host copies with batches and overwrite the producer's
++	// descriptors before replay. The recorder must own the entire list, in order.
++	for (uint64_t round = 0; round < 1024; ++round) {
++		const uint32_t count = 1 + static_cast<uint32_t>(round % 16);
++		std::array<HostCopyPacket, 16> copies {};
++		std::vector<Call> expected;
++		for (uint32_t i = 0; i < count; ++i) {
++			const uint64_t dst = 0x1000 + i * 256;
++			const uint64_t src = 0x100000 + round * 4096 + (count - i) * 128;
++			copies[i] = {dst, src, i + 1u};
++			expected.push_back({Op::HostCopy, VerifyHash::Value(Op::HostCopy, dst, src, i + 1u)});
++		}
++		encoder.hostCopies(copies.data(), count);
++		copies.fill({});
++		encoder.hostCopy(reinterpret_cast<void*>(0x1000), 0x2000, 31);
++		expected.push_back({Op::HostCopy, VerifyHash::Value(Op::HostCopy, 0x1000, 0x2000, 31)});
++		ring.Publish();
++		exec.calls.clear();
++		Check(ConsumeAll(ring, exec, state, mismatches, stats) == 2, "host copies: two packets");
++		Check(exec.calls == expected, "host copies: exact ranges and order");
++	}
++	Check(mismatches.entries.empty(), "host copies: packet digest");
++	Check(state.checks == (verify ? 2048u : 0u), "host copies: one check per packet");
++}
++
+ void TestWrapAndBackPressure() {
+ 	// A 64 KiB ring and ~1.5 KiB packets: many wraps; the producer runs ahead and waits.
+ 	Ring             ring(64u << 10u);
+@@ -1402,6 +1457,9 @@ void Bench(uint64_t publish_batch) {
+ int main(int argc, char** argv) {
+ 	TestRoundTrip(false);
+ 	TestRoundTrip(true);
++	TestHostCopies(false);
++	TestHostCopies(true);
++	TestDrawCopyCheck();
+ 	TestWrapAndBackPressure();
+ 	TestThreadedStream();
+ 	TestVerifyDetectsCorruption();
+diff --git a/src/graphics/host_gpu/renderer/cache/drawCopyCheck.h b/src/graphics/host_gpu/renderer/cache/drawCopyCheck.h
+new file mode 100644
+index 00000000..f1ca421c
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/drawCopyCheck.h
+@@ -0,0 +1,30 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace Libs::Graphics::DrawCopyCheck {
++
++enum class Result { Same, SourceChanged, Unreadable, CopiesDiffer, NeitherSnapshot };
++
++// A late guest read alone cannot serve as the reference for a deferred copy. Require
++// agreement with the ordinary one-copy packet and at least one bracketing snapshot.
++// A moving source never excuses disagreement between the actual recorder paths.
++inline Result Compare(const uint8_t* single, const uint8_t* batch, const uint8_t* before,
++                      const uint8_t* after, size_t size) {
++	if (std::memcmp(single, batch, size) != 0) {
++		return Result::CopiesDiffer;
++	}
++	if (before == nullptr || after == nullptr) {
++		return Result::Unreadable;
++	}
++	const bool first = std::memcmp(batch, before, size) == 0;
++	const bool last  = std::memcmp(batch, after, size) == 0;
++	if (!first && !last) {
++		return Result::NeitherSnapshot;
++	}
++	return first && last ? Result::Same : Result::SourceChanged;
++}
++
++} // namespace Libs::Graphics::DrawCopyCheck

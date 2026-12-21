@@ -345,6 +345,65 @@ thread busy 41-77 ms in a memcpy inside `GuestBackingStore::TryTransferBacking`.
 261 ms) were an unnamed game thread in mlb26.exe. One was GPU work (GPU busy +129 ms). F12 marks and gameplay are not
 tested yet (the smoke script presses no keys).
 
+## 2026-12-15 – Another port of the same game: show26-pc (AnyKyty)
+
+ChronoRixun's show26-pc runs the same game and version on AnyKyty: AnyPS5 with the KytyPS5 `main` core compiled in,
+not int21 plus shims. Diamond Dynasty works through a local server. The Show 26 runtime changes are published only
+in their release source ZIP. From the release notes: readback changes (+7-10 % field fps on an RTX 5070, and about
+half of the freeze after the pitch), half-size shadow maps on small cards, FSR 1 with 900p/720p render rows, and a
+readback for created uniforms. The most useful piece for us is their scripted Exhibition route, which drives the game
+through the existing `APS5_PAD_INPUT_FILE` support: unattended gameplay runs. Comparison and list:
+`docs/show26-pc.md`.
+
+## 2026-12-15 – Proof B: a GPU mirror of guest memory for read bindings doesn't pay
+
+Kyty patch 0014 (`KYTY_MIRROR`, off by default) mirrors guest memory into sparse 1 GiB device buffers and binds
+read bindings straight from them: no memo, no stream copies, no uploads. The mirror keeps itself coherent with its
+own write watchers, compares and copies changed pages once per batch of submissions, and leaves hot pages
+writable. Verify finds 0 errors in the menu (after three fixed bugs) and 85 % of read bindings are served. Wide
+shot, player's alternating runs (`work/scratch/mirror-wide-*`): 42.1 / 41.3 fps off against 35.8 / 38.6 on; CP
+wall 22.6 / 22.8 against 27.4 / 24.9 ms; faults 58 against 274 a frame. CP samples show why: read-binding lookup
+and memo work falls from ~14 % to ~3 %, but that is only ~1.2 ms a frame, while collections (~1.7 ms on the CP),
+lookups and extra faults (+1.9 ms on game threads) cost more. The earlier 4-4.5 ms estimate counted written
+bindings and the census's own instrumentation. So no read-binding redesign can gain more than ~1.2 ms a frame
+there. Details: `docs/cp-coherence.md`, "Proof B".
+
+## 2026-12-15 – Weave step 3.3: synchronous commit phases don't pay, on any threads
+
+`KYTY_CP_WATCH_CENSUS=1` (Kyty patch 0012) watched every normal CP draw in the menu (hybrid-run650). 95 % change only
+what holes treat as safe, in long runs that end at sync-epoch advances. But nearly all of them write shared state a
+concurrent worker would read: target acquisition 97 %, stream ring 97 %, LRU touch 86 %, buffer upload 47 %. An
+external sampler (hybrid-run651) shows Kyty's threads on ~5 of the 6 cores, with commit-thread draws at ~16 µs
+against ~7 µs for a normal commit. `KYTY_COMMIT_ON_PREP=1` runs the phase chunks on the draw-prep threads instead of
+separate commit threads. It works (recorder verify clean, hybrid-run652) and makes a phase cheaper (84-90 against
+94-97 µs), but phases shrink and preparation falls behind. Menu A/B (run653 against run654): draw commit plus phases
+8.3-8.9 -> 9.7-10.7 ms a frame. Off by default. The remaining design, the CP committing normally while workers
+commit behind it, has a ceiling of ~1.5-2 ms a frame and needs six frequent writes made safe for concurrent
+readers. Not built. Details: `docs/parallel-commit.md`, "Step 3.3".
+
+## 2026-12-15 – Weave step 3.1: more lead doesn't pay; defaults stay
+
+Self-label waits were never the limit: `KYTY_CP_WAIT_JOURNAL=1` (release preset) already lets the sequencer parse
+through them, and `CpSeqBarrierWaitSelfLabel` counts waits, not stops. The lead is capped by the 32-slot draw-prep
+window. In the wide shot (player runs `work/scratch/lead-base-3235` and `lead-lead-3907`, `tools/bench-lead.cmd`) a
+256-slot window takes the lead from 0.09 to 0.22 ms, but strict guards then hold for ~58 % of draws instead of
+~71 %, the CP spends ~10 % more per draw and per dispatch, and the frame time is unchanged (median/p95 23.1/28.6
+-> 23.2/28.5 ms). The menu showed the same cost (+0.45 ms of commit a frame at 256 slots, +1.1 ms at 1024). Parcels
+made ahead of the CP don't pay on this game: the weave's remaining path is concurrent commit at the CP's position.
+Details: `docs/parallel-commit.md`, "Step 3.1: lead".
+
+## 2026-12-15 – Weave step 3 census: parcels made ahead need lead first
+
+Before building workers that commit ahead of the CP, `KYTY_AHEAD_CENSUS=1` (new, diagnostic, off by default) measured
+the time from a draw's preparation to its commit and which shared-state guards moved in between (menu, hybrid-run638
+to run641). The lead is 0.1-0.16 ms (11-17 draws), and a window 32 times larger barely changes it. The sync epoch
+moves for 30 % of draws at that lead and for over half at the lead a parcel needs. Its advances come in clusters of
+release-mem, flushes, CP writes and self-label waits. The global image epochs move for nearly every draw. In the wide
+shot 217 of 218 waits a frame are self-label waits, and the sequencer found its window full 2,583 times a frame. The
+weave model with that availability (`--weave-avail seqwait`) gives 24.5 -> ~20.7 ms instead of ~15. Step 3 now
+starts with lead (parsing through self-label waits), then certificates that survive ordering clusters, then the
+concurrent workers. Details: `docs/parallel-commit.md`, "Step 3, before building".
+
 ## 2026-12-15 – Weave step 2: holes keep 99.9 % of a commit phase's draws
 
 A draw a worker can't make no longer ends its commit phase. It becomes a hole: the CP commits it in place, and the
@@ -388,6 +447,47 @@ The other fork pieces don't help us:
 - result snapshots: they can't speed up our post-pitch readback, which waits for its writer on the GPU.
 
 Details: [parallel commit](parallel-commit.md), "The weave model".
+
+## 2026-12-15 – Proof A passes in the wide shot: 1.45 ms a frame, none of it on the CP
+
+The player's wide-shot trace (`work/scratch/coh-wide-14664`): ~1,400 of ~14,900 page hand-overs a frame are
+changes, in 56.7 MiB; the game admits all 54 submissions of a frame in one ~21 µs burst, so one or two
+write-watch takes a frame serve everything whatever the CP's speed, and no page is rewritten while its submission
+is translated. Replayed: write-watch 1.45 ms median / 2.58 ms p95 (half first-store faults on game threads, half a
+helper thread), protection faults 4.1 / 7.5 ms. Next: proof B (GPU cost). Details: [coherence proof](cp-coherence.md).
+
+## 2026-12-12 – Proof A (menu): write-watch can feed a GPU copy of guest memory for ~0.7 ms a frame
+
+The command-processor redesign (shaders read their own resource tables and buffers from a GPU copy of guest
+memory) needs the CPU's writes delivered cheaply. `KYTY_COHERENCE_TRACE` (Kyty patch 0008, off by default) in two
+menu smoke runs: the CP hands ~8,100 pages a frame to the GPU today, but only ~580 change; all changes are in the
+two singly mapped blocks, in ~48 MiB of address space; the game admits submissions in bursts ahead of the CP, so
+2 takes a frame serve all 25 submissions. Replayed with private write-watch memory: 0.69 ms a frame median,
+1.23 ms p95, nearly all on a helper thread (a protection-fault detector: 1.85 / 3.3 ms at its floor). Write-watch
+memory can replace Kyty's placeholder reservations at fixed addresses. Wide shot pending (the player's run with
+`tools/coherence-wide.cmd`). Details: [coherence proof](cp-coherence.md).
+
+## 2026-12-12 – Wide-shot draw commit census: no single block over ~1 ms to remove
+
+The player's wide shot on the census DLL (`work/scratch/census-wide-20261212`) splits draw commit (10.1 ms a frame
+under census timing, 1,580 draws) into buffers 2.9, images 1.4, render targets 1.3, descriptors 1.1, vertex/index
+1.0, target resolution 0.9 and smaller parts. The removable parts are repeated target resolution and acquisition
+for targets the previous draw already had (~0.8-1.0 ms release), the image-set hit path repeated per draw
+(~0.5-0.7) and buffer-hit overhead (~0.3-0.5); stream copies are needed. About 2 ms in all, so the 16.67 ms goal
+also needs the dispatch hazard index (`disp.other` 4-5 ms). Details: [table mode](table-mode.md), "Wide-shot
+census with tables, draw reads, runs off".
+
+## 2026-12-11 – Wide-shot draws repeat in structure, not in bindings: no draw-group plan cache
+
+The player's wide-shot run with `KYTY_CP_REPEAT_TRACE=1` (`work/scratch/wide-repeat-20261211`) shows
+every shader, state and texture of a frame again in the next one, but about 95 % of draws get new buffer
+addresses and user SGPRs each frame, and no window of 4 or more draws keeps its bindings from one frame
+to the next (4.3 % two frames back). Reusable execution plans for draw groups would only cache what the
+program cache, pipeline cache and image sets already cache, so they are not built. Dispatches differ:
+90 % repeat their registers and user SGPRs two frames later, a lead for a two-frame dispatch cache.
+The repeat trace turns off the CP sequencer and with it dispatch grouping, so that run's timings do not
+count. Details: [command-processor rework](command-processor-rework.md), "Execution plans for repeated
+draw groups".
 
 ## 2026-12-11 – Sharing morph preparation improved the wide shot from 43.54 to 45.53 FPS
 

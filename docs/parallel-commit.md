@@ -1289,6 +1289,192 @@ in two full menu runs with ~12,000 holes a block (hybrid-run636, and run637 on t
 ownership fault. Holes are off by default; nothing changes without `KYTY_COMMIT_WORKERS=1 KYTY_COMMIT_HOLES=1`.
 Not checked yet: the picture with holes on (menu and gameplay), and gameplay or the wide shot at all.
 
+### Step 3, before building: how far ahead can a parcel be made? (2026-12-15)
+
+The weave model assumed that every parcel of a frame is available when the frame starts (`--weave-avail flip`).
+Before building workers that commit ahead of the CP, two things were measured: how early a draw is known (its
+preparation is done), and whether the shared state it would read is still the same when the CP reaches it.
+
+**Census** (`KYTY_AHEAD_CENSUS=1`, diagnostic, off by default: one branch a draw when off). When a draw-prep thread
+completes a draw, it stamps the global guards: scheduler tick, sync epoch (and without direct dispatches), submission,
+buffer structure, image state / structure / registry epochs, texture heap epoch, and the sync-epoch advances by cause
+(`SyncEpoch::Advance(cause)`, counted only while the census is on). Before the draw's commit the CP compares them. Every
+10 s an "AheadCensus" line. Menu, three runs (hybrid-run638/639 window 32, run640 window 256, run641 window 1024 and
+`KYTY_CP_SEQ_PREFETCH_DRAWS=1024`), ~690,000 draws per 10 s, 98 % prepared by a worker:
+
+| | Window 32 | 256 | 1024 + prefetch 1024 |
+|---|---|---|---|
+| Lead, prepare to commit | 92-111 µs, 11 draws | 158 µs, 17 draws | 155 µs, 15 draws |
+| Tick moved | 3.5-4.8 % | 7 % | 9 % |
+| Sync epoch moved | 29-30 % | 33-34 % | 31 % |
+| Buffer structure / image registry moved | 0 % | 0 % | 0 % |
+| Global image state / structure epochs moved | 93-95 % / 74-76 % | same | same |
+
+Share of draws whose strict guards held (tick, sync epoch, buffer structure, image registry), and in brackets without
+the sync epoch, by lead (window 32):
+
+| Lead | < 50 µs | < 200 µs | < 1 ms |
+|---|---|---|---|
+| Held | 86-88 % (99.5-99.9 %) | 59-64 % (96-97 %) | 44-47 % (80-85 %) |
+
+When the epoch moved, the advances in between came in clusters: release-mem 23 %, event write (flushes) 21 %, self-label
+wait 20 %, write data 18 %, direct dispatch 15 %, draws 6-14 % (a fence packet without its own op), service commands
+9-10 %. Only service commands were ever the sole cause (5-6 % of draws).
+
+What it says:
+- **The global image epochs are useless as guards**: they move between nearly every prepare and commit. A parcel
+  needs the per-image counters (`ImageHot` struct/state serials) that image sets already use.
+- **The sync epoch is the guard that fails**: at the lead a worker needs (a parcel of ten draws at worker cost is
+  100-200 µs), it moves for 40-55 % of draws. Its advances come from release-mem, flushes, CP data writes and
+  self-label waits, none of which orders a guest CPU write before the draws after it (the same reasoning P3c uses
+  for self-label waits, `IsSelfLabelWait`). Certificates that survive those clusters (a ranged log of CP writes,
+  as the fork's "linear copy records" and write ring) are a prerequisite.
+- **The lead is short and the window is not what limits it in the menu.** A window 32 times larger adds 4-6 draws.
+  The parse stops at the next lockstep op (a wait), and P3c's speculative front goes no further than the wait after.
+
+**The wide shot** (capture cap-20261214-232956, counters per frame): 217 of 218 waits are self-label waits
+(`CpSeqBarrierWaitSelfLabel`); the sequencer found the 32-slot window full 2,583 times a frame (dispatches take slots
+too) and waited 19.6 ms a frame. So there the window limits the lead, and behind it the waits (one every ~46 ops).
+
+**Model rerun** (`--weave-avail seq|seqwait|seqsoft`, new): a segment's parcels become available only when the CP has
+executed the op that starts the segment: every hard op (`seq`), only the sequencer's lockstep ops (`seqwait`), or
+soft points too (`seqsoft`, today's epoch rule). Wide shot, 3 workers, splice 0.32 µs, open 4 µs, CP frame median / p95:
+
+| Availability | Worker factor 1.0 | 2.0 |
+|---|---|---|
+| Today (no weave) | 24.52 / 34.02 | |
+| All parcels at the frame start (`flip`) | 14.99 / 21.09 | 14.99 / 21.09 |
+| After the CP passes the wait before them (`seqwait`, dispatches end parcels) | 19.52 / 26.95 | 22.23 / 30.80 |
+| ... parcels of 16 ops, late rule 20 µs | | **20.70 / 29.17** |
+| After every ordering point (`seqsoft`) | 20.72 / 28.73 | 23.35 / 32.09 |
+
+**Most of the weave's gain depends on lead.** With today's lead and today's worker cost (factor 2.0) the weave gives
+24.5 -> ~20.7 ms, not ~15. Without lead, parcels made "ahead" are phases again: the CP reaches a segment when its
+parcels become available.
+
+Revised order for step 3:
+1. **Lead**: the sequencer keeps parsing through self-label waits. They order only GPU work, so the resolver can
+   block on its own label instead of answering the front. Then a larger window. The census measures the lead, and
+   the wide shot's `CpSeqWindowFull` / `CpSeqSequencerWait` show whether the sequencer still waits.
+2. **Ordering certificates**: stream copies and memo hits that survive release-mem, flushes, CP writes outside
+   their range and self-label waits.
+3. **Concurrent worker commits**: safepoints for structural writes (buffer and image creation and deletion, image
+   sets' owned vectors, the dense image table's growth, view creation), per-image counters checked at the open, and
+   the draw-prep threads as workers.
+
+### Step 3.1: lead (2026-12-15)
+
+Self-label waits already don't stop the parse: `KYTY_CP_WAIT_JOURNAL=1` (on in the release preset) answers such a wait
+from the pending label write, and the resolver executes it in order. `CpSeqBarrierWaitSelfLabel` counts the waits by
+kind, not the parse's stops. So in the wide shot the lead is capped by the sequencer's three buffers: the draw-prep
+window (`KYTY_DRAW_PREP_WINDOW`, 32 slots, which dispatches take too), the register snapshots (`KYTY_CP_SEQ_SNAPSHOTS`,
+64) and the op ring (`KYTY_CP_SEQ_RING_KB`, 512).
+
+Menu, alternating smoke runs with the census and `KYTY_CP_GAP_STATS=1` (hybrid-run642 to run649, last three 10 s
+blocks each):
+
+| Run | Window / snapshots / ring KB | Lead | CP commit ms/frame | Frames / 10 s |
+|---|---|---|---|---|
+| 643, 645, 647 | 32 / 64 / 512 (today) | 102-118 µs, 11-12 draws | 7.14-7.87 | 587-601 |
+| 649 | 32 / 1024 / 512 | 105-112 µs | 7.31-7.49 | 600-601 |
+| 646 | 256 / 256 / 1024 | 223-234 µs, 22-23 draws | 7.80-7.87 | 586-591 |
+| 648 | 1024 / 64 / 512 | 150-176 µs | 8.40-8.83 | 566-589 |
+| 642, 644 | 1024 / 1024 / 4096 | 207-323 µs, 14-22 draws | 8.38-9.83 | 505-573 |
+
+The same share of draws fell back to the serial path in every run (~1 %: stale preparations are not the cause), and
+no run failed. **The window's size costs the CP**: ~0.45 ms of commit a frame at 256 slots, ~1.1 ms at 1024. More
+snapshots cost nothing. The probable cause is that slots prepared further ahead are colder in cache when the CP reads
+them; not profiled yet. The menu cannot show more lead than ~0.2 ms, because the game paces its submissions at
+60 fps. The wide shot, where the CP is the limit and the window was full 2,583 times a frame, decides:
+`tools\bench-lead.cmd base` and `tools\bench-lead.cmd lead` (256 / 256 / 1024) with the player, comparing lead,
+guards and CP time.
+
+**Wide shot, with the player** (`work/scratch/lead-base-3235`, `lead-lead-3907`; the last four 10 s blocks and the
+last 40 s of the pace log each):
+
+| | Today (32 / 64 / 512) | 256 / 256 / 1024 |
+|---|---|---|
+| Lead | 85-90 µs, 13.5 draws | 212-237 µs, 23 draws |
+| Draws prepared at <50 µs / <200 µs / <1 ms / more of lead | 34 / 59 / 7 / 0 % | 33 / 39 / 22 / 6 % |
+| Strict guards held (all draws) | ~71 % | ~58 % |
+| ... without the sync epoch | ~93 % | ~83 % |
+| Tick moved / sync epoch moved | 6-7 % / 26 % | 18 % / 37 % |
+| Draws, dispatches a frame (the scene differed) | 2,051, 16,495 | 1,922, 13,647 |
+| CP commit per draw | 4.95 µs | 5.40 µs (+9 %) |
+| CP dispatch time (`disp.other`) per dispatch | 0.362 µs | 0.399 µs (+10 %) |
+| `headwait.deep` ms/frame | 1.15 | 1.50 |
+| CP wall ms/frame | 24.04 | 24.13 |
+| Game frame median / p95 ms | 23.12 / 28.59 | 23.21 / 28.54 |
+
+**The window does not give the lead the weave needs.** 256 slots take the lead from 0.09 to 0.22 ms; the model's
+gain needs parcels available milliseconds ahead (the `flip` row above). And the further ahead a draw is prepared,
+the less of it survives: draws prepared more than 0.2 ms ahead hold their strict guards 0-23 % of the time, without
+the sync epoch 11-47 % (tick moves, the epoch's clusters). Meanwhile each draw and dispatch costs the CP ~10 % more,
+as in the menu: the lead run did 6 % fewer draws and 17 % fewer dispatches a frame in the same CP time. Defaults
+stay at 32 / 64 / 512.
+
+What this means for step 3: parcels made ahead of the CP don't pay on this game, because the lead can't grow past a
+fraction of a millisecond without the preparations going stale. What is left of the weave is the commit itself made
+concurrent at the CP's position (workers commit the parcels the CP is about to reach, the CP splices; the "commit
+phases" of stage 5 were this and slower, the weave's holes and lower splice cost are what changed), and the window's
+own cost per slot (FINDINGS.md: the draw-prep window costs CP commit time per slot of depth).
+
+### Step 3.3: concurrent commits (2026-12-15)
+
+**What a normal CP draw changes** (`KYTY_CP_WATCH_CENSUS=1`, diagnostic, off by default, Kyty patch 0012: every draw
+the CP commits normally runs watched, as a hole's commit does; a "WatchCensus" line every 10 s). Menu, hybrid-run650,
+~680,000 draws a block:
+
+| Class | Draws | Commit µs |
+|---|---|---|
+| No shared-state change | 2.8 % | 0.66-0.74 |
+| Only changes holes treat as safe (`HoleSafeChanges`) | 95.2 % | 6.8-7.3 |
+| An unsafe change (layout change 2.0 %, texture cache 0.4 %, uploads, direct windows) | 2.0 % | 18.5-20.2 |
+
+Safe draws come in long runs: 54 % of draws are in runs of 32 or more, and 98.5 % of runs end at a sync-epoch
+advance, not at an unsafe draw. So by the holes' rules, worker fragments behind the CP's own draws would stay
+valid. But nearly every normal draw writes shared state a concurrent worker reads: a render-target acquisition
+(97 %, under the texture cache's lock), the stream ring (97 %), a buffer LRU touch (86 %), a buffer upload (47 %), a
+pipeline-cache insert (4 %), an image find (2.3 %). A CP committing normally while workers commit would need each of
+those made safe for concurrent readers.
+
+**Where a worker draw's time goes** (menu, phases + holes, hybrid-run651, external `thread_sampler` 30 s): Kyty's
+threads use about 5 of the 6 cores. `Thread_Gpu` 97 %, `CpSequencer` 88 % (about half of it spinning in
+`Sequencer::WaitSlow`), the recorder 70 % (~38 % in `Ring::WaitPublished`), the draw-prep threads 47-68 % each
+(partly spinning), the three commit threads 21-31 %. A chunk's worker draw costs ~16 µs there (68.7 µs a chunk of
+~4.2 draws), against ~7 µs for a normal commit, and each chunk starts ~8 µs after the phase does.
+
+**Chunks on the draw-prep threads** (`KYTY_COMMIT_ON_PREP=1` with `KYTY_COMMIT_WORKERS=1`, off by default, patch
+0012). The CP posts a phase's chunks on a board (`Engine::Workers::PhaseBoard`: one atomic word, generation, count and
+next claim). The draw-prep threads check it before each slot claim, and parked hot ones are woken. The CP commits one
+chunk and closes the board. A chunk nobody claimed by then is not part of the phase: its draws stay in the window
+for normal commits, so a missing thread never costs worker-mode time. While a draw-prep thread commits, it uses a
+second segment of the worker stream ring (`WorkerStreamRing::SetCommitRole`): its own segment's consumer is the CP,
+a commit's is the thread itself.
+
+Check, hybrid-run652 (`KYTY_CP_RECORDER_VERIFY=1`, menu): no mismatch, no fatal error. 2.5 % of chunks went
+unclaimed. A phase took 84-90 µs (separate commit threads: 94-97), a chunk 51-54 µs (62-64) with a 5 µs start, but
+phases held 11.7 draws instead of 13-14: draw-prep threads that commit do not prepare.
+
+A/B, menu, `KYTY_CP_GAP_STATS=1`, last three 10 s blocks:
+
+| Run | Mode | Draw commit + `resolver` ms/frame | `disp.other` | Frames / 10 s |
+|---|---|---|---|---|
+| 653 | normal | 8.3-8.9 | 2.47-2.65 | 588-597 |
+| 654 | phases + holes, chunks on draw-prep | 9.7-10.7 | 2.61-2.93 | 532-584 |
+| 633, 635 (step 2) | phases + holes, commit threads | 9.1-9.4 | | |
+
+**Synchronous phases don't pay, whichever threads run them.** With ~12 draws a phase (the lead), worker draws at about
+twice a normal commit's cost, ~5 µs to start a chunk and ~12 µs of apply a phase, the phase costs what the serial
+commit does or more. On the draw-prep threads it is worse: their preparation falls behind (smaller phases, more
+dispatch time).
+
+What would remain is the CP committing its share normally, at full speed, while workers commit the draws behind it.
+Rough ceiling from these numbers, if the CP takes ~40 % of a phase and workers the rest at today's cost: phase-covered
+draws (~55 % of the menu's) 35 % cheaper, ~1.5 ms a frame in the menu, ~2 ms in the wide shot, before the cost of
+making the six frequent writes above safe for concurrent readers and of commit threads competing for cores the
+draw-prep threads need. Not built.
+
 ## Alternative kept in view
 
 The mirror bindings of A1 (big-gains-plan.md) would delete most of the buffer-cache work instead of spreading it.

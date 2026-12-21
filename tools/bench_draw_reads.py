@@ -13,6 +13,7 @@ from live_ab import CHANGE, LIVE, write_state
 
 KEY = "KYTY_DRAW_READS"
 CHECK = re.compile(r"DrawReads verify: (\d+) reads, (\d+) hits, (\d+) copies, (\d+) fallback, (\d+) races, (\d+) MISMATCH")
+COPY_CHECK = re.compile(r"DrawCopies verify: (\d+) copies, (\d+) packets, (\d+) single, (\d+) compared, (\d+) bytes, (\d+) MISMATCH")
 # The first and last slots are discarded. One extra boundary closes the last slot.
 SCHEDULE = [0] + [1, 0, 0, 1] * 4 + [0, 0]
 
@@ -21,42 +22,71 @@ def read_log(path):
     return path.read_text(encoding="utf-8", errors="replace")
 
 
-def run(folder):
+def verify(log, copies, start=0):
+    pattern = COPY_CHECK if copies else CHECK
+    marker = "DrawCopies MISMATCH" if copies else "DrawReads MISMATCH"
+    checks = pattern.findall(log)
+    if marker in log:
+        detail = log[log.index(marker):].splitlines()[0]
+        raise SystemExit(f"Verification failed. Discard this run.\n{detail}")
+    if not checks:
+        name = "DrawCopies" if copies else "DrawReads"
+        raise SystemExit(f"No {name} verification summaries found. Check the installed DLL and launcher.")
+    failures = max(int(c[-1]) for c in checks)
+    if failures:
+        raise SystemExit(f"Verification reported {failures} mismatches. Discard this run.")
+    if start:
+        recent = pattern.findall(log[start:])
+        if len(recent) < 2:
+            raise SystemExit("Missing scene checks. Skipping the comparison.")
+        if copies:
+            first, last = recent[0], recent[-1]
+            if int(last[0]) - int(first[0]) <= int(last[1]) - int(first[1]) or int(last[3]) <= int(first[3]):
+                raise SystemExit("No verified copy batching in the scene. Skipping the comparison.")
+    return checks[-1]
+
+
+def run(folder, copies=False):
     source = Path("run-hybrid/logs/stdout.log")
     before = read_log(source)
     if str(folder.resolve()).replace("\\", "/").lower() not in before.replace("\\", "/").lower():
         raise SystemExit("No live switch log for this launch. Check KYTY_LIVE_FILE.")
     seq = int(time.time())
+    key = "KYTY_DRAW_COPIES" if copies else KEY
     try:
         time.sleep(4)
         log = read_log(source)
-        checks = CHECK.findall(log[len(before):])
-        if len(checks) < 2 or "DrawReads MISMATCH" in log or any(int(c[-1]) for c in CHECK.findall(log)):
-            raise SystemExit("Missing scene checks or a binding mismatch. Skipping the comparison.")
+        verify(log, copies, len(before))
         print("Scene checked. Starting eight pairs.", flush=True)
         for i, state in enumerate(SCHEDULE[:-1]):
-            write_state(str(folder / "live.txt"), seq + i, [(KEY, state)])
+            write_state(str(folder / "live.txt"), seq + i, [(key, state)])
             time.sleep(2)
     finally:
-        write_state(str(folder / "live.txt"), seq + len(SCHEDULE) - 1, [(KEY, 0)])
+        write_state(str(folder / "live.txt"), seq + len(SCHEDULE) - 1, [(key, 0)])
         time.sleep(2)
         shutil.copyfile(source, folder / "stdout.log")
 
 
-def report(folder):
+def report(folder, copies=False):
     log = read_log(folder / "stdout.log")
-    checks = CHECK.findall(log)
-    if not checks or "DrawReads MISMATCH" in log or any(int(c[-1]) for c in checks):
-        raise SystemExit("Verification missing or failed. Discard this run.")
-    print("Verification through the last full batch: {} reads, {} hits, {} copies, {} fallback, "
-          "{} races, {} mismatches".format(*checks[-1]))
+    checked = verify(log, copies)
+    if copies:
+        print("Verification through the last full batch: {} copies, {} packets, {} single, "
+              "{} compared, {} bytes, {} mismatches".format(*checked))
+        moved = re.findall(r"DrawCopies verify: .*? MISMATCH, (\d+) source changes", log)
+        if moved:
+            print(f"Source changed around {moved[-1]} sampled copies with matching single and batched bytes.")
+    else:
+        print("Verification through the last full batch: {} reads, {} hits, {} copies, {} fallback, "
+              "{} races, {} mismatches".format(*checked))
+    switch = "KYTY_DRAW_COPIES" if copies else KEY
     rows = []
     state = None
     for line in log.splitlines():
         if match := LIVE.search(line):
             seq, flip, wall, cp, gpu, _, _, _, changes = match.groups()
             for key, _, _, value in CHANGE.findall(changes):
-                if key == KEY:
+                if key == switch:
                     state = int(value)
             rows.append((state, int(seq), int(flip), int(wall), int(cp), int(gpu or 0)))
     if [r[0] for r in rows] != SCHEDULE or any(b[1] != a[1] + 1 for a, b in zip(rows, rows[1:])):
@@ -93,7 +123,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["run", "report"])
     parser.add_argument("folder", type=Path)
+    parser.add_argument("--copies", action="store_true", help="compare copy batching with draw reads on")
     args = parser.parse_args()
     if args.action == "run":
-        run(args.folder)
-    report(args.folder)
+        run(args.folder, args.copies)
+    report(args.folder, args.copies)

@@ -256,15 +256,27 @@ def weave_frame(wall, frame, split, mask, p):
             if len(part) >= p.min_parcel:
                 items.append(("parcel", part, part[0][2]))
             else:
-                items.extend(("op", d, 0) for d, _, _ in part)
+                items.extend(("op", d, 0, False) for d, _, _ in part)
         run.clear()
 
-    for start, dur, events, kind, _ in frame:
+    # avail "seq" / "seqsoft": the sequencer parses no further than the next hard op (a lockstep wait or
+    # a CP write) until the CP has executed it; "seqsoft" also at soft points (the sync epoch moves there,
+    # so a parcel made before one is refused today). A segment's parcels become available when the CP
+    # has executed the op that starts it. "seqwait": only the sequencer's lockstep ops (WaitRegMem,
+    # LockstepRead, Flip) start a segment; the parse goes on past a CP write.
+    seq_kinds = {"seq": (HARD,), "seqsoft": (HARD, SOFT), "seqwait": (HARD,)}.get(p.avail, ())
+
+    def segment_start(kind, name):
+        if kind not in seq_kinds:
+            return False
+        return p.avail != "seqwait" or p.names.get(name, "") in ("WaitRegMem", "LockstepRead", "Flip")
+
+    for start, dur, events, kind, name in frame:
         ops_ns += dur
-        cut = kind == HARD or (split == "soft" and kind == SOFT)
+        cut = kind == HARD or (split == "soft" and kind == SOFT) or kind in seq_kinds
         if cut or (kind == DISPATCH and p.dispatch == "cut"):
             close()
-            items.append(("op", dur, 0))
+            items.append(("op", dur, 0, segment_start(kind, name)))
         elif kind == DISPATCH and p.dispatch == "hole":
             # Made by the CP at today's cost inside the parcel (a hole that cuts nothing: dispatches already
             # cost ~1 us each on the CP with dispatch grouping, about a splice).
@@ -274,25 +286,40 @@ def weave_frame(wall, frame, split, mask, p):
     close()
 
     free = [0.0] * p.workers
-    finish = []
+    finish = {}
     worker_ns = 0.0
-    for item in items:
-        if item[0] != "parcel":
-            continue
-        avail = 0.0 if p.avail == "flip" else item[2]
+
+    def assign(i, avail):
+        nonlocal worker_ns
         w = min(range(p.workers), key=free.__getitem__)
-        cost = p.overhead_ns + sum(d * p.worker_factor for d, stop, _ in item[1] if stop is False)
+        cost = p.overhead_ns + sum(d * p.worker_factor for d, stop, _ in items[i][1] if stop is False)
         free[w] = max(free[w], avail) + cost
         worker_ns += cost
-        finish.append(free[w])
+        finish[i] = free[w]
+
+    def assign_segment(first, avail):
+        for i in range(first, len(items)):
+            if items[i][0] == "op" and items[i][3]:
+                break
+            if items[i][0] == "parcel":
+                assign(i, avail)
+
+    if seq_kinds:
+        assign_segment(0, 0.0)
+    else:
+        for i, item in enumerate(items):
+            if item[0] == "parcel":
+                assign(i, 0.0 if p.avail == "flip" else item[2])
 
     t = 0.0
     parcels = late = holes = 0
-    for item in items:
+    for i, item in enumerate(items):
         if item[0] == "op":
             t += item[1]
+            if item[3]:
+                assign_segment(i + 1, t)
             continue
-        fin = finish[parcels]
+        fin = finish[i]
         parcels += 1
         if fin > t + p.late_ns:
             late += 1
@@ -331,6 +358,7 @@ def weave_report(frames, args):
                             p = P()
                             p.workers, p.worker_factor, p.hole_cost = workers, wf, hole
                             p.calls, p.min_parcel, p.avail = args.weave_calls, args.weave_min, args.weave_avail
+                            p.names = args.names
                             p.dispatch = args.weave_dispatch
                             p.overhead_ns = p.open_ns = args.overhead_us * 1000
                             p.late_ns = args.weave_late_us * 1000
@@ -377,7 +405,7 @@ def main():
                              "ending the parcel")
     parser.add_argument("--weave-calls", type=int, default=128, help="ops a parcel at most (KYTY_WEAVE_CALLS)")
     parser.add_argument("--weave-min", type=int, default=8, help="smaller parcels are made by the CP")
-    parser.add_argument("--weave-avail", default="flip", choices=["flip", "trace"])
+    parser.add_argument("--weave-avail", default="flip", choices=["flip", "trace", "seq", "seqsoft", "seqwait"])
     parser.add_argument("--weave-late-us", type=float, default=20.0,
                         help="a parcel whose worker is not done within this is made by the CP")
     parser.add_argument("--weave-strand-us", type=float, default=2.0)
@@ -423,6 +451,7 @@ def main():
                                                 for i in range(len(EVENTS)) if ev_ops[i]))
 
     if args.weave:
+        args.names = names
         weave_report(frames, args)
         return 0
 

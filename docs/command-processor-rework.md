@@ -227,6 +227,109 @@ probes) is built; 5a itself is not. The draw-prep threads become the commit work
 
 Next: build stage 5a behind a switch with a verify mode; then hoisted uploads.
 
+## Execution plans for repeated draw groups: measured, not built (2026-12-11)
+
+Proposal: compile recurring groups of 8-16 draws into reusable execution plans (pipeline, bindings, descriptors
+prepared once), validate their dependencies each frame, and take the normal path on a miss. It rested on the
+player's wide-shot test (45.53 fps, CP 21.80 ms a frame, 32.1 % two-refresh presents; `docs/port-notes.md`,
+`work/scratch/early-wide-18882-27409`) and on op sequences of 66 captured GPU-op frames (Dec 10 and 11): 85 % of
+draws in repeated groups of 4, 46-54 % in groups of 16, only 37 % at the same position as in the previous frame.
+
+**The repetition is structural only.** Wide-shot run with `KYTY_CP_REPEAT_TRACE=1` (player, 2026-12-11 23:35,
+`work/scratch/wide-repeat-20261211/cprepeat-24192`, 1,151 steady frames of 1,819 draws and 6,606 dispatches).
+Share of a frame's draws whose key also occurs in the previous frame (`m1`) and two frames back (`m2`), median:
+
+| Key | m1 | m2 | at the same index |
+|---|---:|---:|---:|
+| shaders, programs, state, targets, viewport, T#, S#, V# shape without address | 100 % | 100 % | 40-70 % |
+| V# words (with addresses) | 4.7 % | 8.1 % | 4.7 % |
+| user SGPRs | 0 % | 4.3 % | 0 % |
+| user data of the resource snapshot | 4.7 % | 5.1 % | 4.7 % |
+| preparation's read set (ranges and bytes) | 5.0 % | 5.2 % | 5.0 % |
+| read-set bytes only (any address) | 40 % | 44 % | 11 % |
+| payload (first 4 KiB behind every V#) | 7.1 % | 8.5 % | 7.1 % |
+| dispatch registers + user SGPRs (`dfull`) | 0 % | 89.8 % | 0 % |
+
+Groups (`tools/repeat_groups.py`, 9 burst-frame pairs; a draw is covered when a window of k draws around it
+recurs anywhere in the earlier frame):
+
+| Key | k=4 | k=8 | k=16 | k=32 |
+|---|---:|---:|---:|---:|
+| structure | 99.7 % | 99.5 % | 79.1 % | 41.8 % |
+| bindings (structure + arguments, V# words, SRT, user data, user SGPRs), frame-1 | 0 % | 0 % | 0 % | 0 % |
+| bindings, frame-2 | 4.3 % | 4.3 % | 4.3 % | 4.3 % |
+
+So the game gives about 95 % of its draws new buffer addresses and new user SGPRs every frame (per-frame
+allocations, in a different order each frame). A plan can reuse only what is keyed on structure: programs,
+pipelines, image sets and descriptor layouts, which the program cache, pipeline cache and image sets
+(`docs/table-mode.md`) already reuse. The per-binding work (memo misses, stream copies) is redone because the
+addresses are new, so no group-level validation can skip it. Draw-side execution plans are not built.
+
+The proposal's other two parts, against the same data:
+- **B, resource version tracking** (share a resource's preparation while its version holds): the draws do not
+  bind the same resources at a new version; they bind new addresses, so a version per resource would rarely
+  match. It would help only for the 40 % of read-set bytes that recur at other addresses, which needs a key that
+  ignores addresses (content-addressed), a different design.
+- **C, compute batching further upstream** (recognize compatible compute sequences before the per-dispatch
+  snapshot, scheduling and validation work): this is lead 2 below; dispatches are the case where inputs do
+  repeat.
+
+The repeat trace runs without the CP sequencer ("Kyty CP sequencer: off (KYTY_CP_REPEAT_TRACE needs the direct
+CP)"), and dispatch batching and grouping need the sequencer front (`allow_batch`, `graphicsRun.cpp` ~3263). That
+run's timings (CP 45 ms a frame, every dispatch recorded singly) are not comparable with normal runs; its hashes
+are, since they come from the same preparation.
+
+**Where the wide shot's CP time is** (`tools/cp_frame_breakdown.py`, cap-20261210-130914, 754 frames, median ms;
+the categories are exclusive and add up to the CP wall time, 25.0 ms):
+
+| Category | ms | |
+|---|---:|---|
+| `commit` (draw commits) | 10.5 | |
+| `disp.*` (dispatch ops) | 9.7 | of which `disp.other` 6.5, `disp.program` 1.2, `disp.rebind` 1.1, `disp.emit` 0.6, `disp.bind` 0.4 |
+| `resolver` | 1.1 | |
+| `drawop` (draw ops outside their commit) | 0.9 | |
+| `headself` + `headwait.deep` | 1.2 | |
+| `prog.*` (program-lookup parts, any caller) | 0.3 | |
+
+`disp.other` is dispatch-op time outside the named phases (`renderCompute.cpp`, `DispatchDirect`; the group
+flush's own `DispatchOp` scope, `dispatchGroup.cpp:1371`). A grouped or batched dispatch returns before the named
+phases, so its whole op lands there: about 1 µs each over ~6,200 dispatches, plus group flushes and the CP's
+packet handling. `KYTY_DISPATCH_GROUP_STATS=1` splits the group part (append, index query, index note, write
+proofs, flush, hazard); it needs a run without the repeat trace. NVIDIA driver time on the CP thread is 0.1 % of
+samples in the Dec 10 and 11 captures (recording is on the recorder thread; the Dec 3 profile with 24 % predates
+that).
+
+**`disp.other` split** (player's wide shot with `KYTY_DISPATCH_GROUP_STATS=1`, sequencer on, 2026-12-11 23:49,
+`work/scratch/wide-groupstats-20261211`, capture cap-20261211-234927: CP wall 22.7 ms median, commit 9.4,
+`disp.*` 8.2, `disp.other` 5.25). The 10 s group block during the capture (~411 CP frames), per frame:
+
+| Part | ms a frame | Count a frame, cost each |
+|---|---:|---|
+| group append (`AppendDispatchGroup`) | 2.00 | 1,814 calls (1,389 jobs grouped, the rest refused), 1.1 µs |
+| of which memory index note | 0.69 | 1,389, 0.49 µs |
+| of which memory index query | 0.36 | 1,389, 0.26 µs |
+| of which write proofs | 0.24 | 1,389, 0.17 µs |
+| group flush (`FlushDispatchGroup`) | 1.42 | 341 groups of 4.1 jobs (191 with one job, 56 %), 4.2 µs |
+| hazard flushes (includes the groups they record) | 0.13 | 169 |
+| rest of `disp.other` (by subtraction): morph batch path and dispatch-op handling | ~1.8 | 5,956 morph dispatches in 84 batches, ~0.3 µs |
+
+Not grouped, a frame: 247 dispatches with images, 121 without a batched variant, 53 first seen. The memory index
+holds up to 1,319 ranges; written notes merge 67 pieces each and read notes 326. The release DLL's CP sampler
+(cp-stacks.txt) is not usable for names here: identical-code folding gives `CpOpAcquireMem` 98 % inclusive.
+
+Leads from this:
+1. The memory index and write proofs cost 1.3 ms a frame (FINDINGS, hazard-index entry). Group flushes cost
+   4.2 µs each and over half the groups hold one job, so a lone job pays append plus flush (~5 µs) where the
+   prepared direct path costs ~1.6 µs; how much a one-job flush costs is not measured yet.
+2. Dispatches repeat with a two-frame period (`dfull` m2 90 %: same shader, registers, group counts and user SGPRs
+   as two frames ago). Unlike draws, their user SGPRs (which hold the resource-table pointers) come back, so a
+   dispatch's program lookup and binding plan
+   could be kept for two frames and checked against the SRT bytes. Measure first: extend the repeat trace's
+   dispatch record with the prepared V#/T# words and read set (as for draws), and the per-dispatch CP cost of the
+   ones that would hit.
+3. For draws, the cost is the per-binding resolution of new addresses; that stays the target of parts A and B
+   above (address-independent bindings, parallel recording), not of a reuse cache.
+
 ## Gates (each a measurement, before the next build)
 
 - **Gate 1, the ceiling, from a trace (no rework).** A per-op trace in Kyty (off by default): per op its cost, its

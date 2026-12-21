@@ -1,0 +1,355 @@
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 48f45b34..8836db33 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -350,7 +350,7 @@ void GuestGpu::ProcessCommands() {
+ 		}
+ 		// Service commands (mapping changes, readbacks, deferred label writes) change guest
+ 		// memory outside the command stream (syncEpoch.h).
+-		SyncEpoch::Advance();
++		SyncEpoch::Advance(SyncEpoch::CauseService);
+ 		// KYTY_DRAW_RUN: other command-processor work (drawPrep/drawRun.h).
+ 		if (DrawRun::Enabled()) {
+ 			DrawRun::NoteForeignActivity("service command");
+@@ -1752,7 +1752,7 @@ void GuestGpu::ThreadRun(void* data) {
+ 			HangWatchdog::Scope service("cp-service-execute", reinterpret_cast<uint64_t>(gpu));
+ 			const CpGaps::Scope gap(CpGaps::Cat::Service);
+ 			command();
+-			SyncEpoch::Advance();
++			SyncEpoch::Advance(SyncEpoch::CauseService);
+ 			// KYTY_DRAW_RUN: a service command is other command-processor work.
+ 			if (DrawRun::Enabled()) {
+ 				DrawRun::NoteForeignActivity("service command");
+@@ -1852,7 +1852,7 @@ bool GuestGpu::Process(Submission& submission) {
+ 	const bool first_slice = !submission.started;
+ 	auto& cp = GetProcessor(submission.queue_id);
+ 	// A new submission, or a slice after other queues ran (syncEpoch.h).
+-	SyncEpoch::Advance();
++	SyncEpoch::Advance(SyncEpoch::CauseSubmission);
+ 	if (first_slice) {
+ 		SyncEpoch::AdvanceSubmission();
+ 	}
+@@ -1980,7 +1980,7 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
+ 	auto&      cp          = *m_gfx_cp;
+ 	const bool first_slice = !submission.started;
+ 	// A new submission, or a slice after other queues ran (syncEpoch.h).
+-	SyncEpoch::Advance();
++	SyncEpoch::Advance(SyncEpoch::CauseSubmission);
+ 	if (DrawRun::Enabled()) {
+ 		DrawRun::NoteForeignActivity(first_slice ? "submission start" : "submission resume");
+ 	}
+@@ -6476,7 +6476,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+ 			if ((header.flags & CpSeq::FlagEpochDispatchOnly) != 0) {
+ 				SyncEpoch::AdvanceForDirectDispatch();
+ 			} else {
+-				SyncEpoch::Advance();
++				SyncEpoch::Advance(static_cast<uint32_t>(kind));
+ 			}
+ 		}
+ 		if (packet > m_resolver_packets) {
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 18163778..7c883035 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -226,6 +226,10 @@ public:
+ 	// false) on the GPU thread would do now, with its certificate. Any thread; changes nothing
+ 	// (no touch, no record, no counter but the probe's own).
+ 	[[nodiscard]] BindingProbe ProbeReadBinding(uint64_t vaddr, uint64_t size) const noexcept;
++	// The buffer-structure epoch (a cache buffer created, joined or deleted moves it). Any thread.
++	[[nodiscard]] uint64_t StructureEpoch() const noexcept {
++		return m_bda_structure_epoch.load(std::memory_order_acquire);
++	}
+ 	// KYTY_WRITTEN_PROBE (bindingProbe.h): what the whole (not narrowed) writable binding
+ 	// ObtainBuffer(vaddr, size, true, false) on the GPU thread would find in the written-epoch memo
+ 	// now: a record with its certificate (WrittenHit) or none (WrittenMiss). Any thread; changes
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index e66bf530..0e0e45ac 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -33,6 +33,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/xframeReuse.h"
+ #include "graphics/host_gpu/renderer/image/textureCommon.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/host_gpu/syncEpoch.h"
+ #include "graphics/shader/recompiler/CodegenOptions.h"
+ #include "graphics/shader/recompiler/ir/ShaderIR.h"
+ #include "graphics/shader/shader.h"
+@@ -1111,10 +1112,210 @@ bool VerifyDispatch(const PreparedDraw& prepared, const ShaderProgram& program,
+ 	return false;
+ }
+ 
++// ---------------------------------------------------------------------------------------------
++// KYTY_AHEAD_CENSUS=1 (diagnostic, off by default; FastballX docs/parallel-commit.md, "Step 3"):
++// would a draw committed ahead of the command processor, as soon as its preparation was done, still
++// find the shared state it read unchanged at its real commit? The preparing thread stamps the
++// global guards (scheduler tick, sync epochs, buffer structure, image epochs) when it completes the
++// slot; the command processor compares them before the draw's commit. Every 10 s an "AheadCensus"
++// line: how often each guard moved, by lead (time and draws between the two). Costs one branch a
++// draw when off.
++
++namespace {
++
++bool AheadCensusEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_AHEAD_CENSUS");
++		return value != nullptr && value[0] == '1';
++	}();
++	return enabled;
++}
++
++struct AheadStamp {
++	uint64_t done_ns        = 0; // 0: not stamped (prepared by the command processor at the head)
++	uint64_t draws          = 0; // the command processor's draws committed when it was stamped
++	uint64_t tick           = 0;
++	uint64_t epoch          = 0;
++	uint64_t epoch_nd       = 0; // except direct dispatches
++	uint64_t submission     = 0;
++	uint64_t buffers        = 0; // buffer-structure epoch
++	uint64_t image_state    = 0;
++	uint64_t image_struct   = 0;
++	uint64_t image_registry = 0;
++	uint64_t texture_heap   = 0;
++	uint64_t causes[SyncEpoch::CauseCount] {}; // sync-epoch advances by cause
++};
++
++RenderContext*        g_census_renderer = nullptr;
++std::atomic<uint64_t> g_census_draws {0}; // draws the command processor committed (census only)
++
++enum CensusGuard : uint32_t {
++	GuardTick,
++	GuardEpoch,
++	GuardEpochNd,
++	GuardSubmission,
++	GuardBuffers,
++	GuardImageState,
++	GuardImageStruct,
++	GuardImageRegistry,
++	GuardTextureHeap,
++	GuardCount,
++};
++constexpr const char* CensusGuardNames[GuardCount] = {"tick",          "epoch",        "epoch-nd",
++                                                      "submission",    "buffers",      "image-state",
++                                                      "image-struct",  "image-registry", "texture-heap"};
++// Lead buckets: under 50 us, 200 us, 1 ms, more.
++constexpr uint32_t CensusBuckets = 4;
++
++struct CensusTotals {
++	uint64_t draws   = 0;
++	uint64_t stamped = 0;
++	uint64_t lead_ns = 0;
++	uint64_t lead_draws = 0;
++	uint64_t moved[GuardCount] {};
++	// Per lead bucket: draws, and draws whose strict guards held (tick, sync epoch except
++	// dispatches, buffer structure, image registry), and the same without the sync epoch.
++	uint64_t bucket[CensusBuckets] {};
++	uint64_t strict[CensusBuckets] {};
++	uint64_t no_epoch[CensusBuckets] {};
++	// Draws whose sync epoch (except dispatches) moved: those with an advance of each cause in
++	// between, and those whose only cause it was.
++	uint64_t cause_any[SyncEpoch::CauseCount] {};
++	uint64_t cause_only[SyncEpoch::CauseCount] {};
++};
++
++const char* CauseName(uint32_t cause) {
++	if (cause == SyncEpoch::CauseService) {
++		return "service";
++	}
++	if (cause == SyncEpoch::CauseSubmission) {
++		return "submission";
++	}
++	if (cause == SyncEpoch::CauseOther) {
++		return "other";
++	}
++	return cause < static_cast<uint32_t>(CpSeq::OpKind::Count) ? CpSeq::OpKindName(static_cast<CpSeq::OpKind>(cause))
++	                                                          : "?";
++}
++CensusTotals g_census;
++
++void StampAhead(AheadStamp& stamp) {
++	stamp.done_ns        = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                              std::chrono::steady_clock::now().time_since_epoch())
++                                              .count());
++	stamp.draws          = g_census_draws.load(std::memory_order_relaxed);
++	stamp.tick           = g_census_renderer->GetCommandScheduler().CurrentTick();
++	stamp.epoch          = SyncEpoch::Current();
++	stamp.epoch_nd       = SyncEpoch::CurrentExceptDispatches();
++	stamp.submission     = SyncEpoch::CurrentSubmission();
++	stamp.buffers        = g_census_renderer->GetBufferCache().StructureEpoch();
++	stamp.image_state    = ImageStateEpoch();
++	stamp.image_struct   = g_image_struct_changes.load(std::memory_order_acquire);
++	stamp.image_registry = g_image_registry_epoch.load(std::memory_order_acquire);
++	stamp.texture_heap   = TextureHeapEpoch();
++	for (uint32_t i = 0; i < SyncEpoch::CauseCount; i++) {
++		stamp.causes[i] = SyncEpoch::Detail::g_cause[i].load(std::memory_order_relaxed);
++	}
++}
++
++void PrintAheadCensus() {
++	static uint64_t last_ns = 0;
++	const auto      now     = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                               std::chrono::steady_clock::now().time_since_epoch())
++                                               .count());
++	if (last_ns == 0) {
++		last_ns = now;
++		return;
++	}
++	if (now - last_ns < 10'000'000'000ull) {
++		return;
++	}
++	last_ns  = now;
++	auto& c  = g_census;
++	const auto pct = [](uint64_t part, uint64_t whole) {
++		return whole != 0 ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0;
++	};
++	std::printf("AheadCensus: %" PRIu64 " draws, %" PRIu64 " prepared ahead (lead %.1f us, %.1f draws) | moved:",
++	            c.draws, c.stamped,
++	            c.stamped != 0 ? static_cast<double>(c.lead_ns) / 1000.0 / static_cast<double>(c.stamped) : 0.0,
++	            c.stamped != 0 ? static_cast<double>(c.lead_draws) / static_cast<double>(c.stamped) : 0.0);
++	for (uint32_t g = 0; g < GuardCount; g++) {
++		std::printf(" %s %.1f%%", CensusGuardNames[g], pct(c.moved[g], c.stamped));
++	}
++	std::printf(" | strict held (no epoch) by lead <50us/<200us/<1ms/more:");
++	for (uint32_t b = 0; b < CensusBuckets; b++) {
++		std::printf(" %" PRIu64 ":%.1f%%(%.1f%%)", c.bucket[b], pct(c.strict[b], c.bucket[b]),
++		            pct(c.no_epoch[b], c.bucket[b]));
++	}
++	std::printf(" | epoch-nd moved with (only):");
++	for (uint32_t i = 0; i < SyncEpoch::CauseCount; i++) {
++		if (c.cause_any[i] != 0) {
++			std::printf(" %s %.1f%% (%.1f%%)", CauseName(i), pct(c.cause_any[i], c.stamped),
++			            pct(c.cause_only[i], c.stamped));
++		}
++	}
++	std::printf("\n");
++	std::fflush(stdout);
++	c = {};
++}
++
++// The command processor, before a draw's commit: compares the slot's stamp with now.
++void CheckAhead(AheadStamp& stamp) {
++	auto& c = g_census;
++	c.draws++;
++	if (stamp.done_ns != 0) {
++		AheadStamp now {};
++		StampAhead(now);
++		c.stamped++;
++		const auto lead = now.done_ns > stamp.done_ns ? now.done_ns - stamp.done_ns : 0;
++		c.lead_ns += lead;
++		c.lead_draws += now.draws - stamp.draws;
++		const bool moved[GuardCount] = {now.tick != stamp.tick,
++		                                now.epoch != stamp.epoch,
++		                                now.epoch_nd != stamp.epoch_nd,
++		                                now.submission != stamp.submission,
++		                                now.buffers != stamp.buffers,
++		                                now.image_state != stamp.image_state,
++		                                now.image_struct != stamp.image_struct,
++		                                now.image_registry != stamp.image_registry,
++		                                now.texture_heap != stamp.texture_heap};
++		for (uint32_t g = 0; g < GuardCount; g++) {
++			c.moved[g] += moved[g] ? 1u : 0u;
++		}
++		const uint32_t bucket = lead < 50'000 ? 0u : lead < 200'000 ? 1u : lead < 1'000'000 ? 2u : 3u;
++		const bool     no_epoch =
++		    !moved[GuardTick] && !moved[GuardBuffers] && !moved[GuardImageRegistry];
++		c.bucket[bucket]++;
++		c.no_epoch[bucket] += no_epoch ? 1u : 0u;
++		c.strict[bucket] += no_epoch && !moved[GuardEpochNd] ? 1u : 0u;
++		if (moved[GuardEpochNd]) {
++			uint32_t causes = 0;
++			uint32_t last   = 0;
++			for (uint32_t i = 0; i < SyncEpoch::CauseCount; i++) {
++				if (now.causes[i] != stamp.causes[i]) {
++					c.cause_any[i]++;
++					causes++;
++					last = i;
++				}
++			}
++			if (causes == 1) {
++				c.cause_only[last]++;
++			}
++		}
++	}
++	stamp.done_ns = 0;
++	g_census_draws.fetch_add(1, std::memory_order_relaxed);
++	PrintAheadCensus();
++}
++
++} // namespace
++
+ // ---------------------------------------------------------------------------------------------
+ // Engine
+ 
+ struct Engine::Slot {
++	// KYTY_AHEAD_CENSUS: the shared state when the preparation was done.
++	AheadStamp       ahead {};
+ 	uint64_t         dispatch_prep_ns = 0; // published with the slot, KYTY_DISPATCH_PREP_LOG only
+ 	DrawKind         kind      = DrawKind::Index;
+ 	uint64_t         submit_id = 0;
+@@ -1343,6 +1544,9 @@ struct Engine::Workers {
+ 		PlanBindings(slot, plan_context);
+ 		Phases::Mark(Phases::Phase::Plan);
+ 		slot.worker_prepared = true;
++		if (AheadCensusEnabled() && slot.kind != DrawKind::Dispatch) [[unlikely]] {
++			StampAhead(slot.ahead);
++		}
+ 		window.Complete(seq);
+ 		Phases::End(Phases::Phase::Complete);
+ 	}
+@@ -1384,6 +1588,10 @@ Engine::Engine(RenderContext& renderer, std::function<void()> service_commands,
+ 	if (RepeatTrace::Enabled()) {
+ 		RepeatTrace::SetRenderContext(&m_renderer);
+ 	}
++	if (AheadCensusEnabled()) {
++		g_census_renderer                     = &m_renderer;
++		SyncEpoch::Detail::g_cause_census = true;
++	}
+ 	if (m_mode == Mode::Parallel) {
+ 		const auto window  = EnvUnsigned("KYTY_DRAW_PREP_WINDOW", 32, 2, 1024);
+ 		const auto workers = EnvUnsigned("KYTY_DRAW_PREP_WORKERS", 6, 1, 32);
+@@ -2861,6 +3069,9 @@ void Engine::Commit(Slot& slot) {
+ 			}
+ 		}
+ 	} shadow_time;
++	if (AheadCensusEnabled() && slot.kind != DrawKind::Dispatch) [[unlikely]] {
++		CheckAhead(slot.ahead);
++	}
+ 	if (CommitWorker::GetMode() == CommitWorker::Mode::Shadow && slot.kind != DrawKind::Dispatch)
+ 	    [[unlikely]] {
+ 		const auto before     = PhaseNow();
+diff --git a/src/graphics/host_gpu/syncEpoch.h b/src/graphics/host_gpu/syncEpoch.h
+index bc728501..6b82801f 100644
+--- a/src/graphics/host_gpu/syncEpoch.h
++++ b/src/graphics/host_gpu/syncEpoch.h
+@@ -33,6 +33,22 @@ inline std::atomic<uint64_t> g_submission {1};
+ inline std::atomic<uint64_t> g_non_dispatch {1};
+ } // namespace Detail
+ 
++// KYTY_AHEAD_CENSUS (drawPrep.cpp, diagnostic): the advances counted by cause. Causes below
++// CauseService are the CpSeq::OpKind of the op a sequenced fence packet's advance rides on.
++inline constexpr uint32_t CauseService    = 29; // a service command
++inline constexpr uint32_t CauseSubmission = 30; // a submission's start or resume
++inline constexpr uint32_t CauseOther      = 31; // a BDA store, a mapping change, an unsequenced fence
++inline constexpr uint32_t CauseCount      = 32;
++namespace Detail {
++inline bool                  g_cause_census = false; // set once at start-up
++inline std::atomic<uint64_t> g_cause[CauseCount] {};
++} // namespace Detail
++inline void NoteCause(uint32_t cause) noexcept {
++	if (Detail::g_cause_census) [[unlikely]] {
++		Detail::g_cause[cause < CauseCount ? cause : CauseOther].fetch_add(1, std::memory_order_relaxed);
++	}
++}
++
+ // KYTY_SYNC_EPOCH=0 disables every consumer of the epoch (they then check on every use).
+ [[nodiscard]] inline bool Enabled() noexcept {
+ 	static const bool enabled = [] {
+@@ -48,7 +64,8 @@ inline std::atomic<uint64_t> g_non_dispatch {1};
+ }
+ 
+ // Any thread. The RMW orders the new epoch before whatever the caller does next.
+-inline void Advance() noexcept {
++inline void Advance(uint32_t cause = CauseOther) noexcept {
++	NoteCause(cause);
+ 	Detail::g_non_dispatch.fetch_add(1, std::memory_order_acq_rel);
+ 	Detail::g_epoch.fetch_add(1, std::memory_order_acq_rel);
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::SyncEpochAdvances);

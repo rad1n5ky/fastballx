@@ -1,0 +1,352 @@
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -1,5 +1,6 @@
+ #include "graphics/guest_gpu/graphicsRun.h"
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
++#include "graphics/host_gpu/renderer/cache/coherenceTrace.h"
+ 
+ #include "common/assert.h"
+ #include "common/prepPhases.h"
+@@ -1581,6 +1582,10 @@
+ 		HangTrace::RecordCp(event);
+ 	}
+ 	m_in_flight.insert(submission.sequence);
++	if (CoherenceTrace::Enabled()) [[unlikely]] {
++		CoherenceTrace::NoteSubmission(CoherenceTrace::Kind::Admit, submission.queue_id, submission.sequence,
++		                               submission.commands.size() * sizeof(uint32_t));
++	}
+ 	if (m_sequencer != nullptr && submission.queue_id == 0) {
+ 		// Admission order is the sequencer's parse order (and the resolver's queue-0 order).
+ 		CpSeq::Intake intake;
+@@ -1772,6 +1777,9 @@
+ 		}
+ 		HangTrace::SetCpContext(submission.queue_id, submission.sequence);
+ 		HangWatchdog::SetCpContext(submission.queue_id, submission.sequence);
++		if (CoherenceTrace::Enabled()) [[unlikely]] {
++			CoherenceTrace::SetCpSubmission(submission.queue_id, submission.sequence);
++		}
+ 		HangWatchdog::NoteQueue(submission.queue_id, submission.sequence, "executing",
+ 		                        submission.frame_fence);
+ 		HangWatchdog::DebugDelay("queue", submission.queue_id);
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -19,6 +19,7 @@
+ #include "graphics/host_gpu/memoryStats.h"
+ #include "graphics/host_gpu/readFaultDiag.h"
+ #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
++#include "graphics/host_gpu/renderer/cache/coherenceTrace.h"
+ #include "graphics/host_gpu/renderer/cache/drawCopyCheck.h"
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+ #include "graphics/host_gpu/renderer/cache/uploadDma.h"
+@@ -4225,7 +4226,12 @@
+ 	uint64_t                    late_size = 0;
+ 	vk::Buffer                  late_source;
+ 	bool                        reserved_committed = false;
++	// KYTY_COHERENCE_TRACE: the CPU-dirty ranges uploaded, noted after the tracker locks are released.
++	std::vector<GuestRange> coherence_ranges;
+ 	const auto collect = [&](uint64_t address, uint64_t bytes, bool hot) noexcept {
++		if (CoherenceTrace::Enabled()) [[unlikely]] {
++			coherence_ranges.push_back({address, bytes});
++		}
+ 		if (hot) {
+ 			hot_ranges.push_back({address, bytes});
+ 			if (stats != nullptr && stats->hot_ranges != nullptr) {
+@@ -4332,6 +4338,12 @@
+ 		m_memory_tracker.ForEachUploadRange(vaddr, size, is_written, collect, upload,
+ 		                                    written_upload_alias != nullptr);
+ 	}
++	if (!coherence_ranges.empty()) [[unlikely]] {
++		for (const auto& range: coherence_ranges) {
++			CoherenceTrace::NoteRange(CoherenceTrace::Kind::BufferUpload, range.address, range.size,
++			                          m_memory_tracker.Frame());
++		}
++	}
+ 	if (written_skip_verify) {
+ 		// Nothing a CPU access could have changed since the check: it waits for this thread.
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::WrittenSyncSkipVerifyChecks);
+@@ -7400,6 +7412,9 @@
+ 	if (read) {
+ 		m_stream_buffer.Commit();
+ 		RunStats::Note(RunStats::Event::StreamCopy);
++		if (CoherenceTrace::Enabled()) [[unlikely]] {
++			CoherenceTrace::NoteRange(CoherenceTrace::Kind::StreamCopy, vaddr, size, m_memory_tracker.Frame());
++		}
+ 		offset = start;
+ 		return true;
+ 	}
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -17,6 +17,7 @@
+ #include "common/sehGuard.h"
+ #include "common/skipInvalid.h"
+ #include "graphics/guest_gpu/hardwareContext.h"
++#include "graphics/host_gpu/renderer/cache/coherenceTrace.h"
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+ #include "graphics/host_gpu/renderer/debug.h"
+ #include "graphics/host_gpu/renderer/dispatchRunPrep.h"
+@@ -773,6 +774,9 @@
+ 	if (!read && userdata != nullptr) {
+ 		static_cast<ShaderReadAttempt*>(userdata)->Missing(address, values.size_bytes());
+ 	}
++	if (read && CoherenceTrace::Enabled()) [[unlikely]] {
++		CoherenceTrace::NoteTableRead(address, values.size_bytes());
++	}
+ 	return read;
+ }
+ 
+@@ -795,6 +799,9 @@
+ 		if (values.size() > 1) {
+ 			Profiler::CountFrameEvent(Profiler::FrameEvent::SrtProbeBatchHits);
+ 		}
++		if (CoherenceTrace::Enabled()) [[unlikely]] {
++			CoherenceTrace::NoteTableRead(address, values.size_bytes());
++		}
+ 	}
+ 	return read;
+ }
+@@ -3604,8 +3611,12 @@
+ 	// the same bytes the serial path's strict reader and clean probe use, so a materialization
+ 	// that succeeds with it equals the serial one; any failure falls back to the serial path.
+ 	static bool SpeculativeRead(void*, uint64_t address, std::span<uint32_t> values) {
+-		return !values.empty() &&
++		const bool read = !values.empty() &&
+ 		       LibKernel::Memory::TryReadGpuCleanBacking(address, values.data(), values.size_bytes());
++		if (read && CoherenceTrace::Enabled()) [[unlikely]] {
++			CoherenceTrace::NoteTableRead(address, values.size_bytes());
++		}
++		return read;
+ 	}
+ 
+ 	static ShaderRecompiler::IR::SrtRuntime MakeSpeculativeRuntime(const ShaderParams& params) {
+diff --git a/src/graphics/host_gpu/renderer/cache/coherenceTrace.h b/src/graphics/host_gpu/renderer/cache/coherenceTrace.h
+new file mode 100644
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/coherenceTrace.h
+@@ -0,0 +1,227 @@
++#pragma once
++
++// KYTY_COHERENCE_TRACE=<file> (FastballX diagnostic, default off; docs/cp-coherence.md, proof A).
++// What a GPU copy of guest memory (a mirror) would have to receive from the CPU: for a window of
++// frames, one record per guest submission admitted (game thread), per command-processor slice start,
++// and per 4 KiB page of every CPU-written range the CP hands to the GPU (stream copies of read
++// bindings, CPU-dirty ranges uploaded into cached buffers), with an XXH3 hash of the whole page at
++// that moment. tools/coherence_trace.py turns it into page changes per submission and per frame, the
++// input of tools/writewatch_bench.cpp's replay. Off: one predictable branch per site.
++//
++// KYTY_COHERENCE_TRACE_SKIP=<frames> (default 1200) frames are skipped first (counted by the
++// memory tracker's frame at the copy sites), or =capture: recording starts with the first F12
++// capture (PerfCapture); then KYTY_COHERENCE_TRACE_FRAMES=<frames> (default 300) are recorded and the
++// file is written once, from the thread that sees the window end.
++
++#include "common/perfCapture.h"
++#include "kernel/memory.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <chrono>
++#include <mutex>
++#include <unordered_set>
++#include <vector>
++#include <xxhash.h>
++
++namespace Libs::Graphics::CoherenceTrace {
++
++enum class Kind : uint32_t {
++	Admit       = 1, // a guest submission admitted (addr: queue, bytes: command bytes)
++	SliceStart  = 2, // the CP starts or resumes a submission (addr: queue)
++	StreamCopy  = 3, // a page of a stream copy (addr: page address, bytes: bytes of the copy in it)
++	BufferUpload = 4, // a page of a CPU-dirty upload into a cached buffer
++	TableRead    = 5, // a page of a resource-table read (SRT walks of the CP and the draw-prep
++	                  // workers): what a shader would read itself from a mirror; first read of a page
++	                  // per CP slice only, attributed to the slice the CP executes at that moment
++};
++
++struct Record {
++	uint64_t ns    = 0;
++	uint64_t addr  = 0;
++	uint64_t hash  = 0;
++	uint32_t seq   = 0;
++	uint32_t frame = 0;
++	uint32_t bytes = 0;
++	uint32_t kind  = 0;
++};
++static_assert(sizeof(Record) == 40);
++
++struct State {
++	std::mutex            mutex;
++	std::vector<Record>   records;
++	std::atomic<uint32_t> seq {0}; // the submission the CP is executing (CP thread writes)
++	std::atomic<uint32_t> frame {0}; // the last frame a copy site reported (for table reads)
++	std::unordered_set<uint64_t> table_pages; // table-read pages recorded in table_seq
++	uint32_t              table_seq  = 0;
++	uint32_t              skip       = 1200;
++	bool                  on_capture = false; // KYTY_COHERENCE_TRACE_SKIP=capture
++	uint32_t              frames     = 300;
++	uint32_t              first      = 0; // first recorded frame (0: not started)
++	bool                  written    = false;
++	const char*           path       = nullptr;
++};
++
++inline State& GetState() {
++	static State s;
++	return s;
++}
++
++inline bool Enabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_COHERENCE_TRACE");
++		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
++			return false;
++		}
++		auto& s = GetState();
++		s.path  = value;
++		if (const auto* v = std::getenv("KYTY_COHERENCE_TRACE_SKIP"); v != nullptr) {
++			s.on_capture = std::strcmp(v, "capture") == 0;
++			s.skip       = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
++		}
++		if (const auto* v = std::getenv("KYTY_COHERENCE_TRACE_FRAMES"); v != nullptr) {
++			s.frames = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
++		}
++		s.records.reserve(4u << 20u);
++		std::printf("CoherenceTrace: %u frames after %u, to %s\n", s.frames, s.skip, s.path);
++		std::fflush(stdout);
++		return true;
++	}();
++	return enabled;
++}
++
++inline uint64_t NowNs() {
++	return static_cast<uint64_t>(
++	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
++	        .count());
++}
++
++// Caller holds the mutex.
++inline void WriteLocked(State& s) {
++	s.written = true;
++	if (auto* file = std::fopen(s.path, "wb"); file != nullptr) {
++		std::fwrite(s.records.data(), sizeof(Record), s.records.size(), file);
++		std::fclose(file);
++		std::printf("CoherenceTrace: %zu records written to %s\n", s.records.size(), s.path);
++	} else {
++		std::printf("CoherenceTrace: cannot open %s\n", s.path);
++	}
++	std::fflush(stdout);
++	s.records.clear();
++	s.records.shrink_to_fit();
++}
++
++// Admit and slice records carry no frame of their own: they are kept while the window is open.
++inline void NoteSubmission(Kind kind, uint32_t queue, uint64_t seq, uint64_t bytes) {
++	auto&            s = GetState();
++	const auto       ns = NowNs();
++	std::scoped_lock lock(s.mutex);
++	if (s.first == 0 || s.written) {
++		return;
++	}
++	s.records.push_back({ns, queue, 0, static_cast<uint32_t>(seq), 0, static_cast<uint32_t>(bytes),
++	                     static_cast<uint32_t>(kind)});
++}
++
++inline void SetCpSubmission(uint32_t queue, uint64_t seq) {
++	GetState().seq.store(static_cast<uint32_t>(seq), std::memory_order_relaxed);
++	NoteSubmission(Kind::SliceStart, queue, seq, 0);
++}
++
++// CP thread: the pages of [vaddr, vaddr + size), hashed whole (a page that changes anywhere is a
++// page a write detector would report).
++inline void NoteRange(Kind kind, uint64_t vaddr, uint64_t size, uint32_t frame) {
++	if (size == 0) {
++		return;
++	}
++	auto& s = GetState();
++	{
++		std::scoped_lock lock(s.mutex);
++		if (s.written) {
++			return;
++		}
++		if (s.first == 0) {
++			if (s.on_capture ? PerfCapture::Active() == 0 : frame < s.skip) {
++				return;
++			}
++			s.first = frame;
++			std::printf("CoherenceTrace: recording from frame %u\n", frame);
++			std::fflush(stdout);
++		}
++		if (frame >= s.first + s.frames) {
++			WriteLocked(s);
++			return;
++		}
++	}
++	s.frame.store(frame, std::memory_order_relaxed);
++	const auto ns  = NowNs();
++	const auto seq = s.seq.load(std::memory_order_relaxed);
++	alignas(64) static thread_local uint8_t page_bytes[4096];
++	std::vector<Record> pages;
++	for (uint64_t page = vaddr & ~uint64_t {0xfff}; page < vaddr + size; page += 0x1000) {
++		const auto begin = std::max(page, vaddr);
++		const auto end   = std::min(page + 0x1000, vaddr + size);
++		uint64_t   hash  = 0;
++		if (Libs::LibKernel::Memory::TryReadBacking(page, page_bytes, sizeof(page_bytes))) {
++			hash = XXH3_64bits(page_bytes, sizeof(page_bytes));
++		}
++		pages.push_back({ns, page, hash, seq, frame, static_cast<uint32_t>(end - begin),
++		                 static_cast<uint32_t>(kind)});
++	}
++	std::scoped_lock lock(s.mutex);
++	if (!s.written) {
++		s.records.insert(s.records.end(), pages.begin(), pages.end());
++	}
++}
++
++// Any thread (CP, draw-prep workers): a resource-table read of guest memory. Each page once per CP
++// slice; the window is the copy sites' (no record before the first copy of the window or after it).
++inline void NoteTableRead(uint64_t vaddr, uint64_t size) {
++	if (size == 0) {
++		return;
++	}
++	auto&                 s = GetState();
++	std::vector<uint64_t> fresh;
++	uint32_t              seq   = 0;
++	uint32_t              frame = 0;
++	{
++		std::scoped_lock lock(s.mutex);
++		if (s.written || s.first == 0) {
++			return;
++		}
++		seq   = s.seq.load(std::memory_order_relaxed);
++		frame = s.frame.load(std::memory_order_relaxed);
++		if (seq != s.table_seq) {
++			s.table_seq = seq;
++			s.table_pages.clear();
++		}
++		for (uint64_t page = vaddr & ~uint64_t {0xfff}; page < vaddr + size; page += 0x1000) {
++			if (s.table_pages.insert(page).second) {
++				fresh.push_back(page);
++			}
++		}
++	}
++	if (fresh.empty()) {
++		return;
++	}
++	const auto ns = NowNs();
++	alignas(64) static thread_local uint8_t page_bytes[4096];
++	std::vector<Record> pages;
++	for (const auto page: fresh) {
++		uint64_t hash = 0;
++		if (Libs::LibKernel::Memory::TryReadBacking(page, page_bytes, sizeof(page_bytes))) {
++			hash = XXH3_64bits(page_bytes, sizeof(page_bytes));
++		}
++		pages.push_back({ns, page, hash, seq, frame, 0, static_cast<uint32_t>(Kind::TableRead)});
++	}
++	std::scoped_lock lock(s.mutex);
++	if (!s.written) {
++		s.records.insert(s.records.end(), pages.begin(), pages.end());
++	}
++}
++
++} // namespace Libs::Graphics::CoherenceTrace
