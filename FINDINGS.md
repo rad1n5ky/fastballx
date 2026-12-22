@@ -406,6 +406,13 @@ command-thread time a frame.
 
 ## Dropped
 
+### Build each hair piece once and use it for the shadow map and the picture
+Status: Dropped (2026-12-22)
+Found: 2026-12-22, close-up recordings `rec-20261222-121106` and `-121127`: half of the hair jobs read the same large
+inputs as an earlier job of the frame, so half of the ~4-5 ms of hair building looked like repeated work.
+Why dropped: their constant blocks differ in the camera (the shadow map's 4096x12288 view, the 1920x1080 view). The
+strips are turned to face that camera, so the two results are different geometry; sharing one would change the picture.
+
 ### Table-mode buffer reads: entry reloads and missing read-only declaration
 Status: Dropped (2026-12-16)
 Found: 2026-12-16, SPIR-V of fs 0xf75e82d8 (`tools/spvtool.cpp`, `work/scratch/prog-f75e82d8100e2987`)

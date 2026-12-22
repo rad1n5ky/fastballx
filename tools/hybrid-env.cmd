@@ -203,6 +203,8 @@ rem runs in the same GPU steps instead of one character after another; shared sc
 rem copies. Player A/B, switched every 2 s in one session (hold2-play, hold3-play): scenes full of players
 rem 32.6 -> 28.3 and 50.7 -> 42.1 ms a frame, faster in 19 of 19 pairs; lighter scenes and the menu unchanged.
 rem Verify mode in gameplay: 66,000 written ranges compared, no mismatch. Set KYTY_DISPATCH_HOLD=0 to turn it off.
+rem Since Kyty 0036 the characters' chains also start together (KYTY_DISPATCH_HOLD_LEVELS, default 1): replays of two
+rem close-ups, 5 alternating pairs each, 35.5 -> 34.0 and 30.7 -> 29.1 ms a frame.
 if not defined KYTY_DISPATCH_HOLD set "KYTY_DISPATCH_HOLD=1"
 rem Dispatch ahead (FastballX, Kyty patch 0035, renderer/dispatchAhead.h): hair is built before the draws, every
 rem piece in memory of its own, instead of one piece at a time between them. Replays of a match with all players in

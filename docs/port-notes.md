@@ -2,6 +2,49 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-22 – Batter close-ups: every cloth chain starts at once, -1.5 ms a frame (Kyty 0036)
+
+The scene between pitches (batter close up, depth of field, crowd behind) is too short for an F12 capture, so it was
+recorded with F10: `rec-20261222-121106` (two batters) and `-121127` (one batter, challenge menu). Both are
+GPU-limited. GPU time a frame with hair ahead on (`work/scratch/bat/a`, `bat/b`), ms:
+
+| | two batters | one batter |
+|---|---:|---:|
+| hair: building, its draws, its shadows | ~9 | ~7 |
+| cloth (`17052baf`) | 3.5 | 2.4 |
+| crowd draws (`cf88ed5a`, 2-3 draws) | 2.7 | 3.3 |
+| `3e3a3b17` (54-104 draws) | 1.7 | 1.6 |
+| barriers | 1.3 | 1.0 |
+
+**Cloth.** All characters were in one hold (`KYTY_DISPATCH_HOLD`), but it ran three chains of 24 steps one after
+another. A job joined the first waiting group of its program, however late that group ran, and new groups went to the
+end. A character whose first step used a program that the first character needed last therefore started behind the
+whole first chain. Held jobs now go to the first level their memory allows, and each level is one barrier: 75 barriers
+became 26. Unit test: `TestStaggered` in `tests/DispatchHoldTests.cpp`.
+
+Replays, 5 alternating pairs each (`KYTY_DISPATCH_HOLD_LEVELS` 0 -> 1, `work/scratch/lv121106`, `lv121127`):
+
+| Recording | Frame median | p95 | GPU busy a frame |
+|---|---:|---:|---:|
+| two batters | 35.5 -> 34.0 ms | 38.3 -> 35.9 | 26.5 -> 24.6 |
+| one batter | 30.7 -> 29.1 ms | 32.1 -> 30.7 | 23.4 -> 22.0 |
+
+Faster in 10 of 10 pairs. The menu stays at 59.9 fps either way (`menu36-0`, `menu36-1`).
+
+**Hair ahead switched itself off in a match.** In the player's session (`work/scratch/ahead-live1`) the main hair program
+went from "ahead" back to "being checked" dozens of times: about 20-22 % of its pieces are also read by something other
+than draws, and the limit was 20 %. It now gives up only when such pieces are the majority. In the same log, programs
+that no draw ever reads were built both ways for a long time (`8e625f40`: 103,224 dispatches and 493 extra submissions
+in 10 s); the check now ends after 64 pieces nobody read. Unit tests cover both. In the two recordings no hair program
+switches off; the match itself has not been played with it yet.
+
+Verify on both recordings (`work/scratch/v36`): 40,832 ranges of cloth (6.9 GB) and 22,711 pieces of hair (58 GB)
+compared, no mismatch; `KYTY_CP_RECORDER_VERIFY=1` clean.
+
+Tried without gain: 512 MB of private memory for hair instead of 256 (4 pairs, same frame time). Ruled out: building a
+piece of hair once for shadow map and picture (FINDINGS, "Dropped"). The old menu and match recordings were deleted for
+space: record both scenes again before the next PGO training.
+
 ## 2026-12-22 – Hair is built before the draws: heavy match frame 27.9 -> 22.8 ms (`KYTY_DISPATCH_AHEAD`, Kyty 0035)
 
 The heavy scene of `rec-20261222-094204` (match, all players in view) is GPU-limited, and hair with its draws, shadows
@@ -37,7 +80,8 @@ menu compared, 20.4 GB, no mismatch; `KYTY_CP_RECORDER_VERIFY=1` clean.
 
 Not shown by this: a replay loops 8 frames, so its frame time is no promise for live play, and the dugout, where the old
 version was slowest, is not in the recordings. `tools/play-ahead-ab.cmd` switches it every 2 s in the live game. The
-first ~5 s of a scene with hair still run the old way while the programs are checked.
+first ~5 s of a scene with hair still run the old way while the programs are checked. The player then played a match with
+it on (`work/scratch/ahead-live1`): the hair looks right.
 
 ## 2026-12-22 – PGO profile retrained on the recordings: command thread 18.5 -> 16.9 ms a frame in a heavy match scene
 

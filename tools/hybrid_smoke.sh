@@ -5,6 +5,8 @@
 # Evidence: timeline.txt (every 5 s: elapsed, log line counts, game CPU seconds) and, STACKS_AT="a b"
 # (seconds after the Lineup intro), a cdb non-invasive dump of every thread's stack at each of those times.
 D="$1"; LIMIT="$2"; shift 2
+# A folder with an older run in it would lose that run's logs, and its other files would pass for this run's.
+[ -e "$D/anyps5.log" ] && { echo "$D already holds a run: pick another folder"; exit 1; }
 mkdir -p "$D" && D="$(cd "$D" && pwd)"
 tasklist | grep -qi mlb26 && { echo "mlb26 is already running"; exit 1; }
 CDB="/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"

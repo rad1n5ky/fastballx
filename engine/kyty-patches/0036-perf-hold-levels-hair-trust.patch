@@ -1,0 +1,528 @@
+diff --git a/src/graphics/host_gpu/renderer/dispatchAhead.h b/src/graphics/host_gpu/renderer/dispatchAhead.h
+index c309d66b..8ddcf2ad 100644
+--- a/src/graphics/host_gpu/renderer/dispatchAhead.h
++++ b/src/graphics/host_gpu/renderer/dispatchAhead.h
+@@ -290,6 +290,7 @@ struct Program {
+ 	static constexpr uint32_t ProveChecks = 32;   // compared dispatches before it is trusted
+ 	static constexpr uint32_t ProveReads  = 16;   // of them read by a draw
+ 	static constexpr uint32_t ProveLimit  = 512;
++	static constexpr uint32_t ProveUnread = 64;   // checked, and no draw read any of them: enough
+ 	static constexpr uint32_t RefusedLimit = 1024;
+ 	static constexpr uint32_t Window      = 256;  // trusted: outcomes judged together
+ 	static constexpr uint32_t SplitYield  = 4;    // runs that must follow a split to pay for it
+@@ -395,14 +396,16 @@ struct Program {
+ 	}
+ 	void Judge() {
+ 		if (state == State::Prove) {
+-			if (checks >= ProveChecks && good >= ProveReads && bad * 8u <= good) {
++			if (checks >= ProveChecks && good >= ProveReads && bad * 2u <= good) {
+ 				state = State::Trust;
+ 				good = bad = 0;
+-			} else if (started >= ProveLimit) {
++			} else if (started >= ProveLimit || (started >= ProveUnread && good == 0)) {
+ 				Fail();
+ 			}
+ 		} else if (state == State::Trust && good + bad >= Window) {
+-			if (bad * 4u > good) {
++			// Copying a piece back costs much less than the two flushes it saved: while most pieces are
++			// for draws only, going ahead pays. (A player's match had about one in five copied back.)
++			if (bad > good) {
+ 				Fail();
+ 			} else {
+ 				failures = 0;
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.cpp b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+index 1039a37e..808d26ca 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+@@ -88,6 +88,10 @@ Live::Switch g_hold("KYTY_DISPATCH_HOLD", [](const char* value) -> int64_t {
+ 	}
+ 	return std::strcmp(value, "2") == 0 || std::strcmp(value, "verify") == 0 ? 2 : 1;
+ });
++// KYTY_DISPATCH_HOLD_LEVELS (live, default on; 0 for comparison): a held job goes to the first level its
++// memory allows (AppendDispatchGroup). Off: to its program's first group after what it meets, however
++// late that one runs, else after everything held.
++Live::Switch g_hold_levels("KYTY_DISPATCH_HOLD_LEVELS", Live::ParseDefaultOn);
+ int64_t g_hold_opened_ns = 0; // when the open hold opened (0: none), command-processor thread
+ } // namespace
+ 
+@@ -992,6 +996,7 @@ private:
+ } // namespace
+ 
+ struct DispatchGroupState {
++	static constexpr uint32_t NoGroup = UINT32_MAX;
+ 	enum class Status : uint8_t { Counting, Ready, No };
+ 	struct Program {
+ 		Status                        status  = Status::Counting;
+@@ -1002,11 +1007,10 @@ struct DispatchGroupState {
+ 		uint32_t                      buffers     = 0;
+ 		uint32_t                      data_dwords = 0; // ShaderDataDwords
+ 		bool                          srt         = false; // reads its flattened SRT
+-		// KYTY_DISPATCH_GROUP_LAYERS: the program's groups in run `groups_segment`, ascending;
+-		// groups[0, groups_from) are recorded.
++		// KYTY_DISPATCH_GROUP_LAYERS: the program's newest group at each level in run `groups_segment`
++		// (NoGroup: none); Group::same_level leads to the older ones.
+ 		uint64_t                      groups_segment = UINT64_MAX;
+-		std::vector<uint32_t>         groups;
+-		size_t                        groups_from = 0;
++		std::vector<uint32_t>         at_level;
+ 		// KYTY_DISPATCH_GROUP_STATS: jobs and host dispatches since the last summary.
+ 		uint64_t                      stat_jobs    = 0;
+ 		uint64_t                      stat_batches = 0;
+@@ -1035,8 +1039,12 @@ struct DispatchGroupState {
+ 		ShaderComputeInputInfo input {};
+ 		uint32_t               jobs         = 0;
+ 		uint64_t               total_groups = 0;
++		// Pending groups are recorded by level, those of one level in their order here. No two jobs of
++		// one level meet (KYTY_DISPATCH_GROUP_LAYERS), and a job is above every pending job it meets.
++		uint32_t               level        = 0;
++		uint32_t               same_level   = NoGroup; // the program's older group at this level
+ 		bool                   ordered      = false; // a job met an earlier pending group: barrier first
+-		int32_t                met          = -1;    // the last pending group a job of it met
++		int32_t                met          = -1;    // the highest level a job of it met
+ 		std::vector<uint32_t>  data;    // jobs x data_dwords: user data and dispatch extents
+ 		std::vector<uint32_t>  counts;  // jobs x 3: workgroup counts
+ 		std::vector<uint32_t>  first;   // jobs: first workgroup in the host dispatch
+@@ -1121,10 +1129,12 @@ struct DispatchGroupState {
+ 	uint64_t                                 segment = 0;
+ 	std::vector<Group>                       groups;
+ 	uint32_t                                 open = 0; // groups[0, open) belong to the run
+-	// KYTY_DISPATCH_GROUP_LAYERS: groups[0, live_from) are recorded (a dispatch met them), and the
+-	// memory of the run's jobs by group.
++	// Levels [0, levels) have groups; those below `live_from` are recorded (a dispatch met them). And the
++	// memory of the run's jobs by level (KYTY_DISPATCH_GROUP_LAYERS).
++	uint32_t                                 levels    = 0;
+ 	uint32_t                                 live_from = 0;
+ 	GroupMemoryIndex                         memory;
++	std::vector<uint32_t>                    order; // InOrder
+ 	uint32_t                                 pending  = 0;     // jobs in groups not recorded yet
+ 	bool                                     absorbed = false; // the run went across a partial flush
+ 	// Whether meeting memory orders (a barrier, no overlap) or only keeps the start order: only across
+@@ -1173,6 +1183,7 @@ struct DispatchGroupState {
+ 			groups[i].total_groups = 0;
+ 		}
+ 		open         = 0;
++		levels       = 0;
+ 		live_from    = 0;
+ 		pending      = 0;
+ 		absorbed     = false;
+@@ -1181,6 +1192,20 @@ struct DispatchGroupState {
+ 		segment++;
+ 		captured.Clear();
+ 	}
++	// The pending groups of levels [0, last], as they are recorded.
++	[[nodiscard]] const std::vector<uint32_t>& InOrder(uint32_t last = UINT32_MAX) {
++		order.clear();
++		for (uint32_t i = 0; i < open; i++) {
++			if (groups[i].jobs != 0 && groups[i].level <= last) {
++				order.push_back(i);
++			}
++		}
++		const auto level = [this](uint32_t i) { return groups[i].level; };
++		if (!std::ranges::is_sorted(order, {}, level)) {
++			std::ranges::stable_sort(order, {}, level);
++		}
++		return order;
++	}
+ 	[[nodiscard]] const Region& RegionOf(uint64_t address) const {
+ 		auto it = std::partition_point(regions.begin(), regions.end(),
+ 		                               [address](const Region& region) { return region.address <= address; });
+@@ -1442,7 +1467,7 @@ bool RenderExecutor::HoldMeets(CommandBuffer& buffer, std::span<const GroupHazar
+ 			}
+ 		}
+ 		uint64_t held = 0;
+-		for (uint32_t i = s.live_from; i < s.open; i++) {
++		for (uint32_t i = 0; i < s.open; i++) {
+ 			const auto& g    = s.groups[i];
+ 			const auto  n    = g.program->buffers;
+ 			const auto  meet = [&](uint32_t j) {
+@@ -1471,7 +1496,7 @@ bool RenderExecutor::HoldMeets(CommandBuffer& buffer, std::span<const GroupHazar
+ 		if (range.written && host.Last(range.address, range.size, false) < 0 &&
+ 		    !s.names.MeetsDirty(range.address, range.size)) {
+ 			// Held jobs only read it: the next hold gives them their own copy of what they read.
+-			for (uint32_t i = s.live_from; i < s.open; i++) {
++			for (uint32_t i = 0; i < s.open; i++) {
+ 				const auto& g = s.groups[i];
+ 				const auto  n = g.program->buffers;
+ 				for (uint32_t b = 0; b < n && b < 64; b++) {
+@@ -1573,19 +1598,16 @@ void RenderExecutor::EndDispatchHold(CommandBuffer& buffer, const char* why) {
+ 	const bool verify = s.run_mode == 2;
+ 	if (!verify || PrepareHoldVerify(buffer)) {
+ 		// Everything recorded while they were held comes before the groups. Among themselves they wait
+-		// where one meets another; `barrier_from`: the groups before it are behind a barrier already.
++		// where one meets another; `barrier_from`: the levels below it are behind a barrier already.
+ 		buffer.EndRendering();
+ 		HoldBarrier(buffer);
+ 		s.recording_hold  = true;
+ 		auto barrier_from = static_cast<int32_t>(s.live_from);
+-		for (uint32_t i = s.live_from; i < s.open; i++) {
+-			auto& g = s.groups[i];
+-			if (g.jobs == 0) {
+-				continue;
+-			}
++		for (const auto i: s.InOrder()) {
++			auto& g   = s.groups[i];
+ 			g.ordered = g.met >= barrier_from;
+ 			if (g.ordered) {
+-				barrier_from = static_cast<int32_t>(i);
++				barrier_from = static_cast<int32_t>(g.level);
+ 				t.barriers++;
+ 			}
+ 			t.groups++;
+@@ -1662,7 +1684,7 @@ bool RenderExecutor::PrepareHoldVerify(CommandBuffer& buffer) {
+ 	}
+ 	std::vector<GuestRange> windows;
+ 	std::vector<GuestRange> used;
+-	for (uint32_t i = s.live_from; i < s.open; i++) {
++	for (uint32_t i = 0; i < s.open; i++) {
+ 		const auto& g = s.groups[i];
+ 		const auto  n = g.program->buffers;
+ 		for (uint32_t b = 0; b < n && g.jobs != 0; b++) {
+@@ -1745,7 +1767,21 @@ void RenderExecutor::FinishHoldVerify(CommandBuffer& buffer) {
+ 	bool               ok     = true;
+ 	const auto         writer = [&s](uint64_t at, uint64_t size) {
+ 		const auto last = s.memory.Last(at, size, false);
+-		return last >= 0 ? s.groups[static_cast<size_t>(last)].program->batched->shader_hash : uint64_t {0};
++		for (uint32_t i = 0; i < s.open && last >= 0; i++) {
++			// Recorded already, so without jobs, but its spans are kept until its next job.
++			const auto& g = s.groups[i];
++			if (g.level != static_cast<uint32_t>(last)) {
++				continue;
++			}
++			for (uint32_t b = 0; b < g.program->buffers; b++) {
++				if (std::ranges::any_of(g.written[b], [&](const GuestRange& span) {
++					    return DispatchHold::Overlaps(span.address, span.size, at, size);
++				    })) {
++					return g.program->batched->shader_hash;
++				}
++			}
++		}
++		return uint64_t {0};
+ 	};
+ 	const auto copy = [&](vk::Buffer source, uint64_t source_offset, uint64_t size) {
+ 		const auto [mapped, offset] = ring.Map(size, 256);
+@@ -1840,7 +1876,7 @@ bool RenderExecutor::FlushDispatchGroupsBeforeRead(CommandBuffer& buffer, const
+ 	auto& t = g_totals;
+ 	if (prepared == nullptr) {
+ 		t.read_flushes++;
+-		FlushDispatchGroupsThrough(buffer, s.open - 1);
++		FlushDispatchGroupsThrough(buffer, s.levels - 1);
+ 		buffer.BreakDispatchOverlap();
+ 		return false;
+ 	}
+@@ -2101,18 +2137,23 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 		}
+ 		return true;
+ 	};
+-	// Pending groups are recorded in their order in `groups`, each group's jobs unordered among
+-	// themselves. Every pending job came before this one, so the job may run in any group after the
+-	// last group its memory meets (those hold work it depends on or work that depends on what it
+-	// overwrites), and in no group at or before it.
++	// Pending groups are recorded by level, each group's jobs unordered among themselves. Every pending
++	// job came before this one, so the job may run at any level above the highest one its memory meets
++	// (that holds work it depends on or work that depends on what it overwrites), and at none below.
+ 	uint32_t   index  = s.open;
++	uint32_t   level  = s.levels; // of a new group
+ 	const bool layers = GroupLayersEnabled();
+-	int32_t    met    = -1; // layers: the last pending group the job meets
++	int32_t    met    = -1; // layers: the highest pending level the job meets
+ 	if (layers) {
+-		// KYTY_DISPATCH_GROUP_LAYERS: the program's first pending group after the last group the
+-		// job meets (the memory index), else a new group after every pending one. Nothing is
++		// KYTY_DISPATCH_GROUP_LAYERS: the program's first pending group above the highest level the
++		// job meets (the memory index), else a new group above every pending one. Nothing is
+ 		// recorded early: a character's chain that writes one buffer in several passes becomes one
+ 		// group per pass, each holding that pass of every character (list scheduling by depth).
++		//
++		// Held jobs (KYTY_DISPATCH_HOLD): the first level above it, in a new group if need be. A level
++		// costs a barrier and at least the time of its slowest job, and MLB's chains take 24 levels. With
++		// the rule above a character whose first step found a late group of its program started behind
++		// that one, and the chains ran one after another (three times 24 levels in a close-up).
+ 		{
+ 			const PartTimer query_timer(Part::IndexQuery);
+ 			for (uint32_t b = 0; b < n; b++) {
+@@ -2136,27 +2177,24 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 		}
+ 		if (entry.groups_segment != s.segment) {
+ 			entry.groups_segment = s.segment;
+-			entry.groups.clear();
+-			entry.groups_from = 0;
+-		}
+-		while (entry.groups_from < entry.groups.size() && entry.groups[entry.groups_from] < s.live_from) {
+-			entry.groups_from++;
++			entry.at_level.clear();
+ 		}
++		const bool first = m_hold_open && DispatchGroup::g_hold_levels.On();
++		const auto from  = std::max(s.live_from, static_cast<uint32_t>(met + 1));
++		const auto to    = std::min(first ? from + 1u : UINT32_MAX, static_cast<uint32_t>(entry.at_level.size()));
+ 		bool refused = false;
+-		for (auto k = entry.groups_from; k < entry.groups.size(); k++) {
+-			const auto i = entry.groups[k];
+-			if (static_cast<int32_t>(i) <= met) {
+-				continue;
+-			}
+-			if (fits_group(s.groups[i])) {
+-				index = i;
+-				break;
++		for (auto l = from; l < to && index == s.open; l++) {
++			for (auto i = entry.at_level[l]; i != DispatchGroupState::NoGroup; i = s.groups[i].same_level) {
++				if (fits_group(s.groups[i])) {
++					index = i;
++					break;
++				}
++				refused = true;
+ 			}
+-			refused = true;
+ 		}
+ 		if (index == s.open) {
+ 			t.layer_limit += refused ? 1u : 0u;
+-			entry.groups.push_back(s.open);
++			level = first ? from : s.levels;
+ 		}
+ 	} else {
+ 		// The program's open group; a job that does not fit records it first.
+@@ -2194,9 +2232,19 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 			s.groups.emplace_back();
+ 		}
+ 		s.open++;
+-		s.groups[index].key     = key;
+-		s.groups[index].program = &entry;
+-		s.groups[index].jobs    = 0;
++		auto& opened      = s.groups[index];
++		opened.key        = key;
++		opened.program    = &entry;
++		opened.jobs       = 0;
++		opened.level      = level;
++		opened.same_level = DispatchGroupState::NoGroup;
++		s.levels          = std::max(s.levels, level + 1u);
++		if (layers) {
++			if (entry.at_level.size() <= level) {
++				entry.at_level.resize(size_t {level} + 1u, DispatchGroupState::NoGroup);
++			}
++			opened.same_level = std::exchange(entry.at_level[level], index);
++		}
+ 	}
+ 	auto& g = s.groups[index];
+ 	if (g.jobs == 0) {
+@@ -2306,7 +2354,7 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 	if (layers) {
+ 		// The job's memory, for the jobs and dispatches after it.
+ 		const PartTimer note_timer(Part::IndexNote);
+-		const auto      group = static_cast<int32_t>(index);
++		const auto      group = static_cast<int32_t>(g.level);
+ 		for (uint32_t b = 0; b < n; b++) {
+ 			const auto& source   = probe.buffer_sources[b];
+ 			const auto& resource = program.info.buffers[b];
+@@ -2404,7 +2452,7 @@ void RenderExecutor::FlushDispatchGroupsOnHazard(CommandBuffer& buffer, const Sh
+ 		// Memory the dispatch reaches that is not a buffer range: keep the guest's order.
+ 		t.hazard_unknown++;
+ 		if (s.open != 0) {
+-			FlushDispatchGroupsThrough(buffer, s.open - 1);
++			FlushDispatchGroupsThrough(buffer, s.levels - 1);
+ 			// The dispatch may depend on what they wrote (across a partial flush): no overlap. Within
+ 			// a run they keep only their start order, as direct dispatches (MeetingOrders).
+ 			if (s.MeetingOrders()) {
+@@ -2491,12 +2539,10 @@ void RenderExecutor::FlushDispatchGroupsThrough(CommandBuffer& buffer, uint32_t
+ 		s.ForgetGroups();
+ 		return;
+ 	}
+-	for (uint32_t i = 0; i <= last && i < s.open; i++) {
+-		if (s.groups[i].jobs != 0) {
+-			FlushDispatchGroup(buffer, i);
+-		}
++	for (const auto i: s.InOrder(last)) {
++		FlushDispatchGroup(buffer, i);
+ 	}
+-	s.live_from = std::max(s.live_from, std::min(last + 1, s.open));
++	s.live_from = std::max(s.live_from, std::min(last + 1, s.levels));
+ 	s.memory.SetFloor(static_cast<int32_t>(s.live_from));
+ }
+ 
+@@ -2504,8 +2550,8 @@ void RenderExecutor::FlushDispatchGroupsLocked(CommandBuffer& buffer) {
+ 	if (m_group != nullptr) {
+ 		EndDispatchHold(buffer, "run end");
+ 		auto& s = *m_group;
+-		for (uint32_t i = 0; i < s.open && s.run_mode != 2; i++) {
+-			if (s.groups[i].jobs != 0) {
++		if (s.run_mode != 2) {
++			for (const auto i: s.InOrder()) {
+ 				FlushDispatchGroup(buffer, i);
+ 			}
+ 		}
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.h b/src/graphics/host_gpu/renderer/dispatchGroup.h
+index eda09526..1293f8b3 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.h
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.h
+@@ -69,7 +69,9 @@ namespace Libs::Graphics {
+ // (docs/dispatch-batching.md, 2026-12-09).
+ //
+ // KYTY_DISPATCH_HOLD=1 (live; default 0; needs layers): a run with a serial chain in it stays pending
+-// across other work too (dispatchHold.h).
++// across other work too (dispatchHold.h). Its jobs go to the first level their memory allows, each level
++// behind one barrier: as many barriers as the longest chain has steps, however many chains there are.
++// KYTY_DISPATCH_HOLD_LEVELS=0 (live; default 1; for comparison): the rule of the layers above instead.
+ namespace DispatchGroup {
+ 
+ [[nodiscard]] uint32_t Mode(); // 0 off, 1 on, 2 verify
+diff --git a/tests/DispatchAheadTests.cpp b/tests/DispatchAheadTests.cpp
+index d6203f1c..2d40ce50 100644
+--- a/tests/DispatchAheadTests.cpp
++++ b/tests/DispatchAheadTests.cpp
+@@ -172,8 +172,24 @@ void TestProgram() {
+ 		unread.Checked(true);
+ 	}
+ 	CHECK(unread.state == Program::State::Prove && unread.idle == Program::RestLimit);
++	// Checked again and again, and no draw reads it: it stops early.
++	auto never = p;
++	for (uint32_t i = 0; i < Program::ProveUnread; i++) {
++		CHECK(never.idle == 0);
++		never.started++;
++		never.Checked(true);
++	}
++	CHECK(never.state == Program::State::Prove && never.idle == Program::RestLimit);
++	// A third of the pieces is needed elsewhere too: it stays ahead, and gets there in the first place.
++	auto mixed = p;
++	for (uint32_t i = 0; i < 4 * Program::Window; i++) {
++		mixed.started += mixed.state == Program::State::Prove ? 1u : 0u;
++		mixed.Outcome(i % 3 != 0);
++		mixed.Checked(true);
++	}
++	CHECK(mixed.state == Program::State::Trust && mixed.idle == 0);
+ 	for (uint32_t i = 0; i < Program::Window; i++) {
+-		good.Outcome(i % 2 == 0);
++		good.Outcome(i % 4 == 0);
+ 	}
+ 	CHECK(good.state == Program::State::Prove && good.idle == Program::RestLimit);
+ 	auto late = p;
+diff --git a/tests/DispatchHoldTests.cpp b/tests/DispatchHoldTests.cpp
+index 29f5fd49..6a28ae20 100644
+--- a/tests/DispatchHoldTests.cpp
++++ b/tests/DispatchHoldTests.cpp
+@@ -3,6 +3,7 @@
+ // order. Both must leave the same memory, and every read must see the same values.
+ #include "graphics/host_gpu/renderer/dispatchHold.h"
+ 
++#include <algorithm>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <map>
+@@ -71,7 +72,7 @@ void Execute(Memory& memory, const Op& op, const std::vector<uint64_t>& at, std:
+ }
+ 
+ struct Counts {
+-	uint64_t holds = 0, jobs = 0, groups = 0, snapshots = 0, fresh = 0, clashes = 0, mixed = 0, full = 0;
++	uint64_t holds = 0, jobs = 0, groups = 0, levels = 0, snapshots = 0, fresh = 0, clashes = 0, mixed = 0, full = 0;
+ };
+ 
+ class Hold {
+@@ -113,12 +114,16 @@ public:
+ 			CHECK(m_names.Empty());
+ 			return;
+ 		}
++		// Level by level; the GPU runs one level's groups at the same time, so in any order.
++		std::shuffle(m_groups.begin(), m_groups.end(), m_random);
++		std::ranges::stable_sort(m_groups, {}, &Group::level);
+ 		for (auto& group: m_groups) {
+ 			std::shuffle(group.jobs.begin(), group.jobs.end(), m_random);
+ 			for (const auto& job: group.jobs) {
+ 				Execute(m_memory, job.op, job.at, m_seen);
+ 			}
+ 		}
++		m_counts.levels += static_cast<uint64_t>(m_groups.back().level) + 1u;
+ 		for (const auto& piece: m_names.Pieces()) {
+ 			for (uint64_t i = 0; piece.dirty && i < piece.end - piece.begin; i += 4) {
+ 				m_memory.At(piece.begin + i) = m_memory.At(piece.at + i);
+@@ -134,18 +139,19 @@ public:
+ 
+ 	// DispatchHold's host.
+ 	int32_t Last(uint64_t address, uint64_t size, bool writes) const {
+-		for (size_t g = m_groups.size(); g-- > 0;) {
+-			for (const auto& job: m_groups[g].jobs) {
++		int32_t last = -1;
++		for (const auto& group: m_groups) {
++			for (const auto& job: group.jobs) {
+ 				for (size_t b = 0; b < job.at.size(); b++) {
+ 					const auto& range = job.op.ranges[b];
+ 					if ((range.written || writes) &&
+ 					    DispatchHold::Overlaps(job.at[b], range.size, address, size)) {
+-						return static_cast<int32_t>(g);
++						last = std::max(last, group.level);
+ 					}
+ 				}
+ 			}
+ 		}
+-		return -1;
++		return last;
+ 	}
+ 	int32_t Met(uint32_t b, uint64_t at) const {
+ 		const auto& range = m_op->ranges[b];
+@@ -171,6 +177,7 @@ private:
+ 	};
+ 	struct Group {
+ 		uint32_t         program = 0;
++		int32_t          level   = 0;
+ 		std::vector<Job> jobs;
+ 	};
+ 
+@@ -192,14 +199,13 @@ private:
+ 			met = std::max(met, Met(b, ranges[b].at));
+ 			job.at.push_back(ranges[b].at);
+ 		}
+-		auto index = static_cast<size_t>(met + 1);
+-		while (index < m_groups.size() && m_groups[index].program != op.program) {
+-			index++;
+-		}
+-		if (index == m_groups.size()) {
+-			m_groups.push_back({op.program, {}});
++		// The first level above what it meets (RenderExecutor::AppendDispatchGroup).
++		auto group = std::ranges::find_if(
++		    m_groups, [&](const Group& g) { return g.program == op.program && g.level == met + 1; });
++		if (group == m_groups.end()) {
++			group = m_groups.insert(m_groups.end(), {op.program, met + 1, {}});
+ 		}
+-		m_groups[index].jobs.push_back(std::move(job));
++		group->jobs.push_back(std::move(job));
+ 		m_counts.jobs++;
+ 		return true;
+ 	}
+@@ -328,6 +334,33 @@ void TestCharacters() {
+ 	CHECK(counts.clashes == 1 && counts.holds == 2 && counts.groups == 8);
+ }
+ 
++// Characters whose chains do not start alike: each has a last step whose program the next character
++// starts with. All chains run side by side, none behind the one before it.
++void TestStaggered() {
++	Counts          counts;
++	std::mt19937    random(2);
++	std::vector<Op> ops;
++	constexpr uint32_t Steps = 12;
++	for (uint32_t character = 0; character < 3; character++) {
++		const auto own = GuestBase + 4ull * (40 + character * 8);
++		const auto add = [&](uint32_t program) {
++			ops.push_back({static_cast<uint32_t>(ops.size() + 1), program, true, {{own, 16, true, true, false}}});
++		};
++		if (character != 0) {
++			add(2);
++		}
++		for (uint32_t step = 0; step < Steps; step++) {
++			add(step % 2);
++		}
++		add(2);
++	}
++	Compare(ops, random, counts);
++	std::printf("staggered: %llu jobs in %llu groups on %llu levels, %llu holds\n",
++	            static_cast<unsigned long long>(counts.jobs), static_cast<unsigned long long>(counts.groups),
++	            static_cast<unsigned long long>(counts.levels), static_cast<unsigned long long>(counts.holds));
++	CHECK(counts.holds == 1 && counts.levels == Steps + 2);
++}
++
+ void TestRing() {
+ 	DispatchHold::Ring ring;
+ 	ring.Reset(1024);
+@@ -345,6 +378,7 @@ void TestRing() {
+ int main() {
+ 	TestRing();
+ 	TestCharacters();
++	TestStaggered();
+ 	TestRandom();
+ 	std::printf("dispatch hold tests passed\n");
+ 	return 0;
