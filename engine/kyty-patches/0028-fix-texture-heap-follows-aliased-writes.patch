@@ -1,0 +1,240 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 146c6239..76c58a2a 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1108,6 +1108,7 @@ void TextureCache::RegisterImage(ImageId id) {
+ 		m_image_page_table[page].push_back(id);
+ 	});
+ 	image.registered = true;
++	NoteAliasPartners(id);
+ 	NoteImageStateChange();
+ 	g_image_registry_epoch.fetch_add(1, std::memory_order_acq_rel);
+ 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
+@@ -5508,6 +5509,75 @@ bool TextureCache::HasAliasPartner(uint64_t page, ImageId found, const Image& im
+ 	return partner;
+ }
+ 
++bool TextureCache::SuppliesAlias(const Image& other, const Image& image) {
++	return other.registered && !other.depth_id && other.alias_owner && other.IsGpuModified() &&
++	       !other.IsBufferModified() && !other.info.HasStencil() &&
++	       other.info.data == image.info.data && SameAliasGrid(other.info, image.info) &&
++	       other.backing.samples == image.backing.samples;
++}
++
++void TextureCache::NoteAliasPartners(ImageId id) {
++	auto& image = m_slot_images[id];
++	// Images of one backing range start on the same page (FindImageWithSameBacking).
++	ImagePageTable::PageRange pages {};
++	if (image.info.data.Empty() ||
++	    !ImagePageTable::TryGetPageRange(image.info.data.address, image.info.data.size, pages)) {
++		return;
++	}
++	const auto* owners = m_image_page_table.Find(pages.first);
++	if (owners == nullptr) {
++		return;
++	}
++	owners->ForEach([&](ImageId other_id) {
++		auto* other = m_slot_images.try_get(other_id);
++		if (other_id == id || other == nullptr || !other->registered ||
++		    other->info.data != image.info.data || !SameAliasGrid(other->info, image.info) ||
++		    other->backing.samples != image.backing.samples) {
++			return;
++		}
++		image.has_alias_partner  = true;
++		other->has_alias_partner = true;
++		if (image.texture_heap_member && !other->texture_heap_twin) {
++			other->texture_heap_twin = true;
++			image.NoteTextureHeapChange(true);
++		}
++		if (other->texture_heap_member && !image.texture_heap_twin) {
++			image.texture_heap_twin = true;
++			other->NoteTextureHeapChange(true);
++		}
++	});
++}
++
++TextureCache::AliasState TextureCache::AliasContents(ImageId id) const {
++	const auto* image = m_slot_images.try_get(id);
++	if (image == nullptr || !image->has_alias_partner || SyncAliasReturnsAtOnce(*image)) {
++		return AliasState::Current;
++	}
++	ImagePageTable::PageRange pages {};
++	if (!ImagePageTable::TryGetPageRange(image->info.data.address, image->info.data.size, pages)) {
++		return AliasState::Current;
++	}
++	auto state = AliasState::Current;
++	if (const auto* owners = m_image_page_table.Find(pages.first); owners != nullptr) {
++		owners->ForEach([&](ImageId other_id) {
++			const auto* other = m_slot_images.try_get(other_id);
++			if (other_id == id || other == nullptr || !SuppliesAlias(*other, *image)) {
++				return;
++			}
++			// Both hold the same contents (SyncAliasFromOwner's skip): only the ownership differs.
++			if (AliasSyncSkipEnabled() && image->ContentSerial() != 0 &&
++			    image->ContentSerial() == other->ContentSerial() && !other->IsCpuDirty() &&
++			    !image->IsCpuDirty() && !image->IsBufferModified()) {
++				return;
++			}
++			const auto& marks = Marks(other->binding);
++			state = marks.is_target || marks.shader_write ? AliasState::OwnerBound
++			                                              : AliasState::Stale;
++		});
++	}
++	return state;
++}
++
+ void TextureCache::SyncAliasFromOwner(ImageId id) {
+ 	auto& image = m_slot_images[id];
+ 	// TextureCache::SyncAliasReturnsAtOnce mirrors this condition.
+@@ -5519,11 +5589,7 @@ void TextureCache::SyncAliasFromOwner(ImageId id) {
+ 	// memory since. Reinterpret the owner's contents, as the recreate path used to, and take over.
+ 	for (const auto other_id: FindImagesInRegion(image.info.data.address, image.info.data.size, false)) {
+ 		const auto* other = m_slot_images.try_get(other_id);
+-		if (other_id == id || other == nullptr || !other->registered || other->depth_id ||
+-		    !other->alias_owner || !other->IsGpuModified() || other->IsBufferModified() ||
+-		    other->info.HasStencil() || other->info.data != image.info.data ||
+-		    !SameAliasGrid(other->info, image.info) ||
+-		    other->backing.samples != image.backing.samples) {
++		if (other_id == id || other == nullptr || !SuppliesAlias(*other, image)) {
+ 			continue;
+ 		}
+ 		++m_lookup_side_effects;
+@@ -5612,6 +5678,7 @@ void TextureCache::CommitGpuWrite(Image& image, const WriteClaim& claim) {
+ 			});
+ 		}
+ 		if (!image.alias_owner || !covered) {
++			image.NoteTextureHeapTwinWrite();
+ 			for (const auto id: FindImagesInRegion(image.info.data.address, image.info.data.size,
+ 			                                       false)) {
+ 				auto* other = m_slot_images.try_get(id);
+@@ -5667,6 +5734,7 @@ void TextureCache::CommitGpuWrite(Image& image, const WriteClaim& claim) {
+ 	// stay as they are (the previous rule freed them without a download). Scanned only when
+ 	// ownership changes, not on every bind.
+ 	if (AliasAgeByFrames() && !image.alias_owner && !image.depth_id && !image.info.data.Empty()) {
++		image.NoteTextureHeapTwinWrite();
+ 		for (const auto id: FindImagesInRegion(image.info.data.address, image.info.data.size, false)) {
+ 			auto* other = m_slot_images.try_get(id);
+ 			if (other == nullptr || other == &image || other->depth_id || !other->registered ||
+@@ -7042,6 +7110,9 @@ void TextureCache::MarkImageGpuModified(Image& image) {
+ 			     image.info.data.address, image.resident_first);
+ 		}
+ 	}
++	if (!image.IsGpuModified() || image.IsBufferModified() || !image.alias_owner) {
++		image.NoteTextureHeapTwinWrite();
++	}
+ 	if (!image.IsGpuModified()) {
+ 		// The ownership predicate (IsRegionGpuModified) covers the registered range `live`.
+ 		InvalidateCleanImageProofs(image.live.address, image.live.size,
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index 005d3f37..d76f8c53 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -458,6 +458,17 @@ private:
+ 	// Whether a registered image other than `found` has exactly its backing range, extent and
+ 	// sample count on `page` (SyncAliasFromOwner's only possible owners). Caller holds m_lock.
+ 	[[nodiscard]] bool HasAliasPartner(uint64_t page, ImageId found, const Image& image) const;
++	// Whether SyncAliasFromOwner would copy `other`'s contents into `image`. Caller holds m_lock.
++	[[nodiscard]] static bool SuppliesAlias(const Image& other, const Image& image);
++	// Marks the image and every registered image with its backing range and texel grid
++	// (Image::has_alias_partner, texture_heap_twin). A registration that gives a texture heap's image
++	// a partner advances the heap epoch. Caller holds m_lock.
++	void NoteAliasPartners(ImageId id);
++	// A binding that is kept without a new lookup (pipeline/textureHeap.h) skips SyncAliasFromOwner:
++	// Stale: a new lookup would copy newer contents from another image of the same memory.
++	// OwnerBound: so it would, but that image is a target or storage image of the current draw.
++	enum class AliasState : uint8_t { Current, Stale, OwnerBound };
++	[[nodiscard]] AliasState AliasContents(ImageId id) const; // caller holds m_lock
+ 	// Returns DccGpuRecords or DccGpuReuses when the native path handled every slice, otherwise
+ 	// the first failing reason (Profiler::FrameEvent::DccFallback*) for the CPU fallback.
+ 	[[nodiscard]] Profiler::FrameEvent TryMaterializeGpuDccClear(ImageId id, const ImageDesc& desc,
+diff --git a/src/graphics/host_gpu/renderer/image/image.h b/src/graphics/host_gpu/renderer/image/image.h
+index e0bf9c7d..97dac9ea 100644
+--- a/src/graphics/host_gpu/renderer/image/image.h
++++ b/src/graphics/host_gpu/renderer/image/image.h
+@@ -647,6 +647,22 @@ public:
+ 	// Some texture heap held this image (set by its resolution, never cleared: a stale mark only
+ 	// costs heaps an extra validation). Its changes advance g_texture_heap_epoch.
+ 	bool             texture_heap_member = false;
++	// Another registered image had exactly this image's guest range and texel grid (set for both by
++	// TextureCache::NoteAliasPartners, never cleared): a write of one makes the other stale.
++	bool             has_alias_partner   = false;
++	// Such a partner is a texture_heap_member (never cleared).
++	bool             texture_heap_twin   = false;
++	// This image is about to take the ownership of its bytes from a texture heap's image: the heap's
++	// contents are stale (TextureCache::AliasContents), though that image itself did not change.
++	void             NoteTextureHeapTwinWrite() const noexcept {
++		if (!texture_heap_twin) [[likely]] {
++			return;
++		}
++		if (CommitWorker::Watching()) {
++			CommitWorker::Stop(CommitWorker::Reason::ImageStructure); // as NoteTextureHeapChange
++		}
++		g_texture_heap_epoch.fetch_add(1, std::memory_order_acq_rel);
++	}
+ 	// KYTY_IMAGE_SETS (pipeline/imageSet.h): the change counters of hot. Every change a texture
+ 	// heap's validation reads is also one an image set's proof reads. state_only: a
+ 	// layout/access/stage change (the member's transition runs again); otherwise a structural change
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp b/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
+index 56f1b8be..b0216cc0 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
+@@ -49,6 +49,16 @@ const IR::ImageResource& HeapImageResource() {
+ 	return resource;
+ }
+ 
++// KYTY_TEXTURE_HEAP_ALIASES (default on; =0: as before, for A/B checks): a kept heap checks whether
++// another image of the same memory holds newer contents than a slot's.
++bool TextureHeapAliasChecks() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_TEXTURE_HEAP_ALIASES");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	return enabled;
++}
++
+ bool SameImageInfo(const vk::DescriptorImageInfo& a, const vk::DescriptorImageInfo& b) {
+ 	return a.imageView == b.imageView && a.imageLayout == b.imageLayout;
+ }
+@@ -173,7 +183,14 @@ void RenderExecutor::ResolveTextureHeap(TextureHeap& heap) {
+         auto& image         = texture_cache.GetImage(binding.image_id);
+         image.usage.texture = true;
+         // From now on its changes advance g_texture_heap_epoch (TextureHeapCurrent).
+-        image.texture_heap_member = true;
++        if (!image.texture_heap_member) {
++            image.texture_heap_member = true;
++            if (image.has_alias_partner) {
++                // And so do the writes of the other images of its memory (texture_heap_twin).
++                std::scoped_lock lock {texture_cache.m_lock};
++                texture_cache.NoteAliasPartners(binding.image_id);
++            }
++        }
+         texture_cache.NoteExactRangeStaleUse(image, false);
+ 	};
+ 	heap.ready_epoch = 0;
+@@ -217,8 +234,13 @@ bool RenderExecutor::TextureHeapHolds(const TextureHeap& heap) {
+         if (image == nullptr || binding.image_view == nullptr || image->binding.needs_rebind) {
+             return false;
+         }
++        // A slot whose memory another image wrote since (the table names a depth target drawn after
++        // the heap was resolved: the arm depth maps of the rolled-up sleeves) is resolved again,
++        // which copies the newer contents (TextureCache::SyncAliasFromOwner).
+         return image->info.data.Empty() ||
+-               (image->registered && !image->depth_id && TextureBindingMemo::RefreshIsNoOp(*image));
++               (image->registered && !image->depth_id && TextureBindingMemo::RefreshIsNoOp(*image) &&
++                (!TextureHeapAliasChecks() || texture_cache.AliasContents(binding.image_id) !=
++                                                  TextureCache::AliasState::Stale));
+ 	};
+ 	return holds(heap.null_binding) && std::ranges::all_of(heap.bindings, holds);
+ }
+@@ -414,6 +436,11 @@ void RenderExecutor::CommitTextureHeap(CommandBuffer& buffer, vk::PipelineBindPo
+ 			continue;
+ 		}
+ 		infos[heap.slots[i]] = transit(binding);
++		if (image.has_alias_partner && TextureHeapAliasChecks()) {
++			// This draw writes the image that holds the newer contents: copied for the next use.
++			std::scoped_lock lock {texture_cache.m_lock};
++			conflict |= texture_cache.AliasContents(binding.image_id) != TextureCache::AliasState::Current;
++		}
+ 	}
+ 	const bool same = heap.set != nullptr && heap.written.size() == infos.size() &&
+ 	                  std::ranges::equal(heap.written, infos, SameImageInfo);

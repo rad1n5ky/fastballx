@@ -2,6 +2,38 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-21 – Torn right cuff: a texture table kept an old copy of the arm's depth map (Kyty 0028)
+
+**Fixed: checked offline against the capture, and the player confirmed the sleeve in the game.**
+
+The capture is `kyty_1797903982343623_capture.rdc` (RTTS hotel room, right rolled-up cuff torn, left one
+fine). The game deforms the shirt on the GPU (event 185, correct: recomputed offline with no wrong
+vertex), then pushes each cuff outside its arm (CS `48148fbc22876164`, events 277 left and 290 right).
+That step reads a 256×512 depth map of the arm, drawn just before, from a texture table by arm index.
+Event 284 drew the right arm's depth map correctly (image 30589), but event 290 read image 30582, a colour
+image that Kyty had filled from old CPU memory at event 266: noise, so vertices moved at random.
+
+Cause: Kyty keeps one image per format of the same memory (here D16 and R16_UNORM) and copies the newest
+contents over when a texture is looked up. Our texture heap was looked up once at event 277, before the
+right arm's map existed, then reused: its validity check only saw changes of its own images, never a write
+to another image of the same memory. (The capture holds no guest addresses. That 30582 and 30589 share
+theirs follows from the code and the creation order.)
+
+Fix: images that share memory with a texture heap's image are marked (`Image::texture_heap_twin`), and a
+GPU write that takes over that memory makes heaps check again; the check (`TextureCache::AliasContents`)
+resolves the heap again when another image holds newer contents, which runs the existing copy. Images with
+no such partner cost one flag test. `KYTY_TEXTURE_HEAP_ALIASES=0` restores the old behaviour.
+
+**Checks** (`work/scratch/sleeve-2146`, `interp.py` runs the captured shader on the captured buffers):
+
+| Event 290 with | Vertices moved | Edges stretched over 2x | Largest stretch |
+|---|---|---|---|
+| the image it read (30582) | 659, as captured, within 0.001 | 690 (captured) | 16.4x (captured) |
+| the right arm's depth map (30589) | 335 | 60 | 9.1x |
+
+Event 277 (left) is reproduced within 4e-6. The mesh drawn with the right depth map has no spikes.
+Frame time with the fix is not measured.
+
 ## 2026-12-21 – Restore guide motion by reading back the scalp map (Kyty 0026)
 
 Removed `hair_standard_geometry` from the game patch list. The hybrid executable again matches the
