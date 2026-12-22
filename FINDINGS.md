@@ -25,6 +25,19 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Dispatch holds that end at once still pay for their private copies
+Status: Open
+Found: 2026-12-22, `work/scratch/hold3-play/stdout.log` ("Kyty dispatch hold 10s", "met by")
+Issue: in one stretch 1,665 of 2,355 holds in 10 s (about 8 a frame with the hold on) ended because
+`9a088ba48cbe3047` meets a held `4aefa94baae8de1a`, with 914 MB of snapshots in those 10 s. Not known: whether
+9a088ba48cbe3047 could join (it has no batched variant, or uses an image), and what the wasted holds cost. The hold
+also costs the command thread up to ~0.9 ms a frame in scenes full of players; in scenes the command thread limits
+there were only 3 clean pairs (median +1.3 ms, 1 of 3 faster), too few to say.
+Proposed fix: dump 9a088ba48cbe3047 (`tools/progcache.py`), capture the stretch with `play-memtrace.cmd`, replay it
+with `tools/hold_sim.py`; let it join, or stop opening holds after a chain whose holds never cross work. Then A/B a
+CPU-limited scene with `play-hold-ab.cmd`.
+Expected gain: unknown; at most what the hold gains elsewhere (4-9 ms a frame in scenes full of players).
+
 ### RTTS device loss: one shader hangs the GPU (not dispatch overlap)
 Status: Open
 Found: 2026-12-22, `work/scratch/rtts-crash-074017` (overlap on) and `work/scratch/rtts-crash-075923` (overlap off)
@@ -107,7 +120,8 @@ Probe result 2026-12-16 (cap-20261216-034216, cap-20261216-040514; `docs/port-no
 chains cannot overlap"): disjoint, but not overlappable. A character is 12 iterations of copy -> cloth on its own
 exactly sized buffers (the constant-buffer guess was wrong: ranges are already precise), and the characters'
 chains are separated by each character's skinning, vertex-only indirect draws and a ReleaseMem, so the next chain
-comes after draws. Grouping cannot move compute past draws; dropped as a direction. Next: the cloth step itself
+comes after draws. Grouping cannot move compute past draws; dropped as a direction (wrong: done 2026-12-22 by Kyty
+0030, which holds the chains across those draws; `docs/port-notes.md`). Next: the cloth step itself
 (~70 µs, 12 a character), from Nsight stall data of the runner scene (`tools/hybrid_env_json.py` writes the
 launch environment).
 Lane-local cloth 2026-12-21 (Kyty 0021; `docs/port-notes.md`, "The cloth step runs lane-local"): the lane-local

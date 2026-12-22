@@ -2,6 +2,51 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-22 – Scenes full of players: every character's cloth in the same GPU steps (Kyty 0030)
+
+**Fixed: 32.6 -> 28.3 ms and 50.7 -> 42.1 ms a frame in the player's crowded scenes; on in `hybrid-env.cmd`.**
+
+The game simulates a character's cloth with 24 small dispatches (copy the positions, move them, 12 times), each
+behind a partial flush, and does one character after another. With 10 characters (cap-20261222-012813) that is ~240
+dispatches one at a time, ~9 ms of a 38 ms frame with the GPU almost idle. The chains do not depend on each other;
+they share scratch memory (the copy's target `0x148c608ff0`, the collision grid `0x148c911100`), and between two of
+them the game draws the next body into a depth map and turns it into the grid. The entry of 2026-12-16 ("cannot
+overlap") is about the guest's order as it stands; this change moves the dispatches past that work.
+
+`KYTY_DISPATCH_HOLD` (`renderer/dispatchHold.h`) keeps the groups of such a chain pending across work whose memory
+does not meet theirs, compares every access of that work with them, and records everything held in order at the
+first clash. Shared scratch gets private copies: a snapshot of what held jobs only read, fresh memory for what a job
+surely overwrites whole (a compile-time proof, `IR::DenseStore`), copied back when the hold ends.
+
+**What went wrong on the way.** The first version ended every hold after one character (-0.3 ms). `5555f7819d00cf57`,
+once a character on its finished cloth, was not grouped because a program joined only at its second run. Now what
+depends on the held jobs joins them, and a program whose freely joined jobs ended a hold is recorded at once from
+then on. Replayed on the capture (`tools/hold_sim.py`): 264 -> 56 dependent layers a frame.
+
+**Measured** with the switch alternating every 2 s while the player played (`tools/play-hold-ab.cmd`). Each "on" slot
+against the mean of its two "off" neighbours, slots where those differ by more than 12 % left out:
+
+| Session, reference slots | Pairs | Frame off | Frame on | GPU | Faster |
+|---|---:|---:|---:|---:|---:|
+| `hold2-play`, >= 28 ms (dugout replay) | 15 | 32.6 ms | 28.3 ms | -3.7 ms | 15 |
+| `hold3-play`, >= 28 ms (last scene) | 4 | 50.7 ms | 42.1 ms | -7.3 ms | 4 |
+| `hold3-play`, 20-28 ms, GPU the limit | 10 | 23.4 ms | 23.7 ms | -0.6 ms | 6 |
+| both, 20-28 ms, command thread the limit | 3 | | | | 1 |
+
+(The off and on columns are medians of their own; the 20-28 ms row's median pair is -0.4 ms.) Menu: 60 fps both ways,
+GPU -0.1 ms. `hold2-play` ran before private copies were limited to the shared scratch; until then the 32 MB ring ran
+out ~20 times a frame.
+
+**Correctness.** Verify mode runs every job both ways. `hold2-play` showed 10 mismatches: the checker did not keep
+the original of a range whose held writer had a private copy, so an earlier held job that reads the original saw
+later data (in the check only). With that corrected, `hold3-play` compared 66,088 ranges (5.9 GB) in 13 checks with no
+mismatch, the menu 142,928. The player saw nothing wrong in three sessions. `dispatch_hold_tests` runs the bookkeeping
+against a serial execution. Known rare case: a submission from inside a draw leaves a hold open across it ("submissions
+crossed": 1 in `hold3-play`); a label recorded before could then be seen before the held jobs finish.
+
+Three `resource_tracking_tests` fail (invariant indirect images, bounded compute image loop, conditional buffer
+materialization); they fail the same without this patch.
+
 ## 2026-12-22 – The full-game launcher ran every compute dispatch alone: overlap back on, menu GPU 14.5 -> 9.1 ms
 
 The player's three F12 captures (demo cap-20261222-000243, slow scene -000325, RTTS -000442) all ran from

@@ -198,6 +198,12 @@ rem hybrid-run248): ~222k written spans per 10 s compared with the normal path, 
 rem alternating, last 60 s (ab-group-r1/r2): 57.4/58.6 -> 59.1/59.4 fps, game frame p95 20.6/19.8 -> 19.5/19.2
 rem ms, frames over one vblank 155/83 -> 56/37. Set KYTY_DISPATCH_GROUP=0 to turn it off.
 if not defined KYTY_DISPATCH_GROUP set "KYTY_DISPATCH_GROUP=1"
+rem Dispatch hold (FastballX, Kyty patch 0030, renderer/dispatchHold.h): the cloth of every character on screen
+rem runs in the same GPU steps instead of one character after another; shared scratch buffers get private
+rem copies. Player A/B, switched every 2 s in one session (hold2-play, hold3-play): scenes full of players
+rem 32.6 -> 28.3 and 50.7 -> 42.1 ms a frame, faster in 19 of 19 pairs; lighter scenes and the menu unchanged.
+rem Verify mode in gameplay: 66,000 written ranges compared, no mismatch. Set KYTY_DISPATCH_HOLD=0 to turn it off.
+if not defined KYTY_DISPATCH_HOLD set "KYTY_DISPATCH_HOLD=1"
 rem Lane-local compute (chenxiao07's KYTY_LANE_LOCAL, in Kyty; FastballX added LDS slots private to each lane to
 rem its proof): a wave64 program proven not to read other lanes runs one guest lane per host thread, any
 rem workgroup size. 63 of 89 compute programs to the menu (hybrid-run255). The substitution screen's light

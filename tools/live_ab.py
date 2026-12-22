@@ -82,6 +82,8 @@ def cmd_run(args):
     seq = int(time.time())
     index = 0
     while (index < len(schedule) if schedule else time.monotonic() < end):
+        if args.stop_file and os.path.exists(args.stop_file):
+            return 0
         pairs = schedule[index] if schedule else states[index % len(states)]
         write_state(args.file, seq, pairs)
         print(f"seq {seq}: " + ", ".join(f"{k}={v}" for k, v in pairs), flush=True)
@@ -192,7 +194,7 @@ def cmd_report(args):
         cp = (ncp_us - cp_us) / frames / 1000.0
         gpu = (ngpu_us - gpu_us) / frames / 1000.0 if gpu_us is not None and ngpu_us is not None else None
         slots.setdefault(state, []).append((wall, cp, gpu, frames))
-        ordered.append((i, state, wall, cp))
+        ordered.append((i, state, wall, cp, gpu))
         gpu_text = f"{gpu:12.2f}" if gpu is not None else f"{'-':>12}"
         print(f"{i:4d} {frames:6d} {wall:9.2f} {cp:11.2f} {gpu_text}  {state}")
     print()
@@ -219,16 +221,20 @@ def cmd_report(args):
         limit = f" (reference slots of {args.min_ms} ms/frame or more)" if args.min_ms else ""
         print(f"\npaired against {ref}{limit}:")
         diffs = {}
-        for index, state, wall, cp in ordered:
+        for index, state, wall, cp, gpu in ordered:
             if state == ref:
                 continue
             near = min(refs, key=lambda x: abs(x[0] - index))
             if near[2] < args.min_ms:
                 continue
-            diffs.setdefault(state, []).append((wall - near[2], cp - near[3]))
+            diffs.setdefault(state, []).append((wall - near[2], cp - near[3],
+                                                gpu - near[4] if gpu is not None and near[4] is not None else None))
         for state, items in diffs.items():
+            gpus = [x[2] for x in items if x[2] is not None]
+            gpu_text = (f", gpu ms/frame median {statistics.median(gpus):+.2f} (lower in "
+                        f"{sum(x < 0 for x in gpus)}/{len(gpus)})") if gpus else ""
             print(f"{state}: {len(items)} pairs; ms/frame median {statistics.median(x[0] for x in items):+.2f}, "
-                  f"cp ms/frame median {statistics.median(x[1] for x in items):+.2f}")
+                  f"cp ms/frame median {statistics.median(x[1] for x in items):+.2f}{gpu_text}")
     if args.pace:
         return report_pace(args.pace, rows, args.min_frames)
     return 0
@@ -243,6 +249,7 @@ def main():
     run.add_argument("--period", type=float, default=10.0)
     run.add_argument("--duration", type=float, default=120.0)
     run.add_argument("--balanced", action="store_true", help="three states in all six orders, 20 periods total, ignoring duration")
+    run.add_argument("--stop-file", help="end when this file exists (a launcher writes it when the game exits)")
     run.add_argument("--wait-log")
     run.add_argument("--wait-text", default="Gameplay_ready")
     report = sub.add_parser("report")

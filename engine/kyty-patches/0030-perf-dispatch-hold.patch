@@ -1,0 +1,3444 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 60b4685e..a1efe677 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -884,6 +884,10 @@ add_executable(range_set_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RangeSetTests
+ target_link_libraries(range_set_tests common)
+ target_include_directories(range_set_tests PRIVATE ${inc_headers})
+ 
++# KYTY_DISPATCH_HOLD: the hold's bookkeeping against a serial execution (renderer/dispatchHold.h).
++add_executable(dispatch_hold_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DispatchHoldTests.cpp")
++target_include_directories(dispatch_hold_tests PRIVATE ${inc_headers})
++
+ add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
+ 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
+diff --git a/src/graphics/guest_gpu/command_processor/commandProcessor.h b/src/graphics/guest_gpu/command_processor/commandProcessor.h
+index 5c86eddd..ef5de9b5 100644
+--- a/src/graphics/guest_gpu/command_processor/commandProcessor.h
++++ b/src/graphics/guest_gpu/command_processor/commandProcessor.h
+@@ -346,6 +346,7 @@ private:
+ 	CpSeq::Result ExecLockstepRead(const CpSeq::LockstepReadOp& op);
+ 	// The back: executes one op with today's code (the direct path's bodies).
+ 	CpSeq::Result ExecuteOp(CpSeq::OpKind kind, const void* payload, const void* data);
++	bool          KeepDispatchHold(CpSeq::OpKind kind, const void* payload);
+ 	void          ExecDrawIndex(const CpSeq::DrawIndexOp& op);
+ 	void          ExecDrawAuto(const CpSeq::DrawAutoOp& op);
+ 	void          ExecDrawIndirect(const CpSeq::DrawIndirectOp& op);
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 23ebe64a..546022bc 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -36,6 +36,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+ #include "graphics/host_gpu/renderer/drawPrep/packetClass.h"
+ #include "graphics/host_gpu/renderer/dispatchProbe.h"
++#include "graphics/host_gpu/renderer/opMemTrace.h"
+ #include "graphics/host_gpu/renderer/drawPrep/repeatTrace.h"
+ #include "graphics/host_gpu/renderer/drawPrep/runStats.h"
+ #include "graphics/host_gpu/renderer/eopTimestamps.h"
+@@ -915,6 +916,9 @@ static uint64_t SubmitMinIntervalNs() {
+ static uint64_t g_last_submit_ns = 0;
+ 
+ static bool OptionalSubmitAllowed() {
++	if (DispatchGroup::HoldDefersSubmit()) {
++		return false; // KYTY_DISPATCH_HOLD: the submission would end the hold
++	}
+ 	const auto interval = SubmitMinIntervalNs();
+ 	if (interval == 0 || CpNowNs() - g_last_submit_ns >= interval) {
+ 		return true;
+@@ -2949,6 +2953,10 @@ void CommandProcessor::ExecDrawIndirect(const CpSeq::DrawIndirectOp& op) {
+ 		return;
+ 	}
+ 	g_cp_op_outcome = indexed ? "DrawIndirect cpu indexed" : "DrawIndirect cpu auto";
++	// KYTY_DISPATCH_HOLD: the draw below is prepared serially.
++	if (auto& executor = m_renderer.GetRenderExecutor(); executor.DispatchHoldOpen()) {
++		executor.FlushDispatchBatch();
++	}
+ 	// The CPU path reads the (GPU-written) arguments: other command-processor work for a run.
+ 	if (DrawRun::Enabled()) {
+ 		DrawRun::NoteForeignActivity("DrawIndirect cpu");
+@@ -5047,6 +5094,104 @@ void CommandProcessor::ChunkAfterOp(CpSeq::OpKind kind) {
+ 	}
+ }
+ 
++// KYTY_DISPATCH_HOLD (dispatchHold.h): whether the pending dispatch groups stay pending across the op,
++// which is executed now, before them. It says which guest memory the op itself reads or writes; an op
++// it does not know ends the hold.
++bool CommandProcessor::KeepDispatchHold(CpSeq::OpKind kind, const void* payload) {
++	using CpSeq::OpKind;
++	using HoldOp   = RenderExecutor::HoldOp;
++	auto&  executor = m_renderer.GetRenderExecutor();
++	auto   op       = HoldOp::End;
++	RenderExecutor::GroupHazardRange range;
++	if (m_front_mode == FrontMode::Thread) { // only ResolveSubmission ends a hold when it leaves
++		switch (kind) {
++			case OpKind::EventWrite:
++				switch (static_cast<const CpSeq::EventWriteOp*>(payload)->event_type) {
++					case 0x07: op = HoldOp::Flush; break;
++					// The other flushes and cache write-backs are barriers; the last ones are ignored
++					// (ExecEventWrite).
++					case 0x0f:
++					case 0x10:
++					case 0x16:
++					case 0x31:
++					case 0x2a:
++					case 0x2c:
++					case 0x2e:
++					case 0x0d:
++					case 0x0e:
++					case 0x12:
++					case 0x17:
++					case 0x18:
++					case 0x19:
++					case 0x1a:
++					case 0x1b:
++					case 0x38:
++					case 0x3a: op = HoldOp::Other; break;
++					default: break;
++				}
++				break;
++			case OpKind::ReleaseMem: {
++				// A label: the guest sees it when the recording completes (KYTY_LABEL_MODE=split), and
++				// the held groups are recorded before it is submitted.
++				const auto* body = static_cast<const CpSeq::ReleaseMemOp*>(payload)->body;
++				if (((body[1] >> 29u) & 0x7u) != 5u) {
++					op    = HoldOp::Other;
++					range = {body[2] | (static_cast<uint64_t>(body[3]) << 32u), sizeof(uint64_t), true};
++				}
++				break;
++			}
++			case OpKind::WriteData: {
++				const auto& write = *static_cast<const CpSeq::WriteDataOp*>(payload);
++				op                = HoldOp::Other;
++				range             = {write.dst, uint64_t {write.dw_num} * sizeof(uint32_t), true};
++				break;
++			}
++			case OpKind::ReferenceClock: {
++				const auto& clock = *static_cast<const CpSeq::ReferenceClockOp*>(payload);
++				op                = HoldOp::Other;
++				range             = {clock.dst, clock.num_bytes, true};
++				break;
++			}
++			case OpKind::WaitRegMem: {
++				const auto& wait = *static_cast<const CpSeq::WaitRegMemOp*>(payload);
++				op               = HoldOp::Other;
++				range            = {wait.addr, wait.size, false};
++				break;
++			}
++			case OpKind::LockstepRead: {
++				const auto& read = *static_cast<const CpSeq::LockstepReadOp*>(payload);
++				op               = HoldOp::Other;
++				range            = {read.address, read.size, false};
++				break;
++			}
++			// Draws whose shaders and descriptors were read by the preparing threads, with a record of
++			// what was read; the executor compares the rest.
++			case OpKind::DrawIndex:
++			case OpKind::DrawAuto: {
++				const auto flags = kind == OpKind::DrawIndex ? static_cast<const CpSeq::DrawIndexOp*>(payload)->flags
++				                                             : static_cast<const CpSeq::DrawAutoOp*>(payload)->flags;
++				if ((flags & CpSeq::DrawFlagPublished) != 0 && (flags & CpSeq::DrawFlagInheritInstances) == 0) {
++					op = HoldOp::Draw;
++				}
++				break;
++			}
++			case OpKind::DrawIndirect: {
++				const auto& draw = *static_cast<const CpSeq::DrawIndirectOp*>(payload);
++				if ((draw.flags & CpSeq::IndirectFlagPrepared) != 0) {
++					op    = HoldOp::Draw;
++					range = {draw.args_base + draw.data_offset, sizeof(DrawIndexedIndirectArgs), false};
++				}
++				break;
++			}
++			default: break;
++		}
++	}
++	const char* what = kind == OpKind::EventWrite
++	                       ? EventWriteActivityName(static_cast<const CpSeq::EventWriteOp*>(payload)->event_type)
++	                       : CpSeq::OpKindName(kind);
++	return executor.KeepDispatchHold(op, std::span {&range, range.address != 0 ? size_t {1} : size_t {0}}, what);
++}
++
+ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payload,
+                                           const void* data) {
+ 	using CpSeq::OpKind;
+@@ -5082,6 +5227,10 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
+ 		                     ? EventWriteActivityName(static_cast<const CpSeq::EventWriteOp*>(payload)->event_type)
+ 		                     : CpSeq::OpKindName(kind);
+ 	}
++	// KYTY_OP_MEM_TRACE (diagnostic): every op of a few frames, with the memory its work touches.
++	if (OpMemTrace::g_on) [[unlikely]] {
++		OpMemTrace::Op(CpSeq::OpKindName(kind), payload, CpSeq::PayloadSize(kind), kind == OpKind::Flip);
++	}
+ 	std::optional<CpOpTimer> op_timer;
+ 	const CpGaps::Scope      gap(OpGapCat(kind));
+ 	if (CpOpStatsEnabled()) [[unlikely]] {
+@@ -5139,7 +5288,7 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
+ 			                : CpSeq::OpKindName(kind),
+ 			            executor.HasDispatchBatch(), executor.HasMorphBatch(), absorbed);
+ 		}
+-		if (executor.HasDispatchBatch() && !absorbed) {
++		if (executor.HasDispatchBatch() && !absorbed && !KeepDispatchHold(kind, payload)) {
+ 			if (DispatchGroup::StatsEnabled()) [[unlikely]] {
+ 				DispatchGroup::NoteRunEnd(kind == OpKind::EventWrite
+ 				                              ? EventWriteActivityName(
+@@ -6371,6 +6520,15 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+ 		CommandProcessor& processor;
+ 		~ChunkExit() { processor.CloseChunk(); }
+ 	} chunk_exit {*this};
++	// KYTY_DISPATCH_HOLD: nothing stays held once the resolver leaves (another queue, or a wait).
++	struct HoldExit {
++		RenderExecutor& executor;
++		~HoldExit() {
++			if (executor.DispatchHoldOpen()) {
++				executor.FlushDispatchBatch();
++			}
++		}
++	} hold_exit {m_renderer.GetRenderExecutor()};
+ 	auto& sequencer = *m_sequencer;
+ 	for (;;) {
+ 		CommitStats::StepMark(CommitStats::Step::GapOpExit);
+@@ -6406,8 +6564,10 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+ 					continue;
+ 				}
+ 				// KYTY_DISPATCH_BATCH: the front is slower than the spin; do not hold the batch
+-				// while it parses (or while other queues and services run).
+-				if (auto& executor = m_renderer.GetRenderExecutor(); executor.HasDispatchBatch()) {
++				// while it parses (or while other queues and services run). A hold (KYTY_DISPATCH_HOLD)
++				// waits until the resolver gives up: it is there to collect what the front still parses.
++				if (auto& executor = m_renderer.GetRenderExecutor();
++				    executor.HasDispatchBatch() && !executor.DispatchHoldOpen()) {
+ 					executor.FlushDispatchBatch();
+ 				}
+ 				if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 66d9817b..8bd67927 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -7947,6 +7947,21 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
+ 	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
+ }
+ 
++void BufferCache::CopyFromPrivate(uint64_t dst_vaddr, uint64_t size, const Buffer& src, uint64_t src_offset) {
++	// As CopyBuffer's GPU path: obtaining the destination moves overlapping GPU-modified images into
++	// it before they lose GPU ownership.
++	const bool preserve_images = ImageWritebackOnGpuWriteEnabled();
++	if (!preserve_images) {
++		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
++	}
++	HangTrace::ScopedGpuWriteKind trace_kind(HangTrace::GpuWriteKind::Copy);
++	auto [dst, dst_offset] = ObtainBuffer(dst_vaddr, size, true, true);
++	if (preserve_images) {
++		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
++	}
++	dst->CopyFrom(m_scheduler.Current(), src, src_offset, dst_offset, size);
++}
++
+ Buffer& BufferCache::PrepareImageBytes(const RangeSet& ranges, Buffer* target) {
+ 	uint64_t first = UINT64_MAX;
+ 	uint64_t last  = 0;
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 7ae6fc7e..4067b5f4 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -365,6 +365,9 @@ public:
+ 	[[nodiscard]] bool TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t size);
+ 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
+ 	                bool src_gds);
++	// KYTY_DISPATCH_HOLD: records a copy from a host buffer that belongs to no guest range to guest
++	// memory, which becomes GPU-written as by CopyBuffer.
++	void CopyFromPrivate(uint64_t dst_vaddr, uint64_t size, const Buffer& src, uint64_t src_offset);
+ 	// KYTY_ALIAS_BYTES (TextureCache::MaterializeOwnedBytes): the cache buffer that will own the
+ 	// image bytes `ranges` (`target` when it covers them). Each range is synchronized as for a
+ 	// writable binding: its CPU-dirty pages uploaded, its tracker pages GPU-owned. Then, once the
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index 7752f68d..e64f1028 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -680,10 +680,14 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, bool force_completion) {
+ 	EXIT_IF(m_command.IsInvalid());
+ 	EXIT_IF(submit.num_wait_semaphores > SubmitInfo::MaxSemaphores ||
+ 	        submit.num_signal_semaphores >= SubmitInfo::MaxSemaphores);
+-	if (m_pre_submit_hook != nullptr && !m_in_pre_submit && Active()) {
+-		// Work its owner deferred to the end of this command buffer (SetPreSubmitHook).
++	if (!m_in_pre_submit && Active()) {
++		// Work its owners deferred to the end of this command buffer (SetPreSubmitHook).
+ 		m_in_pre_submit = true;
+-		m_pre_submit_hook(m_pre_submit_hook_context);
++		for (auto slot = PreSubmitSlots; slot-- > 0;) {
++			if (const auto& deferred = m_pre_submit_hooks[slot]; deferred.hook != nullptr) {
++				deferred.hook(deferred.context);
++			}
++		}
+ 		m_in_pre_submit = false;
+ 		EXIT_IF(m_command.IsInvalid());
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.h b/src/graphics/host_gpu/renderer/commandScheduler.h
+index aee1ceaa..37f7b675 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.h
++++ b/src/graphics/host_gpu/renderer/commandScheduler.h
+@@ -80,12 +80,13 @@ public:
+ 	void SetProgressHook(ProgressHook hook, void* context);
+ 	// Called at the start of every Submit while the scheduler is active, on the recording thread,
+ 	// before the command buffer is ended: an owner that defers work to the end of the command
+-	// buffer records it there (KYTY_OCCLUSION_BATCH: OcclusionCounter::FlushBatch). Never
+-	// re-entered from a Submit it causes. The owner clears it before it is destroyed.
++	// buffer records it there. Slot 0: KYTY_OCCLUSION_BATCH (OcclusionCounter::FlushBatch); slot 1:
++	// KYTY_DISPATCH_HOLD (RenderExecutor), called first. Never re-entered from a Submit it causes.
++	// The owner clears it before it is destroyed.
+ 	using PreSubmitHook = void (*)(void* context);
+-	void SetPreSubmitHook(PreSubmitHook hook, void* context) noexcept {
+-		m_pre_submit_hook         = hook;
+-		m_pre_submit_hook_context = context;
++	static constexpr uint32_t PreSubmitSlots = 2;
++	void SetPreSubmitHook(PreSubmitHook hook, void* context, uint32_t slot = 0) noexcept {
++		m_pre_submit_hooks[slot] = {hook, context};
+ 	}
+ 	// KYTY_PRIORITY_WAKE_BATCH=0 restores a runner wake per queued operation and a waiter
+ 	// broadcast after every operation.
+@@ -204,8 +205,11 @@ private:
+ 	std::atomic<uint64_t>        m_priority_progress {0};
+ 	ProgressHook                 m_progress_hook         = nullptr;
+ 	void*                        m_progress_hook_context = nullptr;
+-	PreSubmitHook                m_pre_submit_hook         = nullptr;
+-	void*                        m_pre_submit_hook_context = nullptr;
++	struct PreSubmit {
++		PreSubmitHook hook    = nullptr;
++		void*         context = nullptr;
++	};
++	std::array<PreSubmit, PreSubmitSlots> m_pre_submit_hooks {};
+ 	bool                         m_in_pre_submit           = false;
+ 	OperationState               m_operation_state      = OperationState::Open;
+ 	// Guarded by m_operation_mutex, alongside callback registration and the
+diff --git a/src/graphics/host_gpu/renderer/depthRenderTarget.cpp b/src/graphics/host_gpu/renderer/depthRenderTarget.cpp
+index 960745b9..79c51b1c 100644
+--- a/src/graphics/host_gpu/renderer/depthRenderTarget.cpp
++++ b/src/graphics/host_gpu/renderer/depthRenderTarget.cpp
+@@ -429,6 +429,8 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
+ 		r.stencil_front = vk::StencilOpState {};
+ 		r.stencil_back  = vk::StencilOpState {};
+ 	}
++	// KYTY_DISPATCH_HOLD: before the image is looked up (the held groups' writes may reach it).
++	(void)HoldMeetsTarget(buffer, r.desc.info.data, r.desc.info.stencil, true);
+ 	// r.desc is the memo's description (KYTY_DRAW_SEQUENCE_FAST: its last lookup may repeat).
+ 	r.image_id = FindTargetImage(r.desc, false, TargetDescMemoEnabled() ? &memo.lookup : nullptr);
+ 	BindRenderTarget(r.image_id);
+@@ -456,6 +458,9 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
+ 
+ 	auto  read_desc  = MakeDepthTargetDesc(buffer, z);
+ 	auto  write_desc = MakeDepthTargetDesc(buffer, z, true);
++	// KYTY_DISPATCH_HOLD: the copy is recorded before the held groups.
++	(void)HoldMeetsTarget(buffer, read_desc.info.data, read_desc.info.stencil, false);
++	(void)HoldMeetsTarget(buffer, write_desc.info.data, write_desc.info.stencil, true);
+ 	auto& cache      = m_context.GetTextureCache();
+ 	const auto read_id = cache.FindImage(read_desc);
+ 	BindRenderTarget(read_id);
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.cpp b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+index 295e60a5..1039a37e 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+@@ -7,8 +7,12 @@
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/host_gpu/coherenceLog.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
++#include "graphics/host_gpu/renderer/cache/textureCache.h"
++#include "graphics/host_gpu/renderer/commandRecorder.h"
++#include "graphics/host_gpu/renderer/dispatchHold.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
++#include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+@@ -76,6 +80,15 @@ Live::Switch g_group_across("KYTY_DISPATCH_GROUP_ACROSS_FLUSH", Live::ParseDefau
+ // On: every meeting orders, as the layers did before (one full compute barrier each; the runner
+ // pitch had ~73 of them a frame, cap-20261215-205959).
+ Live::Switch g_run_barriers("KYTY_DISPATCH_GROUP_RUN_BARRIERS", Live::ParseDefaultOff);
++// KYTY_DISPATCH_HOLD (dispatchHold.h): 0 off (default), 1 on, 2 or verify. A run keeps the value of its
++// first job.
++Live::Switch g_hold("KYTY_DISPATCH_HOLD", [](const char* value) -> int64_t {
++	if (value == nullptr || std::strcmp(value, "0") == 0) {
++		return 0;
++	}
++	return std::strcmp(value, "2") == 0 || std::strcmp(value, "verify") == 0 ? 2 : 1;
++});
++int64_t g_hold_opened_ns = 0; // when the open hold opened (0: none), command-processor thread
+ } // namespace
+ 
+ bool Paused() {
+@@ -177,6 +190,87 @@ bool GroupStatsEnabled() {
+ 
+ std::map<std::string, uint64_t> g_run_ends; // KYTY_DISPATCH_GROUP_STATS, GPU thread
+ 
++// KYTY_DISPATCH_HOLD: whether runs may be held (the memory index of the layers tells what meets).
++bool HoldEnabled() {
++	return DispatchGroup::g_hold.On() && DispatchGroup::Mode() == 1 && GroupLayersEnabled() &&
++	       DispatchOverlapEnabled() && CommandRecorder::FragmentChunkOps() == 0;
++}
++
++constexpr uint64_t HoldRingBytes      = uint64_t {32} << 20u;  // private memory (dispatchHold.h)
++constexpr uint32_t MaxHeldJobs        = 4096;
++constexpr uint32_t ChainLength        = 8;                     // appearances that make a program a chain's
++constexpr int64_t  HoldSubmitDeferNs  = 2'000'000;
++constexpr uint64_t HoldVerifyMaxBytes = uint64_t {384} << 20u; // of VerifyRingBytes
++
++struct HoldTotals {
++	uint64_t holds = 0, jobs = 0, groups = 0, barriers = 0;
++	uint64_t single = 0;    // holds that ended without having crossed anything but partial flushes
++	uint64_t snapshots = 0, snapshot_bytes = 0, fresh = 0, fresh_bytes = 0, full = 0; // private memory
++	uint64_t copied_back = 0, copied_back_bytes = 0;
++	uint64_t carried     = 0; // submissions a hold stayed open across (HoldBusyScope)
++	int64_t  open_ns     = 0;
++	std::map<std::string, uint64_t> ends;
++	std::map<std::pair<uint64_t, uint64_t>, uint64_t> clashes; // (program, held program it met)
++	uint64_t verify_holds = 0, verify_skipped = 0;
++	std::atomic<uint64_t> verify_checked {0}, verify_bytes {0}, verify_mismatches {0};
++	int64_t last_print_ns = 0;
++};
++HoldTotals g_hold_totals; // GPU thread, except the verify results (completion runner)
++
++void PrintHoldTotals() {
++	auto&      t   = g_hold_totals;
++	const auto now = NowNs();
++	if (t.last_print_ns == 0) {
++		t.last_print_ns = now;
++		return;
++	}
++	if (now - t.last_print_ns < 10'000'000'000ll) {
++		return;
++	}
++	t.last_print_ns = now;
++	const auto each = [&t](uint64_t x) {
++		return t.holds != 0 ? static_cast<double>(x) / static_cast<double>(t.holds) : 0.0;
++	};
++	std::printf("Kyty dispatch hold 10s: %" PRIu64 " holds (%" PRIu64 " crossed only partial flushes), %.1f jobs in %.1f"
++	            " groups behind %.1f barriers and %.3f ms each; %" PRIu64 " snapshots (%.1f MB), %" PRIu64
++	            " fresh (%.1f MB), %" PRIu64 " without room, %" PRIu64 " copied back (%.1f MB); %" PRIu64
++	            " submissions crossed; ended by:",
++	            t.holds, t.single, each(t.jobs), each(t.groups), each(t.barriers),
++	            each(static_cast<uint64_t>(t.open_ns)) / 1e6, t.snapshots,
++	            static_cast<double>(t.snapshot_bytes) / 1048576.0, t.fresh, static_cast<double>(t.fresh_bytes) / 1048576.0,
++	            t.full, t.copied_back, static_cast<double>(t.copied_back_bytes) / 1048576.0, t.carried);
++	for (const auto& [why, count]: t.ends) {
++		std::printf(" %s %" PRIu64 ",", why.c_str(), count);
++	}
++	std::printf("\n");
++	if (!t.clashes.empty()) {
++		std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> top;
++		for (const auto& [pair, count]: t.clashes) {
++			top.emplace_back(count, pair);
++		}
++		std::ranges::sort(top, std::greater {});
++		std::printf("  met by:");
++		for (size_t i = 0; i < std::min<size_t>(top.size(), 6); i++) {
++			std::printf(" %016" PRIx64 " x held %016" PRIx64 " %" PRIu64 ",", top[i].second.first, top[i].second.second,
++			            top[i].first);
++		}
++		std::printf("\n");
++	}
++	if (t.verify_holds + t.verify_skipped != 0) {
++		std::printf("Kyty dispatch hold verify: %" PRIu64 " holds (%" PRIu64 " skipped), %" PRIu64
++		            " ranges (%.1f MB), %" PRIu64 " MISMATCH\n",
++		            t.verify_holds, t.verify_skipped, t.verify_checked.load(std::memory_order_relaxed),
++		            static_cast<double>(t.verify_bytes.load(std::memory_order_relaxed)) / 1048576.0,
++		            t.verify_mismatches.load(std::memory_order_relaxed));
++	}
++	std::fflush(stdout);
++	t.holds = t.single = t.jobs = t.groups = t.barriers = t.snapshots = t.snapshot_bytes = t.fresh = t.fresh_bytes = 0;
++	t.full = t.copied_back = t.copied_back_bytes = t.carried = t.verify_holds = t.verify_skipped = 0;
++	t.open_ns = 0;
++	t.ends.clear();
++	t.clashes.clear();
++}
++
+ // KYTY_DISPATCH_GROUP_STATS: the time of one part of the group's work (TSC; nothing when off).
+ enum class Part : uint32_t { Append, IndexQuery, IndexNote, WriteProof, Flush, Hazard };
+ constexpr const char* PartNames[] = {"append", "index query", "index note", "write proofs", "flush", "hazard"};
+@@ -916,6 +1010,17 @@ struct DispatchGroupState {
+ 		// KYTY_DISPATCH_GROUP_STATS: jobs and host dispatches since the last summary.
+ 		uint64_t                      stat_jobs    = 0;
+ 		uint64_t                      stat_batches = 0;
++		// KYTY_DISPATCH_HOLD: which of its buffers get private copies; its appearances one after
++		// another with at most a partial flush or two between them (`clock`), and whether that made
++		// it part of a serial chain once (then a run with it is held).
++		DispatchHold::Learned         learned;
++		uint64_t                      last_clock = UINT64_MAX;
++		uint32_t                      chain      = 0;
++		bool                          chained    = false;
++		// While a hold is open a job joins it when it has to (its memory meets the held jobs'), and also
++		// when it does not, to share a group. A job of the second kind once ended a hold because later
++		// work needed it: `early`, such jobs are recorded at once from then on.
++		bool                          early      = false;
+ 	};
+ 	// Verify: a job's written range as it was before the job's normal dispatch (in the ring).
+ 	struct VerifyPre {
+@@ -931,6 +1036,7 @@ struct DispatchGroupState {
+ 		uint32_t               jobs         = 0;
+ 		uint64_t               total_groups = 0;
+ 		bool                   ordered      = false; // a job met an earlier pending group: barrier first
++		int32_t                met          = -1;    // the last pending group a job of it met
+ 		std::vector<uint32_t>  data;    // jobs x data_dwords: user data and dispatch extents
+ 		std::vector<uint32_t>  counts;  // jobs x 3: workgroup counts
+ 		std::vector<uint32_t>  first;   // jobs: first workgroup in the host dispatch
+@@ -938,7 +1044,8 @@ struct DispatchGroupState {
+ 		std::vector<uint32_t>  srt_at;  // jobs x 2: first dword in `srt`, dword count
+ 		std::vector<uint64_t>  address; // jobs x buffers
+ 		std::vector<uint64_t>  size;    // jobs x buffers
+-		std::vector<uint64_t>  low;     // buffers: the windows
++		std::vector<uint8_t>   free;    // jobs: joined a hold without meeting its memory (Program::early)
++		std::vector<uint64_t>  low;    // buffers: the windows
+ 		std::vector<uint64_t>  high;
+ 		std::vector<std::vector<GuestRange>> written; // buffers: the jobs' written spans
+ 		std::vector<VerifyPre> pre;    // the jobs' written buffers' whole ranges
+@@ -1034,10 +1141,145 @@ struct DispatchGroupState {
+ 	std::array<const std::vector<GuestRange>*, IR::ShaderInfo::MaxBuffers> job_spans {};
+ 	uint32_t                                 verify_group = 0; // the last job's group
+ 	size_t                                   verify_from  = 0; // and its first check
++
++	// KYTY_DISPATCH_HOLD (dispatchHold.h). The groups' addresses may be private ones while held.
++	int64_t                                  run_mode     = 0;     // the switch at the run's first job
++	bool                                     chained_jobs = false; // a pending job's program is a chain's
++	bool                                     crossed_work = false; // the hold went across more than partial flushes
++	uint64_t                                 clock        = 0;     // 1 per partial flush between runs, 3 per other op
++	DispatchHold::Names                      names;
++	DispatchHold::Ring                       ring;
++	std::unique_ptr<Buffer>                  ring_buffer;
++	std::array<DispatchHold::JobRange, IR::ShaderInfo::MaxBuffers> placed {};
++	// Verify: guest ranges as they were before the run's jobs wrote them (`at`: offset in verify_ring),
++	// and the memory the held groups run on in place of the guest's (`offset` of the region's first
++	// byte in verify_ring).
++	struct Region {
++		uint64_t address = 0;
++		uint64_t size    = 0;
++		uint64_t offset  = 0;
++	};
++	DispatchHold::Names                      captured;
++	std::vector<Region>                      regions;
++	uint64_t                                 hold_verify_tick = 0;
++	bool                                     hold_verify_ok   = false;
++	bool                                     recording_hold   = false; // EndDispatchHold records the groups
++	uint32_t                                 held_jobs        = 0;     // how many jobs it records
++
++	// Forgets the pending groups (recorded, or in verify mode dropped).
++	void ForgetGroups() {
++		for (uint32_t i = 0; i < open; i++) {
++			groups[i].jobs         = 0;
++			groups[i].total_groups = 0;
++		}
++		open         = 0;
++		live_from    = 0;
++		pending      = 0;
++		absorbed     = false;
++		chained_jobs = false;
++		memory.Clear();
++		segment++;
++		captured.Clear();
++	}
++	[[nodiscard]] const Region& RegionOf(uint64_t address) const {
++		auto it = std::partition_point(regions.begin(), regions.end(),
++		                               [address](const Region& region) { return region.address <= address; });
++		EXIT_IF(it == regions.begin());
++		return *--it;
++	}
+ };
+ 
+ namespace {
+ 
++// What DispatchHold's bookkeeping asks of the pending groups and the GPU's memory. Render mutex held.
++struct HoldHost {
++	DispatchGroupState&           s;
++	RenderContext&                context;
++	CommandBuffer&                buffer;
++	const ShaderComputeInputInfo* input     = nullptr; // the job being placed
++	bool*                         evaluated = nullptr; // its write proofs (ProvenWrittenRanges)
++
++	[[nodiscard]] int32_t Last(uint64_t address, uint64_t size, bool writes) const {
++		const auto last = s.memory.Last(address, size, writes);
++		return last >= static_cast<int32_t>(s.live_from) ? last : -1;
++	}
++	[[nodiscard]] int32_t Met(uint32_t b, uint64_t at) const {
++		const auto& source   = s.probe.buffer_sources[b];
++		const auto& resource = input->stage.program->info.buffers[b];
++		int32_t     met      = resource.read ? Last(at, source.size, false) : -1;
++		if (resource.written) {
++			for (const auto& span: s.job_written[b]) {
++				met = std::max(met, Last(at + (span.address - source.address), span.size, true));
++			}
++		}
++		return met;
++	}
++	[[nodiscard]] bool Covers(uint32_t b) const {
++		uint64_t count_address = 0;
++		uint32_t count_needed  = 0;
++		if (!OverwritesWholeRange(input->stage, s.probe, b, *evaluated, count_address, count_needed)) {
++			return false;
++		}
++		if (count_address == 0) {
++			return true;
++		}
++		// The store's bound comes from a buffer: its value is known only when nothing pending on the
++		// GPU writes it.
++		uint32_t count = 0;
++		return !context.GetBufferCache().IsRegionGpuModified(count_address, sizeof(count)) &&
++		       Last(count_address, sizeof(count), false) < 0 && !s.names.MeetsDirty(count_address, sizeof(count)) &&
++		       Libs::LibKernel::Memory::TryReadBacking(count_address, &count, sizeof(count)) && count >= count_needed;
++	}
++	[[nodiscard]] uint64_t Allocate(uint64_t address, uint64_t size) const {
++		if (((address | size) & 3u) != 0) {
++			return 0;
++		}
++		auto& scheduler = context.GetCommandScheduler();
++		if (s.ring_buffer == nullptr) {
++			s.ring_buffer = std::make_unique<Buffer>(context.GetGraphics(), scheduler, MemoryUsage::DeviceLocal, 0,
++			                                         AllFlags, HoldRingBytes);
++			s.ring.Reset(HoldRingBytes);
++		}
++		const auto alignment = std::max<uint64_t>(256, context.GetGraphics().StorageMinAlignment());
++		auto&      master    = scheduler.GetMasterSemaphore();
++		auto       offset    = s.ring.Allocate(size, alignment, master.KnownGpuTick());
++		if (offset == UINT64_MAX) {
++			master.Refresh();
++			offset = s.ring.Allocate(size, alignment, master.KnownGpuTick());
++		}
++		if (offset == UINT64_MAX) {
++			g_hold_totals.full++;
++			return 0;
++		}
++		// Fresh memory, unless a copy into it follows (CopyIn).
++		g_hold_totals.fresh++;
++		g_hold_totals.fresh_bytes += size;
++		return DispatchHold::PrivateBase + offset;
++	}
++	void CopyIn(uint64_t address, uint64_t at, uint64_t size) const {
++		const auto [source, source_offset] = context.GetBufferCache().ObtainBuffer(address, size, false, false);
++		s.ring_buffer->CopyFrom(buffer, *source, source_offset, at - DispatchHold::PrivateBase, size);
++		buffer.BreakDispatchOverlap();
++		g_hold_totals.fresh--;
++		g_hold_totals.fresh_bytes -= size;
++		g_hold_totals.snapshots++;
++		g_hold_totals.snapshot_bytes += size;
++	}
++};
++
++// Everything before it is done and visible to everything after it (as a guest barrier).
++void HoldBarrier(const CommandBuffer& buffer) {
++	buffer.BreakDispatchOverlap();
++	buffer.RequestMemoryBarrier(vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eMemoryWrite,
++	                            vk::PipelineStageFlagBits2::eAllCommands,
++	                            vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
++	                            BarrierOrigin::Guest);
++}
++
++} // namespace
++
++namespace {
++
+ // Verify mode: what the first hazards met (the job's range against the group's windows and spans).
+ void ExplainHazard(const char* kind, uint64_t hash, uint32_t buffer, uint64_t address, uint64_t size,
+                    bool writes, const DispatchGroupState::Group& g) {
+@@ -1092,7 +1334,7 @@ bool RenderExecutor::DispatchGroupHasJobs() const noexcept {
+ }
+ 
+ bool RenderExecutor::DispatchGroupAcrossFlush() const noexcept {
+-	return m_group != nullptr && m_group->pending != 0 && m_group->absorbed;
++	return m_group != nullptr && m_group->pending != 0 && (m_group->absorbed || m_hold_open);
+ }
+ 
+ bool RenderExecutor::AbsorbComputePartialFlush() {
+@@ -1104,7 +1346,8 @@ bool RenderExecutor::AbsorbComputePartialFlush() {
+ 	// dispatches recorded before it. The morph batch has no memory index: with jobs of it pending,
+ 	// the run ends as before.
+ 	if (m_group == nullptr || !m_group_open || !m_batch.jobs.empty() || DispatchGroup::Mode() == 0 ||
+-	    !GroupLayersEnabled() || !DispatchGroup::g_group_across.On() || DispatchGroup::Paused()) {
++	    !GroupLayersEnabled() || !DispatchGroup::g_group_across.On() || DispatchGroup::Paused() || m_hold_open ||
++	    HoldEnabled()) { // KYTY_DISPATCH_HOLD decides instead (KeepDispatchHold)
+ 		return false;
+ 	}
+ 	m_group->absorbed = true;
+@@ -1112,7 +1355,481 @@ bool RenderExecutor::AbsorbComputePartialFlush() {
+ 	return true;
+ }
+ 
++bool RenderExecutor::KeepDispatchHold(HoldOp op, std::span<const GroupHazardRange> ranges, const char* what) {
++	if (m_group == nullptr) {
++		return false;
++	}
++	auto& s = *m_group;
++	if (!m_hold_open) {
++		if (!HoldEnabled()) {
++			return false;
++		}
++		s.clock += op == HoldOp::Flush ? 1u : 3u;
++		// A hold opens at a partial flush, with a job of a serial chain pending: the flush is what the
++		// chain's next job waits for.
++		if (op != HoldOp::Flush || s.pending == 0 || !s.chained_jobs || s.run_mode == 0 ||
++		    DispatchGroup::Paused()) {
++			return false;
++		}
++	} else {
++		s.clock += op == HoldOp::Flush ? 1u : 3u;
++	}
++	const RenderLockGuard lock(m_context.GetMutex());
++	auto&                 buffer = m_context.GetCommandScheduler().Current();
++	if (op == HoldOp::End) {
++		EndDispatchHold(buffer, what);
++		return false; // the caller records a pending morph batch
++	}
++	// Morph jobs came after every held job and before what follows them (AppendDispatchBatch compared
++	// their memory with the held jobs').
++	if (!m_batch.jobs.empty()) {
++		FlushDispatchBatchLocked(buffer);
++	}
++	if (!m_hold_open) {
++		m_context.GetCommandScheduler().SetPreSubmitHook(&RenderExecutor::PreSubmitHold, this, 1);
++		m_hold_open                     = true;
++		s.crossed_work                  = false;
++		DispatchGroup::g_hold_opened_ns = NowNs();
++		s.names.Clear();
++	}
++	if (op != HoldOp::Flush) {
++		s.crossed_work = true;
++		if (HoldMeets(buffer, ranges, what)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++bool RenderExecutor::HoldTouches(const ShaderComputeInputInfo& input) {
++	if (!m_hold_open) {
++		return false;
++	}
++	auto&          s       = *m_group;
++	const auto&    program = *input.stage.program;
++	const HoldHost host {s, m_context, m_context.GetCommandScheduler().Current()};
++	const auto     limit = UnboundedReadLimit(m_context.GetGraphics());
++	for (uint32_t b = 0; b < program.info.buffers.size(); b++) {
++		uint64_t address = 0;
++		uint64_t size    = 0;
++		GuestBufferRange(program, *input.stage.resources, b, limit, address, size);
++		if (address != 0 && size != 0 &&
++		    (s.names.MeetsDirty(address, size) || host.Last(address, size, program.info.buffers[b].written) >= 0)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++bool RenderExecutor::HoldMeets(CommandBuffer& buffer, std::span<const GroupHazardRange> ranges, const char* what,
++                               uint64_t shader) {
++	if (!m_hold_open) {
++		return false;
++	}
++	auto&          s = *m_group;
++	const HoldHost host {s, m_context, buffer};
++	for (const auto& range: ranges) {
++		if (range.address == 0 || !DispatchHold::Clashes(s.names, range.address, range.size, range.written, host)) {
++			continue;
++		}
++		// The held jobs it meets, by where they find the range (guest memory, or private copies of it).
++		static thread_local std::vector<GuestRange> places;
++		places.assign(1, {range.address, range.size});
++		for (const auto& piece: s.names.Pieces()) {
++			if (piece.dirty && piece.begin < range.address + range.size && range.address < piece.end) {
++				const auto from = std::max(piece.begin, range.address);
++				places.push_back({piece.at + (from - piece.begin), std::min(piece.end, range.address + range.size) - from});
++			}
++		}
++		uint64_t held = 0;
++		for (uint32_t i = s.live_from; i < s.open; i++) {
++			const auto& g    = s.groups[i];
++			const auto  n    = g.program->buffers;
++			const auto  meet = [&](uint32_t j) {
++				for (uint32_t b = 0; b < n; b++) {
++					if (!range.written && !g.program->batched->info.buffers[b].written) {
++						continue;
++					}
++					const auto k = size_t {j} * n + b;
++					if (std::ranges::any_of(places, [&](const GuestRange& place) {
++						    return DispatchHold::Overlaps(g.address[k], g.size[k], place.address, place.size);
++					    })) {
++						return true;
++					}
++				}
++				return false;
++			};
++			for (uint32_t j = 0; j < g.jobs; j++) {
++				if (meet(j)) {
++					held = g.program->batched->shader_hash;
++					// Nothing made this job wait for the held ones: next time it is recorded at once.
++					g.program->early |= g.free[j] != 0;
++				}
++			}
++		}
++		g_hold_totals.clashes[{shader, held}]++;
++		if (range.written && host.Last(range.address, range.size, false) < 0 &&
++		    !s.names.MeetsDirty(range.address, range.size)) {
++			// Held jobs only read it: the next hold gives them their own copy of what they read.
++			for (uint32_t i = s.live_from; i < s.open; i++) {
++				const auto& g = s.groups[i];
++				const auto  n = g.program->buffers;
++				for (uint32_t b = 0; b < n && b < 64; b++) {
++					if (g.program->batched->info.buffers[b].written || range.address >= g.high[b] ||
++					    range.address + range.size <= g.low[b]) {
++						continue;
++					}
++					for (uint32_t j = 0; j < g.jobs; j++) {
++						const auto k = size_t {j} * n + b;
++						if (DispatchHold::Overlaps(g.address[k], g.size[k], range.address, range.size)) {
++							g.program->learned.snapshot |= uint64_t {1} << b;
++							break;
++						}
++					}
++				}
++			}
++		}
++		EndDispatchHold(buffer, what);
++		return true;
++	}
++	return false;
++}
++
++bool RenderExecutor::HoldMeetsReads(CommandBuffer& buffer, const DrawPrep::PreparedDraw& prepared, const char* what) {
++	if (!m_hold_open) {
++		return false;
++	}
++	static thread_local std::vector<Coherence::Range> scratch;
++	static thread_local std::vector<GroupHazardRange> ranges;
++	ranges.clear();
++	for (const auto& range: DrawPrep::PreparedReadRanges(prepared, scratch)) {
++		if (range.end > range.begin) {
++			ranges.push_back({range.begin, range.end - range.begin, false});
++		}
++	}
++	return HoldMeets(buffer, ranges, what);
++}
++
++bool RenderExecutor::HoldMeetsTarget(CommandBuffer& buffer, const GuestRange& data, const GuestRange& stencil,
++                                     bool written) {
++	const std::array<GroupHazardRange, 2> ranges {
++	    {{data.address, data.size, written}, {stencil.address, stencil.size, written}}};
++	return HoldMeets(buffer, ranges, "depth target");
++}
++
++bool RenderExecutor::HoldMeetsImages(CommandBuffer& buffer, const PreparedBindings& bindings, const char* what) {
++	if (!m_hold_open) {
++		return false;
++	}
++	const auto& images = bindings.runtime->program->info.images;
++	static thread_local std::vector<GroupHazardRange> ranges;
++	ranges.clear();
++	for (size_t i = 0; i < bindings.images.size(); i++) {
++		const auto* image = m_context.GetTextureCache().TryGetImage(bindings.images[i].image_id);
++		if (image == nullptr) {
++			continue;
++		}
++		const bool written = i >= images.size() || images[i].written || images[i].atomic;
++		ranges.push_back({image->info.data.address, image->info.data.size, written});
++		ranges.push_back({image->info.stencil.address, image->info.stencil.size, written});
++	}
++	return HoldMeets(buffer, ranges, what);
++}
++
++void RenderExecutor::PreSubmitHold(void* context) {
++	auto& executor = *static_cast<RenderExecutor*>(context);
++	if (!executor.m_hold_open) {
++		return;
++	}
++	if (executor.m_hold_busy) {
++		g_hold_totals.carried++;
++		return;
++	}
++	const RenderLockGuard lock(executor.m_context.GetMutex());
++	executor.EndDispatchHold(executor.m_context.GetCommandScheduler().Current(), "submit");
++}
++
++bool RenderExecutor::DispatchHoldVerifies() const noexcept {
++	return m_group != nullptr && m_group->run_mode == 2;
++}
++
++void RenderExecutor::EndDispatchHold(CommandBuffer& buffer, const char* why) {
++	if (!m_hold_open) {
++		return;
++	}
++	KYTY_GPU_OP_SITE("dispatch.hold");
++	auto& s = *m_group;
++	auto& t = g_hold_totals;
++	// First: a submission from here on must not come back here.
++	m_hold_open = false;
++	t.holds++;
++	t.single += s.crossed_work ? 0u : 1u;
++	s.held_jobs = s.pending;
++	t.jobs += s.held_jobs;
++	t.open_ns += NowNs() - DispatchGroup::g_hold_opened_ns;
++	t.ends[why]++;
++	DispatchGroup::g_hold_opened_ns = 0;
++	DrawRun::NoteForeignActivity("dispatch hold");
++	const bool verify = s.run_mode == 2;
++	if (!verify || PrepareHoldVerify(buffer)) {
++		// Everything recorded while they were held comes before the groups. Among themselves they wait
++		// where one meets another; `barrier_from`: the groups before it are behind a barrier already.
++		buffer.EndRendering();
++		HoldBarrier(buffer);
++		s.recording_hold  = true;
++		auto barrier_from = static_cast<int32_t>(s.live_from);
++		for (uint32_t i = s.live_from; i < s.open; i++) {
++			auto& g = s.groups[i];
++			if (g.jobs == 0) {
++				continue;
++			}
++			g.ordered = g.met >= barrier_from;
++			if (g.ordered) {
++				barrier_from = static_cast<int32_t>(i);
++				t.barriers++;
++			}
++			t.groups++;
++			FlushDispatchGroup(buffer, i);
++		}
++		s.recording_hold = false;
++		if (!verify) {
++			for (const auto& piece: s.names.Pieces()) {
++				if (piece.dirty) {
++					m_context.GetBufferCache().CopyFromPrivate(piece.begin, piece.end - piece.begin, *s.ring_buffer,
++					                                           piece.at - DispatchHold::PrivateBase);
++					t.copied_back++;
++					t.copied_back_bytes += piece.end - piece.begin;
++				}
++			}
++		} else {
++			FinishHoldVerify(buffer);
++		}
++		HoldBarrier(buffer);
++	}
++	if (s.ring_buffer != nullptr) {
++		(void)s.ring.Seal(m_context.GetCommandScheduler().CurrentTick());
++	}
++	s.names.Clear();
++	s.ForgetGroups();
++	m_group_open = false;
++	PrintHoldTotals();
++}
++
++void RenderExecutor::CaptureForHoldVerify(CommandBuffer& buffer, uint64_t address, uint64_t size) {
++	auto& s         = *m_group;
++	auto& scheduler = m_context.GetCommandScheduler();
++	if (!s.hold_verify_ok) {
++		return;
++	}
++	if (s.verify_ring == nullptr) {
++		s.verify_ring = std::make_unique<StreamBuffer>(m_context.GetGraphics(), scheduler, MemoryUsage::Download,
++		                                               VerifyRingBytes, false);
++	}
++	std::vector<GuestRange> gaps;
++	s.captured.ForEachGap(address, size, [&gaps](uint64_t begin, uint64_t bytes) { gaps.push_back({begin, bytes}); });
++	for (const auto& gap: gaps) {
++		const auto [mapped, offset] = s.verify_ring->Map(gap.size, 256);
++		if (mapped == nullptr) {
++			s.hold_verify_ok = false;
++			return;
++		}
++		s.verify_ring->Commit();
++		const auto [source, source_offset] = m_context.GetBufferCache().ObtainBuffer(gap.address, gap.size, false, false);
++		buffer.EndRendering();
++		VerifyCopy(buffer.Handle(), source->Handle(), source_offset, s.verify_ring->Handle(), offset, gap.size,
++		           vk::PipelineStageFlagBits::eAllCommands,
++		           vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite);
++		s.captured.Assign(gap.address, gap.size, offset, false);
++	}
++	// The ring may reuse a copy of an earlier recording once that one completes.
++	s.hold_verify_ok = scheduler.CurrentTick() == s.hold_verify_tick;
++}
++
++bool RenderExecutor::PrepareHoldVerify(CommandBuffer& buffer) {
++	// The groups' guest windows as one set of scratch regions (windows that overlap share memory, as
++	// on the real path), filled with what guest memory holds now, except what the run's jobs wrote
++	// through the normal path: that is taken from before they did.
++	auto&      s         = *m_group;
++	auto&      scheduler = m_context.GetCommandScheduler();
++	const auto skip      = [&s] {
++		g_hold_totals.verify_skipped++;
++		s.hold_verify_ok = false;
++		return false;
++	};
++	s.regions.clear();
++	if (!s.hold_verify_ok || s.verify_ring == nullptr || scheduler.CurrentTick() != s.hold_verify_tick) {
++		return skip();
++	}
++	std::vector<GuestRange> windows;
++	std::vector<GuestRange> used;
++	for (uint32_t i = s.live_from; i < s.open; i++) {
++		const auto& g = s.groups[i];
++		const auto  n = g.program->buffers;
++		for (uint32_t b = 0; b < n && g.jobs != 0; b++) {
++			if (DispatchHold::IsPrivate(g.low[b])) {
++				continue;
++			}
++			windows.push_back({g.low[b], g.high[b] - g.low[b]});
++			for (uint32_t j = 0; j < g.jobs; j++) {
++				used.push_back({g.address[size_t {j} * n + b], g.size[size_t {j} * n + b]});
++			}
++		}
++	}
++	MergeRanges(windows);
++	uint64_t total = 0;
++	for (const auto& window: windows) {
++		total += window.size;
++	}
++	if (total > HoldVerifyMaxBytes) {
++		return skip();
++	}
++	for (const auto& window: windows) {
++		// The region keeps its first byte's dword alignment, as a real binding's base does.
++		const auto lead             = window.address & 3u;
++		const auto range            = Common::AlignUp(lead + window.size, uint64_t {4});
++		const auto [mapped, offset] = s.verify_ring->Map(range, 256);
++		if (mapped == nullptr) {
++			return skip();
++		}
++		s.verify_ring->Commit();
++		s.regions.push_back({window.address, window.size, offset + lead});
++	}
++	if (scheduler.CurrentTick() != s.hold_verify_tick) {
++		return skip();
++	}
++	std::ranges::sort(used, [](const GuestRange& x, const GuestRange& y) {
++		return x.address != y.address ? x.address < y.address : x.size < y.size;
++	});
++	used.erase(std::unique(used.begin(), used.end(),
++	                       [](const GuestRange& x, const GuestRange& y) { return x.address == y.address && x.size == y.size; }),
++	           used.end());
++	const auto after = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
++	buffer.EndRendering();
++	for (const auto& range: used) {
++		const auto [source, source_offset] =
++		    m_context.GetBufferCache().ObtainBuffer(range.address, range.size, false, false);
++		const auto& region = s.RegionOf(range.address);
++		VerifyCopy(buffer.Handle(), source->Handle(), source_offset, s.verify_ring->Handle(),
++		           region.offset + (range.address - region.address), range.size, vk::PipelineStageFlagBits::eAllCommands,
++		           after);
++	}
++	for (const auto& piece: s.captured.Pieces()) {
++		// Where no held job uses the original there is no region (all of them have private copies).
++		for (const auto& region: s.regions) {
++			const auto begin = std::max(piece.begin, region.address);
++			const auto end   = std::min(piece.end, region.address + region.size);
++			if (begin < end) {
++				VerifyCopy(buffer.Handle(), s.verify_ring->Handle(), piece.at + (begin - piece.begin),
++				           s.verify_ring->Handle(), region.offset + (begin - region.address), end - begin,
++				           vk::PipelineStageFlagBits::eAllCommands, after);
++			}
++		}
++	}
++	return scheduler.CurrentTick() == s.hold_verify_tick || skip();
++}
++
++void RenderExecutor::FinishHoldVerify(CommandBuffer& buffer) {
++	auto& s         = *m_group;
++	auto& t         = g_hold_totals;
++	auto& scheduler = m_context.GetCommandScheduler();
++	auto& ring      = *s.verify_ring;
++	struct Check {
++		uint64_t held    = 0; // ring offsets: what the held jobs left, and the normal path
++		uint64_t normal  = 0;
++		uint64_t address = 0;
++		uint64_t size    = 0;
++		uint64_t shader  = 0; // the last held program that writes it
++		bool     copy    = false; // it lay in private memory
++	};
++	std::vector<Check> checks;
++	bool               ok     = true;
++	const auto         writer = [&s](uint64_t at, uint64_t size) {
++		const auto last = s.memory.Last(at, size, false);
++		return last >= 0 ? s.groups[static_cast<size_t>(last)].program->batched->shader_hash : uint64_t {0};
++	};
++	const auto copy = [&](vk::Buffer source, uint64_t source_offset, uint64_t size) {
++		const auto [mapped, offset] = ring.Map(size, 256);
++		if (mapped == nullptr) {
++			ok = false;
++			return uint64_t {0};
++		}
++		ring.Commit();
++		VerifyCopy(buffer.Handle(), source, source_offset, ring.Handle(), offset, size, vk::PipelineStageFlagBits::eHost,
++		           vk::AccessFlagBits::eHostRead);
++		return offset;
++	};
++	const auto add = [&](uint64_t address, uint64_t size, uint64_t held, uint64_t at, bool in_private) {
++		const auto [source, source_offset] = m_context.GetBufferCache().ObtainBuffer(address, size, false, false);
++		checks.push_back({held, copy(source->Handle(), source_offset, size), address, size, writer(at, size), in_private});
++	};
++	buffer.EndRendering();
++	for (const auto& piece: s.captured.Pieces()) {
++		s.names.ForEachGap(piece.begin, piece.end - piece.begin, [&](uint64_t address, uint64_t size) {
++			const auto& region = s.RegionOf(address);
++			add(address, size, region.offset + (address - region.address), address, false);
++		});
++	}
++	for (const auto& piece: s.names.Pieces()) {
++		// A snapshot is compared too: a write to the original must have dropped it.
++		const auto size = piece.end - piece.begin;
++		add(piece.begin, size, copy(s.ring_buffer->Handle(), piece.at - DispatchHold::PrivateBase, size), piece.at, true);
++	}
++	if (!ok || scheduler.CurrentTick() != s.hold_verify_tick) {
++		t.verify_skipped++;
++		return;
++	}
++	vk::MemoryBarrier done {};
++	done.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
++	done.dstAccessMask = vk::AccessFlagBits::eHostRead;
++	buffer.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eHost, {}, 1,
++	                                &done, 0, nullptr, 0, nullptr);
++	t.verify_holds++;
++	auto*      ring_ptr = &ring;
++	const auto jobs     = s.held_jobs;
++	scheduler.DeferPriorityOperation([ring_ptr, checks = std::move(checks), jobs] {
++		auto& totals = g_hold_totals;
++		for (const auto& c: checks) {
++			ring_ptr->Invalidate(c.held, c.size);
++			ring_ptr->Invalidate(c.normal, c.size);
++			const auto* expected = ring_ptr->Mapped().data() + c.normal;
++			const auto* actual   = ring_ptr->Mapped().data() + c.held;
++			totals.verify_checked.fetch_add(1, std::memory_order_relaxed);
++			totals.verify_bytes.fetch_add(c.size, std::memory_order_relaxed);
++			if (std::memcmp(expected, actual, c.size) == 0) {
++				continue;
++			}
++			if (totals.verify_mismatches.fetch_add(1, std::memory_order_relaxed) >= 64) {
++				continue;
++			}
++			uint64_t first = 0;
++			uint64_t words = 0;
++			for (uint64_t i = 0; i + 4 <= c.size; i += 4) {
++				if (std::memcmp(expected + i, actual + i, 4) != 0 && words++ == 0) {
++					first = i;
++				}
++			}
++			uint32_t e = 0;
++			uint32_t a = 0;
++			std::memcpy(&e, expected + first, std::min<uint64_t>(4, c.size - first));
++			std::memcpy(&a, actual + first, std::min<uint64_t>(4, c.size - first));
++			std::printf("Kyty dispatch hold VERIFY: 0x%" PRIx64 "+0x%" PRIx64 " (%s, last written by 0x%016" PRIx64
++			            ", hold of %u jobs): %" PRIu64 " dwords differ, first at +0x%" PRIx64
++			            " normal 0x%08x held 0x%08x\n",
++			            c.address, c.size, c.copy ? "private" : "guest", c.shader, jobs, words, first, e, a);
++			std::fflush(stdout);
++		}
++	});
++}
++
+ bool RenderExecutor::FlushDispatchGroupsBeforeRead(CommandBuffer& buffer, const DrawPrep::PreparedDraw* prepared) {
++	if (m_hold_open) {
++		// KYTY_DISPATCH_HOLD: the same for held jobs.
++		if (prepared == nullptr) {
++			EndDispatchHold(buffer, "unprepared dispatch");
++			return false;
++		}
++		return HoldMeetsReads(buffer, *prepared, "dispatch inputs");
++	}
+ 	// Within a run the guest orders nothing, so no dispatch can read (as resources) what another
+ 	// writes; across a partial flush it can, and the command thread reads a dispatch's resources from
+ 	// guest memory before the GPU runs it (where the GPU-written path syncs recorded writes).
+@@ -1217,13 +1934,31 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 		t.no_variant++;
+ 		return false;
+ 	}
++	if (HoldEnabled() && !entry.chained) {
++		// A serial chain repeats its programs with a partial flush after every job, so none of them is
++		// ever seen twice in one run.
++		if (entry.last_clock != s.clock) {
++			entry.chain      = entry.last_clock != UINT64_MAX && s.clock - entry.last_clock <= 2 ? entry.chain + 1 : 1;
++			entry.last_clock = s.clock;
++			entry.chained    = entry.chain >= ChainLength;
++		}
++	}
++	// KYTY_DISPATCH_HOLD: what depends on the held jobs joins them, whatever its count (MLB runs a few
++	// single dispatches on each character's finished cloth: recorded at once they would end the hold
++	// before the next character).
++	const bool joins_free = m_hold_open && !HoldTouches(input);
++	const bool must_join  = m_hold_open && !joins_free;
++	if (joins_free && entry.early) {
++		t.counting++;
++		return false;
++	}
+ 	if (entry.status == Status::Counting) {
+ 		// A program joins a group once it ran twice in one run; its variant is compiled then.
+ 		if (entry.segment != s.segment) {
+ 			entry.segment = s.segment;
+ 			entry.seen    = 0;
+ 		}
+-		if (++entry.seen < 2) {
++		if (++entry.seen < 2 && !entry.chained && !must_join) {
+ 			t.counting++;
+ 			return false;
+ 		}
+@@ -1304,6 +2039,42 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 	}
+ 	proof_timer.reset();
+ 
++	// KYTY_DISPATCH_HOLD: where the job finds its buffers (private copies of shared scratch memory).
++	if (m_hold_open) {
++		const auto place = [&] {
++			for (uint32_t b = 0; b < n; b++) {
++				const auto& source   = probe.buffer_sources[b];
++				const auto& resource = program.info.buffers[b];
++				s.placed[b] = {source.address, source.size, resource.read, resource.written, source.address};
++			}
++			return DispatchHold::PlaceJob(s.names, std::span {s.placed.data(), n}, entry.learned,
++			                              HoldHost {s, m_context, buffer, &input, &evaluated});
++		};
++		if (s.pending >= MaxHeldJobs) {
++			EndDispatchHold(buffer, "job limit");
++		} else if (!place()) {
++			EndDispatchHold(buffer, "scattered contents");
++		} else {
++			for (uint32_t b = 0; b < n; b++) {
++				auto& source = probe.buffer_sources[b];
++				if (const auto at = s.placed[b].at; at != source.address) {
++					for (auto& span: s.job_written[b]) {
++						span.address = at + (span.address - source.address);
++					}
++					source.address = at;
++				}
++			}
++		}
++		m_group_open = true; // the hold's end closed the run
++	}
++	if (s.open == 0) {
++		// The run's first job.
++		s.run_mode         = HoldEnabled() ? DispatchGroup::g_hold.Get() : 0;
++		s.hold_verify_tick = m_context.GetCommandScheduler().CurrentTick();
++		s.hold_verify_ok   = true;
++	}
++	s.chained_jobs |= entry.chained;
++
+ 	const auto fits_group = [&](const DispatchGroupState::Group& g) {
+ 		if (g.jobs >= IR::BatchedDispatch::MaxJobs) {
+ 			t.limit_by[0]++;
+@@ -1321,7 +2092,9 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 				t.limit_by[2]++;
+ 				return false;
+ 			}
+-			if (!Mapped(low, g.low[b]) || !Mapped(g.high[b], high)) {
++			// Private memory (KYTY_DISPATCH_HOLD) has no gaps; it never shares a window with guest memory
++			// (the addresses are further apart than any window).
++			if (!DispatchHold::IsPrivate(low) && (!Mapped(low, g.low[b]) || !Mapped(g.high[b], high))) {
+ 				t.limit_by[3]++;
+ 				return false;
+ 			}
+@@ -1436,6 +2209,7 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 		g.srt_at.clear();
+ 		g.address.clear();
+ 		g.size.clear();
++		g.free.clear();
+ 		g.low.resize(n);
+ 		g.high.resize(n);
+ 		g.written.resize(n);
+@@ -1450,6 +2224,7 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 		g.verify_bytes = 0;
+ 		g.verify_ok    = true;
+ 		g.ordered      = false;
++		g.met          = -1;
+ 	} else {
+ 		for (uint32_t b = 0; b < n; b++) {
+ 			const auto& source = probe.buffer_sources[b];
+@@ -1460,6 +2235,7 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 	// Its jobs run after the groups they meet, which are recorded before it: across a partial flush a
+ 	// barrier first; within a run only that start order, as direct dispatches (MeetingOrders).
+ 	g.ordered |= met >= 0 && s.MeetingOrders();
++	g.met = std::max(g.met, met); // KYTY_DISPATCH_HOLD: the hold's end orders the groups that meet
+ 
+ 	// The job's row: the shader data PrepareBindings would build (memory offsets stay zero; the
+ 	// variant reads its own from the row's tail at the flush).
+@@ -1478,6 +2254,7 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 	if (entry.srt) {
+ 		g.srt.insert(g.srt.end(), snapshot.flattened_srt.begin(), snapshot.flattened_srt.end());
+ 	}
++	g.free.push_back(joins_free ? 1u : 0u);
+ 	for (uint32_t b = 0; b < n; b++) {
+ 		g.address.push_back(probe.buffer_sources[b].address);
+ 		g.size.push_back(probe.buffer_sources[b].size);
+@@ -1548,6 +2325,18 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 	s.pending++;
+ 	t.appended++;
+ 	entry.stat_jobs++;
++	if (s.run_mode == 2) {
++		// KYTY_DISPATCH_HOLD=verify: the caller records the job normally next; what it overwrites there
++		// is what the held jobs before it still have to read. Also when the held job writes a private
++		// copy: a job before it may read the original.
++		for (uint32_t b = 0; b < n; b++) {
++			const auto at    = probe.buffer_sources[b].address;
++			const auto guest = DispatchHold::IsPrivate(at) ? s.placed[b].address : at;
++			for (const auto& span: s.job_written[b]) {
++				CaptureForHoldVerify(buffer, guest + (span.address - at), span.size);
++			}
++		}
++	}
+ 	return true;
+ }
+ 
+@@ -1592,6 +2381,24 @@ void RenderExecutor::FlushDispatchGroupsOnHazard(CommandBuffer& buffer, const Sh
+ 	auto&       t        = g_totals;
+ 	const auto& program  = *input.stage.program;
+ 	const auto& snapshot = *input.stage.resources;
++	if (m_hold_open) {
++		// KYTY_DISPATCH_HOLD: it is recorded before the held jobs when their memory does not meet. Its
++		// images are compared once they are resolved (HoldMeetsImages).
++		if (program.info.uses_dma || program.has_address_writes || program.info.bda_writes || program.info.uses_bvh ||
++		    program.info.buffers.size() > IR::ShaderInfo::MaxBuffers) {
++			EndDispatchHold(buffer, "dispatch with address reads");
++			return;
++		}
++		const auto limit = UnboundedReadLimit(m_context.GetGraphics());
++		std::array<GroupHazardRange, IR::ShaderInfo::MaxBuffers> ranges {};
++		const auto count = static_cast<uint32_t>(program.info.buffers.size());
++		for (uint32_t b = 0; b < count; b++) {
++			GuestBufferRange(program, snapshot, b, limit, ranges[b].address, ranges[b].size);
++			ranges[b].written = program.info.buffers[b].written;
++		}
++		(void)HoldMeets(buffer, std::span {ranges.data(), count}, "dispatch", program.shader_hash);
++		return;
++	}
+ 	if (!program.info.images.empty() || program.info.uses_dma || program.has_address_writes ||
+ 	    program.info.buffers.size() > IR::ShaderInfo::MaxBuffers) {
+ 		// Memory the dispatch reaches that is not a buffer range: keep the guest's order.
+@@ -1652,6 +2459,10 @@ void RenderExecutor::FlushDispatchGroupsOnHazardRanges(CommandBuffer& buffer, co
+ 		FlushDispatchGroupsOnHazard(buffer, input);
+ 		return;
+ 	}
++	if (m_hold_open) {
++		(void)HoldMeets(buffer, ranges, "morph dispatch", input.stage.program->shader_hash);
++		return;
++	}
+ 	const PartTimer hazard_timer(Part::Hazard);
+ 	auto&           s   = *m_group;
+ 	int32_t         met = -1;
+@@ -1669,6 +2480,17 @@ void RenderExecutor::FlushDispatchGroupsOnHazardRanges(CommandBuffer& buffer, co
+ 
+ void RenderExecutor::FlushDispatchGroupsThrough(CommandBuffer& buffer, uint32_t last) {
+ 	auto& s = *m_group;
++	if (m_hold_open) {
++		// A hold ends as a whole (its callers do so themselves).
++		EndDispatchHold(buffer, "group order");
++		return;
++	}
++	if (s.run_mode == 2) {
++		// KYTY_DISPATCH_HOLD=verify: every job was recorded normally; without a hold there is nothing
++		// to compare.
++		s.ForgetGroups();
++		return;
++	}
+ 	for (uint32_t i = 0; i <= last && i < s.open; i++) {
+ 		if (s.groups[i].jobs != 0) {
+ 			FlushDispatchGroup(buffer, i);
+@@ -1680,18 +2502,14 @@ void RenderExecutor::FlushDispatchGroupsThrough(CommandBuffer& buffer, uint32_t
+ 
+ void RenderExecutor::FlushDispatchGroupsLocked(CommandBuffer& buffer) {
+ 	if (m_group != nullptr) {
++		EndDispatchHold(buffer, "run end");
+ 		auto& s = *m_group;
+-		for (uint32_t i = 0; i < s.open; i++) {
++		for (uint32_t i = 0; i < s.open && s.run_mode != 2; i++) {
+ 			if (s.groups[i].jobs != 0) {
+ 				FlushDispatchGroup(buffer, i);
+ 			}
+ 		}
+-		s.open      = 0;
+-		s.live_from = 0;
+-		s.pending   = 0;
+-		s.absorbed  = false;
+-		s.memory.Clear();
+-		s.segment++;
++		s.ForgetGroups();
+ 	}
+ 	m_group_open = false;
+ }
+@@ -1768,6 +2586,8 @@ void RenderExecutor::FlushDispatchGroup(CommandBuffer& buffer, uint32_t index) {
+ 	// Each binding is one window over the jobs' ranges; `base` is where the window's first guest
+ 	// byte lies in the bound range.
+ 	std::array<uint64_t, IR::ShaderInfo::MaxBuffers> base {};
++	const bool     held_verify = s.recording_hold && s.run_mode == 2;
++	const uint64_t alignment   = std::max<uint64_t>(4, m_context.GetGraphics().StorageMinAlignment());
+ 	{
+ 		const BufferCache::UploadBatch upload_batch(cache);
+ 		for (uint32_t pass = 0;; pass++) {
+@@ -1777,11 +2597,30 @@ void RenderExecutor::FlushDispatchGroup(CommandBuffer& buffer, uint32_t index) {
+ 			for (uint32_t b = 0; b < n; b++) {
+ 				const auto low  = g.low[b];
+ 				const auto size = g.high[b] - low;
+-				p.buffer_sources[b] = {low, size, cache.FindBuffer(low, size)};
++				if (DispatchHold::IsPrivate(low)) {
++					// KYTY_DISPATCH_HOLD: the hold's own memory; the buffer cache knows nothing of it.
++					const auto offset   = low - DispatchHold::PrivateBase;
++					const auto aligned  = Common::AlignDown(offset, alignment);
++					base[b]             = offset - aligned;
++					p.buffers[b]        = {s.ring_buffer->Handle(), aligned, Common::AlignUp(base[b] + size, uint64_t {4})};
++					p.buffer_sources[b] = {};
++					continue;
++				}
++				p.buffer_sources[b] = {low, size, held_verify ? BufferId {} : cache.FindBuffer(low, size)};
+ 				const auto& resource = batched.info.buffers[b];
+ 				if (verify && resource.written) {
+ 					continue;
+ 				}
++				if (held_verify) {
++					// The held groups run on scratch copies of guest memory (PrepareHoldVerify).
++					const auto& region  = s.RegionOf(low);
++					const auto  offset  = region.offset + (low - region.address);
++					const auto  aligned = Common::AlignDown(offset, alignment);
++					base[b]             = offset - aligned;
++					p.buffers[b]        = {s.verify_ring->Handle(), aligned, Common::AlignUp(base[b] + size, uint64_t {4})};
++					p.buffer_sources[b] = {};
++					continue;
++				}
+ 				uint32_t adjustment = 0;
+ 				p.buffers[b] = BindStorageRange(m_context, p.buffer_sources[b], resource, ShaderType::Compute,
+ 				                                b, adjustment, resource.written ? written[b] : nullptr);
+@@ -1990,6 +2829,10 @@ void NoteRunEnd(const char* what) {
+ 	g_run_ends[what != nullptr ? what : "?"]++;
+ }
+ 
++bool HoldDefersSubmit() {
++	return g_hold_opened_ns != 0 && NowNs() - g_hold_opened_ns < HoldSubmitDeferNs;
++}
++
+ } // namespace DispatchGroup
+ 
+ } // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.h b/src/graphics/host_gpu/renderer/dispatchGroup.h
+index 5b551d98..eda09526 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.h
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.h
+@@ -67,6 +67,9 @@ namespace Libs::Graphics {
+ // pending groups does not end the run (larger batches; ordered groups take a barrier, and memory the
+ // command thread reads records the groups that write it first). Measured slower than the default
+ // (docs/dispatch-batching.md, 2026-12-09).
++//
++// KYTY_DISPATCH_HOLD=1 (live; default 0; needs layers): a run with a serial chain in it stays pending
++// across other work too (dispatchHold.h).
+ namespace DispatchGroup {
+ 
+ [[nodiscard]] uint32_t Mode(); // 0 off, 1 on, 2 verify
+@@ -75,6 +78,9 @@ namespace DispatchGroup {
+ // KYTY_DISPATCH_GROUP_STATS: the command processor's op `what` (a static name) ends a run of
+ // dispatches with grouping on; counted by name in the summary ("runs ended by").
+ void NoteRunEnd(const char* what);
++// KYTY_DISPATCH_HOLD: a hold opened a short time ago; a submission that can wait should (it would
++// end the hold). Command-processor thread.
++[[nodiscard]] bool HoldDefersSubmit();
+ 
+ } // namespace DispatchGroup
+ } // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/dispatchHold.h b/src/graphics/host_gpu/renderer/dispatchHold.h
+new file mode 100644
+index 00000000..1fdf77c5
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/dispatchHold.h
+@@ -0,0 +1,348 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHHOLD_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHHOLD_H_
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <span>
++#include <vector>
++
++namespace Libs::Graphics {
++
++// Dispatch hold (KYTY_DISPATCH_HOLD, FastballX; dispatchGroup.cpp).
++//
++// MLB The Show 26 simulates each character's cloth with a chain of 24 small dispatches (copy the
++// positions, move them, 12 times), every one behind a partial flush, and does the characters one
++// after another: with 10 players on screen ~240 dispatches run one at a time, ~9 ms of a 38 ms
++// frame with the GPU almost idle. The chains of different characters do not depend on each other.
++// They only share scratch memory: every character's copy step writes the same scratch buffer and
++// every collision grid is built in the same buffer, and between two characters the game draws the
++// next one's body into a small depth map and turns it into that grid.
++//
++// A hold keeps the dispatch groups of a run (dispatchGroup.h) pending across that work, so the same
++// step of every character lands in one group:
++//  - work that is recorded now (draws without a pixel shader, depth copies, dispatches with images,
++//    labels) runs before every held job, which came first in the guest's order. That is only right
++//    when their memory does not meet: each such access is compared with the held jobs' memory, and
++//    a clash ends the hold (everything held is recorded, in order, before it);
++//  - shared scratch gets private copies, so that it is no clash. A range that held jobs only read is
++//    copied when the first of them is appended (a snapshot), and later work may overwrite the
++//    original. A range that a job surely overwrites whole (IR::DenseStore) gets fresh memory for
++//    that job and the ones that read its result, so the job need not wait for the readers of what
++//    was there before. What the last job wrote is copied to guest memory when the hold ends.
++//
++// Which ranges get copies is learned: a snapshot from the first clash of a write with held readers,
++// fresh memory from the first job that would otherwise wait longer.
++//
++// This header holds the bookkeeping only (no Vulkan): tests/DispatchHoldTests.cpp runs it against a
++// serial execution. Private memory has addresses above every guest address (PrivateBase + offset in
++// the ring), so the group code's memory index and windows take both kinds alike.
++//
++// KYTY_DISPATCH_HOLD (live switch, common/liveSwitch.h): 0 off (default), 1 on, 2 or verify: every
++// dispatch also takes the normal path; the hold runs on private copies only and what it wrote is
++// compared with what the normal path wrote, once the recording completes. Needs
++// KYTY_DISPATCH_GROUP=1 and its layers. Every 10 s a "Kyty dispatch hold" line.
++namespace DispatchHold {
++
++constexpr uint64_t PrivateBase = uint64_t {1} << 60u;
++
++[[nodiscard]] constexpr bool IsPrivate(uint64_t address) {
++	return address >= PrivateBase;
++}
++
++// Guest ranges whose current contents are in private memory.
++class Names {
++public:
++	struct Piece {
++		uint64_t begin = 0;
++		uint64_t end   = 0;
++		uint64_t at    = 0;     // the private address of `begin`
++		bool     dirty = false; // held jobs write it: guest memory is behind
++	};
++	enum class Where : uint8_t { Guest, Private, Mixed };
++
++	void Clear() { m_pieces.clear(); }
++	[[nodiscard]] bool                      Empty() const { return m_pieces.empty(); }
++	[[nodiscard]] const std::vector<Piece>& Pieces() const { return m_pieces; }
++
++	// Where the current contents of [address, address + size) are; Mixed: not in one place.
++	[[nodiscard]] Where Find(uint64_t address, uint64_t size, uint64_t& at) const {
++		const auto it = First(address);
++		if (it == m_pieces.end() || it->begin >= address + size) {
++			at = address;
++			return Where::Guest;
++		}
++		if (it->begin <= address && it->end >= address + size) {
++			at = it->at + (address - it->begin);
++			return Where::Private;
++		}
++		return Where::Mixed;
++	}
++	[[nodiscard]] bool MeetsDirty(uint64_t address, uint64_t size) const {
++		for (auto it = First(address); it != m_pieces.end() && it->begin < address + size; ++it) {
++			if (it->dirty) {
++				return true;
++			}
++		}
++		return false;
++	}
++	// The contents of the range are no longer in private memory (or no longer matter).
++	void Drop(uint64_t address, uint64_t size) {
++		const auto end = address + size;
++		for (size_t i = static_cast<size_t>(First(address) - m_pieces.begin());
++		     i < m_pieces.size() && m_pieces[i].begin < end;) {
++			auto& piece = m_pieces[i];
++			if (piece.begin < address && piece.end > end) {
++				Piece tail = piece;
++				tail.at += end - tail.begin;
++				tail.begin = end;
++				piece.end  = address;
++				m_pieces.insert(m_pieces.begin() + static_cast<std::ptrdiff_t>(i) + 1, tail);
++				return;
++			}
++			if (piece.begin < address) {
++				piece.end = address;
++				i++;
++			} else if (piece.end > end) {
++				piece.at += end - piece.begin;
++				piece.begin = end;
++				return;
++			} else {
++				m_pieces.erase(m_pieces.begin() + static_cast<std::ptrdiff_t>(i));
++			}
++		}
++	}
++	void Assign(uint64_t address, uint64_t size, uint64_t at, bool dirty) {
++		Drop(address, size);
++		m_pieces.insert(First(address), Piece {address, address + size, at, dirty});
++	}
++	// The parts of the range no piece covers: fn(address, size), ascending.
++	template <typename Fn>
++	void ForEachGap(uint64_t address, uint64_t size, Fn&& fn) const {
++		const auto end = address + size;
++		for (auto it = First(address); it != m_pieces.end() && it->begin < end; ++it) {
++			if (it->begin > address) {
++				fn(address, it->begin - address);
++			}
++			address = it->end;
++		}
++		if (address < end) {
++			fn(address, end - address);
++		}
++	}
++	// Held jobs write the range (which Find placed in one piece).
++	void MarkDirty(uint64_t address, uint64_t size) {
++		for (auto it = m_pieces.begin() + (First(address) - m_pieces.begin());
++		     it != m_pieces.end() && it->begin < address + size; ++it) {
++			it->dirty = true;
++		}
++	}
++
++private:
++	// The first piece that ends after `address`.
++	[[nodiscard]] std::vector<Piece>::const_iterator First(uint64_t address) const {
++		return std::partition_point(m_pieces.begin(), m_pieces.end(),
++		                            [address](const Piece& piece) { return piece.end <= address; });
++	}
++
++	std::vector<Piece> m_pieces; // disjoint, ascending
++};
++
++// One buffer of a job.
++struct JobRange {
++	uint64_t address = 0; // guest range
++	uint64_t size    = 0;
++	bool     read    = false;
++	bool     written = false;
++	uint64_t at      = 0; // where the job finds it (guest or private address)
++};
++
++// What of a program gets private copies.
++struct Learned {
++	uint64_t snapshot = 0; // read only: copied before the job (bit per buffer; buffers past 63 never are)
++	// Written whole: fresh memory, by the guest address of the shared scratch buffer. Not by buffer: a
++	// general copy shader fills the scratch and, elsewhere, megabytes that nothing shares.
++	std::array<uint64_t, 16> fresh {};
++	uint32_t                 next = 0;
++
++	[[nodiscard]] bool Fresh(uint64_t address) const { return std::ranges::find(fresh, address) != fresh.end(); }
++	void               LearnFresh(uint64_t address) {
++		if (!Fresh(address)) {
++			fresh[next++ % fresh.size()] = address;
++		}
++	}
++};
++
++// A larger target is not worth the copy to guest memory at the hold's end.
++constexpr uint64_t MaxFresh = uint64_t {1} << 20u;
++
++[[nodiscard]] constexpr bool Overlaps(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size) {
++	return a < b + b_size && b < a + a_size;
++}
++
++// Places the buffers of a job that joins the hold (JobRange::at) and records its private copies in
++// `names`. False: the current contents of a buffer lie in more than one place; nothing changed, the
++// caller ends the hold and calls again. Host:
++//   int32_t  Last(address, size, writes)  the last pending group that writes the range (or with
++//                                         `writes`, reads or writes it); -1: none
++//   int32_t  Met(buffer, at)              the last pending group the job's own accesses of the buffer
++//                                         meet when it lies at `at`; -1: none
++//   bool     Covers(buffer)               the job surely overwrites the buffer's whole range
++//   uint64_t Allocate(address, size)      private memory for a guest range (0: none left)
++//   void     CopyIn(address, at, size)    records the copy of guest memory to private memory now
++template <typename Host>
++bool PlaceJob(Names& names, std::span<JobRange> ranges, Learned& learned, Host&& host) {
++	for (auto& range: ranges) {
++		if (names.Find(range.address, range.size, range.at) == Names::Where::Mixed) {
++			return false;
++		}
++	}
++	const auto count = std::min<size_t>(ranges.size(), 64);
++	for (size_t b = 0; b < count; b++) {
++		auto& range = ranges[b];
++		if (((learned.snapshot >> b) & 1u) == 0 || range.written || range.at != range.address) {
++			continue;
++		}
++		const bool own_write = std::ranges::any_of(ranges, [&](const JobRange& other) {
++			return other.written && Overlaps(other.address, other.size, range.address, range.size);
++		});
++		if (own_write || host.Last(range.address, range.size, false) >= 0) {
++			continue; // written by this job, or by a held one: guest memory is not what it reads
++		}
++		uint64_t at = 0;
++		if (names.Find(range.address, range.size, at) == Names::Where::Private) {
++			range.at = at; // the same range as a buffer before it
++			continue;
++		}
++		if (at = host.Allocate(range.address, range.size); at == 0) {
++			continue;
++		}
++		host.CopyIn(range.address, at, range.size);
++		names.Assign(range.address, range.size, at, false);
++		range.at = at;
++	}
++	for (size_t b = 0; b < count; b++) {
++		auto& range = ranges[b];
++		if (!range.written || range.read || range.size > MaxFresh) {
++			continue;
++		}
++		// Worth it when only this buffer makes the job wait for the last group it meets. Once learned,
++		// a hold's first job takes fresh memory too, so that it can share a group with later ones.
++		if (!learned.Fresh(range.address) || range.at != range.address) {
++			int32_t others = -1;
++			for (size_t o = 0; o < ranges.size(); o++) {
++				if (o != b) {
++					others = std::max(others, host.Met(static_cast<uint32_t>(o), ranges[o].at));
++				}
++			}
++			if (host.Met(static_cast<uint32_t>(b), range.at) <= others) {
++				continue;
++			}
++		}
++		bool alone = true;
++		for (size_t o = 0; o < ranges.size(); o++) {
++			alone = alone && (o == b || !Overlaps(ranges[o].address, ranges[o].size, range.address, range.size));
++		}
++		if (!alone || !host.Covers(static_cast<uint32_t>(b))) {
++			continue;
++		}
++		const auto at = host.Allocate(range.address, range.size);
++		if (at == 0) {
++			continue;
++		}
++		names.Assign(range.address, range.size, at, true);
++		range.at = at;
++		learned.LearnFresh(range.address);
++	}
++	for (const auto& range: ranges) {
++		if (range.written && range.at != range.address) {
++			names.MarkDirty(range.address, range.size);
++		}
++	}
++	return true;
++}
++
++// Work recorded now, before the held jobs, reads (or writes) guest range [address, address + size):
++// whether that clashes with them. A write that does not makes snapshots of the range out of date.
++template <typename Host>
++[[nodiscard]] bool Clashes(Names& names, uint64_t address, uint64_t size, bool writes, Host&& host) {
++	if (size == 0) {
++		return false;
++	}
++	if (names.MeetsDirty(address, size) || host.Last(address, size, writes) >= 0) {
++		return true;
++	}
++	if (writes) {
++		names.Drop(address, size);
++	}
++	return false;
++}
++
++// The hold's private memory: a ring handed out front to back; what a hold took is free again once
++// the GPU finished the recording that used it. Offsets only.
++class Ring {
++public:
++	void Reset(uint64_t size) {
++		*this  = {};
++		m_size = size;
++	}
++	[[nodiscard]] uint64_t Size() const { return m_size; }
++
++	// An aligned block, or UINT64_MAX when none is free (`done`: the last tick the GPU finished).
++	[[nodiscard]] uint64_t Allocate(uint64_t size, uint64_t alignment, uint64_t done) {
++		while (m_count != 0 && m_used[m_first].tick <= done) {
++			m_tail  = m_used[m_first].head;
++			m_first = (m_first + 1u) % m_used.size();
++			m_count--;
++		}
++		// Positions grow without bound; the offset is the position modulo the size.
++		auto       at     = (m_head + alignment - 1u) / alignment * alignment;
++		const auto offset = at % m_size;
++		if (offset + size > m_size) {
++			at += m_size - offset; // to the start of the ring
++		}
++		if (size == 0 || size > m_size || at + size - m_tail > m_size) {
++			return UINT64_MAX;
++		}
++		m_head = at + size;
++		return at % m_size;
++	}
++	// Everything handed out until now is used by the recording of `tick`. False: too many recordings
++	// in flight to remember (the caller stops using the ring until the GPU catches up).
++	bool Seal(uint64_t tick) {
++		if (m_count != 0) {
++			auto& last = m_used[(m_first + m_count - 1u) % m_used.size()];
++			if (last.tick == tick || last.head == m_head) {
++				last.tick = tick;
++				last.head = m_head;
++				return true;
++			}
++		}
++		if (m_count == m_used.size()) {
++			auto& last = m_used[(m_first + m_count - 1u) % m_used.size()];
++			last       = {m_head, tick};
++			return false;
++		}
++		m_used[(m_first + m_count) % m_used.size()] = {m_head, tick};
++		m_count++;
++		return true;
++	}
++
++private:
++	struct Used {
++		uint64_t head = 0;
++		uint64_t tick = 0;
++	};
++	uint64_t             m_size = 0;
++	uint64_t             m_head = 0;
++	uint64_t             m_tail = 0;
++	std::array<Used, 64> m_used {};
++	size_t               m_first = 0;
++	size_t               m_count = 0;
++};
++
++} // namespace DispatchHold
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHHOLD_H_
+diff --git a/src/graphics/host_gpu/renderer/opMemTrace.cpp b/src/graphics/host_gpu/renderer/opMemTrace.cpp
+new file mode 100644
+index 00000000..9be9d355
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/opMemTrace.cpp
+@@ -0,0 +1,105 @@
++#include "graphics/host_gpu/renderer/opMemTrace.h"
++
++#include "common/perfCapture.h"
++
++#include <algorithm>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace Libs::Graphics::OpMemTrace {
++
++namespace {
++
++uint32_t Setting(const char* name, uint32_t fallback) {
++	const char* value = std::getenv(name);
++	return value != nullptr && *value != '\0' ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10))
++	                                          : fallback;
++}
++
++// Command-processor thread.
++std::FILE* g_file  = nullptr;
++uint32_t   g_epoch = 0;
++uint64_t   g_flips = 0; // in this capture
++
++void Close() {
++	if (g_file != nullptr) {
++		std::fclose(g_file);
++		g_file = nullptr;
++	}
++	g_frame = false;
++}
++
++// A flip ended a guest frame: decides whether the next one is traced.
++void NextFrame() {
++	static const uint32_t frames = std::max(Setting("KYTY_OP_MEM_TRACE_FRAMES", 3), 1u);
++	static const uint32_t period = std::max(Setting("KYTY_OP_MEM_TRACE_PERIOD", 120), frames);
++
++	const auto epoch = PerfCapture::Active();
++	if (epoch == 0) {
++		Close();
++		return;
++	}
++	if (epoch != g_epoch) {
++		Close();
++		g_epoch        = epoch;
++		g_flips        = 0;
++		const auto dir = PerfCapture::Dir(epoch);
++		if (!dir.empty()) {
++			g_file = std::fopen((dir + "op-memory.txt").c_str(), "w");
++			if (g_file != nullptr) {
++				std::setvbuf(g_file, nullptr, _IOFBF, size_t {1} << 20u);
++			}
++		}
++	}
++	const bool was = g_frame;
++	g_frame        = g_file != nullptr && g_flips % period < frames;
++	if (g_frame) {
++		std::fprintf(g_file, "F %" PRIu64 "\n", g_flips);
++	} else if (was) {
++		std::fflush(g_file); // a capture can end with the process
++	}
++	g_flips++;
++}
++
++} // namespace
++
++const bool g_on    = Setting("KYTY_OP_MEM_TRACE", 0) != 0;
++bool       g_frame = false;
++
++void Op(const char* name, const void* payload, size_t bytes, bool flip) {
++	if (g_frame && g_file != nullptr) {
++		std::fprintf(g_file, "O %s", name);
++		const auto* data = static_cast<const uint8_t*>(payload);
++		for (size_t at = 0; at + 4 <= bytes; at += 4) {
++			uint32_t word = 0;
++			std::memcpy(&word, data + at, 4);
++			std::fprintf(g_file, " %x", word);
++		}
++		std::fputc('\n', g_file);
++	}
++	if (flip) {
++		NextFrame();
++	}
++}
++
++void Dispatch(uint64_t shader, uint32_t x, uint32_t y, uint32_t z) {
++	std::fprintf(g_file, "C %016" PRIx64 " %u %u %u\n", shader, x, y, z);
++}
++
++void DispatchIndirect(uint64_t shader, uint64_t args) {
++	std::fprintf(g_file, "I %016" PRIx64 " %" PRIx64 "\n", shader, args);
++}
++
++void Draw(uint64_t vs, uint64_t ps, uint32_t indices, uint32_t instances) {
++	std::fprintf(g_file, "G %016" PRIx64 " %016" PRIx64 " %u %u\n", vs, ps, indices, instances);
++}
++
++void Range(char cls, uint64_t address, uint64_t size, bool written) {
++	if (address != 0 && size != 0) {
++		std::fprintf(g_file, "R %c%c %" PRIx64 " %" PRIu64 "\n", cls, written ? 'w' : 'r', address, size);
++	}
++}
++
++} // namespace Libs::Graphics::OpMemTrace
+diff --git a/src/graphics/host_gpu/renderer/opMemTrace.h b/src/graphics/host_gpu/renderer/opMemTrace.h
+new file mode 100644
+index 00000000..5e4bf7fb
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/opMemTrace.h
+@@ -0,0 +1,44 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_OPMEMTRACE_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_OPMEMTRACE_H_
++
++#include <cstddef>
++#include <cstdint>
++
++// KYTY_OP_MEM_TRACE=1 (FastballX, diagnostic, off by default): while an F12 performance capture runs
++// (common/perfCapture.h), the first KYTY_OP_MEM_TRACE_FRAMES (default 3) of every
++// KYTY_OP_MEM_TRACE_PERIOD (default 120) guest flips are written to <capture>/op-memory.txt: every
++// operation of the command processor in order, and the guest memory each draw and dispatch touches.
++// tools/op_reorder_sim.py replays it to learn which dispatches could run earlier or later.
++//
++// Lines (hex without 0x, sizes in bytes):
++//   F <flip>                       a traced frame starts
++//   O <op name> <payload dwords>   an operation (cpOps.h); the C, G and R lines after it are its work
++//   C <shader> <x> <y> <z>         a direct dispatch (workgroups; "I" instead: indirect, <args>)
++//   G <vs> <ps> <indices> <instances>  a draw (ps 0: none)
++//   R <class><r|w> <address> <size>    a range of the work above: b buffer, i sampled or storage image,
++//                                  t colour target, d depth target, v vertex, x index, a indirect
++//                                  arguments
++// Images follow once they are resolved, so a dispatch that joined a group has none (grouping refuses
++// programs with images). A shader's descriptor tables are not listed.
++// Command-processor thread only; one load of a constant per hook when off.
++namespace Libs::Graphics::OpMemTrace {
++
++// KYTY_OP_MEM_TRACE=1 (read once at load).
++extern const bool g_on;
++// Whether the current frame is traced (command-processor thread).
++extern bool g_frame;
++
++[[nodiscard]] inline bool Active() noexcept {
++	return g_on && g_frame;
++}
++
++// Before the operation runs. `flip`: it ends the guest frame (also counts frames while not tracing).
++void Op(const char* name, const void* payload, size_t bytes, bool flip);
++void Dispatch(uint64_t shader, uint32_t x, uint32_t y, uint32_t z);
++void DispatchIndirect(uint64_t shader, uint64_t args);
++void Draw(uint64_t vs, uint64_t ps, uint32_t indices, uint32_t instances);
++void Range(char cls, uint64_t address, uint64_t size, bool written);
++
++} // namespace Libs::Graphics::OpMemTrace
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_OPMEMTRACE_H_
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index e514ad71..3e5981a5 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -24,6 +24,7 @@
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/hostMemory.h"
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
++#include "graphics/host_gpu/renderer/opMemTrace.h"
+ #include "graphics/host_gpu/renderer/passTrace.h"
+ #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
+ #include "graphics/host_gpu/renderer/cache/workerStream.h"
+@@ -2702,6 +2703,79 @@ const std::vector<GuestRange>* ProvenWrittenRanges(RenderContext& context, const
+ 	return ResolveWrittenRanges(context, runtime, prepared, index, evaluated, ThreadWriteRangeScratch());
+ }
+ 
++bool OverwritesWholeRange(const ShaderStageRuntime& runtime, const PreparedBindings& prepared, uint32_t index,
++                          bool& evaluated, uint64_t& count_address, uint32_t& count_needed) {
++	using ShaderRecompiler::IR::DenseStore;
++	count_address         = 0;
++	count_needed          = 0;
++	const auto& program   = *runtime.program;
++	const auto& snapshot  = *runtime.resources;
++	const auto& resource  = program.info.buffers[index];
++	const auto& source    = prepared.buffer_sources[index];
++	const auto* entry     = program.write_ranges.Find(index);
++	if (!resource.written || resource.read || resource.atomic || entry == nullptr || entry->dense.local == 0 ||
++	    !prepared.has_dispatch_groups || source.address == 0 || source.size == 0 ||
++	    ((source.address | source.size) & 3u) != 0 || index >= snapshot.buffers.size() ||
++	    SpecializedPackedStride(DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[index])) !=
++	        entry->packed_stride) {
++		return false;
++	}
++	const auto& dense = entry->dense;
++	const auto  words = source.size / 4u;
++	if (words > UINT32_MAX || prepared.dispatch_groups[1] == 0 || prepared.dispatch_groups[2] == 0 ||
++	    uint64_t {prepared.dispatch_groups[0]} * dense.local < words) {
++		return false;
++	}
++	if (dense.count_node != DenseStore::None) {
++		auto& scratch = ThreadWriteRangeScratch();
++		if (!evaluated) {
++			scratch.evaluator.Evaluate(program.write_ranges, {.user_data     = snapshot.user_data,
++			                                                  .flattened_srt = snapshot.flattened_srt,
++			                                                  .groups        = prepared.dispatch_groups,
++			                                                  .has_groups    = true});
++			evaluated = true;
++		}
++		return scratch.evaluator.LeastValue(dense.count_node) >= words;
++	}
++	if (dense.count_buffer != DenseStore::None) {
++		if (dense.count_buffer >= prepared.buffer_sources.size()) {
++			return false;
++		}
++		const auto& count = prepared.buffer_sources[dense.count_buffer];
++		if (count.address == 0 || uint64_t {dense.count_offset} + 4u > count.size ||
++		    ((count.address + dense.count_offset) & 3u) != 0) {
++			return false;
++		}
++		count_address = count.address + dense.count_offset;
++		count_needed  = static_cast<uint32_t>(words);
++	}
++	return true;
++}
++
++void TraceBufferMemory(const GraphicContext& graphics, const ShaderStageRuntime& runtime) {
++	if (!runtime) {
++		return;
++	}
++	const auto& program = *runtime.program;
++	const auto  limit   = UnboundedReadLimit(graphics);
++	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
++		uint64_t address = 0;
++		uint64_t size    = 0;
++		GuestBufferRange(program, *runtime.resources, i, limit, address, size);
++		OpMemTrace::Range('b', address, size, program.info.buffers[i].written);
++	}
++}
++
++void TraceImageMemory(TextureCache& cache, const PreparedBindings& stage) {
++	for (const auto& binding: stage.images) {
++		const auto* image = binding.image_id ? cache.TryGetImage(binding.image_id) : nullptr;
++		if (image != nullptr) {
++			OpMemTrace::Range('i', image->info.data.address, image->info.data.size,
++			                  binding.desc.type == TextureCache::BindingType::Storage);
++		}
++	}
++}
++
+ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings* const> stages,
+                std::span<const RenderColorInfo> colors) {
+ 	std::string line;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+index 4b9e0d58..7ae2bcf9 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -191,6 +191,10 @@ struct RenderColorInfo;
+ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings* const> stages,
+                std::span<const RenderColorInfo> colors);
+ 
++// KYTY_OP_MEM_TRACE (opMemTrace.h): the guest ranges of a stage's buffers, and of its resolved images.
++void TraceBufferMemory(const GraphicContext& graphics, const ShaderStageRuntime& runtime);
++void TraceImageMemory(TextureCache& cache, const PreparedBindings& stage);
++
+ // The largest range a read through an unbounded V# (NUM_RECORDS = ~0) binds (upstream #1066).
+ [[nodiscard]] uint64_t UnboundedReadLimit(const GraphicContext& graphics);
+ // FindBuffers' unbounded-read clamp of buffer `i`'s range.
+@@ -217,6 +221,13 @@ BindStorageRange(RenderContext& context, const PreparedBindings::BufferSource& s
+                                                                  const ShaderStageRuntime& runtime,
+                                                                  const PreparedBindings& prepared,
+                                                                  uint32_t index, bool& evaluated);
++// Whether the dispatch surely overwrites every byte of written buffer `index`'s range, whatever it
++// held (IR::DenseStore; arguments as above, after ProvenWrittenRanges for the same dispatch). A
++// count the shader reads from a buffer is left to the caller: the proof holds if the dword at
++// `count_address` (0: none) is `count_needed` or more when the dispatch runs.
++[[nodiscard]] bool OverwritesWholeRange(const ShaderStageRuntime& runtime, const PreparedBindings& prepared,
++                                        uint32_t index, bool& evaluated, uint64_t& count_address,
++                                        uint32_t& count_needed);
+ 
+ // KYTY_BINDING_VLOG (FastballX diagnostic, descriptors.cpp): whether a binding of this program is
+ // logged now; lines written; a command-processor op between logged dispatches.
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 22c45874..1d09e208 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1190,6 +1190,28 @@ public:
+ 	// flush while HasDispatchBatch(). True: the group's run goes on across it (nothing recorded; the
+ 	// caller still executes the flush); false: the caller ends the run (FlushDispatchBatch).
+ 	[[nodiscard]] bool AbsorbComputePartialFlush();
++	// A guest range work reads or writes, for the comparison with the pending dispatch groups.
++	struct GroupHazardRange {
++		uint64_t address = 0;
++		uint64_t size    = 0;
++		bool     written = false;
++	};
++	// KYTY_DISPATCH_HOLD (dispatchHold.h): the command processor executes an operation other than a
++	// direct dispatch while HasDispatchBatch(). True: the pending groups stay pending across it (a
++	// hold opened or goes on); false: the caller ends the run (FlushDispatchBatch).
++	enum class HoldOp : uint8_t {
++		Flush, // a CS partial flush
++		Other, // touches only `ranges`, or orders memory
++		Draw,  // a prepared draw: its executor compares its memory (HoldBeforeDraw and after)
++		End,   // anything else
++	};
++	[[nodiscard]] bool KeepDispatchHold(HoldOp op, std::span<const GroupHazardRange> ranges, const char* what);
++	[[nodiscard]] bool DispatchHoldOpen() const noexcept { return m_hold_open; }
++	// Records every held group and ends the hold (nothing when none is open). Render mutex held.
++	void EndDispatchHold(CommandBuffer& buffer, const char* why);
++	// The command thread uses values `prepared` read from guest memory: ends the hold first when a
++	// held job writes some of it. True when it ended (they must be read again).
++	bool HoldMeetsReads(CommandBuffer& buffer, const DrawPrep::PreparedDraw& prepared, const char* what);
+ 	// KYTY_CP_FRAGMENT_OPS (parallel commit stage 4b): brings the emission state of the current
+ 	// command buffer to the fragment edge state, the one a commit worker will start a chunk from
+ 	// and leave it in: batched dispatches recorded, no rendering instance, no pending barriers,
+@@ -1653,11 +1675,6 @@ private:
+ 	void FlushDispatchGroupsOnHazard(CommandBuffer& buffer, const ShaderComputeInputInfo& input);
+ 	// The same for a dispatch whose memory the caller already knows whole (`ranges`: every guest
+ 	// range it reads or writes); without KYTY_DISPATCH_GROUP_LAYERS it takes the program's way.
+-	struct GroupHazardRange {
+-		uint64_t address = 0;
+-		uint64_t size    = 0;
+-		bool     written = false;
+-	};
+ 	void FlushDispatchGroupsOnHazardRanges(CommandBuffer& buffer, const ShaderComputeInputInfo& input,
+ 	                                       std::span<const GroupHazardRange> ranges);
+ 	[[nodiscard]] bool DispatchGroupHasJobs() const noexcept;
+@@ -1670,6 +1687,43 @@ private:
+ 	// prepares the dispatch again, serially).
+ 	bool FlushDispatchGroupsBeforeRead(CommandBuffer& buffer, const DrawPrep::PreparedDraw* prepared);
+ 
++	// KYTY_DISPATCH_HOLD (dispatchHold.h): the pending groups are held across other work, which is
++	// recorded before them. Render mutex held.
++	bool m_hold_open = false;
++	// Work of the current draw or dispatch is being prepared: a submission it causes leaves the hold
++	// open (recording the groups in between could retire buffers it already resolved).
++	bool m_hold_busy = false;
++	struct HoldBusyScope {
++		explicit HoldBusyScope(RenderExecutor& executor): m_executor(executor), m_previous(executor.m_hold_busy) {
++			executor.m_hold_busy = true;
++		}
++		~HoldBusyScope() { m_executor.m_hold_busy = m_previous; }
++		KYTY_CLASS_NO_COPY(HoldBusyScope);
++		RenderExecutor& m_executor;
++		bool            m_previous;
++	};
++	static void PreSubmitHold(void* context);
++	// Work about to be recorded touches `ranges`: ends the hold first when one meets the held jobs'
++	// memory. True when it ended (work prepared from guest memory before must be prepared again).
++	// `shader`: the work's program, for the statistics.
++	bool HoldMeets(CommandBuffer& buffer, std::span<const GroupHazardRange> ranges, const char* what,
++	               uint64_t shader = 0);
++	// Whether a dispatch's buffers meet the held jobs' memory (false when no hold is open): it then has
++	// to join them, or the hold has to end.
++	[[nodiscard]] bool HoldTouches(const ShaderComputeInputInfo& input);
++	bool HoldMeetsImages(CommandBuffer& buffer, const PreparedBindings& bindings, const char* what);
++	bool HoldMeetsTarget(CommandBuffer& buffer, const GuestRange& data, const GuestRange& stencil, bool written);
++	// Before anything of a draw is resolved: a draw with a pixel shader ends the hold.
++	void HoldBeforeDraw(CommandBuffer& buffer);
++	// Before a prepared draw resolves its buffers: the memory it uses (HoldMeets).
++	void HoldBeforeExecute(CommandBuffer& buffer, const DrawRenderState& state, const DrawEmitInfo& emit,
++	                       const DrawIndexBufferSource& index_source);
++	// KYTY_DISPATCH_HOLD=verify: the run's jobs are also recorded normally.
++	[[nodiscard]] bool DispatchHoldVerifies() const noexcept;
++	void CaptureForHoldVerify(CommandBuffer& buffer, uint64_t address, uint64_t size);
++	bool PrepareHoldVerify(CommandBuffer& buffer);
++	void FinishHoldVerify(CommandBuffer& buffer);
++
+ 	// KYTY_DRAW_RUN (drawPrep/drawRun.h): the run the last recorded draw can seed and the committed
+ 	// draw's part in it (GPU thread; draws hold the render mutex).
+ 	using DrawRunImage = ImageSets::RunMark;
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 94357ce9..0e561245 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -23,6 +23,7 @@
+ #include "graphics/host_gpu/renderer/dispatchGroup.h"
+ #include "graphics/host_gpu/renderer/dispatchRunPrep.h"
+ #include "graphics/host_gpu/renderer/image/imageInfo.h"
++#include "graphics/host_gpu/renderer/opMemTrace.h"
+ #include "graphics/host_gpu/renderer/passTrace.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+@@ -810,6 +811,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	const auto run_mode   = DispatchRunMode();
+ 	const bool chain_open = run_mode != 0 && buffer.DispatchOverlapOpen();
+ 	const bool had_run    = std::exchange(m_dispatch_run.valid, false);
++	const HoldBusyScope hold_busy(*this); // KYTY_DISPATCH_HOLD
+ 	// KYTY_DRAW_RUN: a dispatch ends the run of the draws before it (drawPrep/drawRun.h).
+ 	BeginDrawRun();
+ 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
+@@ -943,10 +945,17 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	program_stats.Set(program, resources);
+ 	// KYTY_DISPATCH_PROBE (diagnostic): ranges of chosen programs while an F12 capture runs.
+ 	ProbeDispatch(program, resources, thread_group_x, thread_group_y, thread_group_z);
++	if (OpMemTrace::Active()) [[unlikely]] {
++		OpMemTrace::Dispatch(program.shader_hash, thread_group_x, thread_group_y, thread_group_z);
++		TraceBufferMemory(m_context.GetGraphics(), input_info.stage);
++	}
+ 	// KYTY_DISPATCH_BATCH (dispatchBatch.h): a dispatch of the batched decoder joins the pending
+ 	// batch (nothing recorded now); any other dispatch records the pending batch first.
+ 	bool verify_batch = false;
+-	if (allow_batch && DispatchBatch::Mode() != 0 && DispatchBatch::IsBatchShader(program.shader_hash)) {
++	// KYTY_DISPATCH_HOLD: a morph job that depends on held jobs joins them instead (AppendDispatchGroup);
++	// the morph batch is recorded before them.
++	if (allow_batch && DispatchBatch::Mode() != 0 && DispatchBatch::IsBatchShader(program.shader_hash) &&
++	    !HoldTouches(input_info)) {
+ 		// After a partial flush the run went across, a morph job may depend on pending groups (it is
+ 		// recorded before them): AppendDispatchBatch records the groups its memory meets first (a job
+ 		// it refuses takes the direct path's check below). The run then ends at the next partial flush
+@@ -974,6 +983,15 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	if (FaultCost::WriteWatchEnabled()) {
+ 		FaultCost::WriteWatchSetShader(program.shader_hash);
+ 	}
++	if (m_hold_open && (resources.uniform_fill.kind != ShaderRecompiler::IR::UniformFillKind::None ||
++	                    !program.info.images.empty())) {
++		// KYTY_DISPATCH_HOLD: a fill or a clear may take effect right below, before the held jobs.
++		if (resources.uniform_fill.kind == ShaderRecompiler::IR::UniformFillKind::Image) {
++			EndDispatchHold(buffer, "image clear");
++		} else {
++			FlushDispatchGroupsOnHazard(buffer, input_info);
++		}
++	}
+ 	// A recorded metadata clear consumes the dispatch unless KYTY_COMPUTE_META_CLEAR_DISPATCH keeps
+ 	// its guest writes (upstream 01ce97388).
+ 	if (UpdateComputeMetaClears(input_info, buffer) && !ComputeMetaClearDispatchEnabled()) {
+@@ -992,7 +1010,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	                     !async_compute && (mode & (1u << 3u)) == 0 && DispatchOverlapEnabled() &&
+ 	                     AppendDispatchGroup(buffer, input_info, cs_regs, sh_regs, thread_group_x,
+ 	                                         thread_group_y, thread_group_z);
+-	if (grouped && DispatchGroup::Mode() == 1) {
++	// KYTY_DISPATCH_HOLD=verify records it normally too.
++	if (grouped && DispatchGroup::Mode() == 1 && !DispatchHoldVerifies()) {
+ 		ResetBindings();
+ 		return;
+ 	}
+@@ -1033,6 +1052,13 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	auto& bindings = m_compute_bindings;
+ 	CpGaps::Phase(CpGaps::Cat::DispatchBind);
+ 	PrepareBindings(input_info.stage, bindings, stage_plan);
++	if (m_hold_open && !program.info.images.empty() && HoldMeetsImages(buffer, bindings, "dispatch image"))
++	    [[unlikely]] {
++		// KYTY_DISPATCH_HOLD: the held groups were recorded now; they may have changed what the images
++		// resolve to.
++		ResetBindings();
++		PrepareBindings(input_info.stage, bindings, nullptr);
++	}
+ 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
+ 		// The requested thread extents initialize EXEC (upstream e4aca7a60).
+ 		std::copy(std::begin(input_info.dispatch_threads_num),
+@@ -1077,6 +1103,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	}
+ 	CpGaps::Phase(CpGaps::Cat::DispatchRebind);
+ 	RebindImages(bindings);
++	if (OpMemTrace::Active()) [[unlikely]] {
++		TraceImageMemory(m_context.GetTextureCache(), bindings);
++	}
+ 	if (PassTrace::Active()) [[unlikely]] {
+ 		PreparedBindings* traced = &bindings;
+ 		TracePass(m_context.GetTextureCache(), "dispatch", std::span<PreparedBindings* const>(&traced, 1), {});
+@@ -1284,7 +1313,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	// The removed host fence also ordered read-only dispatches before later writers.
+ 	ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
+ 	buffer.NoteGuestDispatch(no_overlap);
+-	if (grouped) [[unlikely]] {
++	if (grouped && DispatchGroup::Mode() == 2) [[unlikely]] {
+ 		VerifyGroupedDispatchRecorded(buffer); // KYTY_DISPATCH_GROUP=verify (on returned above)
+ 	}
+ 	if (program.info.bda_writes) {
+@@ -1444,6 +1473,12 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	CpGaps::Phase(CpGaps::Cat::DispatchRebind);
+ 	BindComputeLds(input_info, bindings, nullptr);
+ 	RebindImages(bindings);
++	if (OpMemTrace::Active()) [[unlikely]] {
++		OpMemTrace::DispatchIndirect(program.shader_hash, args_addr);
++		OpMemTrace::Range('a', args_addr, sizeof(vk::DispatchIndirectCommand), false);
++		TraceBufferMemory(m_context.GetGraphics(), input_info.stage);
++		TraceImageMemory(m_context.GetTextureCache(), bindings);
++	}
+ 	if (PassTrace::Active()) [[unlikely]] {
+ 		PreparedBindings* traced = &bindings;
+ 		TracePass(m_context.GetTextureCache(), "dispatch", std::span<PreparedBindings* const>(&traced, 1), {});
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index bb68cc03..f561caa7 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -35,6 +35,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+ #include "graphics/host_gpu/renderer/image/textureCommon.h"
+ #include "graphics/host_gpu/renderer/meshIndirect.h"
++#include "graphics/host_gpu/renderer/opMemTrace.h"
+ #include "graphics/host_gpu/renderer/dispatchBatch.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+@@ -2068,6 +2069,63 @@ static void ApplyPreparedDraw(DrawPrep::PreparedDraw& prepared, DrawRenderState&
+ 	}
+ }
+ 
++// KYTY_DISPATCH_HOLD (dispatchHold.h): the draw is recorded before the held dispatches, which came
++// before it in the guest's order. Draws with a pixel shader end the hold: they are the frame's own
++// passes, not part of a chain, and their targets and textures would all have to be compared.
++void RenderExecutor::HoldBeforeDraw(CommandBuffer& buffer) {
++	if (!m_hold_open) [[likely]] {
++		return;
++	}
++	DrawRun::NoteForeignActivity("dispatch hold");
++	const auto& hw   = buffer.GetRegisters();
++	const auto  mode = hw.GetColorControl().mode;
++	if (DrawHasActivePixelShader(buffer)) {
++		EndDispatchHold(buffer, "draw");
++	} else if (IsMetadataColorMode(mode) || mode == static_cast<uint8_t>(CbColorMode::Resolve) ||
++	           hw.GetRenderControl().copy_depth_to_color) {
++		EndDispatchHold(buffer, "target operation");
++	}
++}
++
++void RenderExecutor::HoldBeforeExecute(CommandBuffer& buffer, const DrawRenderState& state, const DrawEmitInfo& emit,
++                                       const DrawIndexBufferSource& index_source) {
++	if (!m_hold_open) [[likely]] {
++		return;
++	}
++	static thread_local std::vector<GroupHazardRange> ranges;
++	ranges.clear();
++	const auto limit = UnboundedReadLimit(m_context.GetGraphics());
++	for (uint32_t i = 0; i < state.programs.VertexStageCount(); i++) {
++		const auto& stage   = state.vertex_info[i].stage;
++		const auto& program = *stage.program;
++		if (!program.info.images.empty() || program.info.uses_dma || program.has_address_writes ||
++		    program.info.uses_bvh || program.stage == ShaderType::Mesh) {
++			EndDispatchHold(buffer, "draw with textures or address reads");
++			return;
++		}
++		for (uint32_t b = 0; b < program.info.buffers.size(); b++) {
++			GroupHazardRange range;
++			GuestBufferRange(program, *stage.resources, b, limit, range.address, range.size);
++			range.written = program.info.buffers[b].written;
++			ranges.push_back(range);
++		}
++	}
++	const auto& vertex = state.vertex_info[0];
++	for (int i = 0; i < vertex.buffers_num; i++) {
++		ranges.push_back({vertex.buffers[i].addr, VertexBufferDescriptorSize(vertex.buffers[i], vertex), false});
++	}
++	ranges.push_back({index_source.address, index_source.size, false});
++	if (emit.indirect != nullptr) {
++		ranges.push_back({emit.indirect->args_addr, emit.indirect->ArgsSize(), false});
++		ranges.push_back({emit.indirect->count_addr, sizeof(uint32_t), false});
++	}
++	for (uint32_t i = 0; i < state.color_count; i++) {
++		const auto& data = state.color_info[i].desc.info.data;
++		ranges.push_back({data.address, data.size, true});
++	}
++	(void)HoldMeets(buffer, ranges, "draw memory");
++}
++
+ static void RefreshShaders(RenderExecutor& executor, CommandBuffer& buffer, const DrawCallInfo& draw,
+                            DrawRenderState& state) {
+ 	auto& ctx    = buffer.GetRegisters();
+@@ -2126,8 +2184,17 @@ static void RefreshShaders(RenderExecutor& executor, CommandBuffer& buffer, cons
+ 	state.vertex_stages_written = PipelineCache::TessellationActive(buffer.GetUserConfig()) ? 3u : 1u;
+ 	// Draw-prep: use the draw's speculative preparation when its certificate holds now.
+ 	CommitStats::StepMark(CommitStats::Step::TakePrepared);
+-	const bool prepared_valid =
++	bool prepared_valid =
+ 	    prepared != nullptr && DrawPrep::Validate(*prepared, state.ps_active, target_export_mapping);
++	if (executor.DispatchHoldOpen()) [[unlikely]] {
++		// KYTY_DISPATCH_HOLD: held jobs may still have to write what the preparation read; the serial
++		// path reads guest memory it does not tell.
++		if (!prepared_valid) {
++			executor.EndDispatchHold(buffer, "unprepared draw");
++		} else if (executor.HoldMeetsReads(buffer, *prepared, "draw inputs")) {
++			prepared_valid = false;
++		}
++	}
+ 	CommitStats::StepMark(CommitStats::Step::Validate);
+ 	if (prepared_valid) {
+ 		ApplyPreparedDraw(*prepared, state);
+@@ -2196,8 +2263,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
+ 	// entries are still in `state`: the fast reset leaves them, DrawRunCandidate requires it).
+ 	m_run_slice_offset = render_target_slice_offset;
+ 	// Commit workers: no draw runs yet (their records live in the shared image-set table).
++	// Nor while dispatches are held (KYTY_DISPATCH_HOLD): the draw may still end the hold.
+ 	const bool run_candidate =
+-	    DrawRun::Enabled() && !CommitWorker::Active() &&
++	    DrawRun::Enabled() && !CommitWorker::Active() && !m_hold_open &&
+ 	    (DrawRunCandidate(buffer, state, render_target_slice_offset) ||
+ 	     (DrawRun::RecallEnabled() &&
+ 	      DrawRunRecallCandidate(buffer, state, render_target_slice_offset)));
+@@ -2217,7 +2285,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
+ 	KYTY_PROFILER_DETAIL_BLOCK("Draw::ResolveTargets");
+ 	// KYTY_DRAW_RUN_TARGETS (drawRun.h): the record's targets, when their inputs are the record's.
+ 	const auto targets_mode = DrawRun::TargetsKeepMode();
+-	const bool keep_targets = targets_mode != 0 && !m_run_verify &&
++	const bool keep_targets = targets_mode != 0 && !m_run_verify && !m_hold_open &&
+ 	                          DrawRunTargetsCandidate(buffer, state, render_target_slice_offset);
+ 	if (keep_targets) {
+ 		OwnedCounters::Add(DrawRun::GetTotals().targets_kept, 1);
+@@ -4140,6 +4208,46 @@ static void AuditGraphicsPushBudget(CpGaps::DrawPassSample& sample,
+ 	                              static_cast<int64_t>(proposed_bytes);
+ }
+ 
++// KYTY_OP_MEM_TRACE (opMemTrace.h): the draw and every guest range it uses but its textures, which
++// follow once they are resolved (TraceImageMemory).
++static void TraceDrawMemory(RenderContext& context, const DrawCallInfo& draw, const DrawRenderState& state,
++                            const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source) {
++	const auto hash = [](const ShaderStageRuntime& stage) {
++		return stage.program != nullptr ? stage.program->shader_hash : uint64_t {0};
++	};
++	OpMemTrace::Draw(hash(state.vertex_info[0].stage), state.ps_active ? hash(state.ps_input_info.stage) : 0,
++	                 draw.index_count, draw.instance_count);
++	for (uint32_t i = 0; i < state.programs.VertexStageCount(); i++) {
++		TraceBufferMemory(context.GetGraphics(), state.vertex_info[i].stage);
++	}
++	if (state.ps_active) {
++		TraceBufferMemory(context.GetGraphics(), state.ps_input_info.stage);
++	}
++	const auto& vertex = state.vertex_info[0];
++	for (int i = 0; i < vertex.buffers_num; i++) {
++		OpMemTrace::Range('v', vertex.buffers[i].addr, VertexBufferDescriptorSize(vertex.buffers[i], vertex),
++		                  false);
++	}
++	OpMemTrace::Range('x', index_source.address, index_source.size, false);
++	if (emit.indirect != nullptr) {
++		OpMemTrace::Range('a', emit.indirect->args_addr,
++		                  uint64_t {std::max(emit.indirect->max_count, 1u)} * std::max(emit.indirect->stride, 16u),
++		                  false);
++		OpMemTrace::Range('a', emit.indirect->count_addr, 4, false);
++	}
++	for (uint32_t i = 0; i < state.color_count; i++) {
++		const auto& data = state.color_info[i].desc.info.data;
++		OpMemTrace::Range('t', data.address, data.size, true);
++	}
++	if (state.depth_info.image_id) {
++		const auto& info    = state.depth_info.desc.info;
++		const bool  written = static_cast<bool>(state.depth_info.AttachmentWriteAspects()) ||
++		                     static_cast<bool>(state.depth_info.load_clear_aspects);
++		OpMemTrace::Range('d', info.data.address, info.data.size, written);
++		OpMemTrace::Range('d', info.stencil.address, info.stencil.size, written);
++	}
++}
++
+ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
+                                          const DrawCallInfo& draw, DrawRenderState& state,
+                                          vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
+@@ -4152,6 +4260,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		OcclusionCounter::DebugLog("e n=%u inst=%u vs=0x%" PRIx64 "\n", draw.index_count, draw.instance_count,
+ 		                           buffer.GetShaders().GetVs().es_regs.data_addr);
+ 	}
++	if (OpMemTrace::Active()) [[unlikely]] {
++		TraceDrawMemory(m_context, draw, state, emit, index_source);
++	}
++	HoldBeforeExecute(buffer, state, emit, index_source);
+ 	if (CopyDepthToColor(buffer, draw, emit, state)) {
+ 		m_run_active = false; // the copy is not a draw of the run
+ 		return;
+@@ -4306,6 +4418,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		PrepareGraphicsBindings(stages, std::span {state.color_info, state.color_count},
+ 		                        m_run_active);
+ 	}
++	if (OpMemTrace::Active()) [[unlikely]] {
++		for (const auto* stage: stages) {
++			TraceImageMemory(m_context.GetTextureCache(), *stage);
++		}
++	}
+ 	PreparedVertexBuffers vertex_bindings;
+ 	PreparedIndexBuffer   index_binding;
+ 	if (!mesh_active) {
+@@ -5246,6 +5363,8 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
+ 	CommitStats::StepMark(CommitStats::Step::DebugInfo);
+ 	RenderLockGuard lock(m_context.GetMutex());
+ 	CommitStats::StepMark(CommitStats::Step::Lock);
++	const HoldBusyScope hold_busy(*this); // KYTY_DISPATCH_HOLD
++	HoldBeforeDraw(buffer);
+ 	// KYTY_DRAW_RUN: only a draw that records through the eligible path seeds the next continuation.
+ 	BeginDrawRun();
+ 	CommitStats::StepMark(CommitStats::Step::BeginRun);
+@@ -5329,6 +5448,11 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
+ 		return;
+ 	}
+ 
++	if (m_hold_open) [[unlikely]] {
++		// KYTY_DISPATCH_HOLD: the indices may be read here (a restart scan, 8-bit indices).
++		const GroupHazardRange indices {index_source.address, index_source.size, false};
++		(void)HoldMeets(buffer, std::span {&indices, 1}, "draw memory");
++	}
+ 	const bool primitive_restart = ResolvePrimitiveRestart(buffer, index_source,
+ 	    MeshRestartEnabled() && state.vertex_info[0].stage.program->stage == ShaderType::Mesh);
+ 
+@@ -5403,6 +5527,8 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
+ 	CommitStats::StepMark(CommitStats::Step::DebugInfo);
+ 	RenderLockGuard lock(m_context.GetMutex());
+ 	CommitStats::StepMark(CommitStats::Step::Lock);
++	const HoldBusyScope hold_busy(*this); // KYTY_DISPATCH_HOLD
++	HoldBeforeDraw(buffer);
+ 	// KYTY_DRAW_RUN: only a draw that records through the eligible path seeds the next continuation.
+ 	BeginDrawRun();
+ 	CommitStats::StepMark(CommitStats::Step::BeginRun);
+@@ -5641,6 +5767,8 @@ bool RenderExecutor::DrawIndirectNative(uint64_t submit_id, CommandBuffer& buffe
+ 
+ 	KYTY_PROFILER_DETAIL_BLOCK("Draw::SetupAndExecution");
+ 	RenderLockGuard lock(m_context.GetMutex());
++	const HoldBusyScope hold_busy(*this); // KYTY_DISPATCH_HOLD
++	HoldBeforeDraw(buffer);
+ 	// KYTY_DRAW_RUN: an engine commit with KYTY_DRAW_RUN_INDIRECT and a prepared slot, otherwise
+ 	// other command-processor work for the run certificate.
+ 	BeginDrawRun();
+diff --git a/src/graphics/shader/recompiler/ir/ProgramCodec.cpp b/src/graphics/shader/recompiler/ir/ProgramCodec.cpp
+index 3ea093b7..e8a690c0 100644
+--- a/src/graphics/shader/recompiler/ir/ProgramCodec.cpp
++++ b/src/graphics/shader/recompiler/ir/ProgramCodec.cpp
+@@ -21,7 +21,7 @@ namespace {
+ // Members: Inst 7; Value 2 (type and one union member); MemoryInfo 25; BufferResource 16;
+ // ImageResource 20; SamplerResource 7; SampledResourcePair 3; StageInput 5; StageOutput 4;
+ // ShaderInfo 10; DescriptorBinding 2; BindingLayout 9; WriteRangeNode 6; WriteRangeAccess 5;
+-// BufferWriteRange 4; WriteRangeProgram 2; CompiledShaderInfo 11; DescriptorSource 3 (IndirectDescriptor
++// DenseStore 4; BufferWriteRange 5; WriteRangeProgram 2; CompiledShaderInfo 11; DescriptorSource 3 (IndirectDescriptor
+ // 11, SelectorRead 3); SrtRead 2; ResourceBlock 3; EvaluationOperand 3; EvaluationRecipe 6; ArithmeticTapeOperand 2;
+ // ArithmeticTapeInstruction 5; ArithmeticTape 2; UniformFill 5; UniformFillPlan 2; ResourcePlan 29;
+ // ResourceSpecialization 2 (Buffer 3, Image 10).
+@@ -39,7 +39,8 @@ static_assert(sizeof(DescriptorBinding) == 32, "IR::DescriptorBinding changed: u
+ static_assert(sizeof(BindingLayout) == 80, "IR::BindingLayout changed: update ProgramCodec");
+ static_assert(sizeof(WriteRangeNode) == 24, "IR::WriteRangeNode changed: update ProgramCodec");
+ static_assert(sizeof(WriteRangeAccess) == 20, "IR::WriteRangeAccess changed: update ProgramCodec");
+-static_assert(sizeof(BufferWriteRange) == 40, "IR::BufferWriteRange changed: update ProgramCodec");
++static_assert(sizeof(DenseStore) == 16, "IR::DenseStore changed: update ProgramCodec");
++static_assert(sizeof(BufferWriteRange) == 56, "IR::BufferWriteRange changed: update ProgramCodec");
+ static_assert(sizeof(WriteRangeProgram) == 48, "IR::WriteRangeProgram changed: update ProgramCodec");
+ static_assert(sizeof(CompiledShaderInfo) == 360, "IR::CompiledShaderInfo changed: update ProgramCodec");
+ static_assert(sizeof(DescriptorSource) == 240, "IR::DescriptorSource changed: update ProgramCodec");
+@@ -632,6 +633,10 @@ void Write(CodecWriter& w, const BufferWriteRange& v) {
+ 	w.U32(v.packed_stride);
+ 	w.Bool(v.bounded);
+ 	WriteVector(w, v.accesses);
++	w.U32(v.dense.local);
++	w.U32(v.dense.count_node);
++	w.U32(v.dense.count_buffer);
++	w.U32(v.dense.count_offset);
+ }
+ 
+ void Read(CodecReader& r, BufferWriteRange& v) {
+@@ -639,6 +644,10 @@ void Read(CodecReader& r, BufferWriteRange& v) {
+ 	v.packed_stride = r.U32();
+ 	v.bounded       = r.Bool();
+ 	ReadVector(r, v.accesses);
++	v.dense.local        = r.U32();
++	v.dense.count_node   = r.U32();
++	v.dense.count_buffer = r.U32();
++	v.dense.count_offset = r.U32();
+ }
+ 
+ void Write(CodecWriter& w, const ShaderInfo& v) {
+diff --git a/src/graphics/shader/recompiler/ir/ShaderIR.h b/src/graphics/shader/recompiler/ir/ShaderIR.h
+index b72bf17f..200bb39e 100644
+--- a/src/graphics/shader/recompiler/ir/ShaderIR.h
++++ b/src/graphics/shader/recompiler/ir/ShaderIR.h
+@@ -831,11 +831,28 @@ struct WriteRangeAccess {
+ 	bool operator==(const WriteRangeAccess& other) const = default;
+ };
+ 
++// A store that fills its binding front to back: invocation i of the dispatch (x axis, `local` threads
++// a group, i < groups.x * local) writes the whole dword i of the binding, for every i below the
++// count. With enough invocations and a large enough count, every byte of the binding is overwritten,
++// whatever it held (KYTY_DISPATCH_HOLD gives such a target fresh memory). The ranges above say what a
++// shader can write at most; this says what it surely writes.
++struct DenseStore {
++	static constexpr uint32_t None = UINT32_MAX;
++
++	uint32_t local        = 0;    // 0: no such store
++	uint32_t count_node   = None; // the count is this WriteRangeNode's value,
++	uint32_t count_buffer = None; // or the dword at byte `count_offset` of this buffer resource,
++	uint32_t count_offset = 0;    // or (both None) there is no count: every invocation stores
++
++	bool operator==(const DenseStore& other) const = default;
++};
++
+ struct BufferWriteRange {
+ 	uint32_t                      buffer        = 0;
+ 	uint32_t                      packed_stride = 0; // Specialized ShaderBufferResource::PackedStride
+ 	bool                          bounded       = false;
+ 	std::vector<WriteRangeAccess> accesses;
++	DenseStore                    dense;
+ 
+ 	bool operator==(const BufferWriteRange& other) const = default;
+ };
+diff --git a/src/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.cpp b/src/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.cpp
+index a2e7c0ad..f4de36d1 100644
+--- a/src/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.cpp
+@@ -3,7 +3,9 @@
+ #include "graphics/shader/shader.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <fmt/format.h>
++#include <optional>
+ #include <unordered_map>
+ #include <unordered_set>
+ 
+@@ -327,6 +329,281 @@ uint64_t BitCeilMask(uint64_t value) {
+ 	return mask;
+ }
+ 
++// ---- Dense stores (DenseStore, ShaderIR.h) ----------------------------------------------------
++
++bool IsZero(Value value) {
++	value = value.Resolve();
++	return value.IsImmediate() && value.GetType() == Type::U32 && value.U32() == 0u;
++}
++
++// constant + local * (x thread in the group) + group * (x group), in 64 bits: a caller that wants the
++// native 32-bit value checks that it cannot wrap.
++struct Affine {
++	uint64_t constant = 0;
++	uint64_t local    = 0;
++	uint64_t group    = 0;
++};
++
++// `value` as an Affine for an invocation whose `guard` is true (a select on the guard gives its first
++// operand); nothing when it is anything else.
++std::optional<Affine> AffineOf(Value value, Value guard, uint32_t threads, uint32_t depth = 0) {
++	value = value.Resolve();
++	if (depth > 32u || value.GetType() != Type::U32) {
++		return std::nullopt;
++	}
++	if (value.IsImmediate()) {
++		return Affine {value.U32(), 0, 0};
++	}
++	const auto* inst = value.TryInstruction();
++	if (inst == nullptr) {
++		return std::nullopt;
++	}
++	switch (inst->GetOpcode()) {
++		case ValueOpcode::GetBuiltin: {
++			if (inst->NumArgs() != 2 || !inst->Arg(0).IsImmediate() || !IsZero(inst->Arg(1))) {
++				return std::nullopt;
++			}
++			switch (static_cast<StageInputKind>(inst->Arg(0).U32())) {
++				case StageInputKind::LocalInvocationId: return Affine {0, 1, 0};
++				case StageInputKind::WorkgroupId: return Affine {0, 0, 1};
++				case StageInputKind::GlobalInvocationId: return Affine {0, 1, threads};
++				default: return std::nullopt;
++			}
++		}
++		case ValueOpcode::SelectU32:
++			return inst->Arg(0).Resolve() == guard ? AffineOf(inst->Arg(1), guard, threads, depth + 1u)
++			                                       : std::nullopt;
++		case ValueOpcode::IAdd32: {
++			const auto a = AffineOf(inst->Arg(0), guard, threads, depth + 1u);
++			const auto b = AffineOf(inst->Arg(1), guard, threads, depth + 1u);
++			if (!a || !b) {
++				return std::nullopt;
++			}
++			const Affine sum {a->constant + b->constant, a->local + b->local, a->group + b->group};
++			return sum.constant > U32Max || sum.local > U32Max || sum.group > U32Max ? std::nullopt
++			                                                                         : std::optional(sum);
++		}
++		case ValueOpcode::IMul32:
++		case ValueOpcode::ShiftLeftLogical32: {
++			auto       a     = AffineOf(inst->Arg(0), guard, threads, depth + 1u);
++			auto       b     = AffineOf(inst->Arg(1), guard, threads, depth + 1u);
++			const bool shift = inst->GetOpcode() == ValueOpcode::ShiftLeftLogical32;
++			if (!a || !b) {
++				return std::nullopt;
++			}
++			if (!shift && (b->local != 0 || b->group != 0)) {
++				std::swap(a, b);
++			}
++			if (b->local != 0 || b->group != 0 || (shift && b->constant >= 32u)) {
++				return std::nullopt;
++			}
++			const uint64_t factor = shift ? uint64_t {1} << b->constant : b->constant;
++			const Affine   product {a->constant * factor, a->local * factor, a->group * factor};
++			return product.constant > U32Max || product.local > U32Max || product.group > U32Max
++			           ? std::nullopt
++			           : std::optional(product);
++		}
++		default: return std::nullopt;
++	}
++}
++
++// Whether `value` is the dispatch's x invocation number: thread + threads * group.
++bool IsInvocationNumber(Value value, Value guard, uint32_t threads) {
++	const auto affine = AffineOf(value, guard, threads);
++	return affine && affine->constant == 0u && affine->local == 1u && affine->group == threads;
++}
++
++// The value of condition `value` in an invocation whose `guard` is true, when the guard decides it.
++std::optional<bool> ImpliedBy(Value value, Value guard, uint32_t depth = 0) {
++	value = value.Resolve();
++	if (value == guard) {
++		return true;
++	}
++	if (value.IsImmediate()) {
++		return value.GetType() == Type::U1 ? std::optional(value.U1()) : std::nullopt;
++	}
++	const auto* inst = value.TryInstruction();
++	if (inst == nullptr || depth > 32u) {
++		return std::nullopt;
++	}
++	switch (inst->GetOpcode()) {
++		case ValueOpcode::AnyLane:
++			// True when any lane's operand is; this lane's says nothing about it when false.
++			return ImpliedBy(inst->Arg(0), guard, depth + 1u) == std::optional(true) ? std::optional(true)
++			                                                                         : std::nullopt;
++		case ValueOpcode::LogicalNot: {
++			const auto operand = ImpliedBy(inst->Arg(0), guard, depth + 1u);
++			return operand ? std::optional(!*operand) : std::nullopt;
++		}
++		case ValueOpcode::LogicalAnd:
++		case ValueOpcode::LogicalOr: {
++			const bool decisive = inst->GetOpcode() == ValueOpcode::LogicalOr;
++			const auto a        = ImpliedBy(inst->Arg(0), guard, depth + 1u);
++			const auto b        = ImpliedBy(inst->Arg(1), guard, depth + 1u);
++			if (a == std::optional(decisive) || b == std::optional(decisive)) {
++				return decisive;
++			}
++			return a && b ? std::optional(!decisive) : std::nullopt;
++		}
++		default: break;
++	}
++	// A part of the guard: `guard` = value & more.
++	const auto* whole = guard.TryInstruction();
++	if (whole != nullptr && whole->GetOpcode() == ValueOpcode::LogicalAnd) {
++		for (size_t index = 0; index < 2; index++) {
++			if (ImpliedBy(value, whole->Arg(index).Resolve(), depth + 1u) == std::optional(true)) {
++				return true;
++			}
++		}
++	}
++	return std::nullopt;
++}
++
++// Whether every invocation whose `guard` is true reaches block `target`: from the entry, following
++// both sides of each branch the guard does not decide, no path returns or closes a loop first.
++bool AlwaysReaches(const Program& program, uint32_t target, Value guard) {
++	if (program.block_info.size() != program.blocks.size() || program.blocks.empty()) {
++		return false;
++	}
++	enum class Mark : uint8_t { New, Open, Reaches };
++	std::vector<Mark> marks(program.blocks.size(), Mark::New);
++	struct Frame {
++		uint32_t                block = 0;
++		std::array<uint32_t, 2> next {};
++		uint32_t                count = 0;
++		uint32_t                at    = 0;
++	};
++	std::vector<Frame> stack;
++	const auto enter = [&](uint32_t index) {
++		Frame frame {index};
++		marks[index] = Mark::Open;
++		if (index != target) {
++			const auto& info = program.block_info[index];
++			const auto& term = info.terminator;
++			const auto  add  = [&](uint32_t id) {
++				const auto found = std::ranges::find(program.block_info, id, &BlockInfo::id);
++				if (found == program.block_info.end()) {
++					return false;
++				}
++				frame.next[frame.count++] = static_cast<uint32_t>(found - program.block_info.begin());
++				return true;
++			};
++			if (term.kind == CFG::TerminatorKind::Branch) {
++				if (!add(term.true_block)) return false;
++			} else if (term.kind == CFG::TerminatorKind::ConditionalBranch && !info.condition.IsEmpty()) {
++				const auto taken = ImpliedBy(info.condition, guard);
++				if (taken.value_or(true) && !add(term.true_block)) return false;
++				if (!taken.value_or(false) && !add(term.false_block)) return false;
++			} else {
++				return false; // a return before the target, or a branch this does not follow
++			}
++		}
++		stack.push_back(frame);
++		return true;
++	};
++	if (!enter(0)) {
++		return false;
++	}
++	while (!stack.empty()) {
++		auto& frame = stack.back();
++		if (frame.at == frame.count) {
++			marks[frame.block] = Mark::Reaches;
++			stack.pop_back();
++			continue;
++		}
++		const auto next = frame.next[frame.at++];
++		if (marks[next] == Mark::Open) {
++			return false; // a loop
++		}
++		if (marks[next] == Mark::New && !enter(next)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++// Whether the store writes the whole dword [index * 4, index * 4 + 4) of its binding.
++bool StoresWholeDword(const Inst& inst, const MemoryInfo& memory, const BufferResource& buffer) {
++	if (inst.GetOpcode() != ValueOpcode::StoreBufferU32 || inst.NumArgs() != 6 || memory.typed ||
++	    memory.data_bits != 32u || memory.offset != 0u || !IsZero(inst.Arg(2)) || !IsZero(inst.Arg(3)) ||
++	    buffer.packed_stride != 4u) { // a plain 4-byte stride: no swizzle, no lane added
++		return false;
++	}
++	if (!memory.formatted) {
++		return true;
++	}
++	return (buffer.descriptor_format == Prospero::BufferFormat::k32UInt ||
++	        buffer.descriptor_format == Prospero::BufferFormat::k32SInt ||
++	        buffer.descriptor_format == Prospero::BufferFormat::k32Float) &&
++	       (buffer.descriptor_swizzle & 7u) == 4u;
++}
++
++// The invocations whose guard is true are those below a count: the count's source goes to `store`.
++bool GuardIsCount(const Program& program, Builder& builder, Value guard, Value whole, uint32_t threads,
++                  DenseStore& store, uint32_t depth = 0) {
++	guard = guard.Resolve();
++	if (guard.IsImmediate()) {
++		return guard.GetType() == Type::U1 && guard.U1();
++	}
++	const auto* inst = guard.TryInstruction();
++	if (inst == nullptr || depth > 8u) {
++		return false;
++	}
++	const auto op = inst->GetOpcode();
++	if (op == ValueOpcode::LogicalAnd) {
++		return GuardIsCount(program, builder, inst->Arg(0), whole, threads, store, depth + 1u) &&
++		       GuardIsCount(program, builder, inst->Arg(1), whole, threads, store, depth + 1u);
++	}
++	if ((op != ValueOpcode::ULessThan32 && op != ValueOpcode::UGreaterThan32) ||
++	    store.count_node != DenseStore::None || store.count_buffer != DenseStore::None) {
++		return false; // one count only
++	}
++	const bool less = op == ValueOpcode::ULessThan32;
++	if (!IsInvocationNumber(inst->Arg(less ? 0 : 1), whole, threads)) {
++		return false;
++	}
++	const auto  count = inst->Arg(less ? 1 : 0).Resolve();
++	const auto* load  = count.TryInstruction();
++	if (load != nullptr && load->GetOpcode() == ValueOpcode::ReadConstBuffer) {
++		const auto index  = load->Flags<MemoryFlags>().index;
++		const auto offset = load->Arg(1).Resolve();
++		if (index >= program.memory_info.size() || !offset.IsImmediate()) {
++			return false;
++		}
++		const auto& memory = program.memory_info[index];
++		if (memory.resource >= program.info.buffers.size() ||
++		    (memory.kind != ResourceKind::Buffer && memory.kind != ResourceKind::ScalarBuffer) ||
++		    uint64_t {offset.U32()} + memory.offset > INT32_MAX) {
++			return false;
++		}
++		store.count_buffer = memory.resource;
++		// Scalar loads ignore the low bits of the offset and of the base (the caller checks the base).
++		store.count_offset = (offset.U32() + memory.offset) & ~3u;
++		return true;
++	}
++	store.count_node = builder.Visit(count);
++	return true;
++}
++
++DenseStore FindDenseStore(const Program& program, Builder& builder, const ShaderStageInputInfo& input,
++                          uint32_t block, const Inst& inst, const MemoryInfo& memory) {
++	const auto* workgroup = ShaderWorkgroupInput(program.stage, input);
++	if (program.stage != ShaderType::Compute || workgroup == nullptr || workgroup->threads_num[0] == 0u ||
++	    !StoresWholeDword(inst, memory, program.info.buffers[memory.resource])) {
++		return {};
++	}
++	const auto threads = workgroup->threads_num[0];
++	const auto guard   = inst.Arg(5).Resolve();
++	DenseStore store;
++	if (!IsInvocationNumber(inst.Arg(1), guard, threads) ||
++	    !GuardIsCount(program, builder, guard, guard, threads, store) ||
++	    !AlwaysReaches(program, block, guard)) {
++		return {};
++	}
++	store.local = threads;
++	return store;
++}
++
+ } // namespace
+ 
+ void AnalyzeBufferWriteRanges(Program& program, ShaderStageInputInfo input_info) {
+@@ -335,10 +612,11 @@ void AnalyzeBufferWriteRanges(Program& program, ShaderStageInputInfo input_info)
+ 	std::vector<bool> failed(buffers.size(), false);
+ 	std::vector<std::vector<WriteRangeAccess>> accesses(buffers.size());
+ 	bool              global_failure = false;
++	std::vector<DenseStore> dense(buffers.size());
+ 
+ 	Builder builder(program, input_info, result);
+-	for (const auto* block: program.blocks) {
+-		for (const auto& inst: *block) {
++	for (uint32_t block = 0; block < program.blocks.size(); block++) {
++		for (const auto& inst: *program.blocks[block]) {
+ 			const auto access = BufferAccessOf(inst.GetOpcode());
+ 			if (access != BufferAccess::Write && access != BufferAccess::Atomic) {
+ 				continue;
+@@ -365,6 +643,9 @@ void AnalyzeBufferWriteRanges(Program& program, ShaderStageInputInfo input_info)
+ 				failed[resource] = true;
+ 			}
+ 			accesses[resource].push_back(entry);
++			if (access == BufferAccess::Write && dense[resource].local == 0u) {
++				dense[resource] = FindDenseStore(program, builder, input_info, block, inst, memory);
++			}
+ 		}
+ 	}
+ 	for (uint32_t index = 0; index < buffers.size(); index++) {
+@@ -378,6 +659,7 @@ void AnalyzeBufferWriteRanges(Program& program, ShaderStageInputInfo input_info)
+ 		                !builder.Overflowed();
+ 		if (entry.bounded) {
+ 			entry.accesses = std::move(accesses[index]);
++			entry.dense    = dense[index];
+ 		}
+ 		result.buffers.push_back(std::move(entry));
+ 	}
+diff --git a/src/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.h b/src/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.h
+index add91595..b2e08661 100644
+--- a/src/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.h
++++ b/src/graphics/shader/recompiler/ir/passes/WriteRangeAnalysis.h
+@@ -55,6 +55,11 @@ public:
+ 	                         std::vector<WriteRangeSpan>& spans, bool dword_elements = false,
+ 	                         uint32_t base_misalign = 0) const;
+ 
++	// The least value the evaluated node can have (DenseStore::count_node); 0 for an unknown one.
++	[[nodiscard]] uint64_t LeastValue(uint32_t node) const {
++		return node < m_values.size() ? m_values[node].lo : 0u;
++	}
++
+ 	// Diagnostic description of a buffer's accesses with their evaluated address intervals.
+ 	[[nodiscard]] std::string Describe(const WriteRangeProgram& program, uint32_t buffer) const;
+ 
+diff --git a/tests/DispatchHoldTests.cpp b/tests/DispatchHoldTests.cpp
+new file mode 100644
+index 00000000..29f5fd49
+--- /dev/null
++++ b/tests/DispatchHoldTests.cpp
+@@ -0,0 +1,351 @@
++// Runs random streams of dispatches and other work twice: one after another as the guest orders them,
++// and through the dispatch hold's bookkeeping (dispatchHold.h) with the jobs of a group in random
++// order. Both must leave the same memory, and every read must see the same values.
++#include "graphics/host_gpu/renderer/dispatchHold.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <random>
++
++using namespace Libs::Graphics;
++
++namespace {
++
++#define CHECK(condition)                                                                            \
++	do {                                                                                            \
++		if (!(condition)) {                                                                         \
++			std::printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #condition);                      \
++			std::exit(1);                                                                           \
++		}                                                                                           \
++	} while (false)
++
++constexpr uint64_t GuestBase  = 0x100000;
++constexpr uint32_t GuestWords = 160;
++constexpr uint32_t RingWords  = 96;
++
++struct Access {
++	uint64_t address = 0;
++	uint64_t size    = 0;
++	bool     read    = false;
++	bool     written = false;
++	bool     covers  = false; // writes every dword, else every third
++};
++struct Op {
++	uint32_t            id      = 0;
++	uint32_t            program = 0;
++	bool                held    = false; // a groupable dispatch; else recorded where it stands
++	std::vector<Access> ranges;
++};
++
++struct Memory {
++	std::vector<uint32_t> guest = std::vector<uint32_t>(GuestWords);
++	std::vector<uint32_t> ring  = std::vector<uint32_t>(RingWords, 0xdeadbeefu);
++
++	uint32_t& At(uint64_t address) {
++		if (DispatchHold::IsPrivate(address)) {
++			return ring.at((address - DispatchHold::PrivateBase) / 4);
++		}
++		return guest.at((address - GuestBase) / 4);
++	}
++};
++
++// What an op reads decides what it writes; `seen` keeps the reads' digest per op.
++void Execute(Memory& memory, const Op& op, const std::vector<uint64_t>& at, std::map<uint32_t, uint32_t>& seen) {
++	uint32_t digest = op.id * 2654435761u;
++	for (size_t b = 0; b < op.ranges.size(); b++) {
++		if (op.ranges[b].read) {
++			for (uint64_t i = 0; i < op.ranges[b].size; i += 4) {
++				digest = (digest ^ memory.At(at[b] + i)) * 16777619u;
++			}
++		}
++	}
++	seen[op.id] = digest;
++	for (size_t b = 0; b < op.ranges.size(); b++) {
++		if (op.ranges[b].written) {
++			for (uint64_t i = 0; i < op.ranges[b].size; i += op.ranges[b].covers ? 4 : 12) {
++				memory.At(at[b] + i) = digest + static_cast<uint32_t>(b * 7919u + i);
++			}
++		}
++	}
++}
++
++struct Counts {
++	uint64_t holds = 0, jobs = 0, groups = 0, snapshots = 0, fresh = 0, clashes = 0, mixed = 0, full = 0;
++};
++
++class Hold {
++public:
++	Hold(Memory& memory, std::map<uint32_t, uint32_t>& seen, std::mt19937& random, Counts& counts)
++	    : m_memory(memory), m_seen(seen), m_random(random), m_counts(counts) {
++		m_ring.Reset(RingWords * 4);
++	}
++
++	void Run(const Op& op) {
++		if (op.held) {
++			if (!Append(op)) {
++				m_counts.mixed++;
++				End();
++				CHECK(Append(op));
++			}
++			return;
++		}
++		// Recorded now: ahead of everything held.
++		for (const auto& range: op.ranges) {
++			if (range.read && DispatchHold::Clashes(m_names, range.address, range.size, false, *this)) {
++				Learn(range, false);
++				End();
++			}
++			if (range.written && DispatchHold::Clashes(m_names, range.address, range.size, true, *this)) {
++				Learn(range, true);
++				End();
++			}
++		}
++		std::vector<uint64_t> at;
++		for (const auto& range: op.ranges) {
++			at.push_back(range.address);
++		}
++		Execute(m_memory, op, at, m_seen);
++	}
++
++	void End() {
++		if (m_groups.empty()) {
++			CHECK(m_names.Empty());
++			return;
++		}
++		for (auto& group: m_groups) {
++			std::shuffle(group.jobs.begin(), group.jobs.end(), m_random);
++			for (const auto& job: group.jobs) {
++				Execute(m_memory, job.op, job.at, m_seen);
++			}
++		}
++		for (const auto& piece: m_names.Pieces()) {
++			for (uint64_t i = 0; piece.dirty && i < piece.end - piece.begin; i += 4) {
++				m_memory.At(piece.begin + i) = m_memory.At(piece.at + i);
++			}
++		}
++		m_counts.holds++;
++		m_counts.groups += m_groups.size();
++		m_groups.clear();
++		m_names.Clear();
++		m_ring.Seal(++m_tick);
++		m_done = m_tick > 1 ? m_tick - 2 : 0;
++	}
++
++	// DispatchHold's host.
++	int32_t Last(uint64_t address, uint64_t size, bool writes) const {
++		for (size_t g = m_groups.size(); g-- > 0;) {
++			for (const auto& job: m_groups[g].jobs) {
++				for (size_t b = 0; b < job.at.size(); b++) {
++					const auto& range = job.op.ranges[b];
++					if ((range.written || writes) &&
++					    DispatchHold::Overlaps(job.at[b], range.size, address, size)) {
++						return static_cast<int32_t>(g);
++					}
++				}
++			}
++		}
++		return -1;
++	}
++	int32_t Met(uint32_t b, uint64_t at) const {
++		const auto& range = m_op->ranges[b];
++		return Last(at, range.size, range.written);
++	}
++	bool     Covers(uint32_t b) const { return m_op->ranges[b].covers; }
++	uint64_t Allocate(uint64_t /*address*/, uint64_t size) {
++		const auto offset = m_ring.Allocate(size, 16, m_done);
++		m_counts.full += offset == UINT64_MAX ? 1u : 0u;
++		return offset == UINT64_MAX ? 0 : DispatchHold::PrivateBase + offset;
++	}
++	void CopyIn(uint64_t address, uint64_t at, uint64_t size) {
++		m_counts.snapshots++;
++		for (uint64_t i = 0; i < size; i += 4) {
++			m_memory.At(at + i) = m_memory.At(address + i);
++		}
++	}
++
++private:
++	struct Job {
++		Op                    op;
++		std::vector<uint64_t> at;
++	};
++	struct Group {
++		uint32_t         program = 0;
++		std::vector<Job> jobs;
++	};
++
++	bool Append(const Op& op) {
++		m_op = &op;
++		std::vector<DispatchHold::JobRange> ranges;
++		for (const auto& range: op.ranges) {
++			ranges.push_back({range.address, range.size, range.read, range.written, 0});
++		}
++		auto&      learned = m_learned[op.program];
++		const auto fresh   = learned.fresh;
++		if (!DispatchHold::PlaceJob(m_names, ranges, learned, *this)) {
++			return false;
++		}
++		m_counts.fresh += fresh != learned.fresh ? 1u : 0u;
++		int32_t met = -1;
++		Job     job {op, {}};
++		for (uint32_t b = 0; b < ranges.size(); b++) {
++			met = std::max(met, Met(b, ranges[b].at));
++			job.at.push_back(ranges[b].at);
++		}
++		auto index = static_cast<size_t>(met + 1);
++		while (index < m_groups.size() && m_groups[index].program != op.program) {
++			index++;
++		}
++		if (index == m_groups.size()) {
++			m_groups.push_back({op.program, {}});
++		}
++		m_groups[index].jobs.push_back(std::move(job));
++		m_counts.jobs++;
++		return true;
++	}
++	// Recorded work met held jobs: their buffers that only read it get snapshots from now on.
++	void Learn(const Access& access, bool writes) {
++		m_counts.clashes++;
++		if (!writes) {
++			return;
++		}
++		for (const auto& group: m_groups) {
++			for (const auto& job: group.jobs) {
++				for (size_t b = 0; b < job.at.size(); b++) {
++					const auto& range = job.op.ranges[b];
++					if (!range.written && DispatchHold::Overlaps(job.at[b], range.size, access.address, access.size)) {
++						m_learned[group.program].snapshot |= uint64_t {1} << b;
++					}
++				}
++			}
++		}
++	}
++
++	Memory&                                   m_memory;
++	std::map<uint32_t, uint32_t>&             m_seen;
++	std::mt19937&                             m_random;
++	Counts&                                   m_counts;
++	DispatchHold::Names                       m_names;
++	DispatchHold::Ring                        m_ring;
++	std::map<uint32_t, DispatchHold::Learned> m_learned;
++	std::vector<Group>                        m_groups;
++	const Op*                                 m_op   = nullptr;
++	uint64_t                                  m_tick = 0;
++	uint64_t                                  m_done = 0;
++};
++
++void Compare(const std::vector<Op>& ops, std::mt19937& random, Counts& counts) {
++	Memory serial;
++	for (uint32_t i = 0; i < GuestWords; i++) {
++		serial.guest[i] = i * 0x01000193u;
++	}
++	Memory                       held = serial;
++	std::map<uint32_t, uint32_t> serial_seen;
++	std::map<uint32_t, uint32_t> held_seen;
++	for (const auto& op: ops) {
++		std::vector<uint64_t> at;
++		for (const auto& range: op.ranges) {
++			at.push_back(range.address);
++		}
++		Execute(serial, op, at, serial_seen);
++	}
++	Hold hold(held, held_seen, random, counts);
++	for (const auto& op: ops) {
++		hold.Run(op);
++	}
++	hold.End();
++	CHECK(serial.guest == held.guest);
++	CHECK(serial_seen == held_seen);
++}
++
++void TestRandom() {
++	Counts counts;
++	for (uint32_t seed = 0; seed < 20000; seed++) {
++		std::mt19937 random(seed);
++		const auto   pick = [&](uint32_t n) { return static_cast<uint32_t>(random() % n); };
++		// A few ranges used again and again (scratch), as they are or in part, and some of their own.
++		std::vector<std::pair<uint64_t, uint64_t>> scratch;
++		for (uint32_t i = 0; i < 6; i++) {
++			const auto words = 1 + pick(16);
++			scratch.emplace_back(GuestBase + 4ull * pick(GuestWords - words), 4ull * words);
++		}
++		std::vector<Op> ops(10 + pick(60));
++		for (uint32_t i = 0; i < ops.size(); i++) {
++			auto& op   = ops[i];
++			op.id      = i + 1;
++			op.program = pick(4);
++			op.held    = pick(8) != 0;
++			op.ranges.resize(1 + pick(3));
++			for (uint32_t b = 0; b < op.ranges.size(); b++) {
++				auto& range                        = op.ranges[b];
++				std::tie(range.address, range.size) = scratch[pick(6)];
++				if (pick(10) == 0 && range.size > 4) {
++					range.address += 4;
++					range.size -= 4;
++				}
++				// A program's buffers keep their kind.
++				const auto kind = (op.program * 5 + b * 3) % 4;
++				range.read      = kind != 1;
++				range.written   = kind == 1 || kind == 2;
++				range.covers    = range.written && pick(5) != 0;
++			}
++		}
++		Compare(ops, random, counts);
++	}
++	std::printf("random: %llu jobs in %llu groups, %llu holds, %llu clashes, %llu mixed, %llu snapshots, "
++	            "%llu programs with fresh memory, %llu ring full\n",
++	            static_cast<unsigned long long>(counts.jobs), static_cast<unsigned long long>(counts.groups),
++	            static_cast<unsigned long long>(counts.holds), static_cast<unsigned long long>(counts.clashes),
++	            static_cast<unsigned long long>(counts.mixed), static_cast<unsigned long long>(counts.snapshots),
++	            static_cast<unsigned long long>(counts.fresh), static_cast<unsigned long long>(counts.full));
++	CHECK(counts.jobs > counts.groups && counts.snapshots != 0 && counts.fresh != 0 && counts.mixed != 0 &&
++	      counts.full != 0);
++}
++
++// The shape it is made for: characters that share a grid and a scratch copy.
++void TestCharacters() {
++	Counts          counts;
++	std::mt19937    random(1);
++	std::vector<Op> ops;
++	const auto      word = [](uint32_t at) { return GuestBase + 4ull * at; };
++	const Access    grid_write {word(0), 16, false, true, true};
++	const Access    grid_read {word(0), 16, true, false, false};
++	for (uint32_t character = 0; character < 6; character++) {
++		const auto own = word(40 + character * 8);
++		ops.push_back({static_cast<uint32_t>(ops.size() + 1), 9, false, {grid_write}});
++		for (uint32_t step = 0; step < 2; step++) {
++			ops.push_back({static_cast<uint32_t>(ops.size() + 1), 0, true,
++			               {{own, 16, true, false, false}, {word(20), 16, false, true, true}}});
++			ops.push_back({static_cast<uint32_t>(ops.size() + 1), 1, true,
++			               {{word(20), 16, true, false, false}, {own, 16, true, true, false}, grid_read}});
++		}
++	}
++	Compare(ops, random, counts);
++	std::printf("characters: %llu jobs in %llu groups, %llu holds, %llu clashes\n",
++	            static_cast<unsigned long long>(counts.jobs), static_cast<unsigned long long>(counts.groups),
++	            static_cast<unsigned long long>(counts.holds), static_cast<unsigned long long>(counts.clashes));
++	// One clash teaches the snapshot; then every character goes into the same 4 groups.
++	CHECK(counts.clashes == 1 && counts.holds == 2 && counts.groups == 8);
++}
++
++void TestRing() {
++	DispatchHold::Ring ring;
++	ring.Reset(1024);
++	CHECK(ring.Allocate(600, 256, 0) == 0);
++	CHECK(ring.Seal(5));
++	CHECK(ring.Allocate(600, 256, 4) == UINT64_MAX);
++	CHECK(ring.Allocate(200, 256, 4) == 768);
++	CHECK(ring.Seal(6));
++	CHECK(ring.Allocate(600, 256, 5) == 0);
++	CHECK(ring.Allocate(2000, 256, 5) == UINT64_MAX);
++}
++
++} // namespace
++
++int main() {
++	TestRing();
++	TestCharacters();
++	TestRandom();
++	std::printf("dispatch hold tests passed\n");
++	return 0;
++}
+diff --git a/tests/ResourceTrackingTests.cpp b/tests/ResourceTrackingTests.cpp
+index d6f14b46..fbe84360 100644
+--- a/tests/ResourceTrackingTests.cpp
++++ b/tests/ResourceTrackingTests.cpp
+@@ -3338,15 +3338,152 @@ void TestBufferWriteRanges() {
+         "ADD_TID lanes were not added to the store index");
+ }
+ 
++// DenseStore: a store that surely overwrites its binding from the front (a copy shader: every
++// invocation below a count from a constant buffer stores dword number `invocation`).
++void TestDenseStores() {
++  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
++  ShaderComputeInputInfo compute;
++  compute.threads_num[0] = 64;
++  compute.threads_num[1] = 1;
++  compute.threads_num[2] = 1;
++  Libs::Graphics::ShaderStageInputInfo input;
++  input.compute = &compute;
++
++  struct Options {
++    bool less_than = false;       // index < count instead of count > index
++    bool extra_condition = false; // the store also needs an unrelated condition
++    bool branch_unrelated = false; // the branch to the store depends on something else
++    bool shifted = false;         // stores at index + 1
++    bool loop = false;            // a path to the store goes round a loop
++    bool no_guard = false;        // every invocation stores
++    bool user_count = false;      // the count is a user data register
++    uint32_t wrong_shift = 6;     // group << wrong_shift
++    uint32_t packed_stride = 4;
++  };
++  const auto Run = [&](Options options) {
++    Fixture fixture;
++    auto *store_block = fixture.AddBlock();
++    auto *end_block = fixture.AddBlock();
++    const auto constants =
++        fixture.Buffer({fixture.UserData(0), fixture.UserData(1),
++                        fixture.UserData(2), fixture.UserData(3)});
++    const auto target =
++        fixture.Buffer({fixture.UserData(4), fixture.UserData(5),
++                        fixture.UserData(6), fixture.UserData(7)}, 4);
++    const auto local = fixture.Emit(
++        ValueOpcode::GetBuiltin,
++        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
++    const auto group = fixture.Emit(
++        ValueOpcode::GetBuiltin,
++        {Value(static_cast<uint32_t>(StageInputKind::WorkgroupId)), Value(0u)});
++    const auto index = fixture.Emit(
++        ValueOpcode::IAdd32,
++        {fixture.Emit(ValueOpcode::ShiftLeftLogical32, {group, Value(options.wrong_shift)}), local});
++    MemoryInfo scalar;
++    scalar.kind = ResourceKind::ScalarBuffer;
++    scalar.offset = 8;
++    const auto loaded = fixture.Emit(ValueOpcode::ReadConstBuffer, {constants, Value(4u)},
++                                     fixture.AddMemory(scalar, 8));
++    const auto count = options.user_count ? fixture.UserData(8) : loaded;
++    const auto unrelated =
++        fixture.Emit(ValueOpcode::ULessThan32, {fixture.UserData(9), Value(3u)});
++    Value guard = options.less_than
++                      ? fixture.Emit(ValueOpcode::ULessThan32, {index, count})
++                      : fixture.Emit(ValueOpcode::UGreaterThan32, {count, index});
++    if (options.extra_condition) {
++      guard = fixture.Emit(ValueOpcode::LogicalAnd, {guard, unrelated});
++    }
++    if (options.no_guard) {
++      guard = Value(true);
++    }
++    const auto any = fixture.Emit(
++        ValueOpcode::AnyLane, {options.branch_unrelated ? unrelated : guard});
++    auto &info = fixture.program.block_info;
++    info[0].condition = fixture.Emit(ValueOpcode::LogicalNot, {any});
++    info[0].terminator.kind = CFG::TerminatorKind::ConditionalBranch;
++    info[0].terminator.true_block = 2;
++    info[0].terminator.false_block = 1;
++    info[1].terminator.kind = CFG::TerminatorKind::Branch;
++    info[1].terminator.true_block = 2;
++    info[2].terminator.kind = CFG::TerminatorKind::Return;
++    if (options.loop) {
++      // The entry's other side comes back to the entry instead of returning.
++      info[0].condition = fixture.Emit(ValueOpcode::LogicalNot, {unrelated});
++      info[2].terminator.kind = CFG::TerminatorKind::Branch;
++      info[2].terminator.true_block = 0;
++    }
++    (void)end_block;
++    MemoryInfo store;
++    store.kind = ResourceKind::Buffer;
++    store.idxen = true;
++    const auto at =
++        options.shifted ? fixture.Emit(ValueOpcode::IAdd32, {index, Value(1u)}) : index;
++    fixture.Emit(ValueOpcode::StoreBufferU32,
++                 {target, at, Value(0u), Value(0u), Value(7u), guard},
++                 fixture.AddMemory(store, 12), store_block);
++    fixture.PlanAndTrack();
++    uint32_t written = UINT32_MAX;
++    uint32_t read = UINT32_MAX;
++    for (uint32_t i = 0; i < fixture.program.info.buffers.size(); i++) {
++      auto &buffer = fixture.program.info.buffers[i];
++      (buffer.written ? written : read) = i;
++      buffer.packed_stride = options.packed_stride;
++    }
++    Check(written != UINT32_MAX, "dense-store fixture did not track its target");
++    AnalyzeBufferWriteRanges(fixture.program, input);
++    const auto *entry = fixture.program.write_ranges.Find(written);
++    Check(entry != nullptr && entry->bounded, "dense-store fixture has no write range");
++    const auto dense = entry->dense;
++    if (dense.count_buffer != DenseStore::None) {
++      Check(dense.count_buffer == read, "the count's buffer is not the constant buffer");
++      Check(dense.count_offset == 12u, "the count's offset in its buffer is wrong");
++    }
++    if (dense.count_node != DenseStore::None) {
++      std::array<uint32_t, 16> user_data{};
++      user_data[8] = 1234u;
++      WriteRangeEvaluator evaluator;
++      evaluator.Evaluate(fixture.program.write_ranges, WriteRangeInputs{.user_data = user_data});
++      Check(evaluator.LeastValue(dense.count_node) == 1234u,
++            "a user data count was not evaluated");
++    }
++    return dense;
++  };
++
++  for (const bool less_than : {false, true}) {
++    const auto dense = Run({.less_than = less_than});
++    Check(dense.local == 64u && dense.count_buffer != DenseStore::None &&
++              dense.count_node == DenseStore::None,
++          "a guarded copy loop was not proven to fill its target");
++  }
++  auto dense = Run({.no_guard = true});
++  Check(dense.local == 64u && dense.count_buffer == DenseStore::None &&
++            dense.count_node == DenseStore::None,
++        "an unguarded store was not proven to fill its target");
++  dense = Run({.user_count = true});
++  Check(dense.local == 64u && dense.count_node != DenseStore::None,
++        "a user data count was not accepted");
++  Check(Run({.extra_condition = true}).local == 0u,
++        "a store with a condition of its own was proven to fill its target");
++  Check(Run({.branch_unrelated = true}).local == 0u,
++        "a store behind an unrelated branch was proven to fill its target");
++  Check(Run({.shifted = true}).local == 0u, "a store past its index was proven dense");
++  Check(Run({.loop = true}).local == 0u, "a store behind a loop was proven dense");
++  Check(Run({.wrong_shift = 7}).local == 0u, "a store with gaps was proven dense");
++  Check(Run({.packed_stride = 8}).local == 0u, "a store with a wider stride was proven dense");
++}
++
+ } // namespace
+ 
+ int main() {
++  uint32_t failures = 0;
+   try {
+-    const auto Run = [](const char *name, auto test) {
++    // Every test runs; each failure is reported.
++    const auto Run = [&failures](const char *name, auto test) {
+       try {
+         test();
+       } catch (const std::exception &exception) {
+-        throw std::runtime_error(std::string(name) + ": " + exception.what());
++        failures++;
++        std::cerr << "resource tracking test failed: " << name << ": " << exception.what() << '\n';
+       }
+     };
+     Run("dense buffers", TestDenseBufferTracking);
+@@ -3387,10 +3524,15 @@ int main() {
+     Run("resource limit", TestResourceLimitIsTransactional);
+     Run("malformed memory kinds", TestMalformedMemoryKindsRejected);
+     Run("buffer write ranges", TestBufferWriteRanges);
++    Run("dense stores", TestDenseStores);
+   } catch (const std::exception &exception) {
+     std::cerr << "resource tracking test failed: " << exception.what() << '\n';
+     return 1;
+   }
++  if (failures != 0) {
++    std::cerr << failures << " resource tracking tests failed\n";
++    return 1;
++  }
+   std::cout << "resource tracking tests passed\n";
+   return 0;
+ }
