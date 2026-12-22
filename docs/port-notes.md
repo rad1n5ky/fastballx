@@ -2,6 +2,43 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-22 – Hair is built before the draws: heavy match frame 27.9 -> 22.8 ms (`KYTY_DISPATCH_AHEAD`, Kyty 0035)
+
+The heavy scene of `rec-20261222-094204` (match, all players in view) is GPU-limited, and hair with its draws, shadows
+and waits is ~9-10 ms of it. The game builds one piece (1-6 dispatches into one shared scratch buffer), draws it, and
+builds the next one over it, ~150 times a frame, with a flush on each side.
+
+With `KYTY_DISPATCH_AHEAD=1` those dispatches go into a command buffer submitted right before the current one (its
+prologue), each piece into private memory, without waits between pieces; the draws read the private copies. No program
+is named: a candidate is one that overwrites its own output several times a frame with draws between, and it goes ahead
+only after 32 of its pieces, built both ways, came out the same. Design and rules: `renderer/dispatchAhead.h`.
+
+**The idea had been dropped the same day for a wrong reason.** Four programs often fill one piece together. Only some
+of them had been approved, so their part went into the private copy and the others' part into the guest buffer, and the
+draw read a piece with holes: triangles across the whole screen (the "exploded" hair the player saw), which cost 14-23 ms
+of GPU time and made the switch look slow in itself. Now a piece is ahead or in place as a whole
+(`DispatchAhead::InPlace`, tested in `tests/DispatchAheadTests.cpp`). The checker also took scratch bytes that no
+dispatch writes for differences, which is what had kept the other programs from being approved.
+
+Command thread: recording the prologue directly into the driver cost ~2 ms a frame. It is now encoded like everything
+else and recorded by the recorder thread between the packets of the current buffer (`Op::SideBuffer`,
+`CommandRecorder::BeginSide`).
+
+Release build, alternating replays (`work/scratch/apm`, `apn`), second half of each run:
+
+| Recording | Pairs | Frame median, off -> on | p95 | GPU busy a frame |
+|---|---:|---:|---:|---:|
+| match | 5 | 27.9 -> 22.8 ms | 30.5 -> 25.0 | 22.8 -> 17.1 |
+| menu | 3 | 16.3 -> 16.3 ms | 17.1 -> 17.2 | 8.6 -> 8.0 |
+
+Faster in 5 of 5 match pairs, with the command thread's work the same (14.7 / 14.7 ms). Verify
+(`KYTY_DISPATCH_AHEAD=2 KYTY_DISPATCH_AHEAD_KEEP=1`, `work/scratch/af`): 23,873 pieces of the match and 10,872 of the
+menu compared, 20.4 GB, no mismatch; `KYTY_CP_RECORDER_VERIFY=1` clean.
+
+Not shown by this: a replay loops 8 frames, so its frame time is no promise for live play, and the dugout, where the old
+version was slowest, is not in the recordings. `tools/play-ahead-ab.cmd` switches it every 2 s in the live game. The
+first ~5 s of a scene with hair still run the old way while the programs are checked.
+
 ## 2026-12-22 – PGO profile retrained on the recordings: command thread 18.5 -> 16.9 ms a frame in a heavy match scene
 
 The PGO profile was from 2026-12-04, older than most of the patch queue. `tools/train_kyty_pgo.sh` now trains on the

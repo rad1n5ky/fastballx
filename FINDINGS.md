@@ -303,8 +303,8 @@ Expected gain: up to ~1.5 ms of CP a frame in the wide shot, if the jobs share t
 Measured 2026-12-22 (replay of a match with all players in view, `work/scratch/imgstat`): they do share them (every
 repeat within a run had the same T#/S# words), but the gain is small. `6aff9a78` runs ~348 times a frame at 4.3 µs
 (1.5 ms), in runs of only ~2.2 between two partial flushes; `05d38a22` ~96 times at 4.2 µs (0.4 ms). So ~190 + 49
-dispatches a frame could join a predecessor, ~1 ms at most before the groups' own cost. Joining across the flushes is
-the dropped hair reordering ("Dropped", dispatch ahead).
+dispatches a frame could join a predecessor, ~1 ms at most before the groups' own cost. Across the flushes,
+the hair now goes ahead of the draws ("Fixed", dispatch ahead), which leaves less to join.
 
 ### Substitution screen: the GPU is the limit (29 ms a frame)
 Status: Open
@@ -362,6 +362,18 @@ Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-p
 
 ## Fixed
 
+### Hair: build every piece before the draws, in memory of its own ("dispatch ahead")
+Status: Fixed (2026-12-22, Kyty patch 0035 `KYTY_DISPATCH_AHEAD`, on in `tools/hybrid-env.cmd`; port notes)
+Found: 2026-12-22, F12 captures of crowds: hair ~9-10 ms of a GPU-limited frame with its draws, shadows and waits. The
+game builds ~150 pieces a frame one at a time in shared scratch, with a flush around each draw.
+Fix: a command buffer submitted before each recording builds the pieces side by side in private memory; draws read those.
+Evidence: match recording, 5 alternating pairs on the release build: frame 27.9 -> 22.8 ms (median), 30.5 -> 25.0
+(p95), GPU 22.8 -> 17.1 ms. Verify: 34,745 pieces compared, no mismatch.
+It was dropped earlier the same day as slower (dugout, 23.7 -> 28-36 ms) and wrong, with the reason "the cost is the
+shader, not the order". That reason was wrong: several programs fill one piece, only some of them went ahead, and the
+draw read a private copy with holes. The hair then covered the screen as huge triangles, which was both the glitch the
+player saw and the lost time.
+
 ### First use of a pipeline costs up to ~200 ms on the command thread, even from the driver cache
 Status: Fixed (2026-12-15, Kyty patch 0016 `KYTY_PIPELINE_HOLD`, on in `tools/hybrid-env.cmd`, commit 4606e8d)
 Found: 2026-12-15, `run-hybrid/profiles/run-20261215-204107`: hitch at 149.09 s (233 ms, commit +226 ms), 91 of
@@ -393,26 +405,6 @@ The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.3
 command-thread time a frame.
 
 ## Dropped
-
-### Hair: build every piece before the draws, in memory of its own ("dispatch ahead")
-Status: Dropped (2026-12-22), slower in the scene it was for, and wrong hair on screen
-Found: 2026-12-22, F12 captures of crowds: hair (`cs:0x6aff9a78`) ~7 ms of a 38 ms frame, op-stamped. The game
-builds 50-70 pieces a frame one at a time in shared scratch, with a flush around each draw.
-Tried: a command buffer submitted before each recording built the pieces side by side in private memory; draws read
-those copies. Built with a verify mode and unit tests, never committed (`work/scratch/dropped-dispatch-ahead.patch`).
-Result, switched every 2 s in one session (`work/scratch/ahead-play2`, dugout replay held still): off 23.5-23.9 ms a
-frame, on 28.3-36.5 ms, slower in 5 of 5 slots between 90 and 118 s. A narrower wait after the early work was
-no cure (28.3-30.4 ms against 28.3-36.5 ms). `ahead-play1`: 22.4 -> 27.2 ms. Only the menu gained (GPU 9.44 -> 8.72 ms,
-~16 MB of hair a frame against 100-150 MB in the dugout), and it did not predict the match.
-Why: built side by side with no waits, the hair still took several ms of GPU time a frame, so its cost is mostly the
-shader's work and not the flushes. The estimate (2.5-3 ms saved) read op-stamped cost as idle time. Where the rest of
-the loss comes from (GPU idle also rose 0.55 -> 2.5 ms a frame) was not found; video memory was not full (4,972 of
-6,349 MiB).
-Wrong hair: verify found one piece (6.5 MB, `0x1388420000+0x641a40`) whose private copy was never written, again and
-again; the player saw exploded hair. Cause not found.
-If hair comes up again: make the shader itself cheaper (Nsight stall data first), not its order.
-Done since (2026-12-22, Kyty 0033, port notes): the shader without its 31 barriers is 4-5 % faster a job, and loading
-its constant words once changes nothing. What is left is the latency of dependent reads along a strand.
 
 ### Table-mode buffer reads: entry reloads and missing read-only declaration
 Status: Dropped (2026-12-16)

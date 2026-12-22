@@ -204,6 +204,12 @@ rem copies. Player A/B, switched every 2 s in one session (hold2-play, hold3-pla
 rem 32.6 -> 28.3 and 50.7 -> 42.1 ms a frame, faster in 19 of 19 pairs; lighter scenes and the menu unchanged.
 rem Verify mode in gameplay: 66,000 written ranges compared, no mismatch. Set KYTY_DISPATCH_HOLD=0 to turn it off.
 if not defined KYTY_DISPATCH_HOLD set "KYTY_DISPATCH_HOLD=1"
+rem Dispatch ahead (FastballX, Kyty patch 0035, renderer/dispatchAhead.h): hair is built before the draws, every
+rem piece in memory of its own, instead of one piece at a time between them. Replays of a match with all players in
+rem view, 5 alternating pairs: frame 27.9 -> 22.8 ms (median), 30.5 -> 25.0 (p95), GPU 22.8 -> 17.1 ms; menu
+rem unchanged. Verify mode on the match and menu recordings: 34,745 pieces (20.4 GB) compared, no mismatch. A
+rem program is checked first and only goes ahead when its results are the same. 0 turns it off, 2 checks everything.
+if not defined KYTY_DISPATCH_AHEAD set "KYTY_DISPATCH_AHEAD=1"
 rem Lane-local compute (chenxiao07's KYTY_LANE_LOCAL, in Kyty; FastballX added LDS slots private to each lane to
 rem its proof): a wave64 program proven not to read other lanes runs one guest lane per host thread, any
 rem workgroup size. 63 of 89 compute programs to the menu (hybrid-run255). The substitution screen's light
