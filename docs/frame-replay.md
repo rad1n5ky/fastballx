@@ -22,6 +22,9 @@ Code: Kyty `src/graphics/guest_gpu/frameReplay.{h,cpp}` (recorder and player, pa
 4. `py -3 -I tools/replay_compare.py A=<dir>,<dir> B=<dir>,<dir>` compares two sides frame by frame and prints the
    noise next to the difference. Alternate the sides (A B A B).
 
+For a tool that launches a program itself (Nsight): `kyty_replay.exe <kyty_gpu.dll> <rec> <file>`, started in
+`run-hybrid/`, takes the switches from a file of `NAME=value` lines.
+
 `py -3 -I tools/replay_info.py <rec>` lists what each recorded frame holds. Never play while the game runs, and close
 other GPU programs.
 

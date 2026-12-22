@@ -1,0 +1,322 @@
+diff --git a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp b/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
+index 52429245..6ecbf8fd 100644
+--- a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
++++ b/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
+@@ -85,6 +85,9 @@ struct Config {
+ 	uint64_t  max_captures = 0;
+ 	uint32_t  queries      = 262144;
+ 	StampMode stamps       = StampMode::Ops;
++	// KYTY_GPU_OP_DRAW_STATS=1: the GPU's counters of every vkCmdDraw, vkCmdDrawIndexed and
++	// vkCmdDrawIndexedIndirect of a capture (primitives, shader invocations, samples that passed).
++	bool      draw_stats   = false;
+ };
+ 
+ bool EnvSet(const char* name) {
+@@ -135,6 +138,7 @@ const Config& GetConfig() {
+ 				c.stamps = StampMode::Alternate;
+ 			}
+ 		}
++		c.draw_stats = c.capture && GpuOpProfiler::DrawStatsRequested();
+ 		if (EnvSet("KYTY_GPU_OP_COUNTERS")) {
+ 			c.counters = std::strcmp(std::getenv("KYTY_GPU_OP_COUNTERS"), "0") != 0;
+ 		} else {
+@@ -363,6 +367,7 @@ bool IsDispatch(OpKind kind) {
+ 
+ struct OpRecord {
+ 	uint32_t    query       = kNone;
++	uint32_t    stats       = kNone; // KYTY_GPU_OP_DRAW_STATS: index into both statistics pools
+ 	uint32_t    cb          = 0;
+ 	uint32_t    pass        = kNone;
+ 	OpKind      kind        = OpKind::Count;
+@@ -422,6 +427,10 @@ struct CaptureData {
+ 	std::vector<CbRecord>   cbs;
+ 	std::vector<PassRecord> passes;
+ 	std::vector<uint64_t>   results; // {timestamp, availability} per query
++	// KYTY_GPU_OP_DRAW_STATS, per counted draw: kDrawStatistics counters, availability; samples
++	// passed, availability.
++	std::vector<uint64_t>   draw_stats;
++	std::vector<uint64_t>   draw_samples;
+ };
+ 
+ // ------------------------------------------------------------------------------------------------
+@@ -487,9 +496,49 @@ struct State {
+ 	uint32_t      capacity   = 0;
+ 	double        period_ns  = 1.0;
+ 	uint32_t      valid_bits = 64;
++	// KYTY_GPU_OP_DRAW_STATS: a pipeline-statistics and a precise occlusion query per draw.
++	vk::QueryPool stats_pool    = nullptr;
++	vk::QueryPool samples_pool  = nullptr;
++	uint32_t      next_stats    = 0;
++	uint32_t      guest_queries = 0; // the guest's own queries active (one of a type at a time)
+ };
+ State g_state;
+ 
++constexpr uint32_t kDrawStatsCapacity = 65536;
++// In bit order, as the results come: input primitives, vertex shader invocations, clipped-in
++// primitives, pixel shader invocations.
++constexpr uint32_t kDrawStatistics = 4;
++constexpr auto     kDrawStatisticBits =
++    vk::QueryPipelineStatisticFlagBits::eInputAssemblyPrimitives |
++    vk::QueryPipelineStatisticFlagBits::eVertexShaderInvocations |
++    vk::QueryPipelineStatisticFlagBits::eClippingPrimitives |
++    vk::QueryPipelineStatisticFlagBits::eFragmentShaderInvocations;
++
++// Around a draw of a captured command buffer; kNone when the draw is not counted.
++uint32_t BeginDrawStats(VkCommandBuffer cb) {
++	if (!GetConfig().draw_stats || !IsCapture(cb)) {
++		return kNone;
++	}
++	auto&           s = g_state;
++	std::lock_guard lock(s.mutex);
++	if (s.data == nullptr || s.stats_pool == nullptr || s.views != 1 || s.guest_queries != 0 ||
++	    s.current_pass == kNone || s.next_stats == kDrawStatsCapacity) {
++		return kNone;
++	}
++	const auto query = s.next_stats++;
++	g_real.vkCmdBeginQuery(cb, static_cast<VkQueryPool>(s.stats_pool), query, 0);
++	g_real.vkCmdBeginQuery(cb, static_cast<VkQueryPool>(s.samples_pool), query,
++	                       VK_QUERY_CONTROL_PRECISE_BIT);
++	return query;
++}
++
++void EndDrawStats(VkCommandBuffer cb, uint32_t query) {
++	if (query != kNone) {
++		g_real.vkCmdEndQuery(cb, static_cast<VkQueryPool>(g_state.samples_pool), query);
++		g_real.vkCmdEndQuery(cb, static_cast<VkQueryPool>(g_state.stats_pool), query);
++	}
++}
++
+ void WriteTimestamp(VkCommandBuffer cb, uint32_t query) {
+ 	const auto pool = static_cast<VkQueryPool>(g_state.pool);
+ 	if (g_real.vkCmdWriteTimestamp2 != nullptr) {
+@@ -683,6 +732,9 @@ gpuops-<flip>.csv (one row per op; <flip> = guest flip counter at capture start)
+   rt_width, rt_height, rt_layers, rt_view_mask, rt_colors, rt_color0_format, rt_depth_format,
+   rt_clear_mask       render target of that pass (clear mask: bit i color i, bit 8 depth,
+                       bit 9 stencil load-op clear)
++  stat_primitives, stat_vs, stat_clipped, stat_ps, stat_samples
++                      KYTY_GPU_OP_DRAW_STATS=1: input primitives, vertex shader invocations,
++                      primitives after clipping, pixel shader invocations, samples passed
+ 
+ gpuops-summary.csv (appended per capture; long format)
+   capture, flip, section, key, count, gpu_ns, share_pct, extra
+@@ -900,7 +952,8 @@ void Writer::Write(CaptureData& capture) {
+ 	    "vertex_count,index_count,instance_count,draw_count,groups_x,groups_y,groups_z,bytes,"
+ 	    "texels,regions,src_stages,dst_stages,mem_barriers,buf_barriers,img_barriers,"
+ 	    "layout_transitions,rt_pass,rt_width,rt_height,rt_layers,rt_view_mask,rt_colors,"
+-	    "rt_color0_format,rt_depth_format,rt_clear_mask\n";
++	    "rt_color0_format,rt_depth_format,rt_clear_mask,stat_primitives,stat_vs,stat_clipped,"
++	    "stat_ps,stat_samples\n";
+ 
+ 	AggregateMap by_kind, by_category, by_site, by_scope, by_scope_site, by_pipeline, by_target,
+ 	    by_caller, barrier_sites, pass_sites, end_sites;
+@@ -1104,11 +1157,21 @@ void Writer::Write(CaptureData& capture) {
+ 		}
+ 		if (op.pass != kNone) {
+ 			const auto& p = capture.passes[op.pass];
+-			fmt::format_to(std::back_inserter(buffer), "{},{},{},{},0x{:x},{},{},{},0x{:x}\n",
++			fmt::format_to(std::back_inserter(buffer), "{},{},{},{},0x{:x},{},{},{},0x{:x}",
+ 			               op.pass, p.width, p.height, p.layers, p.view_mask, p.colors,
+ 			               FormatName(p.color0), FormatName(p.depth), p.clear_mask);
+ 		} else {
+-			buffer += ",,,,,,,,\n";
++			buffer += ",,,,,,,,";
++		}
++		const size_t first = size_t {op.stats} * (kDrawStatistics + 1u);
++		if (op.stats != kNone && first + kDrawStatistics < capture.draw_stats.size() &&
++		    capture.draw_stats[first + kDrawStatistics] != 0 &&
++		    capture.draw_samples[size_t {op.stats} * 2u + 1u] != 0) {
++			const auto* counters = &capture.draw_stats[first];
++			fmt::format_to(std::back_inserter(buffer), ",{},{},{},{},{}\n", counters[0], counters[1],
++			               counters[2], counters[3], capture.draw_samples[size_t {op.stats} * 2u]);
++		} else {
++			buffer += ",,,,,\n";
+ 		}
+ 		flush(false);
+ 	}
+@@ -1248,9 +1311,12 @@ VKAPI_ATTR void VKAPI_CALL HookCmdBindPipeline(VkCommandBuffer cb, VkPipelineBin
+ VKAPI_ATTR void VKAPI_CALL HookCmdDraw(VkCommandBuffer cb, uint32_t vertex_count,
+                                        uint32_t instance_count, uint32_t first_vertex,
+                                        uint32_t first_instance) {
++	const auto stats = BeginDrawStats(cb);
+ 	g_real.vkCmdDraw(cb, vertex_count, instance_count, first_vertex, first_instance);
++	EndDrawStats(cb, stats);
+ 	if (IsCapture(cb)) [[unlikely]] {
+ 		Record(cb, OpKind::Draw, KYTY_GPU_OP_CALLER, [&](OpRecord& op, State&) {
++			op.stats = stats;
+ 			op.v[0] = vertex_count;
+ 			op.v[1] = instance_count;
+ 		});
+@@ -1260,10 +1326,13 @@ VKAPI_ATTR void VKAPI_CALL HookCmdDraw(VkCommandBuffer cb, uint32_t vertex_count
+ VKAPI_ATTR void VKAPI_CALL HookCmdDrawIndexed(VkCommandBuffer cb, uint32_t index_count,
+                                               uint32_t instance_count, uint32_t first_index,
+                                               int32_t vertex_offset, uint32_t first_instance) {
++	const auto stats = BeginDrawStats(cb);
+ 	g_real.vkCmdDrawIndexed(cb, index_count, instance_count, first_index, vertex_offset,
+ 	                        first_instance);
++	EndDrawStats(cb, stats);
+ 	if (IsCapture(cb)) [[unlikely]] {
+ 		Record(cb, OpKind::DrawIndexed, KYTY_GPU_OP_CALLER, [&](OpRecord& op, State&) {
++			op.stats = stats;
+ 			op.v[0] = index_count;
+ 			op.v[1] = instance_count;
+ 		});
+@@ -1283,10 +1352,14 @@ VKAPI_ATTR void VKAPI_CALL HookCmdDrawIndirect(VkCommandBuffer cb, VkBuffer buff
+ VKAPI_ATTR void VKAPI_CALL HookCmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer buffer,
+                                                       VkDeviceSize offset, uint32_t draw_count,
+                                                       uint32_t stride) {
++	const auto stats = BeginDrawStats(cb);
+ 	g_real.vkCmdDrawIndexedIndirect(cb, buffer, offset, draw_count, stride);
++	EndDrawStats(cb, stats);
+ 	if (IsCapture(cb)) [[unlikely]] {
+-		Record(cb, OpKind::DrawIndexedIndirect, KYTY_GPU_OP_CALLER,
+-		       [&](OpRecord& op, State&) { op.v[0] = draw_count; });
++		Record(cb, OpKind::DrawIndexedIndirect, KYTY_GPU_OP_CALLER, [&](OpRecord& op, State&) {
++			op.v[0]  = draw_count;
++			op.stats = stats;
++		});
+ 	}
+ }
+ 
+@@ -1695,7 +1768,8 @@ VKAPI_ATTR void VKAPI_CALL HookCmdBeginQuery(VkCommandBuffer cb, VkQueryPool poo
+ 	}
+ 	g_real.vkCmdBeginQuery(cb, pool, query, flags);
+ 	if (IsCapture(cb)) [[unlikely]] {
+-		Record(cb, OpKind::BeginQuery, KYTY_GPU_OP_CALLER);
++		Record(cb, OpKind::BeginQuery, KYTY_GPU_OP_CALLER,
++		       [](OpRecord&, State& s) { ++s.guest_queries; });
+ 	}
+ }
+ 
+@@ -1705,7 +1779,8 @@ VKAPI_ATTR void VKAPI_CALL HookCmdEndQuery(VkCommandBuffer cb, VkQueryPool pool,
+ 	}
+ 	g_real.vkCmdEndQuery(cb, pool, query);
+ 	if (IsCapture(cb)) [[unlikely]] {
+-		Record(cb, OpKind::EndQuery, KYTY_GPU_OP_CALLER);
++		Record(cb, OpKind::EndQuery, KYTY_GPU_OP_CALLER,
++		       [](OpRecord&, State& s) { s.guest_queries -= s.guest_queries != 0 ? 1u : 0u; });
+ 	}
+ }
+ 
+@@ -1824,6 +1899,22 @@ bool EnsurePool(GraphicContext& graphics) {
+ 	s.capacity   = create.queryCount;
+ 	s.period_ns  = period;
+ 	s.valid_bits = valid_bits;
++	if (GetConfig().draw_stats) {
++		create.queryType          = vk::QueryType::ePipelineStatistics;
++		create.queryCount         = kDrawStatsCapacity;
++		create.pipelineStatistics = kDrawStatisticBits;
++		vk::QueryPool stats = nullptr, samples = nullptr;
++		if (graphics.device.createQueryPool(&create, nullptr, &stats) == vk::Result::eSuccess) {
++			create.queryType          = vk::QueryType::eOcclusion;
++			create.pipelineStatistics = {};
++			if (graphics.device.createQueryPool(&create, nullptr, &samples) == vk::Result::eSuccess) {
++				s.stats_pool   = stats;
++				s.samples_pool = samples;
++			} else {
++				graphics.device.destroyQueryPool(stats, nullptr);
++			}
++		}
++	}
+ 	return true;
+ }
+ 
+@@ -1871,6 +1962,13 @@ void StartCapture(VkCommandBuffer cb, uint64_t tick, uint64_t flip, std::filesys
+ 	// Outside rendering, before any stamp of this capture. Later submissions on the queue are
+ 	// ordered after the reset by the query-reset execution dependency.
+ 	g_real.vkCmdResetQueryPool(cb, static_cast<VkQueryPool>(s.pool), 0, s.capacity);
++	s.next_stats    = 0;
++	s.guest_queries = 0;
++	if (s.stats_pool != nullptr) {
++		g_real.vkCmdResetQueryPool(cb, static_cast<VkQueryPool>(s.stats_pool), 0, kDrawStatsCapacity);
++		g_real.vkCmdResetQueryPool(cb, static_cast<VkQueryPool>(s.samples_pool), 0,
++		                           kDrawStatsCapacity);
++	}
+ 	BeginCapturedBuffer(cb, tick, flip);
+ }
+ 
+@@ -1910,6 +2008,22 @@ void CollectCapture(uint64_t flip) {
+ 			    vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+ 			data->read_error = result != vk::Result::eSuccess && result != vk::Result::eNotReady;
+ 		}
++		if (s.next_stats != 0) {
++			constexpr auto flags =
++			    vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability;
++			constexpr size_t stats_stride   = (kDrawStatistics + 1u) * sizeof(uint64_t);
++			constexpr size_t samples_stride = 2u * sizeof(uint64_t);
++			data->draw_stats.assign(size_t {s.next_stats} * (kDrawStatistics + 1u), 0);
++			data->draw_samples.assign(size_t {s.next_stats} * 2u, 0);
++			// (An unavailable result keeps its zero availability; the row stays empty.)
++			(void)s.device.getQueryPoolResults(s.stats_pool, 0, s.next_stats,
++			                                   size_t {s.next_stats} * stats_stride,
++			                                   data->draw_stats.data(), stats_stride, flags);
++			(void)s.device.getQueryPoolResults(s.samples_pool, 0, s.next_stats,
++			                                   size_t {s.next_stats} * samples_stride,
++			                                   data->draw_samples.data(), samples_stride, flags);
++			s.next_stats = 0;
++		}
+ 		s.next_query = 0;
+ 		++s.captures;
+ 		s.phase     = Phase::Idle;
+@@ -1972,6 +2086,11 @@ bool CaptureEnabled() {
+ 	return GetConfig().capture;
+ }
+ 
++bool DrawStatsRequested() {
++	const auto* value = std::getenv("KYTY_GPU_OP_DRAW_STATS");
++	return value != nullptr && value[0] == '1';
++}
++
+ void InstallHooks(GraphicContext& /*graphics*/) {
+ 	if (!Enabled() || Detail::g_active) {
+ 		return;
+@@ -2138,6 +2257,11 @@ void OnSchedulerShutdown(GraphicContext& graphics) {
+ 		s.pool     = nullptr;
+ 		s.disabled = true;
+ 	}
++	if (s.stats_pool != nullptr) {
++		graphics.device.destroyQueryPool(s.stats_pool, nullptr);
++		graphics.device.destroyQueryPool(s.samples_pool, nullptr);
++		s.stats_pool = s.samples_pool = nullptr;
++	}
+ 	GetWriter().Stop();
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/gpuOpProfiler.h b/src/graphics/host_gpu/renderer/gpuOpProfiler.h
+index 3a1d1c1d..1ab2f736 100644
+--- a/src/graphics/host_gpu/renderer/gpuOpProfiler.h
++++ b/src/graphics/host_gpu/renderer/gpuOpProfiler.h
+@@ -53,6 +53,11 @@
+ //                                      other work outside passes, and at command-buffer ends;
+ //                                      draws and dispatch runs keep their overlap. alternate:
+ //                                      every second capture uses passes.
++//   KYTY_GPU_OP_DRAW_STATS=1           with captures: the GPU's counters of each draw (stat_*
++//                                      columns: input primitives, vertex shader invocations,
++//                                      primitives left after clipping, pixel shader invocations,
++//                                      samples that passed). Costs GPU time: no timings from
++//                                      such a run.
+ //   KYTY_GPU_OP_COUNTERS=1/0           force the cheap counters on/off. Unset, they follow
+ //                                      KYTY_GPU_OP_PROFILE, KYTY_HANG_TRACE=1 or Profiler
+ //                                      aggregate diagnostics. Counters: guest render-pass
+@@ -160,6 +165,8 @@ private:
+ // Environment-derived, evaluated once.
+ [[nodiscard]] bool Enabled();        // counters or capture requested
+ [[nodiscard]] bool CaptureEnabled(); // KYTY_GPU_OP_PROFILE > 0
++// KYTY_GPU_OP_DRAW_STATS=1 (needs the pipelineStatisticsQuery feature, enabled only then).
++[[nodiscard]] bool DrawStatsRequested();
+ 
+ // Directly after VULKAN_HPP_DEFAULT_DISPATCHER.init(device). No-op unless Enabled().
+ void InstallHooks(GraphicContext& graphics);
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 23f48d47..cac268c3 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1348,6 +1348,9 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 	graphics.sample_rate_shading_enabled                 = true;
+ 	device_features.shaderInt64 = VK_TRUE;
+ 	device_features.occlusionQueryPrecise = supported_features2.features.occlusionQueryPrecise;
++	if (GpuOpProfiler::DrawStatsRequested()) {
++		device_features.pipelineStatisticsQuery = supported_features2.features.pipelineStatisticsQuery;
++	}
+ 	device_features.drawIndirectFirstInstance =
+ 	    graphics.draw_indirect_first_instance_enabled ? VK_TRUE : VK_FALSE;
+ 	device_features.multiDrawIndirect = graphics.multi_draw_indirect_enabled ? VK_TRUE : VK_FALSE;

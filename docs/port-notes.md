@@ -2,6 +2,19 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-22 – The crowd behind the batter: no big gain; draw counters (Kyty 0037); Nsight's clock lock
+
+**Crowd.** The crowd draws of the close-ups (2.6 / 3.2 ms a frame) stay as they are: removing the shader's two texture
+loops completely gains 0.2-0.3 ms a frame, a depth pass first gains nothing (FINDINGS, "Dropped").
+
+**Draw counters.** `KYTY_GPU_OP_DRAW_STATS=1` adds the GPU's own counts to each draw of a GPU-op capture: triangles in
+and after clipping, vertex and pixel shader runs, samples that passed. They showed that most hair drawn in these scenes
+is hidden and still costs 0.6-1.0 ms a frame (FINDINGS, "Hidden hair costs as much as visible hair").
+
+**Nsight left the GPU locked at its base clock.** After a GPU Trace that terminated the traced program, the RTX 3060 Ti
+stayed at 1410 MHz instead of ~1950, idle and under load: every replay was ~20 % slower (27.1 -> 33.3 ms). It lasted
+until another session was started and detached and its target ended by itself. Rule in AGENTS.md, "Debugging".
+
 ## 2026-12-22 – Batter close-ups: every cloth chain starts at once, -1.5 ms a frame (Kyty 0036)
 
 The scene between pitches (batter close up, depth of field, crowd behind) is too short for an F12 capture, so it was

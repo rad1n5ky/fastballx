@@ -25,6 +25,23 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Hidden hair costs as much as visible hair
+Status: Open
+Found: 2026-12-22, close-up recordings `rec-20261222-121106` (two batters) and `-121127` (one batter), draw counters of
+`KYTY_GPU_OP_DRAW_STATS=1` (`work/scratch/cw-*-s`, `hairpairs.py`, `hairpairs2.py`)
+Issue: every hair piece (40-53 a frame) is drawn twice in a row with the same vertices: `vs:3e6732f6|ps:b67213ab`
+(depth, alpha to coverage) and `vs:017a9ce4|ps:a0fbcda2` (shaded). The shaded draws take 2.3 / 1.6 ms a frame for
+6.1 / 4.6 M triangles and ~10,000 shaded pixels; most hair is behind something. Of the 1.6-2.3 ms, 0.97 / 0.58 ms is
+pieces whose first draw left no sample, 0.33 / 0.11 ms is pieces whose first draw reached no pixel at all.
+Proposed fix: skip the shaded draw of a hidden piece on the GPU (`VK_EXT_conditional_rendering` on the first draw's
+query). Rule "first draw shaded no pixel": right in all 2,463 pairs. Rule "first draw left no sample": wrong in 10 of
+2,463, one sample each (a strand at exactly the depth of something else). The query result has to be copied outside
+the render pass and the pairs alternate inside it, so the pass must be split and the first draws moved ahead of the
+shaded ones; check blend and depth state first (that move changes the picture if the shaded draws blend). Also open:
+the shaded draw's vertex shader costs ~2.5 times the first one's for the same vertices, visible or not.
+Expected gain: at most 1.0 / 0.6 ms of GPU time a frame in these scenes with the second rule (0.3 / 0.1 with the
+first), less the cost of splitting the passes; more only if the vertex work of visible pieces shrinks too.
+
 ### Dispatch holds that end at once still pay for their private copies
 Status: Open
 Found: 2026-12-22, `work/scratch/hold3-play/stdout.log` ("Kyty dispatch hold 10s", "met by")
@@ -405,6 +422,16 @@ The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.3
 command-thread time a frame.
 
 ## Dropped
+
+### Crowd draws: skip the texture loops, or draw their depth first
+Status: Dropped (2026-12-22)
+Found: 2026-12-22, close-up recordings `rec-20261222-121106` and `-121127`: `vs:7cb55c88|ps:cf88ed5a`, 2.6 / 3.2 ms a
+frame. Nsight's hottest lines are two loops that handle one texture key at a time, which NVIDIA does not need.
+Why dropped: an experiment without both loops (no safety proof, so the ceiling) took the big draw from 2.87 to 2.75 ms
+and the frame from 27.1 to 26.8 and 31.7 to 31.5 ms (4 alternating pairs each, `work/scratch/wfp-a`, `wfp-b`). A depth
+pass first: the draw has 5.5 M triangles, ~1 ms to draw once more (0.2 ms per million, from its shadow draws), to save
+about as much hidden shading. The cost is the content: more triangles than shaded pixels (4.4 M left after clipping,
+4.2 M pixel shader runs).
 
 ### Build each hair piece once and use it for the shadow map and the picture
 Status: Dropped (2026-12-22)

@@ -198,6 +198,7 @@ Measuring frame time (all off by default, costless when unset):
 | `KYTY_GPU_TIMING=1` | GPU timestamps per submission (feeds the pace log's GPU columns) |
 | `KYTY_CP_SAMPLER=<µs>` | Samples the CP thread (copies its stack, unwinds later); writes `cp-sample-*.txt` (`KYTY_CP_SAMPLER_DIR`). `py -3 -I tools/cp_profile.py <the kyty_gpu.dll of that run> <files> [--focus NAME]` gives inclusive/self samples per function |
 | `KYTY_CP_GAP_STATS`, `KYTY_CP_COMMIT_STATS`, `KYTY_CP_PASS_STATS`, `KYTY_CP_OP_STATS`, `KYTY_GPU_OP_PROFILE` | Per-phase counters of the CP thread |
+| `KYTY_GPU_OP_DRAW_STATS=1` | With `KYTY_CAPTURE_GPU_OPS=1` or `KYTY_GPU_OP_PROFILE`: the GPU's counters of each draw in the `stat_*` columns of `gpuops-*.csv` (triangles in and after clipping, vertex and pixel shader runs, samples passed; Kyty 0037). Shows hidden or sub-pixel geometry |
 | `KYTY_TEXTURE_HEAP_STATS=1` | Texture heap counters every 2,000 binds (crowd/seat bindless heap) |
 | `tools/thread_sampler.cpp` | External sampler of the threads using 5 % of a core or more (built: `work/tools/thread_sampler.exe`): `thread_sampler mlb26.exe|pid:N <s> <ms> <out> [<samples.csv> <origin ns> [<stop event>]]` (the optional part: timestamped samples, used by the F12 capture); `tools/symbolize_cdb.py` names AnyPS5 frames |
 | `KYTY_FAULT_COST_LOG=<s>`, `KYTY_FAULT_MAP=1` | Page-fault and memory-protection cost per frame (on every 60 s by default), and which ranges and threads fault |
@@ -259,7 +260,10 @@ ReBAR on, no `VK_EXT_map_memory_placed`.
   did not structure); `KYTY_CFG_FALLBACK_LOG=1 KYTY_PROGRAM_CACHE=0` prints each such program and why, and
   `ASTROHYBRID_SHADER_DUMP=<hash,...> ASTROHYBRID_SHADER_DUMP_DIR=<dir>` (with `KYTY_PROGRAM_CACHE=0`) dumps
   its guest code. A GPU-bound shader needs Nsight's stall data first (MCP server `nsight`, `gpu_trace.*`): SPIR-V size alone
-  did not predict GPU time (FINDINGS "Dropped", table-mode reads).
+  did not predict GPU time (FINDINGS "Dropped", table-mode reads). **After every Nsight GPU Trace check the clock**
+  (`nvidia-smi --query-gpu=clocks.gr --format=csv` under load, ~1950 MHz here): a trace that terminates its program
+  can leave the GPU locked at the base clock (1410), which slows the game and every measurement. To release it,
+  launch a session (`mode` launch, `terminate_after_session` false), detach it and let the program end by itself.
 - Boot problems: the first `NotImplemented` or exception in the log names the library and function. Check
   `refs/mlb_pc/src/runtime_mlb.c` and `refs/fastball/runtime/mlb/services.c` for how the MLB engine expects that
   service to answer offline.

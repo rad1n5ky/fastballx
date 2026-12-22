@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -222,9 +223,27 @@ int Child(char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
-	if (argc != 3) {
-		std::printf("usage: kyty_replay <kyty_gpu.dll> <recording folder>\n");
+	if (argc != 3 && argc != 4) {
+		std::printf("usage: kyty_replay <kyty_gpu.dll> <recording folder> [<file of NAME=value lines>]\n");
 		return 2;
 	}
-	return std::getenv("KYTY_REPLAY_CHILD") != nullptr ? Child(argv) : Parent(argc, argv);
+	if (std::getenv("KYTY_REPLAY_CHILD") != nullptr) {
+		return Child(argv);
+	}
+	// The switches from a file, for launchers that take a program and nothing else (Nsight). The player
+	// process inherits them.
+	if (argc == 4) {
+		std::ifstream file(argv[3]);
+		if (!file) {
+			std::printf("kyty_replay: %s cannot be read\n", argv[3]);
+			return 2;
+		}
+		for (std::string line; std::getline(file, line);) {
+			const auto equals = line.find('=');
+			if (equals != std::string::npos && equals != 0) {
+				_putenv_s(line.substr(0, equals).c_str(), line.substr(equals + 1).c_str());
+			}
+		}
+	}
+	return Parent(3, argv);
 }
