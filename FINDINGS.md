@@ -389,6 +389,24 @@ command-thread time a frame.
 
 ## Dropped
 
+### Hair: build every piece before the draws, in memory of its own ("dispatch ahead")
+Status: Dropped (2026-12-22), slower in the scene it was for, and wrong hair on screen
+Found: 2026-12-22, F12 captures of crowds: hair (`cs:0x6aff9a78`) ~7 ms of a 38 ms frame, op-stamped. The game
+builds 50-70 pieces a frame one at a time in shared scratch, with a flush around each draw.
+Tried: a command buffer submitted before each recording built the pieces side by side in private memory; draws read
+those copies. Built with a verify mode and unit tests, never committed (`work/scratch/dropped-dispatch-ahead.patch`).
+Result, switched every 2 s in one session (`work/scratch/ahead-play2`, dugout replay held still): off 23.5-23.9 ms a
+frame, on 28.3-36.5 ms, slower in 5 of 5 slots between 90 and 118 s. A narrower wait after the early work was
+no cure (28.3-30.4 ms against 28.3-36.5 ms). `ahead-play1`: 22.4 -> 27.2 ms. Only the menu gained (GPU 9.44 -> 8.72 ms,
+~16 MB of hair a frame against 100-150 MB in the dugout), and it did not predict the match.
+Why: built side by side with no waits, the hair still took several ms of GPU time a frame, so its cost is mostly the
+shader's work and not the flushes. The estimate (2.5-3 ms saved) read op-stamped cost as idle time. Where the rest of
+the loss comes from (GPU idle also rose 0.55 -> 2.5 ms a frame) was not found; video memory was not full (4,972 of
+6,349 MiB).
+Wrong hair: verify found one piece (6.5 MB, `0x1388420000+0x641a40`) whose private copy was never written, again and
+again; the player saw exploded hair. Cause not found.
+If hair comes up again: make the shader itself cheaper (Nsight stall data first), not its order.
+
 ### Table-mode buffer reads: entry reloads and missing read-only declaration
 Status: Dropped (2026-12-16)
 Found: 2026-12-16, SPIR-V of fs 0xf75e82d8 (`tools/spvtool.cpp`, `work/scratch/prog-f75e82d8100e2987`)
