@@ -52,6 +52,19 @@ switch, so two runs); if little, turn it on in `play-full.cmd` so the next loss 
 the cached programs with pipeline statistics and look for the one with a ~14.7 KB binary.
 Expected gain: no frame time; removes the crash and the reason to run with slow settings.
 
+### Can Kyty detect the first CPU read of a GPU-written texture and copy it back on demand?
+Status: Open
+Found: 2026-12-21, `hybrid-run733-motion` and `hybrid-run735-motion`, Kyty patches 0023 and 0026,
+`tools/hybrid-env.cmd` and `TextureCache::WantsDownload`.
+Issue: The CPU saw an all-zero scalp map (0/23 valid guide roots). Explicit readback restored 23/23 and
+the player confirmed moving hair works. The 256×512 skin palette needed the same workaround. Matching
+512×512@95 by size and format schedules four 2 MiB images in run 735, even if only one is read.
+Proposed fix: Trace CPU reads of pages owned by GPU-written textures using the existing memory tracker.
+On first read, wait for the last writer, copy back in guest layout, then reuse until the next GPU write.
+Check shared pages, aliases and CPU overwrites. Measure stalls and bytes with both size overrides disabled.
+Expected gain: Catch other missing tables automatically and skip unused copies (up to 6 MiB for these
+four maps if only one is read). Compare face colour, moving hair, menu load and in-game frame times.
+
 ### Runner-on-base pitching: the GPU is the limit (17.8 ms a frame, 54 fps)
 Status: Open
 Found: 2026-12-15, player run profile `run-hybrid/profiles/run-20261215-204107`, 160-184 s (`docs/port-notes.md`,

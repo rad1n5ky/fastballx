@@ -1,0 +1,277 @@
+diff --git a/src/common/perfCapture.cpp b/src/common/perfCapture.cpp
+index e1d435ef..038dd447 100644
+--- a/src/common/perfCapture.cpp
++++ b/src/common/perfCapture.cpp
+@@ -48,6 +48,61 @@ bool EnvOn(const char* name) {
+ 	return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+ }
+ 
++#ifdef _WIN32
++// A guest read as a game thread would make it: a GPU-written page faults and Kyty reads it back.
++bool PeekGuest(uint64_t address, void* out, size_t size) {
++	__try {
++		std::memcpy(out, reinterpret_cast<const void*>(address), size);
++		return true;
++	} __except (EXCEPTION_EXECUTE_HANDLER) {
++		return false;
++	}
++}
++
++// KYTY_MEMORY_PEEK=<hex address>,<bytes>[,<seconds>] (diagnostic, off by default): from 30 s after
++// launch, every <seconds> (default 10) the guest bytes at the address are read as a game thread would
++// read them and printed as floats, 16 bytes a line ("MemoryPeek"). Shows what a GPU pass wrote (MLB:
++// the hair simulation's guide strands). Up to 4 KiB.
++void StartMemoryPeek() {
++	const char* value = std::getenv("KYTY_MEMORY_PEEK");
++	if (value == nullptr || value[0] == '\0') {
++		return;
++	}
++	char*          end      = nullptr;
++	const uint64_t address  = std::strtoull(value, &end, 16);
++	const uint64_t bytes    = end != nullptr && *end == ',' ? std::strtoull(end + 1, &end, 10) : 256u;
++	const uint64_t interval = end != nullptr && *end == ',' ? std::strtoull(end + 1, &end, 10) : 10u;
++	if (address == 0u) {
++		return;
++	}
++	const auto size = static_cast<size_t>(std::min<uint64_t>((bytes + 15u) & ~uint64_t {15}, 4096u));
++	std::thread([address, size, interval] {
++		std::this_thread::sleep_for(std::chrono::seconds(30));
++		std::vector<uint8_t> data(size);
++		for (uint32_t round = 0;; ++round) {
++			if (!PeekGuest(address, data.data(), size)) {
++				std::printf("MemoryPeek %u: 0x%012" PRIx64 " unreadable\n", round, address);
++			} else {
++				std::string text = "MemoryPeek " + std::to_string(round) + ":";
++				char        line[160];
++				for (size_t offset = 0; offset < size; offset += 16) {
++					float f[4];
++					std::memcpy(f, data.data() + offset, sizeof(f));
++					std::snprintf(line, sizeof(line), "\n  +%04zx: %12.5g %12.5g %12.5g %12.5g", offset, f[0], f[1],
++					              f[2], f[3]);
++					text += line;
++				}
++				std::printf("%s\n", text.c_str());
++			}
++			std::fflush(stdout);
++			std::this_thread::sleep_for(std::chrono::seconds(std::max<uint64_t>(interval, 1u)));
++		}
++	}).detach();
++}
++#else
++void StartMemoryPeek() {}
++#endif
++
+ // Run profile: the windows the thread sampler keeps (perfCapture.h). The game is the only writer:
+ // it fills slot count % capacity, then increments count; the sampler reads the slots it has not
+ // seen yet (tools/thread_sampler.cpp has the same layout).
+@@ -508,6 +563,7 @@ bool RunProfile() {
+ 
+ bool Configured() {
+ 	static const bool configured = [] {
++		StartMemoryPeek();
+ 		const bool run = RunProfile();
+ 		const bool key = EnvOn("KYTY_CAPTURE_KEY");
+ 		const auto at  = run ? 0.0 : Option("AT", 0);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 6b4d0ed0..c393c5fb 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -1017,6 +1017,17 @@ static bool AstroShaderDumpWanted(uint64_t shader_hash) {
+ 	return std::find(hashes.begin(), hashes.end(), shader_hash) != hashes.end();
+ }
+ 
++// ASTROHYBRID_GUEST_PATCH=<hex hash>@... (ShaderRecompiler.cpp): the patched program is never
++// loaded from or saved to the persistent program cache, so it is translated from its patched code
++// and the cache keeps the unpatched translation.
++static bool GuestPatchedProgram(uint64_t shader_hash) {
++	static const uint64_t patched = [] {
++		const char* value = std::getenv("ASTROHYBRID_GUEST_PATCH");
++		return value != nullptr && *value != '\0' ? std::strtoull(value, nullptr, 16) : uint64_t {0};
++	}();
++	return patched != 0 && patched == shader_hash;
++}
++
+ static void AstroShaderDump(const char* stage_name, uint64_t shader_hash,
+                             std::span<const uint32_t> code, const std::string& decoded_dump) {
+ 	if (!AstroShaderDumpWanted(shader_hash)) {
+@@ -2416,7 +2427,8 @@ struct PipelineCache::ProgramCache {
+ 	// Shader logging and the debug dumps describe a translation while it runs; they bypass the
+ 	// persistent cache.
+ 	[[nodiscard]] bool DiskEnabled(const ShaderRecompiler::CompileOptions& options) const {
+-		return disk != nullptr && !options.dump_ir && !Config::GraphicsDebugDumpEnabled();
++		return disk != nullptr && !options.dump_ir && !Config::GraphicsDebugDumpEnabled() &&
++		       !GuestPatchedProgram(options.shader_hash);
+ 	}
+ 
+ #if defined(_MSC_VER) && defined(_WIN64) && defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL == 0
+diff --git a/src/graphics/shader/recompiler/ShaderRecompiler.cpp b/src/graphics/shader/recompiler/ShaderRecompiler.cpp
+index 6a827f1f..ac62654c 100644
+--- a/src/graphics/shader/recompiler/ShaderRecompiler.cpp
++++ b/src/graphics/shader/recompiler/ShaderRecompiler.cpp
+@@ -795,6 +795,34 @@ static TranslateResult TranslateProgramImpl(std::span<const uint32_t> code,
+ 	// IMAGE_BVH*_INTERSECT_RAY is translated only when a BVH mode is on (KYTY_RT_SOFTWARE or
+ 	// KYTY_RT_STUB).
+ 	const bool decode_bvh = GetCodegenOptions().rt_software || GetCodegenOptions().rt_stub;
++	// ASTROHYBRID_GUEST_PATCH=<program hash>@<pc>=<word>[,<pc>=<word>...] (diagnostic, off by default;
++	// hex): replaces 32-bit words of one program's guest code at byte offsets <pc> before decoding, e.g.
++	// to turn a branch around one step of a shader off and see what that step does on screen. Not a
++	// KYTY_* name, so not part of the codegen fingerprint: the patched program bypasses the persistent
++	// program cache instead (pipelineCache.cpp, DiskEnabled) and every other program stays cached.
++	std::vector<uint32_t> patched_code;
++	if (const char* patch = std::getenv("ASTROHYBRID_GUEST_PATCH"); patch != nullptr && patch[0] != '\0') {
++		char*          end  = nullptr;
++		const uint64_t hash = std::strtoull(patch, &end, 16);
++		if (hash == options.shader_hash && end != nullptr && *end == '@') {
++			patched_code.assign(code.begin(), code.end());
++			const char* p = end + 1;
++			while (*p != '\0') {
++				const uint64_t pc = std::strtoull(p, &end, 16);
++				if (end == p || *end != '=') break;
++				p                   = end + 1;
++				const uint64_t word = std::strtoull(p, &end, 16);
++				if (end == p) break;
++				if ((pc & 3u) == 0u && pc / 4u < patched_code.size()) {
++					Log::WriteToConsoleAndLog(fmt::format("ASTROHYBRID_GUEST_PATCH: program {:016x} pc 0x{:x}: {:08x} -> {:08x}\n",
++					                                      hash, pc, patched_code[pc / 4u], static_cast<uint32_t>(word)));
++					patched_code[pc / 4u] = static_cast<uint32_t>(word);
++				}
++				p = *end == ',' ? end + 1 : end;
++			}
++			code = patched_code;
++		}
++	}
+ 	Decoder::Program decoded;
+ 	std::vector<uint32_t> joined_code;
+ 	if (!options.back_code.empty()) {
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+index 944e313c..d929a318 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+@@ -22,6 +22,7 @@
+ #include <functional>
+ #include <mutex>
+ #include <numeric>
++#include <map>
+ #include <set>
+ #include <string>
+ #include <tuple>
+@@ -835,6 +836,95 @@ static void LogZeroStrideFold(uint64_t shader_hash, uint32_t buffer, bool folded
+ 	             descriptor.Type(), given[0], given[1], given[2], given[3]);
+ }
+ 
++// KYTY_BUFFER_WATCH=<hex address> (diagnostic, off by default): one line per (program, buffer,
++// written) whose descriptor's range holds the address, with the descriptor's words. Finds the shaders
++// that write or read a guest buffer seen in another shader (MLB: which compute pass writes the hair
++// strand VS's guide buffer). First 128 lines.
++static void LogBufferWatch(const ResourcePlan& program, uint32_t buffer, const std::array<uint32_t, 8>& words) {
++	static const uint64_t watch = [] {
++		const char* value = std::getenv("KYTY_BUFFER_WATCH");
++		return value == nullptr ? uint64_t {0} : std::strtoull(value, nullptr, 16);
++	}();
++	if (watch == 0u) {
++		return;
++	}
++	ShaderBufferResource descriptor;
++	for (uint32_t i = 0; i < 4; ++i) {
++		descriptor.fields[i] = words[i];
++	}
++	const uint64_t base  = descriptor.Base48();
++	const uint64_t bytes = descriptor.Stride() != 0u
++	                           ? static_cast<uint64_t>(descriptor.Stride()) * descriptor.NumRecords()
++	                           : descriptor.NumRecords();
++	if (watch < base || watch >= base + bytes) {
++		return;
++	}
++	const bool written = program.info.buffers[buffer].written;
++	static std::mutex mutex;
++	static std::set<std::tuple<uint64_t, uint32_t, bool>> seen;
++	const std::lock_guard lock(mutex);
++	if (seen.size() >= 128u || !seen.emplace(program.shader_hash, buffer, written).second) {
++		return;
++	}
++	std::fprintf(stderr,
++	             "Kyty buffer watch 0x%012" PRIx64 ": program %016" PRIx64 " buffer %u %s, base 0x%012" PRIx64
++	             " stride %u records %u (%08x %08x %08x %08x)\n",
++	             watch, program.shader_hash, buffer, written ? "WRITTEN" : "read", base, descriptor.Stride(),
++	             descriptor.NumRecords(), words[0], words[1], words[2], words[3]);
++}
++
++// KYTY_ZERO_STRIDE_DUMP=1 with KYTY_ZERO_STRIDE_LOG=<program hash> (diagnostic): the guest bytes, at
++// preparation, of that program's small buffers (1 KiB or less), each time a buffer's bytes differ from
++// the last dump of it. First 48 dumps. Shows the constants a shader gets (MLB hair: deformer count and
++// data the strand VS reads under the helmet mask).
++static void DumpSmallBuffers(const ResourcePlan& program, const ResourceSnapshot& snapshot,
++                             const SrtRuntime& runtime) {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_ZERO_STRIDE_DUMP");
++		return value != nullptr && value[0] == '1';
++	}();
++	if (!enabled || ZeroStrideLogFilter() != program.shader_hash) {
++		return;
++	}
++	const auto reader = runtime.read_memory != nullptr ? runtime.read_memory : runtime.try_read_clean_backing;
++	if (reader == nullptr) {
++		return;
++	}
++	static std::mutex                                       mutex;
++	static std::map<uint32_t, std::vector<uint32_t>>        last;
++	static uint32_t                                         dumps = 0;
++	const std::lock_guard lock(mutex);
++	for (uint32_t i = 0; i < snapshot.buffers.size() && dumps < 48u; ++i) {
++		ShaderBufferResource descriptor;
++		for (uint32_t w = 0; w < 4; ++w) {
++			descriptor.fields[w] = snapshot.buffers[i].dwords[w];
++		}
++		const uint64_t bytes = descriptor.Stride() != 0u
++		                           ? static_cast<uint64_t>(descriptor.Stride()) * descriptor.NumRecords()
++		                           : descriptor.NumRecords();
++		if (descriptor.Base48() == 0u || bytes == 0u || bytes > 1024u) {
++			continue;
++		}
++		std::vector<uint32_t> words(static_cast<size_t>((bytes + 3u) / 4u));
++		if (!reader(runtime.userdata, descriptor.Base48(), words)) {
++			continue;
++		}
++		auto& previous = last[i];
++		if (previous == words) {
++			continue;
++		}
++		previous = words;
++		dumps++;
++		std::string text;
++		for (size_t w = 0; w < words.size(); ++w) {
++			text += fmt::format("{}{:08x}", w % 8u == 0u ? fmt::format("\n    +{:03x}:", w * 4u) : " ", words[w]);
++		}
++		std::fprintf(stderr, "Kyty buffer dump: program %016" PRIx64 " buffer %u base 0x%012" PRIx64 " (%" PRIu64
++		             " bytes):%s\n",
++		             program.shader_hash, i, descriptor.Base48(), bytes, text.c_str());
++	}
++}
++
+ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSnapshot& snapshot,
+                                         ResourceSpecialization& specialization, bool buffers_ready) {
+ 	if (!buffers_ready) {
+@@ -844,6 +934,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
+ 		std::vector<std::array<uint32_t, 8>> given;
+ 		for (uint32_t i = 0; i < program.info.buffers.size(); ++i) {
+ 			const auto words = snapshot.buffers[i].dwords;
++			LogBufferWatch(program, i, words);
+ 			if (!SpecializeBuffer(program.info.buffers[i], snapshot.buffers[i], specialization, i)) return false;
+ 			if (logging) {
+ 				LogZeroStrideFold(program.shader_hash, i, specialization.buffers.back().zero_stride_oob, words,
+@@ -1606,6 +1697,7 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
+ 			if (!evaluate(program.info.buffers[i].source, snapshot.buffers[i])) {
+ 				return false;
+ 			}
++			if (fuse_buffers) LogBufferWatch(program, i, snapshot.buffers[i].dwords);
+ 			if (fuse_buffers && !SpecializeBuffer(program.info.buffers[i], snapshot.buffers[i], specialization, i)) return false;
+ 		}
+ 		if (capture_reads) {
+@@ -1625,6 +1717,7 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
+ 			}
+ 		}
+ 	}
++	DumpSmallBuffers(program, snapshot, observed);
+ 	Phases::SubAdd(Phases::Sub::Buffers, phase_start);
+ 	phase_start = Phases::SubStart();
+ 	{

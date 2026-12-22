@@ -1,0 +1,159 @@
+diff --git a/src/graphics/presentation/renderDoc.cpp b/src/graphics/presentation/renderDoc.cpp
+index 98908d25..08b69f9d 100644
+--- a/src/graphics/presentation/renderDoc.cpp
++++ b/src/graphics/presentation/renderDoc.cpp
+@@ -8,9 +8,11 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstdio>
++#include <cstdlib>
+ #include <filesystem>
+ #include <renderdoc_app.h>
+ #include <string>
++#include <system_error>
+ 
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+ #ifndef NOMINMAX
+@@ -35,12 +37,39 @@ static RENDERDOC_API_1_6_0*        g_api             = nullptr;
+ static std::atomic<RenderDocState> g_state           = RenderDocState::Idle;
+ static uint32_t                    g_captured_flips  = 0;
+ static std::atomic_bool            g_unavailable_log = false;
++static std::atomic<uint32_t>       g_target_flips    = 2;
++
++// A capture needs this much free disk space. One of two flips in MLB The Show 26 took 1.1 GiB, most
++// of it the contents of the resources at the start, which a longer capture stores once too.
++static constexpr uint64_t MinFreeBytes = 4ull << 30u;
+ 
+ static void CaptureStatus(const char* message) {
+ 	std::printf("RenderDoc: %s\n", message);
+ 	std::fflush(stdout);
+ }
+ 
++static uint32_t BurstFlips() {
++	static const uint32_t flips = [] {
++		const char* value  = std::getenv("KYTY_RENDERDOC_FLIPS");
++		const auto  parsed = value != nullptr ? std::strtoul(value, nullptr, 10) : 0ul;
++		return parsed == 0 ? 10u : static_cast<uint32_t>(parsed < 2 ? 2 : (parsed > 60 ? 60 : parsed));
++	}();
++	return flips;
++}
++
++// No overlay shows the capture's state (BindRenderDocApi), so the player hears it: two high tones
++// when the file is written, a low one when the capture was refused or failed.
++static void CaptureTone([[maybe_unused]] bool good) {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	if (good) {
++		Beep(1200, 80);
++		Beep(1600, 80);
++	} else {
++		Beep(300, 300);
++	}
++#endif
++}
++
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+ 
+ static bool BindRenderDocApi(HMODULE module) {
+@@ -128,7 +157,7 @@ void RenderDocInit() {
+ 
+ #endif
+ 
+-void RenderDocRequestCapture() {
++void RenderDocRequestCapture(bool burst) {
+ 	if (g_api == nullptr) {
+ 		if (!g_unavailable_log.exchange(true)) {
+ 			CaptureStatus("capture requested, but RenderDoc is unavailable");
+@@ -136,9 +165,33 @@ void RenderDocRequestCapture() {
+ 		return;
+ 	}
+ 
++	const auto state = g_state.load(std::memory_order_acquire);
++	if (state == RenderDocState::Capturing) {
++		g_target_flips.store(1, std::memory_order_release);
++		CaptureStatus("capture ends at the next guest flip");
++		return;
++	}
++	if (state != RenderDocState::Idle) {
++		return;
++	}
++
++	std::error_code error;
++	const auto      space = std::filesystem::space(".", error);
++	if (!error && space.available < MinFreeBytes) {
++		std::printf("RenderDoc: capture refused, %.1f GiB free on the disk (needs %.0f)\n",
++		            static_cast<double>(space.available) / (1u << 30u),
++		            static_cast<double>(MinFreeBytes) / (1u << 30u));
++		std::fflush(stdout);
++		CaptureTone(false);
++		return;
++	}
++
++	const auto flips = burst ? BurstFlips() : 2u;
++	g_target_flips.store(flips, std::memory_order_release);
+ 	RenderDocState expected = RenderDocState::Idle;
+ 	if (g_state.compare_exchange_strong(expected, RenderDocState::Requested)) {
+-		CaptureStatus("capture requested");
++		std::printf("RenderDoc: capture requested, %u guest flips\n", flips);
++		std::fflush(stdout);
+ 	}
+ }
+ 
+@@ -158,6 +211,7 @@ static void StartCapture() {
+ 	if (g_api->IsFrameCapturing() == 0) {
+ 		g_state.store(RenderDocState::Idle, std::memory_order_release);
+ 		CaptureStatus("capture failed to start");
++		CaptureTone(false);
+ 		return;
+ 	}
+ 	g_captured_flips = 0;
+@@ -172,10 +226,11 @@ void RenderDocOnGuestFlip(RenderContext& renderer) {
+ 	}
+ 	if (state == RenderDocState::Capturing) {
+ 		// LOGF does not evaluate its arguments when printf output is Silent.
++		const auto target = g_target_flips.load(std::memory_order_acquire);
+ 		++g_captured_flips;
+-		std::printf("RenderDoc: captured guest flip %u/2\n", g_captured_flips);
++		std::printf("RenderDoc: captured guest flip %u/%u\n", g_captured_flips, target);
+ 		std::fflush(stdout);
+-		if (g_captured_flips < 2) {
++		if (g_captured_flips < target) {
+ 			return;
+ 		}
+ 	}
+@@ -194,6 +249,7 @@ void RenderDocOnGuestFlip(RenderContext& renderer) {
+ 		const auto ok = g_api->EndFrameCapture(nullptr, nullptr);
+ 		g_state.store(RenderDocState::Idle, std::memory_order_release);
+ 		CaptureStatus(ok != 0 ? "capture finished" : "capture failed");
++		CaptureTone(ok != 0);
+ 	}
+ }
+ 
+diff --git a/src/graphics/presentation/renderDoc.h b/src/graphics/presentation/renderDoc.h
+index 4294ce6c..e86a700e 100644
+--- a/src/graphics/presentation/renderDoc.h
++++ b/src/graphics/presentation/renderDoc.h
+@@ -6,7 +6,10 @@ namespace Libs::Graphics {
+ class RenderContext;
+ 
+ void RenderDocInit();
+-void RenderDocRequestCapture();
++// Starts a capture at the next guest flip: two flips (F1), or with `burst` (Shift+F1)
++// KYTY_RENDERDOC_FLIPS consecutive ones (default 10) in one file. A request during a capture ends
++// it at the next flip.
++void RenderDocRequestCapture(bool burst);
+ // Called by the presentation thread after releasing video-out locks.
+ void RenderDocOnGuestFlip(RenderContext& renderer);
+ 
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index 6201f493..dacd0b44 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -187,7 +187,7 @@ static void GameEventKeyboard(const EventKeyboard& key) {
+ 		switch (key.key_code) {
+ 			case SDLK_F1:
+ 				if (!key.repeat) {
+-					RenderDocRequestCapture();
++					RenderDocRequestCapture((key.mod & SDL_KMOD_SHIFT) != 0);
+ 				}
+ 				break;
+ 			case SDLK_F11:

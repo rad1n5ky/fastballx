@@ -117,6 +117,32 @@ no such partner cost one flag test. `KYTY_TEXTURE_HEAP_ALIASES=0` restores the o
 Event 277 (left) is reproduced within 4e-6. The mesh drawn with the right depth map has no spikes.
 Frame time with the fix is not measured.
 
+## 2026-12-21 – Full-game launcher, RTTS walkup GPU loss and experimental image readback
+
+The player confirmed that listing both local chunks (`APS5_PLAYGO_UNLISTED_CHUNKS=0,1`) reaches the
+full game and that the imported Switch RTTS and Franchise saves load. The player also confirmed hair
+motion with 0026. Keep `play-hybrid.cmd` unchanged for the short tutorial route. `play-full.cmd` uses
+the two chunks. (It also turned dispatch overlap off after the device loss; undone 2026-12-22, entry above.)
+Pass `renderdoc` to use the capture launcher with the same environment.
+
+**Open.** The player still sees spikes on the right sleeve and a black RTTS portrait alongside a
+normally coloured player. The palette readback logged all 524,288 bytes nonzero in this run. That
+alone does not establish what the portrait used. The crash after Batter walkup and Scorebar was
+a Vulkan device loss at tick 230151, with 341 unknown instruction pointers and no shader checkpoints.
+Logs and NVIDIA dump are in `work/scratch/rtts-crash-074017`. The failed queue submit is where the
+loss was reported. Its arguments do not identify the offending draw.
+
+`play-rtts-diagnostic.cmd` additionally enables GPU checkpoints, copies stream data at preparation
+instead of deferring it, and opts into Kyty 0027. For isolated comparisons set one of
+`KYTY_AUTO_IMAGE_READBACK=1`, `KYTY_STREAM_COPY_DEFER=0`, or `KYTY_DEVICE_FAULT_DIAGNOSTICS=1`
+before calling `play-full.cmd`. Preserve logs before another launch.
+
+0027 watches eligible GPU-owned colour images at submission. A guest read fault asks the command
+processor to download overlapping images and waits for publication before retry. Writes, retirement
+and renderer-internal faults can drop watches. Shared pages with protection disabled, partial owners,
+depth and compressed images are outside this experiment. Search stdout for `Image CPU read:`.
+Keep both proven eager overrides. The player will check the portrait, sleeves and match launch.
+
 ## 2026-12-21 – Restore guide motion by reading back the scalp map (Kyty 0026)
 
 Removed `hair_standard_geometry` from the game patch list. The hybrid executable again matches the

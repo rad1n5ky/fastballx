@@ -1,7 +1,10 @@
 @echo off
 rem MLB The Show 26 (hybrid) under RenderDoc. F1 in the game captures two guest flips into
-rem run-hybrid\_RenderDoc\kyty_<time>_frame<N>.rdc (Kyty's in-app capture, KYTY_RENDERDOC=1);
+rem run-hybrid\_RenderDoc\kyty_<time>_capture.rdc (Kyty's in-app capture, KYTY_RENDERDOC=1);
 rem open it in RenderDoc or with the renderdoc MCP server. Not for frame-rate numbers.
+rem Shift+F1 captures KYTY_RENDERDOC_FLIPS consecutive flips (10 unless set, 2 to 60) into one file, for
+rem a glitch that flickers; F1 again ends it early. Two high tones: file written. A low tone: refused
+rem (less than 4 GiB free on the disk) or failed; the reason is in logs\stdout.log.
 rem tools/make_run_hybrid.py copies this file into run-hybrid/.
 rem renderdoccmd.exe is looked for in %RENDERDOC_DIR%, Program Files, then %USERPROFILE%\tools\renderdoc-*.
 setlocal

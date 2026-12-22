@@ -1,0 +1,407 @@
+diff --git a/src/graphics/host_gpu/pageManager.h b/src/graphics/host_gpu/pageManager.h
+--- a/src/graphics/host_gpu/pageManager.h
++++ b/src/graphics/host_gpu/pageManager.h
+@@ -22,7 +22,8 @@
+ 	[[nodiscard]] uint64_t GetPageSize() const;
+ 
+ 	template <bool track>
+ 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);
++	void WatchImageReads(uint64_t vaddr, uint64_t size, bool watch);
+ 	template <bool track, bool is_read = false>
+ 	void UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask);
+ 
+diff --git a/src/graphics/host_gpu/pageManager.cpp b/src/graphics/host_gpu/pageManager.cpp
+--- a/src/graphics/host_gpu/pageManager.cpp
++++ b/src/graphics/host_gpu/pageManager.cpp
+@@ -315,10 +315,11 @@
+ 
+ 	struct PageState {
+ 		uint8_t write_watchers  : 7 = 0;
+ 		uint8_t access_watchers : 1 = 0;
+-
+-		[[nodiscard]] Common::VirtualMemory::Mode Perms() const noexcept {
+-			if (access_watchers != 0) {
++		uint8_t image_readers = 0; // multiple images may share a page with one buffer watch
++
++		[[nodiscard]] Common::VirtualMemory::Mode Perms() const noexcept {
++			if (access_watchers != 0 || image_readers != 0) {
+ 				return Common::VirtualMemory::Mode::NoAccess;
+ 			}
+ 			if (write_watchers != 0) {
+@@ -328,9 +329,15 @@
+ 		}
+ 
+-		template <int delta, bool is_read>
+-		uint32_t AddDelta(uint64_t address) {
+-			static_assert(delta >= -1 && delta <= 1);
+-			if constexpr (is_read) {
++		template <int delta, bool is_read, bool image = false>
++		uint32_t AddDelta(uint64_t address) {
++			static_assert(delta >= -1 && delta <= 1);
++			if constexpr (image) {
++				static_assert(is_read);
++				if (image_readers + delta < 0 || image_readers + delta > UINT8_MAX) {
++					Fatal("invalid image watch count at 0x%016" PRIx64, address);
++				}
++				return image_readers += delta;
++			} else if constexpr (is_read) {
+ 				if constexpr (delta == 1) {
+ 					if (access_watchers != 0) {
+ 						Fatal("read-watcher overflow at 0x%016" PRIx64, address);
+@@ -362,6 +369,6 @@
+ 		}
+ 	};
+-	static_assert(sizeof(PageState) == 1);
++	static_assert(sizeof(PageState) == 2);
+ 
+ 	// Locks, always taken in this order: host_lock, then lock.
+ 	//  - lock guards the watcher counts and `applied`. With deferral on it is never held across a
+@@ -550,7 +557,7 @@
+ 		for (const auto& region: region_storage) {
+ 			SpinGuard lock(region->lock);
+ 			for (auto& page: region->pages) {
+-				if (page.write_watchers != 0 || page.access_watchers != 0) {
++				if (page.write_watchers != 0 || page.access_watchers != 0 || page.image_readers != 0) {
+ 					FailFast("PageManager destroyed with live page state");
+ 				}
+ 			}
+@@ -1068,6 +1075,6 @@
+ 	}
+ 
+-	template <bool track, bool is_read, bool masked>
++	template <bool track, bool is_read, bool masked, bool image = false>
+ 	void UpdateRegionWatchers(Region& region, uint64_t base_addr, size_t first, size_t last,
+ 	                          const RegionBits* mask = nullptr) {
+ 		if constexpr (track && !is_read) {
+@@ -1119,6 +1126,6 @@
+ 	// whose protection this changes. With `runs` the host calls are collected for after `lock`
+ 	// (a full list falls back to calling here); without, they are made here, as always before.
+-	template <bool track, bool is_read, bool masked>
++	template <bool track, bool is_read, bool masked, bool image = false>
+ 	void UpdateCountsLocked(Region& region, uint64_t base_addr, size_t first, size_t last,
+ 	                        const RegionBits* mask, RunList* runs) {
+ 		auto      perms                 = ToMode(Desired(region, first));
+@@ -1101,7 +1108,7 @@
+ 		RunList   runs;
+ 		{
+ 			SpinGuard counts(region.lock);
+-			UpdateCountsLocked<track, is_read, masked>(region, base_addr, first, last, mask,
++			UpdateCountsLocked<track, is_read, masked, image>(region, base_addr, first, last, mask,
+ 			                                           mode == DeferMode::Off ? nullptr : &runs);
+ 			if constexpr (track && !is_read) {
+ 				if (region.pending_count != 0) [[unlikely]] {
+@@ -1143,7 +1150,7 @@
+ 			const bool update  = !masked || mask->Get(page_index);
+ 
+ 			const auto old_perms = ToMode(Desired(region, page_index));
+-			const auto new_count = update ? page.AddDelta<track ? 1 : -1, is_read>(address)
++			const auto new_count = update ? page.AddDelta<track ? 1 : -1, is_read, image>(address)
+ 			                              : page.AddDelta<0, is_read>(address);
+ 			const auto new_perms = ToMode(Desired(region, page_index));
+ 
+@@ -1172,6 +1179,6 @@
+ 	}
+ 
+-	template <bool track, bool is_read>
++	template <bool track, bool is_read, bool image = false>
+ 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
+ 		ValidateRange(vaddr, size);
+ 		const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
+@@ -1185,7 +1192,7 @@
+ 			}
+ 			const auto first = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE);
+ 			const auto last  = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+-			UpdateRegionWatchers<track, is_read, false>(*region, region_base, first, last);
++			UpdateRegionWatchers<track, is_read, false, image>(*region, region_base, first, last);
+ 			chunk_begin = chunk_end;
+ 		}
+ 	}
+@@ -1433,7 +1440,15 @@
+ 
+ template void PageManager::UpdatePageWatchers<true>(uint64_t, uint64_t);
+ template void PageManager::UpdatePageWatchers<false>(uint64_t, uint64_t);
+ 
++void PageManager::WatchImageReads(uint64_t vaddr, uint64_t size, bool watch) {
++	if (watch) {
++		m_impl->UpdatePageWatchers<true, true, true>(vaddr, size);
++	} else {
++		m_impl->UpdatePageWatchers<false, true, true>(vaddr, size);
++	}
++}
++
+ template <bool track, bool is_read>
+ void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask) {
+ 	if (base_addr % REGION_SIZE != 0 || base_addr >= ADDRESS_SIZE ||
+@@ -1477,8 +1492,9 @@
+ 			const auto last  = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+ 			for (auto index = first; index < last; index++) {
+ 				const auto& page = region->pages[index];
+-				result.access += page.access_watchers != 0 ? 1u : 0u;
+-				result.write += page.access_watchers == 0 && page.write_watchers != 0 ? 1u : 0u;
++				const bool access = page.access_watchers != 0 || page.image_readers != 0;
++				result.access += access ? 1u : 0u;
++				result.write += !access && page.write_watchers != 0 ? 1u : 0u;
+ 			}
+ 		}
+ 		chunk_begin = chunk_end;
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -232,7 +232,10 @@
+ 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+ 
+ 	void UnmapMemory(uint64_t address, uint64_t size);
+ 	void ProcessDownloadImages();
++	bool HasImageReadWatch(uint64_t address);
++	void ReadWatchedImages(uint64_t address);
++	void CancelImageReadPage(uint64_t address);
+ 	// Called once per completed guest flip. Alias lifetimes are measured in presented frames:
+ 	// a frame spans hundreds of scheduler ticks, so tick age alone treats every alias used
+ 	// earlier in the same frame as stale.
+@@ -669,6 +672,14 @@
+ 	// DccDecisionEffects (GPU thread).
+ 	uint64_t         m_dcc_decision_effects = 0;
++	// Optional on-demand colour readback. m_lock precedes m_image_read_mutex.
++	// Faulting threads only inspect the watch list before asking the CP for a copy.
++	bool m_auto_readback = false;
++	std::mutex m_image_read_mutex;
++	std::unordered_map<ImageId, GuestRange> m_image_reads;
++	bool WantsReadWatch(const ImageInfo& info) const;
++	void StopReadWatch(ImageId id);
++	void ArmReadWatch(ImageId id, Image& image);
+ 	bool             m_readback_linear_images = false;
+ 	bool             m_readback_tiled_images  = false;
+ 	// KYTY_READBACK_SIZES accepts comma-separated WxH or WxH@VkFormat (decimal).
+ 	// Restricting the format avoids downloading unrelated targets of the same size.
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -410,7 +410,11 @@
+ 	     AliasBytesEnabled() ? "ownership follows written bytes, owned bytes reach the buffer before "
+ 	                           "buffer reads and frees"
+ 	                         : "off (whole-image ownership)");
++	if (const auto* mode = std::getenv("KYTY_AUTO_IMAGE_READBACK"); mode && std::strcmp(mode, "1") == 0) {
++		m_auto_readback = true;
++		std::printf("Image CPU read: on-demand colour readback enabled\n");
++	}
+ 	// KYTY_READBACK_SIZES (textureCache.h): "256x512" or "256x512,64x64@95"; "0" off.
+ 	if (const auto* sizes = std::getenv("KYTY_READBACK_SIZES");
+ 	    sizes != nullptr && *sizes != '\0' && std::strcmp(sizes, "0") != 0) {
+ 		std::string text;
+@@ -1141,7 +1145,8 @@
+ 	InvalidateCleanImageProofs(image.live.address, image.live.size,
+ 	                           Coherence::Source::ImageUnregister);
+ 	NoteStructureChange(image);
++	StopReadWatch(id);
+ 	UntrackImage(id);
+ 	ImagePageTable::PageRange pages {};
+ 	if (!ImagePageTable::TryGetPageRange(image.live.address, image.live.size, pages)) {
+ 		EXIT("TextureCache: registered image is outside the guest address space\n");
+@@ -2001,8 +2006,110 @@
+ 	return false;
+ }
+ 
+-void TextureCache::TrackImageDownload(ImageId id, Image& image) {
+-	const auto& info = image.info;
+-	if (!info.data.Empty() && WantsDownload(info)) {
++bool TextureCache::WantsReadWatch(const ImageInfo& info) const {
++	return m_auto_readback && !info.IsDepth() && !info.HasStencil() && !info.IsBlock() &&
++	       !info.data.Empty() && !WantsDownload(info);
++}
++
++void TextureCache::ArmReadWatch(ImageId id, Image& image) {
++	if (!SafeToDownload(image) || image.exact_range_stale || image.depth_id) {
++		return;
++	}
++	const auto range = image.info.data;
++	std::scoped_lock lock {m_image_read_mutex};
++	if (m_image_reads.emplace(id, range).second) {
++		m_page_manager.WatchImageReads(range.address, range.size, true);
++	}
++}
++
++void TextureCache::StopReadWatch(ImageId id) {
++	if (!m_auto_readback) {
++		return;
++	}
++	std::scoped_lock lock {m_image_read_mutex};
++	if (auto it = m_image_reads.find(id); it != m_image_reads.end()) {
++		const auto range = it->second;
++		m_page_manager.WatchImageReads(range.address, range.size, false);
++		m_image_reads.erase(it);
++	}
++}
++
++bool TextureCache::HasImageReadWatch(uint64_t address) {
++	if (!m_auto_readback) {
++		return false;
++	}
++	const auto page = Common::AlignDown(address, TRACKER_PAGE_SIZE);
++	std::scoped_lock lock {m_image_read_mutex};
++	for (const auto& [id, range]: m_image_reads) {
++		if (range.address < page + TRACKER_PAGE_SIZE && range.End() > page) {
++			return true;
++		}
++	}
++	return false;
++}
++
++// Called at a command boundary. Multiple images can touch the same faulting page.
++// Retain protection until the priority worker publishes the guest-layout bytes.
++// A concurrent CPU write invalidates the watch and the pending writeback guard
++// keeps that write intact. Never wait for submission with either cache lock held.
++void TextureCache::ReadWatchedImages(uint64_t address) {
++	const auto page = Common::AlignDown(address, TRACKER_PAGE_SIZE);
++	std::vector<ImageId> hits;
++	{
++		std::scoped_lock lock {m_image_read_mutex};
++		for (const auto& [id, range]: m_image_reads) {
++			if (range.address < page + TRACKER_PAGE_SIZE && range.End() > page) {
++				hits.push_back(id);
++			}
++		}
++	}
++	bool copied = false;
++	{
++		std::scoped_lock lock {m_lock};
++		for (const auto id: hits) {
++			auto* image = m_slot_images.try_get(id);
++			if (image == nullptr || !image->registered || !image->IsGpuModified() ||
++			    image->exact_range_stale || !image->Overlaps(page, TRACKER_PAGE_SIZE) ||
++			    !m_scheduler.Active() || m_scheduler.Current().IsInvalid()) {
++				continue;
++			}
++			const bool ok = DownloadImageMemory(id);
++			copied |= ok;
++			const auto& info = image->info;
++			std::printf("Image CPU read: %ux%u format %u at 0x%" PRIx64 " (%" PRIu64
++			            " bytes) fault 0x%" PRIx64 " %s\n", info.extent.width, info.extent.height,
++			            static_cast<uint32_t>(info.pixel_format), info.data.address, info.data.size,
++			            address, ok ? "recorded" : "refused");
++		}
++	}
++	if (copied) {
++		const auto tick = m_scheduler.FlushObservable();
++		m_scheduler.Wait(tick);
++		m_scheduler.WaitPriorityOperations(tick);
++	}
++	for (const auto id: hits) {
++		StopReadWatch(id);
++	}
++}
++
++// A renderer-internal read cannot synchronously submit the recording it is
++// building or waiting on. Drop only the overlapping watches to allow its retry.
++void TextureCache::CancelImageReadPage(uint64_t address) {
++	const auto page = Common::AlignDown(address, TRACKER_PAGE_SIZE);
++	std::scoped_lock lock {m_image_read_mutex};
++	for (auto it = m_image_reads.begin(); it != m_image_reads.end();) {
++		const auto range = it->second;
++		if (range.address < page + TRACKER_PAGE_SIZE && range.End() > page) {
++			m_page_manager.WatchImageReads(range.address, range.size, false);
++			it = m_image_reads.erase(it);
++		} else {
++			++it;
++		}
++	}
++}
++
++void TextureCache::TrackImageDownload(ImageId id, Image& image) {
++	const auto& info = image.info;
++	if (!info.data.Empty() && (WantsDownload(info) || WantsReadWatch(info))) {
+ 		if (!image.IsGpuModified()) {
+ 			EXIT("TextureCache: cannot enroll a non-GPU-owned image for download\n");
+@@ -5262,7 +5369,7 @@
+ 		stop();
+ 	}
+ 	// TrackImageDownload's enrollment.
+-	if (WantsDownload(image.info) && !m_download_images.contains(id)) {
++	if ((WantsDownload(image.info) || WantsReadWatch(image.info)) && !m_download_images.contains(id)) {
+ 		stop();
+ 	}
+ 	const auto view = image.FindView(desc.view_info); // a new view stops
+@@ -6764,8 +6871,16 @@
+ 		return;
+ 	}
+ 	std::scoped_lock lock {m_lock};
+ 	const auto       images = FindImagesInRegion(address, size, true);
++	if (m_auto_readback) {
++		for (const auto id: images) {
++			const auto* image = m_slot_images.try_get(id);
++			if (image && image->Overlaps(address, size)) {
++				StopReadWatch(id);
++			}
++		}
++	}
+ 	// KYTY_IMAGE_EXACT_RANGE_INVALIDATE (after BryanKAdams/KytyPS5 18ec846): Sky Garden's compute
+ 	// passes write several tiled render-target surfaces as raw storage buffers, each exactly one
+ 	// image's range (e.g. 1920x1080 RGBA16F at 0x53ad00000, about three times a frame), in a heap
+ 	// whose other surfaces (2432x1368 at 0x53aa00000, other 1080p targets) cover the same bytes at
+@@ -7037,8 +7152,9 @@
+ void TextureCache::InvalidateCpuAliases(uint64_t address, uint64_t size) {
+ 	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+ 	const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+ 	for (const auto id: FindImagesInRegion(address, size, true)) {
++		StopReadWatch(id);
+ 		auto owner = m_slot_images.try_get(id);
+ 		if (owner == nullptr) {
+ 			continue;
+ 		}
+@@ -7799,16 +7915,20 @@
+ }
+ 
+ void TextureCache::ProcessDownloadImages() {
+-	if (!m_readback_linear_images && !m_readback_tiled_images && m_readback_sizes.empty()) {
+-		return;
+-	}
+-	std::scoped_lock lock {m_lock};
+-	for (const auto id: m_download_images) {
+-		const auto owner = m_slot_images.try_get(id);
+-		if (owner != nullptr && owner->registered && owner->IsGpuModified()) {
++	if (!m_auto_readback && !m_readback_linear_images && !m_readback_tiled_images && m_readback_sizes.empty()) {
++		return;
++	}
++	std::scoped_lock lock {m_lock};
++	for (const auto id: m_download_images) {
++		const auto owner = m_slot_images.try_get(id);
++		if (owner != nullptr && owner->registered && owner->IsGpuModified()) {
++			if (WantsReadWatch(owner->info)) {
++				ArmReadWatch(id, *owner);
++				continue;
++			}
+ 			const auto info   = owner->info;
+ 			const auto format = static_cast<uint32_t>(owner->backing.format);
+ 			const bool ok     = DownloadImageMemory(id);
+ 			// KYTY_READBACK_SIZES: one line per image (address) at its first write-back, and one when
+ 			// that write-back has landed (WriteBackImageBytes: how many of its bytes are nonzero).
+ 			if (!m_readback_sizes.empty() && m_readback_sizes_logged.insert(info.data.address).second) {
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -218,8 +218,8 @@
+ 			}
+ 		};
+ 		// KYTY_WRITE_FAULT_UNOWNED: a plain store to bytes the GPU does not own on a GPU-owned page
+ 		// is performed by the command processor (guest memory and the buffer) and the page keeps
+ 		// its owner and protection; nothing is released.
+-		if (m_buffer_cache.TryWriteFaultUnowned(fault_vaddr)) {
++		if (!m_texture_cache.HasImageReadWatch(fault_vaddr) && m_buffer_cache.TryWriteFaultUnowned(fault_vaddr)) {
+ 			lap(FaultCost::Part::Buffer);
+ 		} else {
+@@ -243,7 +243,15 @@
+ 			Profiler::CountFrameEvent(Profiler::FrameEvent::DeferredUnprotectNestedFaults);
+ 		}
+ 	} else {
+-		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
++		if (m_texture_cache.HasImageReadWatch(fault_vaddr)) {
++			if (GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation()) {
++				m_texture_cache.CancelImageReadPage(fault_vaddr);
++			} else {
++				GetGpu().SendCommandSync([this, fault_vaddr] { m_texture_cache.ReadWatchedImages(fault_vaddr); });
++			}
++		} else {
++			m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
++		}
+ 	}
+ 	const auto handler_ns  = FaultCost::NowNs() - start;
+ 	const bool found_dirty = access == PageFaultAccess::Write && MemoryTracker::TakeFaultFoundDirty();
