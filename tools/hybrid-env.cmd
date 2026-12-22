@@ -118,7 +118,8 @@ if not defined KYTY_READBACK_EAGER_WRITES set "KYTY_READBACK_EAGER_WRITES=1"
 if not defined KYTY_READBACK_EAGER_PAGES set "KYTY_READBACK_EAGER_PAGES=256"
 rem KYTY_DISPATCH_OVERLAP stays at Kyty's default (on). Astro Bot turned it off after GPU resets, but MLB
 rem runs about 4,000 small back-to-back dispatches of one shader a frame, and off puts a barrier between
-rem each. Set KYTY_DISPATCH_OVERLAP=0 if the GPU ever resets (device lost) in a match.
+rem each. Off also turns off KYTY_DISPATCH_GROUP. Do not turn it off against GPU resets: the RTTS device loss
+rem of 2026-12-21 happened with it on and with it off, in the same shader (docs/port-notes.md, 2026-12-22).
 rem Compute dispatches are prepared ahead on the draw-prep workers like draws: their program lookup (SRT
 rem materialization, permutation) leaves the command thread, under the same certificate as a draw's. Off in
 rem Kyty's preset because Astro Bot has ~270 dispatches a frame; MLB has ~1,500-3,500. Menu A/B

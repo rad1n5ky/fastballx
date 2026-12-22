@@ -25,6 +25,20 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### RTTS device loss: one shader hangs the GPU (not dispatch overlap)
+Status: Open
+Found: 2026-12-22, `work/scratch/rtts-crash-074017` (overlap on) and `work/scratch/rtts-crash-075923` (overlap off)
+Issue: a stability problem, listed here because the workaround for it cost ~5.5 ms of menu GPU a frame. Both losses
+have ~335 waves in the same ~14.7 KB of machine code, going round what looks like a loop, within a minute of
+`Batter walkup.`. GPU checkpoints were off both times, so the shader has no name. No loss in the logged sessions
+after 07:59, nearly all with overlap off and an unknown share with Kyty 0028: not proof that it is gone. Suspects,
+none proven: the shaders whose translation Kyty 0021 changed (`17052baf`, `f7c13e41`; the first timeout, 02:15, came
+19 minutes after its commit), or a loop fed by the stale texture-heap images that 0028 fixed.
+Proposed fix: measure what `KYTY_DEVICE_FAULT_DIAGNOSTICS=1` costs in the menu (`tools/menu_live_ab.sh` needs a live
+switch, so two runs); if little, turn it on in `play-full.cmd` so the next loss names its shader. Otherwise compile
+the cached programs with pipeline statistics and look for the one with a ~14.7 KB binary.
+Expected gain: no frame time; removes the crash and the reason to run with slow settings.
+
 ### Runner-on-base pitching: the GPU is the limit (17.8 ms a frame, 54 fps)
 Status: Open
 Found: 2026-12-15, player run profile `run-hybrid/profiles/run-20261215-204107`, 160-184 s (`docs/port-notes.md`,

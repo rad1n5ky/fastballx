@@ -2,6 +2,44 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-22 – The full-game launcher ran every compute dispatch alone: overlap back on, menu GPU 14.5 -> 9.1 ms
+
+The player's three F12 captures (demo cap-20261222-000243, slow scene -000325, RTTS -000442) all ran from
+`play-full.cmd`, which set `KYTY_DISPATCH_OVERLAP=0` since the RTTS device loss of 2026-12-21 07:40. Every capture
+before cap-20261221-075520 had it on. Off costs two systems: a compute barrier between nearly every pair of
+dispatches, and dispatch grouping as a whole (`renderCompute.cpp`: grouping needs overlap; no "Kyty dispatch group
+10s" line in any overlap-off session).
+
+| per frame (pass-stamped) | cap-20261221-015321, on | slow scene, off | RTTS, off |
+|---|---:|---:|---:|
+| GPU | 17.3 ms | 29.7 ms | 27.6 ms |
+| `segment.compute` | 4.1 ms | 13.0 ms | 13.6 ms |
+| `segment.emulator` | 2.7 ms | 3.8 ms | 3.9 ms |
+| barriers | 327 | 926 | 1,229 |
+
+These are different scenes, so the table shows where the time is, not the switch's own cost. Two signs that it is
+the switch: `cs:0x6aff9a78` (hair simulation) costs 27 µs a dispatch pass-stamped with overlap and 41-48 µs without,
+and without overlap its pass-stamped cost equals its op-stamped one (nothing left to overlap). RTTS suffers most: it
+has ~2,000 dispatches a frame against ~1,000 in the demo, many of them tiny (hair: 137 of ~17 workgroups).
+
+**Measured** in one process, menu, `play-hybrid.cmd`'s settings, the switch alternating every 8 s
+(`tools/menu_live_ab.sh`, `work/scratch/ovl-live-2`, 6 pairs, ~2,880 frames a side):
+
+| median per frame | off | on |
+|---|---:|---:|
+| GPU busy | 14.53 ms (14.37-14.60) | 9.08 ms (9.01-9.11) |
+| command thread | 14.55 ms | 14.25 ms |
+| frame | 16.69 ms | 16.68 ms (vsync) |
+
+Slow scene and RTTS not re-measured yet; they need player captures.
+
+**The switch did not prevent the device loss.** Windows logged GPU timeouts (nvlddmkm 153) on 2026-12-21 at 02:15,
+07:40 and 07:59. The 07:59 session logged `DispatchOverlap 10s (off)` from start to loss
+(`work/scratch/rtts-crash-075923`, dump size 46896 matches). Its 330 instruction pointers and the 341 of 07:40 are
+the same shader: one shift aligns 186 of them exactly. The span is ~14.7 KB of machine code, and both skip the
+same middle part (0x1800-0x2c00 from its start), as waves going round a loop would. Which shader it is: open
+(`FINDINGS.md`).
+
 ## 2026-12-21 – Torn right cuff: a texture table kept an old copy of the arm's depth map (Kyty 0028)
 
 **Fixed: checked offline against the capture, and the player confirmed the sleeve in the game.**
