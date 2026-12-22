@@ -99,6 +99,41 @@ Read 2026-12-10 (`crates/larp-gpu/src`: `heapfeed.rs`, `finals.rs`, `wcheap.rs`,
 None of this changes where the large gain comes from (Part B); it makes Part A cheaper per op and removes its
 riskiest piece (deciding per page whether CPU data is volatile).
 
+## What vodka (`refs/vodka`, the GTA 6 Xbox layer grown from larp) adds
+
+Read 2026-12-22 at e71f45a (GPL-3.0; source and docs read, nothing run). Its own numbers are quoted, not checked here.
+
+- **Deferred lists (`list/thin.rs`): right idea, wrong machine and engine for us.** The game's threads only write a
+  call's arguments down; other threads translate whole lists in 384-word chunks. `list/thin/adapt.rs` records what
+  testers saw: frames 12-24 % shorter where cores sit idle, worse and uneven where the game already fills them, so
+  vodka tries both ways live and keeps the faster. MLB records on one thread, hands a frame's ~54 submissions over in
+  one burst, and already uses ~7 busy threads on 6 cores. Our own attempts agree (`docs/parallel-commit.md`): a draw
+  made on a worker cost 10.7 µs against 5.3 µs. Untried: a worker that takes a whole submission and keeps its own
+  warm memos.
+- **Barriers only where the game puts them (`barriers.rs`): would cost us frame rate.** The dispatch hold
+  (Kyty 0030) gains because it runs cloth jobs across the game's partial flushes, which needs the hazard index
+  (~1.05 ms of CP a frame). Crowded scenes went from 32.6 to 28.3 ms with it.
+- **No tracking for memory the GPU owns (`regions.rs`, `wcheap.rs`): at most ~1-1.5 ms.** cap-20261221-075520 with
+  its own DLL (`tools/cp_union.py`): written bindings 3.3 % of CP samples, BDA write preparation 1.0 %, publication
+  checks ~0.25 %. That is ~4.6 %: ~1.1 ms of its 23.4 ms frame, ~1.3-1.6 ms scaled to a frame the CP limits. It
+  replaces an estimate of 13-14 % made from the December 15 shares. `SnapshotPendingBackingPublication` shows 21 % in
+  that profile, but that is draw execution under a name shared by identical-code folding (`CommitPublished` has the
+  same share). The real gain is lower: readbacks and lockstep reads still need to know what the GPU wrote. The capture
+  is GPU-limited and was taken before 0030, and no December 22 capture has its DLL any more, so a wide shot on the
+  current build has to confirm this before anything is built.
+- **Offline replay (`docs/cpu-replay.md`, `docs/gpu-replay.md`): the most useful idea, though not for its own speed.**
+  vodka replays one table decoder and one shader pass with the game closed, with alternating blocks and A/A noise.
+  For us it should be whole frames. Every gameplay comparison today needs the player and never shows the same scene
+  twice, and menu gains did not predict matches (hair ahead of the draws; the read mirror).
+  AnyPS5 at our pinned commit already has the parts: `FrameRecorder.cpp` stores driver calls, a memory snapshot and
+  the memory changes between calls, and `agc_frame_replay` plays them back without the game. It sits in AnyPS5's own
+  driver, which the hybrid does not use, so the recorder and player must be connected at Kyty's boundary
+  (`src/hybrid/kytyGpuBridge.cpp`). Open questions: Kyty keeps GPU-written images and buffers on the GPU, so the
+  snapshot must write them back first; the guest's fault handler and memory views must exist in the player; and the
+  replay has no game threads competing for cores. First check: one recorded wide shot, replayed, must match the live
+  capture's CP time per category (`cp-frames.csv`) and draw and dispatch counts, with an A/A spread small enough to
+  see 0.3 ms.
+
 ## Expected gain, and what it rests on
 
 Wide shot, release build: ops ~21 ms of the CP's 25. Share of op time in sync-free runs of 64 ops or more: 73 %

@@ -2,6 +2,27 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-22 – Frames recorded once play again with the game closed (Kyty 0034)
+
+`docs/frame-replay.md` has the design and the use. First recording: the menu, 8 frames, 343 submissions, 4.7 GB
+(`work/recordings/rec-20261222-090345`, live capture of the same run `work/scratch/fr-rec3`). It loads in 0.9 s, plays
+at ~55 frames/s for as long as asked, and shows the game's menu (`work/scratch/fr-play2/shot.png`).
+
+| Check | Result |
+|---|---|
+| Same work as live, per 10 s (live / replay) | draws committed 718,268 / 705,946; grouped dispatches 389,595 / 405,375 at 14.3 / 14.1 a batch; image dispatches 73,506 / 71,300; holds 2,371 / 2,352 |
+| Command thread, median ms a frame (live / replay) | draw commit 6.30 / 4.97, dispatch work 3.69 / 3.39, resolver 0.37 / 0.31, waits at the head 1.18 / 0.10 |
+| Same build, three runs | 10.07, 9.95, 10.18 ms of command processor a frame (spread 0.23) |
+| A known effect: `KYTY_IMAGE_SETS=0`, alternating, two runs a side | 10.17 -> 11.50 ms (+1.33; live in the menu, 2026-12-09: about +1.0 of draw commit) |
+| `KYTY_DISPATCH_HOLD=0` (menu, few characters) | 9.95 against 10.17 ms: inside the spread, no statement |
+
+So it is good for changes of about 0.3 ms and more, compared replay with replay. Absolute times are lower than live
+(no game threads beside the command thread). Not checked yet: a recording of a match. One wait times out (2 s) in the
+very first frame of each replay and never again; the queue waits for something from before the recording.
+
+What made the recorder usable: reading guest memory the game never touched makes Windows allocate it (7.7 GB, 5 s a
+look), so untouched chunks are found with `K32QueryWorkingSetEx` and skipped (0.43 s a look).
+
 ## 2026-12-22 – Scenes full of players: every character's cloth in the same GPU steps (Kyty 0030)
 
 **Fixed: 32.6 -> 28.3 ms and 50.7 -> 42.1 ms a frame in the player's crowded scenes; on in `hybrid-env.cmd`.**

@@ -15,6 +15,7 @@ run/ stays the working AnyPS5 layout and is only read. run-hybrid/ gets:
   tools/thread_sampler.exe         work/tools (built from tools/thread_sampler.cpp), for the F12 capture
                                    and the run profile
   play-hybrid.cmd                  copy of tools/play-hybrid.cmd when missing (the player's launcher)
+  play-record.cmd                  copy of tools/play-record.cmd (the full game, F10 records frames for replays)
   profile-hybrid.cmd               copy of tools/profile-hybrid.cmd (opt-in profiling launcher)
   profile-run.cmd                  copy of tools/profile-run.cmd (whole-run hitch profile, tools/run_report.py)
   renderdoc-hybrid.cmd             copy of tools/renderdoc-hybrid.cmd (the game under RenderDoc, F1 captures)
@@ -172,7 +173,7 @@ def main():
         copy(sampler, OUT / "tools" / "thread_sampler.exe")
     if not (OUT / "play-hybrid.cmd").exists():
         copy(ROOT / "tools" / "play-hybrid.cmd", OUT / "play-hybrid.cmd")
-    for name in ("play-full.cmd", "play-rtts-diagnostic.cmd", "renderdoc-full.cmd"):
+    for name in ("play-full.cmd", "play-record.cmd", "play-rtts-diagnostic.cmd", "renderdoc-full.cmd"):
         copy(ROOT / "tools" / name, OUT / name)
     copy(ROOT / "tools" / "profile-hybrid.cmd", OUT / "profile-hybrid.cmd")
     copy(ROOT / "tools" / "profile-run.cmd", OUT / "profile-run.cmd")

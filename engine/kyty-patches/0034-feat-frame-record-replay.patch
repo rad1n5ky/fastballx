@@ -1,0 +1,1791 @@
+diff --git a/src/graphics/guest_gpu/frameReplay.cpp b/src/graphics/guest_gpu/frameReplay.cpp
+new file mode 100644
+index 00000000..75843d00
+--- /dev/null
++++ b/src/graphics/guest_gpu/frameReplay.cpp
+@@ -0,0 +1,1205 @@
++#include "graphics/guest_gpu/frameReplay.h"
++
++#include "common/common.h"
++#include "graphics/guest_gpu/graphicsRun.h"
++#include "graphics/presentation/videoOut.h"
++#include "graphics/shader/shader.h"
++#include "kernel/memory.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <filesystem>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++#include <xxhash.h>
++
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <psapi.h>
++#include <winioctl.h>
++#endif
++
++namespace Libs::Graphics::FrameReplay {
++
++namespace Detail {
++std::atomic<uint32_t> g_engaged {0};
++} // namespace Detail
++
++#ifdef _WIN32
++
++namespace {
++
++namespace Memory = LibKernel::Memory;
++
++constexpr uint64_t PageBytes  = 4096;
++constexpr uint64_t ChunkBytes = 1024 * 1024; // one worker's piece of a region, and the zero map's unit
++constexpr char     Magic[16]  = "kyty-frames-1\n";
++
++enum class EventKind : uint32_t { Delta = 1, Submit, FrameEnd, CpuFlip, Shader };
++
++struct EventHeader {
++	EventKind kind;
++	uint32_t  queue; // Submit: 0 graphics, else the compute queue. Delta: 1 when the GPU had finished
++	uint64_t  a;     // Submit: address. CpuFlip: handle | index << 32. Shader: code address
++	uint64_t  b;     // Submit: dwords. CpuFlip: flip mode
++	uint64_t  c;     // CpuFlip: flip argument
++	uint64_t  bytes; // of the payload that follows
++};
++
++struct RunHeader {
++	uint64_t vaddr;
++	uint32_t bytes; // the payload is padded to 8 bytes
++	uint32_t flags;
++};
++// Every guest view of the page was write-protected: Kyty itself wrote it (a label, a readback).
++constexpr uint32_t RunByRenderer = 1;
++
++struct Region {
++	uint64_t vaddr;
++	uint64_t size;
++	uint64_t file_offset; // memory.bin
++	uint64_t foreign;     // outside Kyty's guest address space (the game executable's image)
++};
++
++struct ShaderRecord {
++	uint64_t address;
++	uint64_t user_data;
++	uint64_t input_semantics;
++	uint32_t type;
++	uint32_t num_input_semantics;
++	uint32_t code_size_bytes;
++	uint32_t scratch_size_dwords;
++};
++
++uint64_t NowNs() {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                 std::chrono::steady_clock::now().time_since_epoch())
++	                                 .count());
++}
++
++double EnvNumber(const char* name, double fallback) {
++	const auto* value = std::getenv(name);
++	return value == nullptr || value[0] == '\0' ? fallback : std::strtod(value, nullptr);
++}
++
++uint32_t WorkerCount() {
++	return std::clamp(std::thread::hardware_concurrency(), 2u, 8u);
++}
++
++// Runs task(i) for every i below count on a few threads.
++template <typename Task>
++void Parallel(uint64_t count, Task&& task) {
++	std::atomic<uint64_t>    next {0};
++	std::vector<std::thread> threads;
++	const auto               run = [&] {
++        for (uint64_t i = next.fetch_add(1); i < count; i = next.fetch_add(1)) {
++            task(i);
++        }
++	};
++	for (uint32_t i = 1; i < WorkerCount(); i++) {
++		threads.emplace_back(run);
++	}
++	run();
++	for (auto& thread: threads) {
++		thread.join();
++	}
++}
++
++const uint8_t* ReadView(const Region& region) {
++	return region.foreign != 0 ? reinterpret_cast<const uint8_t*>(region.vaddr)
++	                           : static_cast<const uint8_t*>(Memory::GuestBackingAlias(region.vaddr, region.size));
++}
++
++bool AllZero(const uint8_t* data, uint64_t bytes) {
++	return data[0] == 0 && std::memcmp(data, data + 1, bytes - 1) == 0;
++}
++
++class File {
++public:
++	File() = default;
++	~File() { Close(); }
++	KYTY_CLASS_NO_COPY(File);
++
++	bool Create(const std::string& path) {
++		m_handle = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
++		                       FILE_ATTRIBUTE_NORMAL, nullptr);
++		return m_handle != INVALID_HANDLE_VALUE;
++	}
++	bool Open(const std::string& path) {
++		m_handle = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
++		                       FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
++		return m_handle != INVALID_HANDLE_VALUE;
++	}
++	// Untouched parts take no space on the disk and read as zeros.
++	bool MakeSparse(uint64_t size) {
++		DWORD         returned = 0;
++		LARGE_INTEGER end {};
++		end.QuadPart = static_cast<LONGLONG>(size);
++		return DeviceIoControl(m_handle, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr) != 0 &&
++		       SetFilePointerEx(m_handle, end, nullptr, FILE_BEGIN) != 0 && SetEndOfFile(m_handle) != 0;
++	}
++	bool WriteAt(uint64_t offset, const void* data, uint64_t bytes) {
++		OVERLAPPED at {};
++		at.Offset     = static_cast<DWORD>(offset);
++		at.OffsetHigh = static_cast<DWORD>(offset >> 32u);
++		DWORD done    = 0;
++		return WriteFile(m_handle, data, static_cast<DWORD>(bytes), &done, &at) != 0 && done == bytes;
++	}
++	bool ReadAt(uint64_t offset, void* data, uint64_t bytes) {
++		OVERLAPPED at {};
++		at.Offset     = static_cast<DWORD>(offset);
++		at.OffsetHigh = static_cast<DWORD>(offset >> 32u);
++		DWORD done    = 0;
++		return ReadFile(m_handle, data, static_cast<DWORD>(bytes), &done, &at) != 0 && done == bytes;
++	}
++	void Close() {
++		if (m_handle != INVALID_HANDLE_VALUE) {
++			CloseHandle(m_handle);
++			m_handle = INVALID_HANDLE_VALUE;
++		}
++	}
++
++private:
++	HANDLE m_handle = INVALID_HANDLE_VALUE;
++};
++
++template <typename T>
++bool WriteList(std::FILE* file, const std::vector<T>& list) {
++	const uint64_t count = list.size();
++	return std::fwrite(&count, sizeof(count), 1, file) == 1 &&
++	       (count == 0 || std::fwrite(list.data(), sizeof(T), list.size(), file) == list.size());
++}
++
++template <typename T>
++bool ReadList(std::FILE* file, std::vector<T>& list) {
++	uint64_t count = 0;
++	if (std::fread(&count, sizeof(count), 1, file) != 1 || count > (uint64_t {1} << 32u) / sizeof(T)) {
++		return false;
++	}
++	list.resize(count);
++	return count == 0 || std::fread(list.data(), sizeof(T), list.size(), file) == list.size();
++}
++
++ShaderRecord MakeShaderRecord(uint64_t address, const ShaderMappedData& data) {
++	ShaderRecord record {};
++	record.address             = address;
++	record.user_data           = reinterpret_cast<uint64_t>(data.user_data);
++	record.input_semantics     = reinterpret_cast<uint64_t>(data.input_semantics);
++	record.type                = static_cast<uint32_t>(data.type);
++	record.num_input_semantics = data.num_input_semantics;
++	record.code_size_bytes     = data.code_size_bytes;
++	record.scratch_size_dwords = data.scratch_size_dwords;
++	return record;
++}
++
++void RegisterShader(const ShaderRecord& record) {
++	ShaderMappedData data;
++	data.type                = static_cast<Prospero::ShaderBinaryType>(record.type);
++	data.user_data           = reinterpret_cast<ShaderUserData*>(record.user_data);
++	data.input_semantics     = reinterpret_cast<ShaderSemantic*>(record.input_semantics);
++	data.num_input_semantics = record.num_input_semantics;
++	data.code_size_bytes     = record.code_size_bytes;
++	data.scratch_size_dwords = record.scratch_size_dwords;
++	ShaderMapUserData(record.address, data);
++}
++
++bool Readable(const MEMORY_BASIC_INFORMATION& info) {
++	constexpr DWORD Access = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
++	                         PAGE_EXECUTE_WRITECOPY;
++	return info.State == MEM_COMMIT && (info.Protect & Access) != 0 && (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
++}
++
++// ---- Recorder ----------------------------------------------------------------------------------
++
++enum class State { Off, Requested, Recording };
++
++struct PageBytesCopy {
++	std::array<uint8_t, PageBytes> data;
++};
++
++struct Recorder {
++	std::mutex                         mutex;
++	State                              state = State::Off;
++	std::string                        dir;
++	std::vector<Memory::ReplayBlock>   layout;
++	std::vector<Region>                regions;
++	std::vector<const uint8_t*>        views; // per region, never faults
++	std::vector<std::vector<uint64_t>> hashes; // per region and page
++	std::vector<uint8_t>               quiet;  // per chunk: never touched, not read (ChunkInUse)
++	File                               memory;
++	std::FILE*                         events = nullptr;
++	// The latest contents of the pages that changed since the snapshot, by memory.bin offset.
++	std::unordered_map<uint64_t, std::unique_ptr<PageBytesCopy>> latest;
++	uint32_t frames         = 0;
++	uint32_t frame_limit    = 0;
++	uint64_t last_submit_ns = 0;
++	uint64_t started_ns     = 0;
++	uint64_t scans = 0, scan_ns = 0, submits = 0, delta_bytes = 0, delta_pages = 0, renderer_pages = 0, not_idle = 0;
++	bool     failed         = false;
++	bool     layout_changed = false;
++};
++
++Recorder& GetRecorder() {
++	static Recorder recorder;
++	return recorder;
++}
++
++void WriteEvent(Recorder& r, EventHeader header, const void* payload = nullptr) {
++	r.failed |= std::fwrite(&header, sizeof(header), 1, r.events) != 1;
++	if (header.bytes != 0) {
++		r.failed |= std::fwrite(payload, 1, header.bytes, r.events) != header.bytes;
++	}
++}
++
++// Guest pages the GPU owns are unreadable for the game; reading them as the game would makes Kyty
++// write them back, so the snapshot holds what the GPU's buffers hold.
++void PublishGpuOwned(const Recorder& r) {
++	const auto start    = NowNs();
++	const auto limit_ns = static_cast<uint64_t>(EnvNumber("KYTY_FRAME_RECORD_PUBLISH_S", 20) * 1e9);
++	uint64_t   pages    = 0;
++	bool       complete = true;
++	for (const auto& block: r.layout) {
++		if (block.kind == Memory::ReplayBlock::Allocation || (block.protection & 3) == 0) {
++			continue;
++		}
++		for (auto address = block.vaddr; address < block.vaddr + block.size && complete;) {
++			MEMORY_BASIC_INFORMATION info {};
++			if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0) {
++				break;
++			}
++			const auto end = std::min<uint64_t>(block.vaddr + block.size,
++			                                    reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize);
++			if (info.State == MEM_COMMIT && info.Protect == PAGE_NOACCESS) {
++				for (; address < end; address += PageBytes) {
++					(void)*reinterpret_cast<const volatile uint8_t*>(address);
++					pages++;
++					if (NowNs() - start > limit_ns) {
++						complete = false;
++						break;
++					}
++				}
++			}
++			address = end;
++		}
++	}
++	std::printf("FrameRecord: %" PRIu64 " GPU-owned pages written back in %.1f s%s\n", pages,
++	            static_cast<double>(NowNs() - start) / 1e9, complete ? "" : " (stopped at KYTY_FRAME_RECORD_PUBLISH_S)");
++	std::fflush(stdout);
++}
++
++void AddForeign(std::vector<Region>& foreign, uint64_t begin, uint64_t end) {
++	begin &= ~(PageBytes - 1);
++	end = (end + PageBytes - 1) & ~(PageBytes - 1);
++	for (auto address = begin; address < end;) {
++		MEMORY_BASIC_INFORMATION info {};
++		if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0) {
++			return;
++		}
++		const auto stop = std::min<uint64_t>(end, reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize);
++		if (Readable(info)) {
++			foreign.push_back({address, stop - address, 0, 1});
++		}
++		address = stop;
++	}
++}
++
++// Guest memory (each backing byte once) and the memory outside it that shader registrations name.
++void BuildRegions(Recorder& r, const std::vector<ShaderRecord>& shaders) {
++	struct Backed {
++		uint64_t begin, end;
++	};
++	std::vector<Backed> covered;
++	for (const auto& block: r.layout) {
++		if (block.kind == Memory::ReplayBlock::Allocation) {
++			continue;
++		}
++		// Parts of the backing another view already covers are left out.
++		auto begin = block.offset;
++		while (begin < block.offset + block.size) {
++			auto end  = block.offset + block.size;
++			bool skip = false;
++			for (const auto& other: covered) {
++				if (begin >= other.begin && begin < other.end) {
++					begin = other.end;
++					skip  = true;
++					break;
++				}
++				if (other.begin > begin) {
++					end = std::min(end, other.begin);
++				}
++			}
++			if (skip) {
++				continue;
++			}
++			r.regions.push_back({block.vaddr + (begin - block.offset), end - begin, 0, 0});
++			covered.push_back({begin, end});
++			begin = end;
++		}
++	}
++	std::vector<Region> foreign;
++	const auto  image  = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
++	const auto* dos    = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
++	const auto* nt     = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + static_cast<uint64_t>(dos->e_lfanew));
++	const auto  image_end = image + nt->OptionalHeader.SizeOfImage;
++	AddForeign(foreign, image, image_end);
++	std::vector<Region> named;
++	const auto          name = [&](uint64_t address, uint64_t bytes) {
++        if (address == 0 || bytes == 0 || (address >= image && address < image_end) ||
++            Memory::GuestBackingAlias(address, 1) != nullptr) {
++            return;
++        }
++        AddForeign(named, address, address + bytes);
++	};
++	for (const auto& shader: shaders) {
++		name(shader.address, shader.code_size_bytes);
++		// The user data table and the lists it points at sit in the shader's own header.
++		name(shader.user_data, 4096);
++		name(shader.input_semantics, uint64_t {shader.num_input_semantics} * 4u);
++	}
++	std::sort(named.begin(), named.end(), [](const Region& a, const Region& b) { return a.vaddr < b.vaddr; });
++	for (const auto& part: named) {
++		if (!foreign.empty() && part.vaddr <= foreign.back().vaddr + foreign.back().size &&
++		    part.vaddr >= foreign.back().vaddr) {
++			foreign.back().size = std::max(foreign.back().size, part.vaddr + part.size - foreign.back().vaddr);
++		} else {
++			foreign.push_back(part);
++		}
++	}
++	r.regions.insert(r.regions.end(), foreign.begin(), foreign.end());
++	uint64_t offset = 0;
++	for (auto& region: r.regions) {
++		region.file_offset = offset;
++		offset += (region.size + ChunkBytes - 1) & ~(ChunkBytes - 1);
++		r.views.push_back(ReadView(region));
++		r.hashes.emplace_back((region.size + PageBytes - 1) / PageBytes);
++	}
++}
++
++struct Chunk {
++	uint32_t region;
++	uint64_t begin;
++	uint64_t end;
++};
++
++std::vector<Chunk> Chunks(const std::vector<Region>& regions) {
++	std::vector<Chunk> chunks;
++	for (uint32_t i = 0; i < regions.size(); i++) {
++		for (uint64_t at = 0; at < regions[i].size; at += ChunkBytes) {
++			chunks.push_back({i, at, std::min(regions[i].size, at + ChunkBytes)});
++		}
++	}
++	return chunks;
++}
++
++// The guest never touched a good part of the memory it mapped, and reading an untouched page makes
++// Windows allocate it: in MLB 7.7 GiB, which left the game no memory and made every look take seconds.
++// So a chunk no page of which is in the working set is only probed (one page in 16), and when those
++// are zero it stays unread ("quiet") until a page of it, other than those, is in the working set. A
++// view has its own page table entries, so every view the guest or Kyty can write through is asked.
++constexpr uint64_t ProbeStride = 16;
++
++bool ChunkInUse(const Recorder& r, const Chunk& chunk, bool probed) {
++	const auto pages = (chunk.end - chunk.begin) / PageBytes;
++	thread_local std::vector<PSAPI_WORKING_SET_EX_INFORMATION> query;
++	const auto any = [&](uint64_t base, bool skip_probes) {
++		query.assign(pages, {});
++		for (uint64_t i = 0; i < pages; i++) {
++			query[i].VirtualAddress = reinterpret_cast<void*>(base + i * PageBytes);
++		}
++		if (K32QueryWorkingSetEx(GetCurrentProcess(), query.data(),
++		                         static_cast<DWORD>(query.size() * sizeof(query[0]))) == 0) {
++			return true;
++		}
++		for (uint64_t i = 0; i < pages; i++) {
++			if (query[i].VirtualAttributes.Valid != 0 && !(skip_probes && i % ProbeStride == 0)) {
++				return true;
++			}
++		}
++		return false;
++	};
++	const auto& region = r.regions[chunk.region];
++	if (region.foreign != 0 || any(reinterpret_cast<uint64_t>(r.views[chunk.region]) + chunk.begin, probed) ||
++	    any(region.vaddr + chunk.begin, false)) {
++		return true;
++	}
++	const auto vaddr = region.vaddr + chunk.begin;
++	for (const auto& own: r.layout) {
++		if (own.kind != Memory::ReplayBlock::Direct || vaddr < own.vaddr || vaddr >= own.vaddr + own.size) {
++			continue;
++		}
++		const auto offset = own.offset + (vaddr - own.vaddr);
++		for (const auto& block: r.layout) {
++			if (block.kind == Memory::ReplayBlock::Direct && &block != &own && offset >= block.offset &&
++			    offset + (chunk.end - chunk.begin) <= block.offset + block.size &&
++			    any(block.vaddr + (offset - block.offset), false)) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++bool ProbesZero(const uint8_t* data, uint64_t bytes) {
++	for (uint64_t at = 0; at < bytes; at += ProbeStride * PageBytes) {
++		if (!AllZero(data + at, PageBytes)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++// Copies every page out before it hashes and writes it: other guest threads keep running.
++bool WriteSnapshot(Recorder& r, std::vector<uint8_t>& nonzero) {
++	const auto       chunks = Chunks(r.regions);
++	std::atomic_bool ok {true};
++	const auto       zero_hash = [] {
++        static const PageBytesCopy zeros {};
++        return XXH3_64bits(zeros.data.data(), PageBytes);
++	}();
++	nonzero.assign(chunks.size(), 0);
++	r.quiet.assign(chunks.size(), 0);
++	Parallel(chunks.size(), [&](uint64_t i) {
++		thread_local std::vector<uint8_t> buffer(ChunkBytes);
++		const auto&                       chunk = chunks[i];
++		const auto                        bytes = chunk.end - chunk.begin;
++		if (!ChunkInUse(r, chunk, false) && ProbesZero(r.views[chunk.region] + chunk.begin, bytes)) {
++			r.quiet[i] = 1;
++			for (uint64_t at = chunk.begin; at < chunk.end; at += PageBytes) {
++				r.hashes[chunk.region][at / PageBytes] = zero_hash;
++			}
++			return;
++		}
++		std::memcpy(buffer.data(), r.views[chunk.region] + chunk.begin, bytes);
++		for (uint64_t at = 0; at < bytes; at += PageBytes) {
++			r.hashes[chunk.region][(chunk.begin + at) / PageBytes] = XXH3_64bits(buffer.data() + at, PageBytes);
++		}
++		if (!AllZero(buffer.data(), bytes)) {
++			nonzero[i] = 1;
++			if (!r.memory.WriteAt(r.regions[chunk.region].file_offset + chunk.begin, buffer.data(), bytes)) {
++				ok = false;
++			}
++		}
++	});
++	return ok;
++}
++
++// The guest view the page was written through: one that is in the working set and writable now. Kyty
++// write-protects a page it holds on the GPU until the CPU writes it, so a protected view was not the
++// one. (Not VirtualQuery: it walks on to the end of the equal pages, milliseconds in these mappings.)
++uint64_t WrittenView(const Recorder& r, uint64_t vaddr, bool& by_renderer) {
++	const auto writable = [](uint64_t address) {
++		PSAPI_WORKING_SET_EX_INFORMATION info {};
++		info.VirtualAddress = reinterpret_cast<void*>(address);
++		return K32QueryWorkingSetEx(GetCurrentProcess(), &info, sizeof(info)) != 0 && info.VirtualAttributes.Valid != 0 &&
++		       (info.VirtualAttributes.Win32Protection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY)) != 0;
++	};
++	by_renderer = false;
++	if (writable(vaddr)) {
++		return vaddr;
++	}
++	const Memory::ReplayBlock* own = nullptr;
++	for (const auto& block: r.layout) {
++		if (block.kind == Memory::ReplayBlock::Direct && vaddr >= block.vaddr && vaddr < block.vaddr + block.size) {
++			own = &block;
++			break;
++		}
++	}
++	if (own != nullptr) {
++		const auto offset = own->offset + (vaddr - own->vaddr);
++		for (const auto& block: r.layout) {
++			if (block.kind == Memory::ReplayBlock::Direct && &block != own && offset >= block.offset &&
++			    offset < block.offset + block.size && writable(block.vaddr + (offset - block.offset))) {
++				return block.vaddr + (offset - block.offset);
++			}
++		}
++	}
++	by_renderer = true;
++	return vaddr;
++}
++
++struct ChangedPage {
++	uint32_t                       region;
++	uint64_t                       offset; // in the region
++	std::unique_ptr<PageBytesCopy> data;
++};
++
++void Scan(Recorder& r, bool idle) {
++	const auto               start  = NowNs();
++	const auto               chunks = Chunks(r.regions);
++	std::mutex               changed_mutex;
++	std::vector<ChangedPage> changed;
++	Parallel(chunks.size(), [&](uint64_t i) {
++		const auto& chunk  = chunks[i];
++		const auto* view   = r.views[chunk.region];
++		auto&       hashes = r.hashes[chunk.region];
++		if (r.quiet[i] != 0) {
++			if (!ChunkInUse(r, chunk, true)) {
++				return;
++			}
++			r.quiet[i] = 0;
++		}
++		for (uint64_t at = chunk.begin; at < chunk.end; at += PageBytes) {
++			if (XXH3_64bits(view + at, PageBytes) == hashes[at / PageBytes]) {
++				continue;
++			}
++			ChangedPage page {chunk.region, at, std::make_unique<PageBytesCopy>()};
++			std::memcpy(page.data->data.data(), view + at, PageBytes);
++			hashes[at / PageBytes] = XXH3_64bits(page.data->data.data(), PageBytes);
++			std::lock_guard lock(changed_mutex);
++			changed.push_back(std::move(page));
++		}
++	});
++	const auto found_ns = NowNs();
++	std::sort(changed.begin(), changed.end(), [](const ChangedPage& a, const ChangedPage& b) {
++		return a.region != b.region ? a.region < b.region : a.offset < b.offset;
++	});
++	std::vector<uint8_t> payload;
++	const auto           add = [&](uint64_t vaddr, uint32_t flags, const uint8_t* data, uint32_t bytes) {
++        const RunHeader run {vaddr, bytes, flags};
++        const auto      at = payload.size();
++        payload.resize(at + sizeof(run) + ((bytes + 7u) & ~7u));
++        std::memcpy(payload.data() + at, &run, sizeof(run));
++        std::memcpy(payload.data() + at + sizeof(run), data, bytes);
++	};
++	auto before = std::make_unique<PageBytesCopy>();
++	for (auto& page: changed) {
++		const auto& region = r.regions[page.region];
++		const auto  file   = region.file_offset + page.offset;
++		auto&       known  = r.latest[file];
++		if (known == nullptr) {
++			if (!r.memory.ReadAt(file, before->data.data(), PageBytes)) {
++				r.failed = true;
++				continue;
++			}
++		} else {
++			before->data = known->data;
++		}
++		bool       by_renderer = false;
++		const auto vaddr       = region.foreign != 0 ? region.vaddr + page.offset
++		                                             : WrittenView(r, region.vaddr + page.offset, by_renderer);
++		// Changed 8-byte words, joined over gaps of up to 32 unchanged bytes.
++		constexpr uint32_t Word = 8, Gap = 32;
++		const auto*        now  = page.data->data.data();
++		uint32_t           run_begin = UINT32_MAX, run_end = 0;
++		for (uint32_t at = 0; at < PageBytes; at += Word) {
++			if (std::memcmp(now + at, before->data.data() + at, Word) == 0) {
++				continue;
++			}
++			if (run_begin != UINT32_MAX && at - run_end > Gap) {
++				add(vaddr + run_begin, by_renderer ? RunByRenderer : 0u, now + run_begin, run_end - run_begin);
++				run_begin = UINT32_MAX;
++			}
++			if (run_begin == UINT32_MAX) {
++				run_begin = at;
++			}
++			run_end = at + Word;
++		}
++		if (run_begin != UINT32_MAX) {
++			add(vaddr + run_begin, by_renderer ? RunByRenderer : 0u, now + run_begin, run_end - run_begin);
++			r.delta_pages++;
++			r.renderer_pages += by_renderer ? 1 : 0;
++		}
++		known = std::move(page.data);
++	}
++	r.delta_bytes += payload.size();
++	r.scans++;
++	r.not_idle += idle ? 0 : 1;
++	WriteEvent(r, {EventKind::Delta, idle ? 1u : 0u, 0, 0, 0, payload.size()}, payload.data());
++	const auto taken = NowNs() - start;
++	r.scan_ns += taken;
++	MEMORYSTATUSEX memory {};
++	memory.dwLength = sizeof(memory);
++	GlobalMemoryStatusEx(&memory);
++	std::printf("FrameRecord: frame %u, look %" PRIu64 ": %.0f ms (find %.0f), %zu pages changed, %.1f GiB of RAM free\n",
++	            r.frames, r.scans, static_cast<double>(taken) / 1e6, static_cast<double>(found_ns - start) / 1e6, changed.size(),
++	            static_cast<double>(memory.ullAvailPhys) / (1u << 30u));
++	std::fflush(stdout);
++}
++
++std::string MakeDirectory() {
++	std::string base;
++	if (const auto* value = std::getenv("KYTY_FRAME_RECORD_DIR"); value != nullptr && value[0] != '\0') {
++		base = value;
++	} else {
++		char exe[MAX_PATH] {};
++		GetModuleFileNameA(nullptr, exe, MAX_PATH);
++		base = (std::filesystem::path(exe).parent_path() / "recordings").string();
++	}
++	char        name[64];
++	const auto  now = std::time(nullptr);
++	std::tm     local {};
++	localtime_s(&local, &now);
++	std::strftime(name, sizeof(name), "rec-%Y%m%d-%H%M%S", &local);
++	const auto      path = std::filesystem::path(base) / name;
++	std::error_code error;
++	std::filesystem::create_directories(path, error);
++	return error ? std::string() : path.string() + "\\";
++}
++
++bool WriteState(const Recorder& r, const std::vector<ShaderRecord>& shaders, const std::vector<uint8_t>& nonzero) {
++	std::FILE* file = std::fopen((r.dir + "state.bin").c_str(), "wb");
++	if (file == nullptr) {
++		return false;
++	}
++	bool ok = std::fwrite(Magic, sizeof(Magic), 1, file) == 1;
++	ok      = ok && WriteList(file, r.layout) && WriteList(file, r.regions) && WriteList(file, nonzero) &&
++	     WriteList(file, shaders) && WriteList(file, VideoOut::VideoOutReplayState());
++	ok = std::fclose(file) == 0 && ok;
++	std::FILE* foreign = std::fopen((r.dir + "foreign.txt").c_str(), "w");
++	if (foreign == nullptr) {
++		return false;
++	}
++	for (const auto& region: r.regions) {
++		if (region.foreign != 0) {
++			std::fprintf(foreign, "%" PRIx64 " %" PRIx64 "\n", region.vaddr, region.size);
++		}
++	}
++	return std::fclose(foreign) == 0 && ok;
++}
++
++void Fail(Recorder& r, const char* what) {
++	std::printf("FrameRecord: %s; no recording\n", what);
++	std::fflush(stdout);
++	if (r.events != nullptr) {
++		std::fclose(r.events);
++		r.events = nullptr;
++	}
++	r.memory.Close();
++	r.state = State::Off;
++	Detail::g_engaged.store(0, std::memory_order_relaxed);
++}
++
++void Start(Recorder& r, GuestGpu& gpu) {
++	::Beep(1200, 90);
++	r.started_ns = NowNs();
++	r.regions.clear();
++	r.views.clear();
++	r.hashes.clear();
++	r.latest.clear();
++	r.frames = 0;
++	r.scans = r.scan_ns = r.submits = r.delta_bytes = r.delta_pages = r.renderer_pages = r.not_idle = 0;
++	r.failed = r.layout_changed = false;
++	r.frame_limit = static_cast<uint32_t>(std::clamp(EnvNumber("KYTY_FRAME_RECORD_FRAMES", 8), 1.0, 1000.0));
++	r.dir         = MakeDirectory();
++	if (r.dir.empty()) {
++		return Fail(r, "the recording folder could not be created");
++	}
++	const bool idle = gpu.ReplayWaitIdle(200'000);
++	r.layout        = Memory::ReplayLayout();
++	PublishGpuOwned(r);
++	std::vector<ShaderRecord> shaders;
++	for (const auto& [address, data]: ShaderMapSnapshot()) {
++		shaders.push_back(MakeShaderRecord(address, data));
++	}
++	BuildRegions(r, shaders);
++	const auto total = r.regions.empty() ? 0 : r.regions.back().file_offset + r.regions.back().size;
++	uint64_t   free_bytes = 0;
++	if (GetDiskFreeSpaceExA(r.dir.c_str(), reinterpret_cast<ULARGE_INTEGER*>(&free_bytes), nullptr, nullptr) == 0 ||
++	    free_bytes < total + (uint64_t {4} << 30u)) {
++		return Fail(r, "less free disk space than the guest's memory and 4 GiB");
++	}
++	if (std::any_of(r.views.begin(), r.views.end(), [](const uint8_t* view) { return view == nullptr; })) {
++		return Fail(r, "a mapping has no backing view");
++	}
++	std::vector<uint8_t> nonzero;
++	if (!r.memory.Create(r.dir + "memory.bin") || !r.memory.MakeSparse((total + ChunkBytes - 1) & ~(ChunkBytes - 1)) ||
++	    !WriteSnapshot(r, nonzero) || !WriteState(r, shaders, nonzero)) {
++		return Fail(r, "the memory snapshot could not be written");
++	}
++	r.events = std::fopen((r.dir + "events.bin").c_str(), "wb");
++	if (r.events == nullptr) {
++		return Fail(r, "events.bin could not be created");
++	}
++	std::setvbuf(r.events, nullptr, _IOFBF, 1 << 20);
++	r.failed |= std::fwrite(Magic, sizeof(Magic), 1, r.events) != 1;
++	r.last_submit_ns = 0; // look again before the first submission
++	r.state          = State::Recording;
++	std::printf("FrameRecord: %s: %.1f GiB of guest memory (%.1f GiB not zero), %zu shaders, %u frames to record%s, "
++	            "snapshot %.1f s\n",
++	            r.dir.c_str(), static_cast<double>(total) / (1u << 30u),
++	            static_cast<double>(std::count(nonzero.begin(), nonzero.end(), uint8_t {1})) * ChunkBytes / (1u << 30u),
++	            shaders.size(), r.frame_limit, idle ? "" : " (the queues were not idle)",
++	            static_cast<double>(NowNs() - r.started_ns) / 1e9);
++	std::fflush(stdout);
++}
++
++bool SameLayout(const std::vector<Memory::ReplayBlock>& a, const std::vector<Memory::ReplayBlock>& b) {
++	return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const auto& x, const auto& y) {
++		       return x.kind == y.kind && x.vaddr == y.vaddr && x.offset == y.offset && x.size == y.size;
++	       });
++}
++
++void Finish(Recorder& r) {
++	r.failed |= std::fclose(r.events) != 0;
++	r.events = nullptr;
++	r.memory.Close();
++	r.state = State::Off;
++	r.latest.clear();
++	Detail::g_engaged.store(0, std::memory_order_relaxed);
++	char text[1024];
++	std::snprintf(text, sizeof(text),
++	              "frames %u, submissions %" PRIu64 ", looks %" PRIu64 " (%.0f ms each, %" PRIu64
++	              " with a queue still waiting), changed pages %" PRIu64 " (%" PRIu64 " by Kyty), %.1f MiB of changes, "
++	              "%.1f s in all%s%s\n",
++	              r.frames, r.submits, r.scans,
++	              r.scans != 0 ? static_cast<double>(r.scan_ns) / 1e6 / static_cast<double>(r.scans) : 0.0, r.not_idle,
++	              r.delta_pages, r.renderer_pages, static_cast<double>(r.delta_bytes) / (1u << 20u),
++	              static_cast<double>(NowNs() - r.started_ns) / 1e9,
++	              r.layout_changed ? "; MEMORY WAS MAPPED OR UNMAPPED MEANWHILE, not recorded" : "",
++	              r.failed ? "; A FILE WAS NOT WRITTEN COMPLETELY" : "");
++	if (std::FILE* info = std::fopen((r.dir + "info.txt").c_str(), "w"); info != nullptr) {
++		std::fputs(text, info);
++		std::fclose(info);
++	}
++	std::printf("FrameRecord: %s: %s", r.dir.c_str(), text);
++	std::fflush(stdout);
++	std::thread([] {
++		::Beep(800, 90);
++		::Beep(800, 90);
++	}).detach();
++}
++
++} // namespace
++
++bool Configured() {
++	static const bool configured = [] {
++		const bool on = EnvNumber("KYTY_FRAME_RECORD", 0) != 0;
++		const auto at = on ? EnvNumber("KYTY_FRAME_RECORD_AT", 0) : 0.0;
++		if (on) {
++			std::printf("FrameRecord: F10 records frames (KYTY_FRAME_RECORD)%s\n", at > 0 ? ", and once at KYTY_FRAME_RECORD_AT" : "");
++			std::fflush(stdout);
++		}
++		if (at > 0) {
++			std::thread([at] {
++				std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(at * 1000.0)));
++				Request("KYTY_FRAME_RECORD_AT");
++			}).detach();
++		}
++		return on;
++	}();
++	return configured;
++}
++
++void Request(const char* reason) {
++	auto&           r = GetRecorder();
++	std::lock_guard lock(r.mutex);
++	if (r.state != State::Off) {
++		return;
++	}
++	std::printf("FrameRecord: requested (%s)\n", reason);
++	std::fflush(stdout);
++	r.state = State::Requested;
++	Detail::g_engaged.store(1, std::memory_order_relaxed);
++}
++
++void OnSubmit(GuestGpu& gpu, uint32_t queue, std::span<const uint32_t> commands) {
++	auto&           r = GetRecorder();
++	std::lock_guard lock(r.mutex);
++	if (r.state != State::Recording) {
++		return;
++	}
++	// A burst of submissions was all written before its first one: look once.
++	static const auto burst_ns = static_cast<uint64_t>(EnvNumber("KYTY_FRAME_RECORD_BURST_US", 200) * 1e3);
++	if (r.last_submit_ns == 0 || NowNs() - r.last_submit_ns > burst_ns) {
++		const bool idle = gpu.ReplayWaitIdle(50'000);
++		Scan(r, idle);
++	}
++	WriteEvent(r, {EventKind::Submit, queue, reinterpret_cast<uint64_t>(commands.data()), commands.size(), 0, 0});
++	r.submits++;
++	r.last_submit_ns = NowNs();
++}
++
++void OnFrameEnd(GuestGpu& gpu) {
++	auto&           r = GetRecorder();
++	std::lock_guard lock(r.mutex);
++	if (r.state == State::Requested) {
++		Start(r, gpu);
++		return;
++	}
++	if (r.state != State::Recording) {
++		return;
++	}
++	WriteEvent(r, {EventKind::FrameEnd, 0, 0, 0, 0, 0});
++	r.layout_changed |= !SameLayout(r.layout, Memory::ReplayLayout());
++	r.frames++;
++	if (r.frames >= r.frame_limit || r.failed) {
++		Finish(r);
++	}
++}
++
++void OnCpuFlip(int handle, int index, int flip_mode, int64_t flip_arg) {
++	auto&           r = GetRecorder();
++	std::lock_guard lock(r.mutex);
++	if (r.state == State::Recording) {
++		WriteEvent(r, {EventKind::CpuFlip, 0,
++		               static_cast<uint32_t>(handle) | static_cast<uint64_t>(static_cast<uint32_t>(index)) << 32u,
++		               static_cast<uint64_t>(static_cast<int64_t>(flip_mode)), static_cast<uint64_t>(flip_arg), 0});
++	}
++}
++
++void OnShaderMap(uint64_t address) {
++	auto&           r = GetRecorder();
++	std::lock_guard lock(r.mutex);
++	if (r.state != State::Recording) {
++		return;
++	}
++	for (const auto& [code, data]: ShaderMapSnapshot()) {
++		if (code == address) {
++			const auto record = MakeShaderRecord(code, data);
++			WriteEvent(r, {EventKind::Shader, 0, address, 0, 0, sizeof(record)}, &record);
++			return;
++		}
++	}
++}
++
++// ---- Player ------------------------------------------------------------------------------------
++
++namespace {
++
++struct OriginalPage {
++	uint64_t      vaddr;
++	uint32_t      flags;
++	PageBytesCopy page;
++};
++
++struct ApplyStats {
++	uint64_t pages = 0;
++	uint64_t bytes = 0;
++};
++
++// Writes the bytes as the guest would (through its own view, so Kyty's page protection sees the
++// write), page by page and only where they differ.
++void Apply(uint64_t vaddr, const uint8_t* data, uint64_t bytes, uint32_t flags, ApplyStats& stats) {
++	while (bytes != 0) {
++		const auto  part  = std::min<uint64_t>(bytes, PageBytes - (vaddr & (PageBytes - 1)));
++		const auto* alias = static_cast<const uint8_t*>(Memory::GuestBackingAlias(vaddr, part));
++		const auto* now   = alias != nullptr ? alias : reinterpret_cast<const uint8_t*>(vaddr);
++		if (std::memcmp(now, data, part) != 0) {
++			if (alias != nullptr && (flags & RunByRenderer) != 0) {
++				(void)Memory::TryWriteBacking(vaddr, data, part);
++			} else {
++				std::memcpy(reinterpret_cast<void*>(vaddr), data, part);
++			}
++			stats.pages++;
++			stats.bytes += part;
++		}
++		vaddr += part;
++		data += part;
++		bytes -= part;
++	}
++}
++
++bool Fatal(const char* what) {
++	std::printf("FrameReplay: %s\n", what);
++	std::fflush(stdout);
++	return false;
++}
++
++bool LoadMemory(const std::string& dir, std::vector<ShaderRecord>& shaders, std::vector<Region>& missing) {
++	std::FILE* file = std::fopen((dir + "state.bin").c_str(), "rb");
++	if (file == nullptr) {
++		return Fatal("state.bin is missing");
++	}
++	std::vector<Memory::ReplayBlock> layout;
++	std::vector<Region>              regions;
++	std::vector<uint8_t>             nonzero, ports;
++	char                             magic[sizeof(Magic)] {};
++	const bool read = std::fread(magic, sizeof(magic), 1, file) == 1 && std::memcmp(magic, Magic, sizeof(magic)) == 0 &&
++	                  ReadList(file, layout) && ReadList(file, regions) && ReadList(file, nonzero) &&
++	                  ReadList(file, shaders) && ReadList(file, ports);
++	std::fclose(file);
++	if (!read) {
++		return Fatal("state.bin is not a recording of this format");
++	}
++	for (const auto& block: layout) {
++		if (!Memory::ReplayRestore(block)) {
++			std::printf("FrameReplay: mapping 0x%" PRIx64 " + 0x%" PRIx64 " (kind %u, offset 0x%" PRIx64 ") failed\n",
++			            block.vaddr, block.size, block.kind, block.offset);
++			return Fatal("the guest memory layout could not be restored");
++		}
++	}
++	File memory;
++	if (!memory.Open(dir + "memory.bin")) {
++		return Fatal("memory.bin is missing");
++	}
++	std::vector<uint8_t*> targets;
++	for (const auto& region: regions) {
++		if (region.foreign == 0) {
++			targets.push_back(const_cast<uint8_t*>(ReadView(region)));
++			if (targets.back() == nullptr) {
++				return Fatal("a restored mapping has no backing view");
++			}
++			continue;
++		}
++		// Committed per 64 KiB: the player reserved it in such pieces.
++		constexpr uint64_t Unit   = 0x10000;
++		bool               placed = true;
++		for (auto at = region.vaddr; at < region.vaddr + region.size && placed;) {
++			const auto end     = std::min(region.vaddr + region.size, (at & ~(Unit - 1)) + Unit);
++			auto*      address = reinterpret_cast<void*>(at);
++			placed = VirtualAlloc(address, end - at, MEM_COMMIT, PAGE_READWRITE) != nullptr ||
++			         VirtualAlloc(address, end - at, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != nullptr;
++			at     = end;
++		}
++		if (!placed) {
++			// Usually the executable's header, which nothing here reads.
++			std::printf("FrameReplay: 0x%" PRIx64 " + 0x%" PRIx64 " is taken and left out\n", region.vaddr, region.size);
++			missing.push_back({region.vaddr, region.size, 0, 1});
++		}
++		targets.push_back(placed ? reinterpret_cast<uint8_t*>(region.vaddr) : nullptr);
++	}
++	const auto chunks = Chunks(regions);
++	if (chunks.size() != nonzero.size()) {
++		return Fatal("state.bin is inconsistent");
++	}
++	std::atomic_bool ok {true};
++	Parallel(chunks.size(), [&](uint64_t i) {
++		const auto& chunk = chunks[i];
++		if (nonzero[i] != 0 && targets[chunk.region] != nullptr && !memory.ReadAt(regions[chunk.region].file_offset + chunk.begin,
++		                                      targets[chunk.region] + chunk.begin, chunk.end - chunk.begin)) {
++			ok = false;
++		}
++	});
++	if (!ok) {
++		return Fatal("memory.bin could not be read");
++	}
++	for (const auto& shader: shaders) {
++		RegisterShader(shader);
++	}
++	if (!VideoOut::VideoOutReplayRestore(ports)) {
++		return Fatal("the video output ports could not be restored (another Kyty version?)");
++	}
++	return true;
++}
++
++} // namespace
++
++int Play(GuestGpu& gpu, const char* directory) {
++	const auto                start = NowNs();
++	std::string               dir   = std::string(directory) + "\\";
++	std::vector<ShaderRecord> shaders;
++	std::vector<Region>       missing;
++	if (!LoadMemory(dir, shaders, missing)) {
++		return 1;
++	}
++	const auto left_out = [&missing](uint64_t address) {
++		return std::any_of(missing.begin(), missing.end(), [address](const Region& region) {
++			return address >= region.vaddr && address < region.vaddr + region.size;
++		});
++	};
++	std::vector<uint8_t> bytes;
++	{
++		std::error_code error;
++		const auto      size = std::filesystem::file_size(dir + "events.bin", error);
++		std::FILE*      file = error ? nullptr : std::fopen((dir + "events.bin").c_str(), "rb");
++		if (file == nullptr) {
++			Fatal("events.bin is missing");
++			return 1;
++		}
++		bytes.resize(size);
++		const bool read = std::fread(bytes.data(), 1, size, file) == size;
++		std::fclose(file);
++		if (!read || size < sizeof(Magic) || std::memcmp(bytes.data(), Magic, sizeof(Magic)) != 0) {
++			Fatal("events.bin is not a recording of this format");
++			return 1;
++		}
++	}
++	struct Event {
++		EventHeader    header;
++		const uint8_t* payload;
++	};
++	std::vector<Event> events;
++	uint32_t           frame_count = 0;
++	for (size_t at = sizeof(Magic); at + sizeof(EventHeader) <= bytes.size();) {
++		Event event {};
++		std::memcpy(&event.header, bytes.data() + at, sizeof(event.header));
++		at += sizeof(event.header);
++		event.payload = bytes.data() + at;
++		if (event.header.bytes > bytes.size() - at) {
++			break; // cut short
++		}
++		at += event.header.bytes;
++		frame_count += event.header.kind == EventKind::FrameEnd ? 1 : 0;
++		events.push_back(event);
++	}
++	while (!events.empty() && events.back().header.kind != EventKind::FrameEnd) {
++		events.pop_back();
++	}
++	if (frame_count == 0) {
++		Fatal("the recording holds no complete frame");
++		return 1;
++	}
++	// The first contents of every page the recording changes: written back before the frames repeat.
++	std::vector<OriginalPage>              originals;
++	std::unordered_map<uint64_t, uint32_t> seen;
++	const auto                             for_each_run = [&](const Event& event, auto&& visit) {
++        for (uint64_t at = 0; at < event.header.bytes;) {
++            RunHeader run {};
++            std::memcpy(&run, event.payload + at, sizeof(run));
++            if (missing.empty() || !left_out(run.vaddr)) {
++                visit(run, event.payload + at + sizeof(run));
++            }
++            at += sizeof(run) + ((run.bytes + 7u) & ~uint64_t {7});
++        }
++	};
++	for (const auto& event: events) {
++		if (event.header.kind != EventKind::Delta) {
++			continue;
++		}
++		for_each_run(event, [&](const RunHeader& run, const uint8_t*) {
++			const auto page = run.vaddr & ~(PageBytes - 1);
++			if (!seen.emplace(page, 0).second) {
++				return;
++			}
++			OriginalPage original {page, run.flags, {}};
++			const auto*  alias = Memory::GuestBackingAlias(page, PageBytes);
++			std::memcpy(original.page.data.data(), alias != nullptr ? alias : reinterpret_cast<const void*>(page), PageBytes);
++			originals.push_back(original);
++		});
++	}
++	const auto seconds   = EnvNumber("KYTY_REPLAY_SECONDS", 30);
++	const auto max_loops = static_cast<uint32_t>(EnvNumber("KYTY_REPLAY_LOOPS", 0));
++	std::FILE* csv       = nullptr;
++	if (const auto* path = std::getenv("KYTY_REPLAY_CSV"); path != nullptr && path[0] != '\0') {
++		csv = std::fopen(path, "w");
++		if (csv != nullptr) {
++			std::fputs("loop,frame,t_ms,cp_us,gpu_tail_us,write_us,pages,submits,timeouts\n", csv);
++		}
++	}
++	std::printf("FrameReplay: %s: %u frames, %zu events, %zu shaders, %zu changed pages; loaded in %.1f s\n", directory,
++	            frame_count, events.size(), shaders.size(), originals.size(),
++	            static_cast<double>(NowNs() - start) / 1e9);
++	std::fflush(stdout);
++
++	const auto begin = NowNs();
++	uint32_t   loop  = 0;
++	uint64_t   timeouts_total = 0;
++	for (;; loop++) {
++		if (max_loops != 0 ? loop >= max_loops : static_cast<double>(NowNs() - begin) / 1e9 >= seconds) {
++			break;
++		}
++		uint32_t   frame = 0, submits = 0, timeouts = 0;
++		uint64_t   cp_ns = 0, tail_ns = 0, write_ns = 0, burst_ns = 0;
++		ApplyStats stats;
++		// The command processor's time for a burst: from its first submission until nothing is left.
++		const auto settle = [&](uint32_t timeout_us) {
++			uint64_t idle_ns = 0;
++			if (!gpu.ReplayWaitIdle(timeout_us, &idle_ns)) {
++				timeouts++;
++			}
++			if (burst_ns != 0) {
++				cp_ns += idle_ns - burst_ns;
++				tail_ns += NowNs() - idle_ns;
++				burst_ns = 0;
++			}
++		};
++		if (loop != 0) {
++			settle(2'000'000);
++			ApplyStats reset;
++			for (const auto& original: originals) {
++				Apply(original.vaddr, original.page.data.data(), PageBytes, original.flags, reset);
++			}
++		}
++		for (const auto& event: events) {
++			const auto& header = event.header;
++			switch (header.kind) {
++				case EventKind::Delta: {
++					settle(header.queue != 0 ? 2'000'000 : 20'000);
++					const auto write_start = NowNs();
++					for_each_run(event, [&](const RunHeader& run, const uint8_t* data) {
++						Apply(run.vaddr, data, run.bytes, run.flags, stats);
++					});
++					write_ns += NowNs() - write_start;
++					break;
++				}
++				case EventKind::Submit: {
++					if (burst_ns == 0) {
++						burst_ns = NowNs();
++					}
++					const std::span<const uint32_t> commands {reinterpret_cast<const uint32_t*>(header.a), header.b};
++					if (header.queue == 0) {
++						gpu.Submit(commands, {});
++					} else {
++						gpu.SubmitCompute(header.queue, commands);
++					}
++					submits++;
++					break;
++				}
++				case EventKind::CpuFlip:
++					(void)VideoOut::VideoOutSubmitFlip(static_cast<int>(static_cast<uint32_t>(header.a)),
++					                                   static_cast<int>(static_cast<uint32_t>(header.a >> 32u)),
++					                                   static_cast<int>(static_cast<int64_t>(header.b)),
++					                                   static_cast<int64_t>(header.c));
++					break;
++				case EventKind::Shader: {
++					ShaderRecord record {};
++					std::memcpy(&record, event.payload, sizeof(record));
++					RegisterShader(record);
++					break;
++				}
++				case EventKind::FrameEnd:
++					settle(2'000'000);
++					gpu.Done();
++					if (csv != nullptr) {
++						std::fprintf(csv, "%u,%u,%.3f,%.1f,%.1f,%.1f,%" PRIu64 ",%u,%u\n", loop, frame,
++						             static_cast<double>(NowNs() - begin) / 1e6, static_cast<double>(cp_ns) / 1e3,
++						             static_cast<double>(tail_ns) / 1e3, static_cast<double>(write_ns) / 1e3, stats.pages,
++						             submits, timeouts);
++					}
++					frame++;
++					timeouts_total += timeouts;
++					cp_ns = tail_ns = write_ns = 0;
++					submits = timeouts = 0;
++					stats              = {};
++					break;
++			}
++		}
++		if (loop == 0) {
++			std::printf("FrameReplay: first pass done, %.1f s\n", static_cast<double>(NowNs() - begin) / 1e9);
++			std::fflush(stdout);
++		}
++	}
++	if (csv != nullptr) {
++		std::fclose(csv);
++	}
++	std::printf("FrameReplay: %u passes, %.1f frames/s, %" PRIu64 " waits timed out\n", loop,
++	            static_cast<double>(loop) * frame_count / (static_cast<double>(NowNs() - begin) / 1e9), timeouts_total);
++	std::fflush(stdout);
++	return 0;
++}
++
++#else
++
++bool Configured() {
++	return false;
++}
++void Request(const char*) {}
++void OnSubmit(GuestGpu&, uint32_t, std::span<const uint32_t>) {}
++void OnFrameEnd(GuestGpu&) {}
++void OnCpuFlip(int, int, int, int64_t) {}
++void OnShaderMap(uint64_t) {}
++int  Play(GuestGpu&, const char*) {
++    return 1;
++}
++
++#endif
++
++} // namespace Libs::Graphics::FrameReplay
+diff --git a/src/graphics/guest_gpu/frameReplay.h b/src/graphics/guest_gpu/frameReplay.h
+new file mode 100644
+index 00000000..b476b91f
+--- /dev/null
++++ b/src/graphics/guest_gpu/frameReplay.h
+@@ -0,0 +1,64 @@
++#ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_FRAMEREPLAY_H_
++#define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_FRAMEREPLAY_H_
++
++#include <atomic>
++#include <cstdint>
++#include <span>
++
++// Frame recording and replay (FastballX, diagnostic, off by default; docs/frame-replay.md).
++//
++// KYTY_FRAME_RECORD=1 arms it: F10 in the game window (or KYTY_FRAME_RECORD_AT=<s after launch>)
++// records the next KYTY_FRAME_RECORD_FRAMES (default 8) guest frames into
++// <KYTY_FRAME_RECORD_DIR, default <exe dir>/recordings>/rec-YYYYMMDD-HHMMSS/. The game stands still
++// for a few seconds at the start and about half a second a frame. One beep marks the start, two the
++// end. tools/kyty_replay.cpp plays the folder through any kyty_gpu.dll with the game closed.
++//
++// A recording starts at a frame boundary (sceAgcSuspendPoint), where the next graphics submission
++// resets the queue's registers. It holds
++//   state.bin    guest memory mappings, the shader table, the video output ports, the regions of memory.bin
++//   memory.bin   every mapped guest page at the start (a sparse file), plus the memory outside Kyty's
++//                address space the command processor may read (the game executable's image)
++//   events.bin   the calls in order: submissions, frame boundaries, CPU flips, shader registrations;
++//                before the first submission after a pause, the bytes that changed since the last
++//                look (a page's XXH3 finds it, the previous contents give the changed runs)
++//   foreign.txt  address ranges the player reserves before anything else can take them
++//   info.txt     for people
++//
++// Not recorded: images and buffers that only exist on the GPU (their pages hold what the guest last
++// saw), and memory mapped or unmapped while recording (reported in info.txt).
++namespace Libs::Graphics {
++
++class GuestGpu;
++
++namespace FrameReplay {
++
++namespace Detail {
++extern std::atomic<uint32_t> g_engaged;
++} // namespace Detail
++
++// A recording was requested or runs. One relaxed load.
++[[nodiscard]] inline bool Engaged() noexcept {
++	return Detail::g_engaged.load(std::memory_order_relaxed) != 0;
++}
++
++// KYTY_FRAME_RECORD=1 (evaluated once; also starts the KYTY_FRAME_RECORD_AT timer).
++[[nodiscard]] bool Configured();
++// Requests a recording at the next frame boundary (any thread).
++void Request(const char* reason);
++
++// Hooks, called only while Engaged().
++// Before a submission is admitted (submission order: the caller holds the submission mutex).
++void OnSubmit(GuestGpu& gpu, uint32_t queue, std::span<const uint32_t> commands);
++// A frame boundary (GuestGpu::Done), after it took effect.
++void OnFrameEnd(GuestGpu& gpu);
++void OnCpuFlip(int handle, int index, int flip_mode, int64_t flip_arg);
++void OnShaderMap(uint64_t address);
++
++// Plays a recording on the running renderer (the player's thread). KYTY_REPLAY_SECONDS (default 30)
++// or KYTY_REPLAY_LOOPS bounds it. Writes one row per frame to KYTY_REPLAY_CSV when set. 0: played.
++int Play(GuestGpu& gpu, const char* directory);
++
++} // namespace FrameReplay
++} // namespace Libs::Graphics
++
++#endif /* EMULATOR_INCLUDE_EMULATOR_GRAPHICS_FRAMEREPLAY_H_ */
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 546022bc..ff498ed9 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -19,6 +19,7 @@
+ #include "graphics/guest_gpu/command_processor/cpSequencer.h"
+ #include "graphics/guest_gpu/command_processor/cpVerify.h"
+ #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
++#include "graphics/guest_gpu/frameReplay.h"
+ #include "graphics/guest_gpu/gpuTimestampScale.h"
+ #include "graphics/guest_gpu/hardwareContext.h"
+ #include "graphics/guest_gpu/pm4.h"
+@@ -646,7 +647,10 @@ void GuestGpu::Submit(std::span<const uint32_t> draw_commands,
+ 		return;
+ 	}
+ 	GpuMutexLock lock(m_submission_mutex);
+-	Submission   submission;
++	if (FrameReplay::Engaged()) [[unlikely]] {
++		FrameReplay::OnSubmit(*this, 0, draw_commands);
++	}
++	Submission submission;
+ 	submission.type              = SubmissionType::Graphics;
+ 	submission.queue_id          = 0;
+ 	submission.commands          = draw_commands;
+@@ -662,6 +666,10 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
+ 
+ 	EXIT_NOT_IMPLEMENTED(queue < ComputeQueueBase || queue >= ComputeQueueBase + ComputeQueueCount);
+ 
++	if (FrameReplay::Engaged()) [[unlikely]] {
++		FrameReplay::OnSubmit(*this, queue, commands);
++	}
++
+ 	const auto compute_queue = queue - ComputeQueueBase;
+ 	Submission submission;
+ 	submission.type     = SubmissionType::Compute;
+@@ -700,6 +708,13 @@ static bool DoneBounded() {
+ }
+ 
+ void GuestGpu::Done() {
++	DoneNow();
++	if (FrameReplay::Engaged()) [[unlikely]] {
++		FrameReplay::OnFrameEnd(*this);
++	}
++}
++
++void GuestGpu::DoneNow() {
+ 	if (!DoneBounded()) {
+ 		GpuMutexLock lock(m_submission_mutex);
+ 		if (!IsGpuThread()) {
+@@ -1615,6 +1630,32 @@ void GuestGpu::WaitForIdle() {
+ 	}
+ }
+ 
++bool GuestGpu::ReplayWaitIdle(uint32_t timeout_us, uint64_t* cp_idle_ns) {
++	EXIT_IF(IsGpuThread());
++	bool       idle     = false;
++	const auto deadline = CpNowNs() + static_cast<uint64_t>(timeout_us) * 1000u;
++	{
++		Common::LockGuard lock(m_queue_mutex);
++		for (;;) {
++			idle = !m_processing && m_commands.empty() && m_submission_count == 0;
++			if (idle || (timeout_us != 0 && CpNowNs() >= deadline)) {
++				break;
++			}
++			m_idle.WaitFor(&m_queue_mutex, 500);
++		}
++	}
++	if (cp_idle_ns != nullptr) {
++		*cp_idle_ns = CpNowNs();
++	}
++	SendCommandSync([this] {
++		if (auto& scheduler = m_renderer.GetCommandScheduler(); scheduler.Active()) { // else no work ran yet
++			scheduler.Finish();
++			scheduler.DrainPriorityOperations();
++		}
++	});
++	return idle;
++}
++
+ /// Body of the GPU thread. Raises the thread's host priority on Windows, then takes queued commands
+ /// and submissions one at a time and runs them until the GPU is told to stop.
+ /// @param data the GuestGpu that owns the queues
+diff --git a/src/graphics/guest_gpu/graphicsRun.h b/src/graphics/guest_gpu/graphicsRun.h
+index f63d4e65..fd2908fe 100644
+--- a/src/graphics/guest_gpu/graphicsRun.h
++++ b/src/graphics/guest_gpu/graphicsRun.h
+@@ -43,6 +43,12 @@ public:
+ 	void              SubmitFlipPreparation(uint64_t request_id);
+ 	void              Done();
+ 	[[nodiscard]] int GetFrameNum() const;
++	// Frame recording and replay (frameReplay.h), not on the GPU thread: waits until the command
++	// processor consumed every admitted submission and the GPU finished it, label writes included.
++	// timeout_us 0: no limit. False on timeout (a queue waits for something the guest still has to
++	// write); the GPU has then finished the work recorded so far. cp_idle_ns: when the command
++	// processor had nothing left (steady clock).
++	bool ReplayWaitIdle(uint32_t timeout_us, uint64_t* cp_idle_ns = nullptr);
+ 
+ 	[[nodiscard]] static bool IsGpuThread() noexcept;
+ 	// KYTY_COMMIT_WORKERS=1: a commit worker thread answers IsGpuThread while it commits a phase's
+@@ -139,6 +145,7 @@ private:
+ 
+ 	void              Enqueue(Submission submission);
+ 	void              WaitForIdle();
++	void              DoneNow();
+ 	void              ProcessCommands();
+ 	[[nodiscard]] bool HasPendingCommands() const noexcept {
+ 		return m_pending_commands.load(std::memory_order_acquire) != 0;
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 8665131f..93e266fb 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -21,6 +21,7 @@
+ #include "common/stringUtils.h"
+ #include "common/threads.h"
+ #include "common/timer.h"
++#include "graphics/guest_gpu/frameReplay.h"
+ #include "graphics/guest_gpu/gpu_defs.h"
+ #include "graphics/guest_gpu/graphicsRun.h"
+ #include "graphics/guest_gpu/tile.h"
+@@ -2044,9 +2045,73 @@ KYTY_SYSV_ABI int VideoOutUnregisterBuffers(int handle, int set_index) {
+ 	return OK;
+ }
+ 
++namespace {
++struct ReplayPort {
++	int32_t                                                              handle;
++	int32_t                                                              bus;
++	int32_t                                                              flip_rate;
++	uint32_t                                                             reserved;
++	uint64_t                                                             output_mode;
++	std::array<VideoOutBuffer, VIDEO_OUT_BUFFER_NUM_MAX>                 buffers;
++	std::array<BufferAttributeGroup, VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX> groups;
++};
++static_assert(std::is_trivially_copyable_v<ReplayPort>);
++} // namespace
++
++std::vector<uint8_t> VideoOutReplayState() {
++	std::vector<uint8_t> state;
++	for (int handle = 1; handle < VideoOutDriver::Impl::VIDEO_OUT_NUM_MAX; handle++) {
++		if (!DriverState().IsOpened(handle)) {
++			continue;
++		}
++		auto* config = DriverState().Get(handle);
++		if (config == nullptr) {
++			continue;
++		}
++		Common::LockGuard lock(config->mutex);
++		ReplayPort        port {};
++		port.handle      = handle;
++		port.bus         = config->bus;
++		port.flip_rate   = config->flip_rate;
++		port.output_mode = config->output_mode;
++		port.buffers     = config->buffers;
++		port.groups      = config->groups;
++		const auto at    = state.size();
++		state.resize(at + sizeof(port));
++		std::memcpy(state.data() + at, &port, sizeof(port));
++	}
++	return state;
++}
++
++bool VideoOutReplayRestore(std::span<const uint8_t> state) {
++	if (state.size() % sizeof(ReplayPort) != 0) {
++		return false;
++	}
++	for (size_t at = 0; at < state.size(); at += sizeof(ReplayPort)) {
++		ReplayPort port {};
++		std::memcpy(&port, state.data() + at, sizeof(port));
++		if (DriverState().Open(port.bus, 0) != port.handle) {
++			return false;
++		}
++		auto* config = DriverState().Get(port.handle);
++		if (config == nullptr) {
++			return false;
++		}
++		Common::LockGuard lock(config->mutex);
++		config->flip_rate   = port.flip_rate;
++		config->output_mode = port.output_mode;
++		config->buffers     = port.buffers;
++		config->groups      = port.groups;
++	}
++	return true;
++}
++
+ KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64_t flip_arg) {
+ 	PRINT_NAME();
+ 
++	if (Graphics::FrameReplay::Engaged()) [[unlikely]] {
++		Graphics::FrameReplay::OnCpuFlip(handle, index, flip_mode, flip_arg);
++	}
+ 	uint64_t   request_id    = 0;
+ 	const auto latency_frame = Graphics::LowLatency::BeginCpuFlip();
+ 	const int  result        = ReserveFlipRequest(DriverState(), handle, index, flip_mode, flip_arg,
+diff --git a/src/graphics/presentation/videoOut.h b/src/graphics/presentation/videoOut.h
+index 22d2c4a0..6f61ff43 100644
+--- a/src/graphics/presentation/videoOut.h
++++ b/src/graphics/presentation/videoOut.h
+@@ -8,6 +8,8 @@
+ #include "kernel/eventQueue.h"
+ 
+ #include <memory>
++#include <span>
++#include <vector>
+ 
+ namespace Libs::Graphics {
+ class CommandBuffer;
+@@ -52,6 +54,11 @@ private:
+                                            Graphics::Presenter& presenter);
+ void                          VideoOutShutdown();
+ 
++// Frame recording (guest_gpu/frameReplay.h): the open ports with their registered buffers as opaque
++// bytes, and the same ports opened again by the player. False when the bytes are of another build.
++[[nodiscard]] std::vector<uint8_t> VideoOutReplayState();
++[[nodiscard]] bool                 VideoOutReplayRestore(std::span<const uint8_t> state);
++
+ [[nodiscard]] const char* FrameLimitLabel();
+ bool CycleFrameLimit();
+ bool ToggleFixedPhysicsStep();
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index dacd0b44..531ccf04 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -11,6 +11,7 @@
+ #include "common/systemInfo.h"
+ #include "common/threads.h"
+ #include "common/timer.h"
++#include "graphics/guest_gpu/frameReplay.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+@@ -535,6 +536,15 @@ void WindowContext::ProcessEvent(double time_s) {
+ 					Controller::CycleKeyboardPlayer();
+ 				}
+ 				return;
++			case SDLK_F10:
++				// Frame recording (KYTY_FRAME_RECORD=1, guest_gpu/frameReplay.h).
++				if (!FrameReplay::Configured()) {
++					break;
++				}
++				if (pressed) {
++					FrameReplay::Request("F10");
++				}
++				return;
+ 			case SDLK_F12:
+ 				// Performance capture (KYTY_CAPTURE_KEY=1, common/perfCapture.h): start / end early.
+ 				if (!PerfCapture::Configured()) {
+@@ -815,6 +825,7 @@ void WindowContext::ProcessEvent(double time_s) {
+ void WindowContext::Run() {
+ 	Common::Timer timer;
+ 	timer.Start();
++	(void)FrameReplay::Configured(); // starts the KYTY_FRAME_RECORD_AT timer
+ 
+ 	loop.event     = {};
+ 	loop.need_exit = false;
+diff --git a/src/graphics/shader/shader.cpp b/src/graphics/shader/shader.cpp
+index e90e4778..e5ddd2ae 100644
+--- a/src/graphics/shader/shader.cpp
++++ b/src/graphics/shader/shader.cpp
+@@ -129,6 +129,18 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
+ 	g_shader_map_generation.fetch_add(1, std::memory_order_release);
+ }
+ 
++std::vector<std::pair<uint64_t, ShaderMappedData>> ShaderMapSnapshot() {
++	std::scoped_lock                                   lock(g_shader_map_mutex);
++	std::vector<std::pair<uint64_t, ShaderMappedData>> entries;
++	if (g_shader_map != nullptr) {
++		entries.reserve(g_shader_map->size());
++		for (const auto& [addr, entry]: *g_shader_map) {
++			entries.emplace_back(addr, static_cast<const ShaderMappedData&>(entry));
++		}
++	}
++	return entries;
++}
++
+ void ShaderUnmapCode(uint64_t addr, uint64_t size) {
+ 	if (!RegisteredShaderCodeEnabled() || size == 0 || g_shader_map == nullptr) return;
+ 	std::scoped_lock lock(g_shader_map_mutex);
+diff --git a/src/graphics/shader/shader.h b/src/graphics/shader/shader.h
+index 7b701835..959bccb2 100644
+--- a/src/graphics/shader/shader.h
++++ b/src/graphics/shader/shader.h
+@@ -14,6 +14,7 @@
+ #include <string>
+ #include <string_view>
+ #include <type_traits>
++#include <utility>
+ #include <vector>
+ 
+ namespace Libs::Graphics {
+@@ -423,6 +424,8 @@ struct ShaderMappedData {
+ 
+ void ShaderInit();
+ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
++// Every registered shader (frame recording, guest_gpu/frameReplay.h).
++[[nodiscard]] std::vector<std::pair<uint64_t, ShaderMappedData>> ShaderMapSnapshot();
+ void ShaderUnmapCode(uint64_t addr, uint64_t size);
+ // Changes after every shader map update (draw-prep certificates compare it).
+ [[nodiscard]] uint64_t ShaderMapGeneration();
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 0cb7927d..353fb60c 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -18,6 +18,7 @@
+ #include "common/emulatorConfig.h"
+ #include "common/guestLoad.h"
+ #include "common/hostException.h"
++#include "graphics/guest_gpu/frameReplay.h"
+ #include "graphics/host_gpu/faultCost.h"
+ #include "graphics/host_gpu/pageManager.h"
+ #include "common/logging/log.h"
+@@ -981,6 +982,25 @@ extern "C" KYTY_GPU_EXPORT const KytyGpuApi* KytyGpuGetApi(uint32_t abi_version)
+ 	return (abi_version >> 16u) == KYTY_GPU_ABI_VERSION_MAJOR ? &g_api : nullptr;
+ }
+ 
++namespace Libs::Graphics {
++GuestGpu* ReplayGuestGpu(); // libs/agc.cpp
++} // namespace Libs::Graphics
++
++// Plays a frame recording (graphics/guest_gpu/frameReplay.h) in a process without the game:
++// tools/kyty_replay.cpp of FastballX. The host only has to donate the guest address ranges. The
++// renderer keeps running afterwards; the caller ends the process.
++extern "C" KYTY_GPU_EXPORT int KytyGpuReplay(const KytyGpuHostCallbacks* host, const char* directory) {
++	int result = ApiInit(host);
++	if (result == KYTY_GPU_OK) {
++		result = ApiStartGraphics();
++	}
++	auto* gpu = result == KYTY_GPU_OK ? Libs::Graphics::ReplayGuestGpu() : nullptr;
++	if (gpu == nullptr || directory == nullptr) {
++		return result != KYTY_GPU_OK ? result : KYTY_GPU_E_STATE;
++	}
++	return Libs::Graphics::FrameReplay::Play(*gpu, directory);
++}
++
+ static int ResolvePadAudioController(bool prefer_ps5) {
+ 	int controller = Libs::Controller::GetActiveControllerId();
+ 	if (controller > 0) {
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index f97dd642..4dbae20f 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -5364,6 +5364,77 @@ int KYTY_SYSV_ABI KernelMemoryPoolGetBlockStats(KernelMemoryPoolBlockStats* outp
+ 	return OK;
+ }
+ 
++std::vector<ReplayBlock> ReplayLayout() {
++	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
++	std::vector<ReplayBlock>              blocks;
++	{
++		Common::LockGuard lock(g_physical_memory->GetMutex());
++		for (const auto& [start, block]: g_physical_memory->GetPhysicalBlocks()) {
++			ReplayBlock out;
++			out.kind        = ReplayBlock::Allocation;
++			out.memory_type = block.memory_type;
++			out.offset      = block.start_addr;
++			out.size        = block.size;
++			blocks.push_back(out);
++		}
++		for (const auto& mapping: g_physical_memory->GetMappings()) {
++			ReplayBlock out;
++			out.kind        = ReplayBlock::Direct;
++			out.protection  = mapping.prot;
++			out.memory_type = mapping.memory_type;
++			out.vaddr       = mapping.map_vaddr;
++			out.offset      = mapping.start_addr;
++			out.size        = mapping.map_size;
++			std::memcpy(out.name, mapping.name, sizeof(out.name));
++			blocks.push_back(out);
++		}
++	}
++	Common::LockGuard lock(g_flexible_memory->GetMutex());
++	for (const auto& mapping: g_flexible_memory->GetBlocks()) {
++		ReplayBlock out;
++		out.kind       = ReplayBlock::Flexible;
++		out.protection = mapping.prot;
++		out.vaddr      = mapping.map_vaddr;
++		out.offset     = mapping.backing_offset;
++		out.size       = mapping.map_size;
++		std::memcpy(out.name, mapping.name, sizeof(out.name));
++		blocks.push_back(out);
++	}
++	return blocks;
++}
++
++bool ReplayRestore(const ReplayBlock& block) {
++	constexpr int MapFixed = 0x10;
++	switch (block.kind) {
++		case ReplayBlock::Allocation: {
++			std::vector<PhysicalMemory::AllocatedBlock> present;
++			if (g_physical_memory->GetAllocatedSpan(block.offset, block.size, &present)) {
++				return true; // the driver's own memory, allocated when the renderer started
++			}
++			int64_t offset = -1;
++			return KernelAllocateDirectMemory(static_cast<int64_t>(block.offset),
++			                                  static_cast<int64_t>(block.offset + block.size), block.size, 0,
++			                                  block.memory_type, &offset) == OK &&
++			       static_cast<uint64_t>(offset) == block.offset;
++		}
++		case ReplayBlock::Direct: {
++			if (GuestBackingAlias(block.vaddr, block.size) != nullptr) {
++				return true;
++			}
++			void* address = reinterpret_cast<void*>(block.vaddr);
++			return KernelMapNamedDirectMemory(&address, block.size, block.protection, MapFixed,
++			                                  static_cast<int64_t>(block.offset), 0, block.name) == OK &&
++			       reinterpret_cast<uint64_t>(address) == block.vaddr;
++		}
++		case ReplayBlock::Flexible: {
++			void* address = reinterpret_cast<void*>(block.vaddr);
++			return KernelMapNamedFlexibleMemory(&address, block.size, block.protection, MapFixed, block.name) == OK &&
++			       reinterpret_cast<uint64_t>(address) == block.vaddr;
++		}
++		default: return false;
++	}
++}
++
+ DebugStats GetDebugStats() {
+ 	DebugStats stats;
+ 	stats.direct_total       = PhysicalMemory::Size();
+diff --git a/src/kernel/memory.h b/src/kernel/memory.h
+index f8e810d4..9e0e8efc 100644
+--- a/src/kernel/memory.h
++++ b/src/kernel/memory.h
+@@ -5,6 +5,8 @@
+ #include "common/common.h"
+ #include "common/virtualMemory.h"
+ 
++#include <vector>
++
+ namespace Libs::Graphics {
+ class RenderContext;
+ enum class PageFaultAccess;
+@@ -37,6 +39,22 @@ struct DebugStats {
+ };
+ [[nodiscard]] DebugStats GetDebugStats();
+ 
++// Frame recording (graphics/guest_gpu/frameReplay.h): the direct-memory allocations and every
++// mapping, and one of them made again by the player. Any thread, once the subsystem is initialized.
++struct ReplayBlock {
++	enum Kind : uint32_t { Allocation, Direct, Flexible };
++	uint32_t kind        = Allocation;
++	int32_t  protection  = 0;
++	int32_t  memory_type = 0;
++	uint32_t reserved    = 0;
++	uint64_t vaddr       = 0; // 0 for an allocation
++	uint64_t offset      = 0; // in the backing store
++	uint64_t size        = 0;
++	char     name[32] {};
++};
++[[nodiscard]] std::vector<ReplayBlock> ReplayLayout();
++[[nodiscard]] bool                     ReplayRestore(const ReplayBlock& block);
++
+ struct Lifecycle {
+ 	static constexpr const char* name       = "Memory";
+ 	static constexpr auto        initialize = Libs::LibKernel::Memory::Initialize;
+diff --git a/src/libs/agc.cpp b/src/libs/agc.cpp
+index f1c30e83..3fc0e03a 100644
+--- a/src/libs/agc.cpp
++++ b/src/libs/agc.cpp
+@@ -9,6 +9,7 @@
+ #include "common/stringUtils.h"
+ #include "common/virtualMemory.h"
+ #include "graphics/guest_gpu/command_processor/commandProcessor.h"
++#include "graphics/guest_gpu/frameReplay.h"
+ #include "graphics/guest_gpu/gpu_defs.h"
+ #include "graphics/guest_gpu/graphicsRun.h"
+ #include "graphics/guest_gpu/hardwareContext.h"
+@@ -53,6 +54,11 @@ namespace Libs::Graphics {
+ 
+ static RenderContext* g_renderer = nullptr;
+ 
++// The player of a frame recording (hybrid/kytyGpuBridge.cpp).
++GuestGpu* ReplayGuestGpu() {
++	return g_renderer != nullptr ? &g_renderer->GetGpu() : nullptr;
++}
++
+ namespace Gen5Driver {
+ 
+ static constexpr uint64_t DriverDmemBase = 0x0fe0000000ull;
+@@ -857,6 +863,9 @@ int KYTY_SYSV_ABI AgcCreateShader(Shader** dst, void* header, const volatile voi
+ 	map.scratch_size_dwords = h->scratch_size_dw_per_thread;
+ 
+ 	ShaderMapUserData(base, map);
++	if (FrameReplay::Engaged()) [[unlikely]] {
++		FrameReplay::OnShaderMap(base);
++	}
+ 
+ 	EXIT_NOT_IMPLEMENTED((base & 0xFFFF0000000000FFull) != 0);
+ 
+diff --git a/tests/MemoryTrackerTests.cpp b/tests/MemoryTrackerTests.cpp
+index ae12981a..5310f786 100644
+--- a/tests/MemoryTrackerTests.cpp
++++ b/tests/MemoryTrackerTests.cpp
+@@ -2,6 +2,7 @@
+ #include "common/virtualMemory.h"
+ #include "graphics/host_gpu/eagerReadbackPages.h"
+ #include "graphics/host_gpu/faultCost.h"
++#include "graphics/host_gpu/guestMirrorHook.h"
+ #include "graphics/host_gpu/memoryTracker.h"
+ #include "graphics/host_gpu/rangeSet.h"
+ #include "graphics/host_gpu/writeTickMap.h"
+@@ -37,6 +38,9 @@
+ #include <unistd.h>
+ #endif
+ 
++// The guest mirror itself (renderer/cache/guestMirror.cpp) is not part of this test: its hook stays off.
++std::atomic<Libs::Graphics::GuestMirrorHook::InvalidateFn> Libs::Graphics::GuestMirrorHook::g_invalidate {nullptr};
++
+ namespace {
+ 
+ using Libs::Graphics::EagerReadbackPages;

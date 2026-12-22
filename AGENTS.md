@@ -167,6 +167,12 @@ time lost, each hitch's evidence, a timeline, and what limits the steady frame r
 `KYTY_RUN_PROFILE=1 KYTY_RUN_PROFILE_DIR=C:/fbx/work/scratch/<dir> KYTY_CAPTURE_GPU_OPS=0` to `hybrid_smoke.sh`, then
 `py -3 -I tools/run_report.py work/scratch/<dir>`. Not for frame-rate comparisons (samplers on).
 
+Same frames again without the player (`docs/frame-replay.md`): the user starts `run-hybrid/play-record.cmd` and
+presses F10 in a heavy scene; 8 frames go to `work/recordings/` (game memory: never tracked, never uploaded). Then
+`bash tools/replay.sh work/scratch/<name> work/recordings/<rec> [VAR=value]` plays them through `kyty_gpu.dll` with
+the game closed, and `tools/replay_compare.py` compares command-thread times. Use it for every command-thread change
+before asking for a match; compare replay with replay only, and confirm a gain once live.
+
 Switches: `tools/hybrid-env.cmd` (copied to `run-hybrid/`) holds the environment of both launchers and of the smoke
 script: the required `KYTY_LABEL_MODE=split` and `KYTY_HANG_WATCHDOG=0`, Astro Bot's measured tuning (submit
 batching, thread priorities, persistent shader cache under `ASTROHYBRID_CACHE_TITLE_ID=PPSA30630` in
@@ -225,6 +231,7 @@ Measuring frame time (all off by default, costless when unset):
 | `KYTY_PROTECT_SLOW_US=<µs>` | A "SlowProtect" line per page-protection call over the threshold: size, address, thread, lock wait versus the host call |
 | `KYTY_FPS_LIMIT_HOTKEY=1` | Ctrl+F2 turns a frame cap on mid-run (on in `hybrid-env.cmd`); each change is logged as `marker:fps-limit` in the pace log's waits.csv |
 | `KYTY_CAPTURE_KEY=1` (on in `hybrid-env.cmd`) | **F12 performance capture** of the scene on screen: 20 s (`KYTY_CAPTURE_SECONDS`), beep at start, two at the end, F12 again ends it early. Folder `run-hybrid/captures/cap-<date>-<time>/` with pace.csv, cp-frames.csv (CP categories + faults per frame), counters.csv (profiler events/waits per frame), timestamped CP stacks and samples of the busy threads (`run-hybrid/tools/thread_sampler.exe`; while capturing a frame costs ~1 ms more), and with `KYTY_CAPTURE_GPU_OPS=1` (on) GPU time of 6 consecutive frames every 2 s (`KYTY_CAPTURE_GPU_OPS_FRAMES`), runs alternating per pass and per draw/dispatch (so per shader), and lockstep-reads.csv (sequencer stops on GPU-touched memory, with what first marked the page). `py -3 -I tools/capture_report.py <folder or latest>` explains the slow frames (stages, cadence, what grows). `KYTY_CAPTURE_AT=<s>` starts one capture unattended (agents' smoke runs). Spec: Kyty `src/common/perfCapture.h` |
+| `KYTY_FRAME_RECORD=1` (`play-record.cmd`) | **Frame recording** for replays with the game closed (Kyty 0034, `docs/frame-replay.md`): F10 (or `KYTY_FRAME_RECORD_AT=<s>` for smoke runs) writes the next `KYTY_FRAME_RECORD_FRAMES` (8) frames to `KYTY_FRAME_RECORD_DIR`. The player (`tools/replay.sh`) takes `KYTY_REPLAY_SECONDS`, `KYTY_REPLAY_LOOPS`, `KYTY_REPLAY_CSV` |
 | `KYTY_RUN_PROFILE=1` (`profile-run.cmd`) | **Whole-run hitch profile**: one capture from launch to exit (`KYTY_RUN_PROFILE_DIR`, else `<capture dir>/run-<date>-<time>/`). A hitch is a game frame time (framesub to framesub, not the vblank-stepped presents) of at least 1.4 x the pace and the pace + 8 ms (pace: mean of the last 61 frames, clipped at 2.5 x their median; `KYTY_RUN_PROFILE_HITCH_MS` fixes a threshold). windows.csv lists the hitches, one baseline frame a second and the F12 marks (F12 marks the last 3 s instead of ending the capture); the thread sampler runs the whole run (5 ms) with an 8 s ring and writes only those windows' samples; counters.csv only those frames, counters-10s.csv 10 s sums. `py -3 -I tools/run_report.py <folder or latest>`: hitches by cause and time lost, each hitch's stages, CP categories, counters, guest waits, busy threads and CP functions, the timeline, the steady cost |
 
 The plan for finding and fixing the frame-rate costs, with the evidence so far: `docs/fps-measurement-plan.md`.
