@@ -406,6 +406,8 @@ the loss comes from (GPU idle also rose 0.55 -> 2.5 ms a frame) was not found; v
 Wrong hair: verify found one piece (6.5 MB, `0x1388420000+0x641a40`) whose private copy was never written, again and
 again; the player saw exploded hair. Cause not found.
 If hair comes up again: make the shader itself cheaper (Nsight stall data first), not its order.
+Done since (2026-12-22, Kyty 0033, port notes): the shader without its 31 barriers is 4-5 % faster a job, and loading
+its constant words once changes nothing. What is left is the latency of dependent reads along a strand.
 
 ### Table-mode buffer reads: entry reloads and missing read-only declaration
 Status: Dropped (2026-12-16)

@@ -23,6 +23,44 @@ very first frame of each replay and never again; the queue waits for something f
 What made the recorder usable: reading guest memory the game never touched makes Windows allocate it (7.7 GB, 5 s a
 look), so untouched chunks are found with `K32QueryWorkingSetEx` and skipped (0.43 s a look).
 
+## 2026-12-22 – The hair shader runs lane-local: 26.6 -> 25.4 µs a job; its floor is memory latency (Kyty 0033)
+
+Question: can the hair simulation itself (cs `0x6aff9a78`, 4-7 ms a frame op-stamped in crowds) be made much faster
+with the same results? The two kinds of waste in its translation were measured. The menu runs ~45 hair jobs a frame.
+
+**1. The split wave (removed).** It ran as two 32-lane halves that met at 31 workgroup barriers. The lane-local proof
+(`LaneLocal.cpp`) refused it for reasons that are no dependence between lanes; what it learned:
+
+- A spill VGPR may also be an ordinary VGPR in other stretches of the program (`LaneSpillSlots`, now on the CFG): a
+  lane read needs a lane write on every way to it with no ordinary write since; an ordinary use needs no lane write
+  before it, or a whole write in its own block with EXEC unchanged. Image addresses named one by one (NSA) count as
+  uses instead of ending the analysis.
+- A lane mask spilled to two slots and read back is that mask, with what was known of it (`State::origin`). This also
+  closes a hole: halves of two different masks, or swapped halves, used to pass as one mask.
+- A mask that holds EXEC's lanes holds them again when EXEC is restored from the pair that saved it
+  (`State::saved_covers`).
+
+Five programs become lane-local: `6aff9a78`, `260eda6e`, `9254220d`, `af6fd298` (all hair) and `f5783d3c`; the other
+cached compute programs keep their verdict (60 -> 65 of 90 without the workgroup). Tests: `lane_local_tests` 57/57 (20
+new cases); all five compile to valid SPIR-V, barriers 31 -> 0 for `6aff9a78`.
+Menu A/B, alternating (`work/scratch/ll-ab-1..4`, 1,320 hair jobs a run, op-stamped median): 26.6 / 26.6 -> 25.5 / 25.4 µs.
+
+**2. The constant table read again and again (no gain for hair).** The main loop has 76 loads of `flattened_srt` a pass
+against 5 of hair data, and 84 % of the shader's scoreboard waits in the runner trace come from buffer loads. Loading
+each word once at the function's entry (81 -> 13 loads a pass) changed nothing: 25.4 / 25.4 -> 25.2 / 25.4 µs. The
+driver already did it. Removed. Declaring the table NonWritable did not help hair either, but lowers the menu's GPU
+time: 9.52, 9.46, 9.46, 9.43, 9.43 -> 9.24, 9.18, 8.89, 9.10, 9.43 ms (medians of ten runs, `srt-ab-*`,
+`srt-bal-*`). Kept, under `KYTY_READONLY_BUFFERS`.
+
+**What is left** is the algorithm: along a strand each step waits for a texture or buffer read before the next can
+start (the guest code itself stops after each read), and a job of 1-4 workgroups has nothing to fill the wait with.
+So a "much faster" hair shader with identical results is not there to be had by translating it better.
+Not measured: crowds, where jobs are larger (up to 1,024 groups) and throughput counts more.
+The player checked the hair in a match with this build (2026-12-22): it looks right.
+
+For A/B runs: `ASTROHYBRID_CACHE_TITLE_ID` must be `PPSA` and five digits. Any other name turns the program cache off
+(these runs used such names: each compiled every shader itself, so the comparison holds).
+
 ## 2026-12-22 – Scenes full of players: every character's cloth in the same GPU steps (Kyty 0030)
 
 **Fixed: 32.6 -> 28.3 ms and 50.7 -> 42.1 ms a frame in the player's crowded scenes; on in `hybrid-env.cmd`.**
