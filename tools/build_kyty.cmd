@@ -13,8 +13,17 @@ set "SRC=C:/fbx/refs/kyty-int21"
 set "OUT=C:\fbx\work\kyty-build"
 set "DLL=C:\fbx\work\kyty-gpu"
 set "LLVM=C:/Program Files/LLVM/bin"
+rem Ninja does not see the profile's contents, only the compiler options: the compiler gets a copy named after
+rem its hash, so a new profile rebuilds every file (files built with two profiles do not link together).
 set "PGO=-DKYTY_PGO_USE="
-if exist "C:\fbx\work\pgo\kyty.profdata" set "PGO=-DKYTY_PGO_USE=C:/fbx/work/pgo/kyty.profdata"
+set "PROFILE=C:\fbx\work\pgo\kyty.profdata"
+set "HASH="
+if exist "%PROFILE%" for /f "skip=1 delims=" %%h in ('certutil -hashfile "%PROFILE%" SHA256') do if not defined HASH set "HASH=%%h"
+if defined HASH (
+    if not exist "C:\fbx\work\pgo\use" mkdir "C:\fbx\work\pgo\use"
+    copy /y "%PROFILE%" "C:\fbx\work\pgo\use\kyty-%HASH:~0,12%.profdata" >nul || exit /b 9
+    set "PGO=-DKYTY_PGO_USE=C:/fbx/work/pgo/use/kyty-%HASH:~0,12%.profdata"
+)
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 10
 set "PATH=C:\Program Files\LLVM\bin;C:\Users\Ariel Osvaldo\tools\glslang-16.6.0\bin;C:\fbx\toolchain\ninja;%PATH%"
 if "%1"=="build" goto build

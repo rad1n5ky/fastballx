@@ -300,6 +300,11 @@ sampled (read-only) images only; bind the images once at the flush through the n
 images' memory meets a pending group's written spans records that group first (as a buffer read would).
 Check first (`KYTY_BINDING_VLOG`) how often consecutive jobs of these programs share their image words.
 Expected gain: up to ~1.5 ms of CP a frame in the wide shot, if the jobs share their images.
+Measured 2026-12-22 (replay of a match with all players in view, `work/scratch/imgstat`): they do share them (every
+repeat within a run had the same T#/S# words), but the gain is small. `6aff9a78` runs ~348 times a frame at 4.3 µs
+(1.5 ms), in runs of only ~2.2 between two partial flushes; `05d38a22` ~96 times at 4.2 µs (0.4 ms). So ~190 + 49
+dispatches a frame could join a predecessor, ~1 ms at most before the groups' own cost. Joining across the flushes is
+the dropped hair reordering ("Dropped", dispatch ahead).
 
 ### Substitution screen: the GPU is the limit (29 ms a frame)
 Status: Open

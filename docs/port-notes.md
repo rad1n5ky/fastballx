@@ -2,6 +2,34 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-22 – PGO profile retrained on the recordings: command thread 18.5 -> 16.9 ms a frame in a heavy match scene
+
+The PGO profile was from 2026-12-04, older than most of the patch queue. `tools/train_kyty_pgo.sh` now trains on the
+frame recordings (match and menu) plus one game run, so the heavy scene is in the profile and no player is needed.
+This time the game run had the player start the tutorial game from the menu.
+
+Release builds of the same source, replays of `rec-20261222-094204` (match, all players in view), alternating, five
+runs each (`work/scratch/sw`); mean of the command-processor categories without waits, ms a frame:
+
+| Profile | Total | Draw commit | Dispatches | Runs |
+|---|---:|---:|---:|---|
+| 2026-12-04 | 18.51 | 6.63 | 8.73 | 19.2 18.1 19.3 18.8 17.1 |
+| retrained | 16.86 | 5.76 | 7.88 | 16.3 16.7 18.2 17.0 16.1 |
+
+Faster in 5 of 5 pairs. An earlier comparison (3 runs each, with other work on the PC) showed only 0.26 ms: runs of
+one build then spread over 1.4 ms, so leave the PC alone during these runs and use at least five pairs for effects
+under 2 ms. `tools/build_kyty.cmd` hands the compiler a copy named after the profile's hash: under the same name Ninja
+kept old objects, and files built with two profiles do not link.
+
+**It does not raise the frame rate of that scene by itself.** In its live capture (cap-20261222-094142, 24.4 ms a frame
+on average) the GPU was idle for 0.4-1.2 ms a frame: the GPU is the limit there. The gain counts where the command
+thread is.
+
+Old switches on the same recording, two runs each against eight of the default (15.0-15.6 ms, `work/scratch/swset`):
+`KYTY_DRAW_PREP_WORKERS=5` +2.2 ms, `KYTY_DRAW_RUN=1` +0.7, the worker probes together +0.5, workers 4, windows 16 and 64
+and `KYTY_BINDING_MEMO_BITS=18` within 0.15. `KYTY_GPU_WRITE_LOG=1` looked like -0.4, but five more pairs gave -0.05.
+`KYTY_DISPATCH_HOLD=0` -0.5, kept on for its GPU gain (Kyty 0030). Nothing adopted.
+
 ## 2026-12-22 – Frames recorded once play again with the game closed (Kyty 0034)
 
 `docs/frame-replay.md` has the design and the use. First recording: the menu, 8 frames, 343 submissions, 4.7 GB
