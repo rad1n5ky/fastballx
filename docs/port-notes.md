@@ -17,8 +17,24 @@ at ~55 frames/s for as long as asked, and shows the game's menu (`work/scratch/f
 | `KYTY_DISPATCH_HOLD=0` (menu, few characters) | 9.95 against 10.17 ms: inside the spread, no statement |
 
 So it is good for changes of about 0.3 ms and more, compared replay with replay. Absolute times are lower than live
-(no game threads beside the command thread). Not checked yet: a recording of a match. One wait times out (2 s) in the
-very first frame of each replay and never again; the queue waits for something from before the recording.
+(no game threads beside the command thread). One wait times out (2 s) in the very first frame of most replays and never
+again; the queue waits for something from before the recording.
+
+**A match.** The player's wide shot (`work/recordings/rec-20261222-094204`, live capture cap-20261222-094142). Two
+faults had to go first; the menu showed neither:
+
+- Everything in 3D was black and smeared across the screen at 14 fps. RenderDoc on the replay: the stadium and players
+  were drawn right but unlit, and the effects at the end of the frame made the smear. The images made while loading
+  (lighting) exist only on the GPU and were not recorded. Now every GPU-only image is written back before the snapshot
+  (`TextureCache::PublishGpuImages`).
+- Then one stretched model flashed. The recorder took a write-protected page for one Kyty wrote itself, but the game
+  had written it and a draw had used it since, so the player changed it without Kyty noticing and the GPU kept the old
+  bytes. All ~800 such pages of the recording were the game's.
+
+After both: all 7 drawn frames of three passes and 60 screenshots at full speed are right. Per CP frame, live / replay
+(ms, medians): draw commit 6.6 / 5.8 at 1,509 commits each, `disp.other` 4.1 / 4.0, `disp.rebind` 2.4 / 1.8,
+`disp.program` 0.86 / 0.71, resolver 0.78 / 0.75. Two runs differed by 0.8 ms of 13.7, more than in the menu: alternate
+runs.
 
 What made the recorder usable: reading guest memory the game never touched makes Windows allocate it (7.7 GB, 5 s a
 look), so untouched chunks are found with `K32QueryWorkingSetEx` and skipped (0.43 s a look).

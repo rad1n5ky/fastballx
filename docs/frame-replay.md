@@ -30,14 +30,20 @@ other GPU programs.
 - **Start.** A recording starts at a frame boundary (`sceAgcSuspendPoint`): the next graphics submission resets the
   queue's registers, so no register state has to be saved. It saves every mapped guest page, the game executable's
   image (command buffers point into it), the memory mappings, the shader table and the video output ports. GPU-written
-  buffers are written back to guest memory first.
+  buffers are written back to guest memory first, then every image only the GPU holds (a match lights its stadium
+  with images made while loading: 245 images, 909 MiB in the first good match recording). stdout names the refused
+  ones: multisampled targets, images that share memory with a newer one, and some small mipmapped textures.
 - **Each frame.** Submissions are stored in order. Before the first submission after a pause, all guest pages are
   hashed and the bytes that changed are stored; the game is stopped meanwhile (about half a second a frame).
 - **Playing.** Guest addresses are host addresses, so the player starts itself again as a suspended process and
   reserves the recorded ranges before Windows can use them. It maps everything where it was, writes the changed bytes
   through the same mappings the game used (Kyty's page protection sees them, as in the game), submits the same
   commands, and waits for the command thread and the GPU after each burst. After the last frame it puts the changed
-  pages back and starts again.
+  bytes back and starts again. A changed page the recorder found write-protected is written like any other, unless the
+  GPU holds newer bytes there: a page the game wrote and a draw then used is protected again too.
+- **Looking at it.** `KYTY_REPLAY_STEP_MS=900` keeps each frame on screen and prints which one it is.
+  `RENDERDOC_PASS=<n>` (`replay.sh`) writes a RenderDoc capture of pass n to `run-hybrid/_RenderDoc`. Check the
+  picture of every new recording before using its numbers.
 
 ## What it can and cannot tell
 
@@ -49,8 +55,8 @@ Not the game's frame rate:
 - The game's own threads do not run, so the command thread has the caches and cores to itself. In the menu its work is
   about 15-20 % cheaper than live. Compare replay with replay, never replay with a live capture.
 - The player waits for the GPU after every burst. How the CPU and the GPU overlap in the game is not reproduced.
-- Images that exist only on the GPU are not recorded; the first pass draws over what the guest memory held. A scene
-  whose result depends on an earlier frame's images may look different, and its GPU time is only roughly right.
+- What the GPU computed in the last frame is not undone when the frames start again, and refused images hold what the
+  guest memory held. Neither showed in the match recording; GPU time is only roughly right.
 - Looped frames repeat, so costs of things seen for the first time (new shaders, new buffers, uploads) show less.
 - Memory mapped or unmapped while recording is not followed (`info.txt` says so when it happened).
 

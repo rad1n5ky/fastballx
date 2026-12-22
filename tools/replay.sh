@@ -20,6 +20,15 @@ export KYTY_CAPTURE_GPU_OPS="${GPU_OPS:-0}" KYTY_CAPTURE_DIR="$D/capture" KYTY_R
 if [ "${CAPTURE:-1}" != 0 ]; then
   export KYTY_CAPTURE_AT="${CAPTURE_AT:-$((LENGTH / 2 + 15))}" KYTY_CAPTURE_SECONDS="${CAPTURE_SECONDS:-$((LENGTH / 2 - 5))}"
 fi
+# RENDERDOC_PASS=<n>: a RenderDoc capture at pass n into run-hybrid/_RenderDoc (settings of renderdoc-hybrid.cmd;
+# RivaTuner's Vulkan layer stays out of this process, it hung under RenderDoc). No timings from such a run.
+if [ -n "${RENDERDOC_PASS:-}" ]; then
+  RD="$(find "$USERPROFILE"/tools/renderdoc-*/ -name renderdoc.dll -not -path '*x86*' 2>/dev/null | head -1)"
+  [ -n "$RD" ] || { echo "renderdoc.dll not found"; exit 1; }
+  export KYTY_REPLAY_RENDERDOC_DLL="$(cygpath -m "$RD")" KYTY_REPLAY_RENDERDOC_PASS="$RENDERDOC_PASS"
+  export KYTY_RENDERDOC=1 ENABLE_VULKAN_RENDERDOC_CAPTURE=1 DISABLE_RTSS_LAYER=1 KYTY_TEXTURE_SPARSE_RESIDENCY=0
+  mkdir -p _RenderDoc
+fi
 env "$@" /c/fbx/work/tools/kyty_replay.exe "$DLL" "$REC" > "$D/stdout.log" 2> "$D/stderr.log"
 code=$?
 grep -aE "FrameReplay|kyty_replay|FATAL|EXIT|Error" "$D/stdout.log" "$D/stderr.log" | cut -c1-240 | tail -20

@@ -1,13 +1,14 @@
 diff --git a/src/graphics/guest_gpu/frameReplay.cpp b/src/graphics/guest_gpu/frameReplay.cpp
 new file mode 100644
-index 00000000..75843d00
+index 00000000..1731ed3c
 --- /dev/null
 +++ b/src/graphics/guest_gpu/frameReplay.cpp
-@@ -0,0 +1,1205 @@
+@@ -0,0 +1,1259 @@
 +#include "graphics/guest_gpu/frameReplay.h"
 +
 +#include "common/common.h"
 +#include "graphics/guest_gpu/graphicsRun.h"
++#include "graphics/presentation/renderDoc.h"
 +#include "graphics/presentation/videoOut.h"
 +#include "graphics/shader/shader.h"
 +#include "kernel/memory.h"
@@ -710,7 +711,9 @@ index 00000000..75843d00
 +	}
 +	const bool idle = gpu.ReplayWaitIdle(200'000);
 +	r.layout        = Memory::ReplayLayout();
++	// Buffers first: an image is refused while a GPU-written buffer still owns bytes of it.
 +	PublishGpuOwned(r);
++	gpu.ReplayPublishImages();
 +	std::vector<ShaderRecord> shaders;
 +	for (const auto& [address, data]: ShaderMapSnapshot()) {
 +		shaders.push_back(MakeShaderRecord(address, data));
@@ -880,15 +883,19 @@ index 00000000..75843d00
 +
 +namespace {
 +
-+struct OriginalPage {
-+	uint64_t      vaddr;
-+	uint32_t      flags;
-+	PageBytesCopy page;
++// Bytes to write, of the recording or of the player's own copy.
++struct Run {
++	uint64_t       vaddr;
++	uint32_t       bytes;
++	uint32_t       flags;
++	const uint8_t* data;
 +};
 +
 +struct ApplyStats {
-+	uint64_t pages = 0;
-+	uint64_t bytes = 0;
++	uint64_t pages     = 0;
++	uint64_t bytes     = 0;
++	uint64_t gpu_owned = 0; // runs marked RunByRenderer whose bytes the GPU holds here too
++	uint64_t by_guest  = 0; // ... and those it does not: written as the guest would
 +};
 +
 +// Writes the bytes as the guest would (through its own view, so Kyty's page protection sees the
@@ -910,6 +917,31 @@ index 00000000..75843d00
 +		vaddr += part;
 +		data += part;
 +		bytes -= part;
++	}
++}
++
++// RunByRenderer only says that the page was write-protected when the recorder looked. That is also the
++// case when the guest wrote it and a draw of the same frame used the page afterwards (the upload protects
++// it again). Written behind Kyty's back, such bytes never reached the GPU's copy: stretched models in the
++// first match recording. So the bytes count as Kyty's own only where the GPU holds newer ones now.
++void ApplyRuns(GuestGpu& gpu, std::span<const Run> runs, ApplyStats& stats) {
++	std::vector<std::pair<uint64_t, uint64_t>> ranges;
++	for (const auto& run: runs) {
++		if ((run.flags & RunByRenderer) != 0) {
++			ranges.emplace_back(run.vaddr, run.bytes);
++		}
++	}
++	const auto owned = gpu.ReplayGpuOwned(ranges);
++	size_t     at    = 0;
++	for (const auto& run: runs) {
++		auto flags = run.flags;
++		if ((flags & RunByRenderer) != 0 && owned[at++] == 0) {
++			flags &= ~RunByRenderer;
++			stats.by_guest++;
++		} else if ((flags & RunByRenderer) != 0) {
++			stats.gpu_owned++;
++		}
++		Apply(run.vaddr, run.data, run.bytes, flags, stats);
 +	}
 +}
 +
@@ -1053,10 +1085,10 @@ index 00000000..75843d00
 +		Fatal("the recording holds no complete frame");
 +		return 1;
 +	}
-+	// The first contents of every page the recording changes: written back before the frames repeat.
-+	std::vector<OriginalPage>              originals;
-+	std::unordered_map<uint64_t, uint32_t> seen;
-+	const auto                             for_each_run = [&](const Event& event, auto&& visit) {
++	// The first contents of all bytes the recording changes: written back before the frames repeat.
++	std::vector<Run>     originals;
++	std::vector<uint8_t> original_bytes;
++	const auto           for_each_run = [&](const Event& event, auto&& visit) {
 +        for (uint64_t at = 0; at < event.header.bytes;) {
 +            RunHeader run {};
 +            std::memcpy(&run, event.payload + at, sizeof(run));
@@ -1071,17 +1103,18 @@ index 00000000..75843d00
 +			continue;
 +		}
 +		for_each_run(event, [&](const RunHeader& run, const uint8_t*) {
-+			const auto page = run.vaddr & ~(PageBytes - 1);
-+			if (!seen.emplace(page, 0).second) {
-+				return;
-+			}
-+			OriginalPage original {page, run.flags, {}};
-+			const auto*  alias = Memory::GuestBackingAlias(page, PageBytes);
-+			std::memcpy(original.page.data.data(), alias != nullptr ? alias : reinterpret_cast<const void*>(page), PageBytes);
-+			originals.push_back(original);
++			const auto* alias = static_cast<const uint8_t*>(Memory::GuestBackingAlias(run.vaddr, run.bytes));
++			const auto* now   = alias != nullptr ? alias : reinterpret_cast<const uint8_t*>(run.vaddr);
++			originals.push_back({run.vaddr, run.bytes, run.flags, nullptr});
++			original_bytes.insert(original_bytes.end(), now, now + run.bytes);
 +		});
 +	}
-+	const auto seconds   = EnvNumber("KYTY_REPLAY_SECONDS", 30);
++	size_t original_at = 0;
++	for (auto& run: originals) {
++		run.data = original_bytes.data() + original_at;
++		original_at += run.bytes;
++	}
++	const auto seconds  = EnvNumber("KYTY_REPLAY_SECONDS", 30);
 +	const auto max_loops = static_cast<uint32_t>(EnvNumber("KYTY_REPLAY_LOOPS", 0));
 +	std::FILE* csv       = nullptr;
 +	if (const auto* path = std::getenv("KYTY_REPLAY_CSV"); path != nullptr && path[0] != '\0') {
@@ -1090,7 +1123,7 @@ index 00000000..75843d00
 +			std::fputs("loop,frame,t_ms,cp_us,gpu_tail_us,write_us,pages,submits,timeouts\n", csv);
 +		}
 +	}
-+	std::printf("FrameReplay: %s: %u frames, %zu events, %zu shaders, %zu changed pages; loaded in %.1f s\n", directory,
++	std::printf("FrameReplay: %s: %u frames, %zu events, %zu shaders, %zu changed runs of bytes; loaded in %.1f s\n", directory,
 +	            frame_count, events.size(), shaders.size(), originals.size(),
 +	            static_cast<double>(NowNs() - start) / 1e9);
 +	std::fflush(stdout);
@@ -1098,9 +1131,18 @@ index 00000000..75843d00
 +	const auto begin = NowNs();
 +	uint32_t   loop  = 0;
 +	uint64_t   timeouts_total = 0;
++	// KYTY_REPLAY_RENDERDOC_PASS=<n>: a RenderDoc capture of the first flips of pass n (tools/replay.sh).
++	const auto renderdoc_pass = EnvNumber("KYTY_REPLAY_RENDERDOC_PASS", -1);
++	// KYTY_REPLAY_STEP_MS=<ms>: each frame stays on screen that long, with a line saying which it is.
++	const auto       step_ms         = static_cast<uint32_t>(EnvNumber("KYTY_REPLAY_STEP_MS", 0));
++	uint64_t         total_gpu_owned = 0, total_by_guest = 0;
++	std::vector<Run> runs;
 +	for (;; loop++) {
 +		if (max_loops != 0 ? loop >= max_loops : static_cast<double>(NowNs() - begin) / 1e9 >= seconds) {
 +			break;
++		}
++		if (renderdoc_pass >= 0 && loop == static_cast<uint32_t>(renderdoc_pass)) {
++			RenderDocRequestCapture(false);
 +		}
 +		uint32_t   frame = 0, submits = 0, timeouts = 0;
 +		uint64_t   cp_ns = 0, tail_ns = 0, write_ns = 0, burst_ns = 0;
@@ -1120,9 +1162,7 @@ index 00000000..75843d00
 +		if (loop != 0) {
 +			settle(2'000'000);
 +			ApplyStats reset;
-+			for (const auto& original: originals) {
-+				Apply(original.vaddr, original.page.data.data(), PageBytes, original.flags, reset);
-+			}
++			ApplyRuns(gpu, originals, reset);
 +		}
 +		for (const auto& event: events) {
 +			const auto& header = event.header;
@@ -1130,9 +1170,13 @@ index 00000000..75843d00
 +				case EventKind::Delta: {
 +					settle(header.queue != 0 ? 2'000'000 : 20'000);
 +					const auto write_start = NowNs();
++					runs.clear();
 +					for_each_run(event, [&](const RunHeader& run, const uint8_t* data) {
-+						Apply(run.vaddr, data, run.bytes, run.flags, stats);
++						runs.push_back({run.vaddr, run.bytes, run.flags, data});
 +					});
++					ApplyRuns(gpu, runs, stats);
++					total_gpu_owned += stats.gpu_owned;
++					total_by_guest += stats.by_guest;
 +					write_ns += NowNs() - write_start;
 +					break;
 +				}
@@ -1170,6 +1214,14 @@ index 00000000..75843d00
 +						             static_cast<double>(tail_ns) / 1e3, static_cast<double>(write_ns) / 1e3, stats.pages,
 +						             submits, timeouts);
 +					}
++					if (step_ms != 0) {
++						SYSTEMTIME now {};
++						GetLocalTime(&now);
++						std::printf("FrameReplay: %02u:%02u:%02u.%03u shows pass %u frame %u\n", now.wHour, now.wMinute,
++						            now.wSecond, now.wMilliseconds, loop, frame);
++						std::fflush(stdout);
++						std::this_thread::sleep_for(std::chrono::milliseconds(step_ms));
++					}
 +					frame++;
 +					timeouts_total += timeouts;
 +					cp_ns = tail_ns = write_ns = 0;
@@ -1186,8 +1238,10 @@ index 00000000..75843d00
 +	if (csv != nullptr) {
 +		std::fclose(csv);
 +	}
-+	std::printf("FrameReplay: %u passes, %.1f frames/s, %" PRIu64 " waits timed out\n", loop,
-+	            static_cast<double>(loop) * frame_count / (static_cast<double>(NowNs() - begin) / 1e9), timeouts_total);
++	std::printf("FrameReplay: %u passes, %.1f frames/s, %" PRIu64 " waits timed out; runs on protected pages: %" PRIu64
++	            " of the GPU, %" PRIu64 " written as the guest\n",
++	            loop, static_cast<double>(loop) * frame_count / (static_cast<double>(NowNs() - begin) / 1e9), timeouts_total,
++	            total_gpu_owned, total_by_guest);
 +	std::fflush(stdout);
 +	return 0;
 +}
@@ -1211,10 +1265,10 @@ index 00000000..75843d00
 +} // namespace Libs::Graphics::FrameReplay
 diff --git a/src/graphics/guest_gpu/frameReplay.h b/src/graphics/guest_gpu/frameReplay.h
 new file mode 100644
-index 00000000..b476b91f
+index 00000000..1db89fc2
 --- /dev/null
 +++ b/src/graphics/guest_gpu/frameReplay.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,65 @@
 +#ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_FRAMEREPLAY_H_
 +#define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_FRAMEREPLAY_H_
 +
@@ -1241,8 +1295,9 @@ index 00000000..b476b91f
 +//   foreign.txt  address ranges the player reserves before anything else can take them
 +//   info.txt     for people
 +//
-+// Not recorded: images and buffers that only exist on the GPU (their pages hold what the guest last
-+// saw), and memory mapped or unmapped while recording (reported in info.txt).
++// GPU-written buffers and images are written back to guest memory first. Not recorded: images that
++// cannot be (named on stdout; their pages hold what the guest last saw), and memory mapped or
++// unmapped while recording (reported in info.txt).
 +namespace Libs::Graphics {
 +
 +class GuestGpu;
@@ -1280,7 +1335,7 @@ index 00000000..b476b91f
 +
 +#endif /* EMULATOR_INCLUDE_EMULATOR_GRAPHICS_FRAMEREPLAY_H_ */
 diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
-index 546022bc..ff498ed9 100644
+index 546022bc..a31ef830 100644
 --- a/src/graphics/guest_gpu/graphicsRun.cpp
 +++ b/src/graphics/guest_gpu/graphicsRun.cpp
 @@ -19,6 +19,7 @@
@@ -1328,7 +1383,7 @@ index 546022bc..ff498ed9 100644
  	if (!DoneBounded()) {
  		GpuMutexLock lock(m_submission_mutex);
  		if (!IsGpuThread()) {
-@@ -1615,6 +1630,32 @@ void GuestGpu::WaitForIdle() {
+@@ -1615,6 +1630,62 @@ void GuestGpu::WaitForIdle() {
  	}
  }
  
@@ -1358,14 +1413,53 @@ index 546022bc..ff498ed9 100644
 +	return idle;
 +}
 +
++void GuestGpu::ReplayPublishImages() {
++	EXIT_IF(IsGpuThread());
++	SendCommandSync([this] {
++		const auto start  = CpNowNs();
++		const auto result = m_renderer.GetTextureCache().PublishGpuImages();
++		std::printf("FrameRecord: %" PRIu64 " GPU images (%.0f MiB) written back in %.1f s, %" PRIu64 " (%.0f MiB) refused\n",
++		            result.images, static_cast<double>(result.bytes) / (1u << 20u),
++		            static_cast<double>(CpNowNs() - start) / 1e9, result.refused_images,
++		            static_cast<double>(result.refused_bytes) / (1u << 20u));
++		std::fflush(stdout);
++	});
++}
++
++std::vector<uint8_t> GuestGpu::ReplayGpuOwned(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
++	EXIT_IF(IsGpuThread());
++	std::vector<uint8_t> owned(ranges.size());
++	if (!ranges.empty()) {
++		SendCommandSync([&] {
++			for (size_t i = 0; i < ranges.size(); i++) {
++				const auto [address, size] = ranges[i];
++				owned[i] = m_renderer.GetBufferCache().HasGpuDirtyBytes(address, size) ||
++				                   m_renderer.GetTextureCache().IsRegionGpuModified(address, size)
++				               ? 1
++				               : 0;
++			}
++		});
++	}
++	return owned;
++}
++
  /// Body of the GPU thread. Raises the thread's host priority on Windows, then takes queued commands
  /// and submissions one at a time and runs them until the GPU is told to stop.
  /// @param data the GuestGpu that owns the queues
 diff --git a/src/graphics/guest_gpu/graphicsRun.h b/src/graphics/guest_gpu/graphicsRun.h
-index f63d4e65..fd2908fe 100644
+index f63d4e65..22166cdf 100644
 --- a/src/graphics/guest_gpu/graphicsRun.h
 +++ b/src/graphics/guest_gpu/graphicsRun.h
-@@ -43,6 +43,12 @@ public:
+@@ -16,6 +16,8 @@
+ #include <set>
+ #include <span>
+ #include <thread>
++#include <utility>
++#include <vector>
+ 
+ namespace Libs::Graphics {
+ 
+@@ -43,6 +45,17 @@ public:
  	void              SubmitFlipPreparation(uint64_t request_id);
  	void              Done();
  	[[nodiscard]] int GetFrameNum() const;
@@ -1375,10 +1469,15 @@ index f63d4e65..fd2908fe 100644
 +	// write); the GPU has then finished the work recorded so far. cp_idle_ns: when the command
 +	// processor had nothing left (steady clock).
 +	bool ReplayWaitIdle(uint32_t timeout_us, uint64_t* cp_idle_ns = nullptr);
++	// The images only the GPU holds, written back to guest memory (TextureCache::PublishGpuImages);
++	// one line on stdout.
++	void ReplayPublishImages();
++	// Whether the GPU holds newer bytes than guest memory in each range (address, size): 1 or 0.
++	[[nodiscard]] std::vector<uint8_t> ReplayGpuOwned(std::span<const std::pair<uint64_t, uint64_t>> ranges);
  
  	[[nodiscard]] static bool IsGpuThread() noexcept;
  	// KYTY_COMMIT_WORKERS=1: a commit worker thread answers IsGpuThread while it commits a phase's
-@@ -139,6 +145,7 @@ private:
+@@ -139,6 +152,7 @@ private:
  
  	void              Enqueue(Submission submission);
  	void              WaitForIdle();
@@ -1386,6 +1485,85 @@ index f63d4e65..fd2908fe 100644
  	void              ProcessCommands();
  	[[nodiscard]] bool HasPendingCommands() const noexcept {
  		return m_pending_commands.load(std::memory_order_acquire) != 0;
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 76c58a2a..58d695cc 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -8018,4 +8018,55 @@ void TextureCache::ProcessDownloadImages() {
+ 	m_download_images.clear();
+ }
+ 
++TextureCache::ImagePublication TextureCache::PublishGpuImages() {
++	ImagePublication result;
++	if (!m_scheduler.Active()) {
++		return result;
++	}
++	std::vector<std::pair<uint64_t, ImageId>> images; // content serial, image
++	{
++		std::scoped_lock lock {m_lock};
++		m_slot_images.ForEach([&](ImageId id, const Image& image) {
++			if (image.registered && image.IsGpuModified() && !image.info.data.Empty()) {
++				images.emplace_back(image.ContentSerial(), id);
++			}
++		});
++	}
++	// Where images share memory, the one written last ends up in it.
++	std::sort(images.begin(), images.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
++	constexpr uint64_t BatchBytes = uint64_t {128} << 20u;
++	for (size_t at = 0; at < images.size();) {
++		{
++			std::scoped_lock lock {m_lock};
++			for (uint64_t batch = 0; at < images.size() && batch < BatchBytes; at++) {
++				const auto  id    = images[at].second;
++				const auto* image = m_slot_images.try_get(id);
++				if (image == nullptr || !image->registered || !image->IsGpuModified()) {
++					continue;
++				}
++				const auto info  = image->info;
++				const auto owned = image->OwnsAllBytes();
++				if (DownloadImageMemory(id)) {
++					result.images++;
++					result.bytes += info.data.size;
++					batch += info.data.size;
++					continue;
++				}
++				result.refused_images++;
++				result.refused_bytes += info.data.size;
++				std::printf("Image publication refused: %ux%ux%u, %u layers, %u levels, %u samples, format %u at 0x%" PRIx64
++				            " (%" PRIu64 " bytes)%s\n",
++				            info.extent.width, info.extent.height, info.extent.depth, info.resources.layers,
++				            info.resources.levels, info.samples, static_cast<uint32_t>(info.pixel_format),
++				            info.data.address, info.data.size, owned ? "" : ", part of it is owned by others");
++			}
++		}
++		// Not under the cache lock: the priority worker publishes the bytes.
++		const auto tick = m_scheduler.FlushObservable();
++		m_scheduler.Wait(tick);
++		m_scheduler.WaitPriorityOperations(tick);
++	}
++	return result;
++}
++
+ } // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index d76f8c53..97fa3f4a 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -236,6 +236,14 @@ public:
+ 	bool HasImageReadWatch(uint64_t address);
+ 	void ReadWatchedImages(uint64_t address);
+ 	void CancelImageReadPage(uint64_t address);
++	// Frame recording (guest_gpu/frameReplay.h), GPU thread at a command boundary: writes every image
++	// only the GPU holds back to its guest memory, oldest contents first, and waits for the writes.
++	struct ImagePublication {
++		uint64_t images = 0, bytes = 0;                 // written back
++		uint64_t refused_images = 0, refused_bytes = 0; // logged: another image or buffer owns bytes of
++		                                                // it, multisampled, or a layout without a transfer
++	};
++	ImagePublication PublishGpuImages();
+ 	// Called once per completed guest flip. Alias lifetimes are measured in presented frames:
+ 	// a frame spans hundreds of scheduler ticks, so tick age alone treats every alias used
+ 	// earlier in the same frame as stale.
 diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
 index 8665131f..93e266fb 100644
 --- a/src/graphics/presentation/videoOut.cpp

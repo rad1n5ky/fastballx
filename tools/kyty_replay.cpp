@@ -185,6 +185,13 @@ LONG CALLBACK Unhandled(EXCEPTION_POINTERS* info) {
 
 int Child(char** argv) {
 	SetUnhandledExceptionFilter(Unhandled);
+	// RenderDoc has to be in the process before Vulkan starts; its layer is switched on by replay.sh.
+	if (const char* renderdoc = std::getenv("KYTY_REPLAY_RENDERDOC_DLL"); renderdoc != nullptr && renderdoc[0] != '\0') {
+		if (LoadLibraryA(renderdoc) == nullptr) {
+			std::printf("kyty_replay: %s did not load (error %lu)\n", renderdoc, GetLastError());
+			return 2;
+		}
+	}
 	char dll[MAX_PATH] {};
 	GetFullPathNameA(argv[1], MAX_PATH, dll, nullptr);
 	HMODULE module = LoadLibraryExA(dll, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
