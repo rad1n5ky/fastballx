@@ -1,0 +1,971 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1023c560..c5db2428 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1236,6 +1236,7 @@ if(BUILD_TESTING)
+ 	set_tests_properties(isa_accuracy_linear_uses PROPERTIES
+ 		ENVIRONMENT "KYTY_TEST_COMPARE_LINEAR_USES=1")
+ 	add_test(NAME upsync2_opcodes COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --new-opcodes-only)
++	add_test(NAME gather_writes COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gather-writes-only)
+ 	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
+ 	# KYTY_CB_SHADER_MASK_EXPORTS=1 (the preset's value): upstream 21a1346e2's compact export ordinals.
+ 	add_test(NAME shader_cfg_cb_shader_mask_exports COMMAND $<TARGET_FILE:shader_cfg_tests>)
+diff --git a/src/graphics/shader/recompiler/CodegenFingerprint.cpp b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+index 5176fc38..f6c40701 100644
+--- a/src/graphics/shader/recompiler/CodegenFingerprint.cpp
++++ b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+@@ -162,6 +162,10 @@ std::vector<uint8_t> CodegenFingerprint() {
+ 	if (options.table_images) {
+ 		b.Text("table_images");
+ 	}
++	if (options.gather_writes) {
++		b.Text("gather_writes");
++		b.U32(GetHostComputeSharedMemoryLimit());
++	}
+ 	if (options.lane_local) {
+ 		b.Text("lane_local");
+ 		b.U8(GetHostComputeSubgroups32() ? 1u : 0u);
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.cpp b/src/graphics/shader/recompiler/CodegenOptions.cpp
+index 115f0fa0..a59167a0 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.cpp
++++ b/src/graphics/shader/recompiler/CodegenOptions.cpp
+@@ -30,6 +30,7 @@ CodegenOptions FromEnvironment() {
+ 	options.indexed_vgprs = EnvFlag("KYTY_INDEXED_VGPRS", options.indexed_vgprs);
+ 	options.indexed_vgpr_window =
+ 	    EnvFlag("KYTY_INDEXED_VGPR_WINDOW", options.indexed_vgpr_window);
++	options.gather_writes = EnvFlag("KYTY_GATHER_WRITES", options.gather_writes);
+ 	options.uniform_lane_reads = EnvFlag("KYTY_UNIFORM_LANE_READS", options.uniform_lane_reads);
+ 	options.short_f32_helpers  = EnvFlag("KYTY_SHORT_F32_HELPERS", options.short_f32_helpers);
+ 	options.fast_float_min_max = EnvFlag("KYTY_FAST_FMINMAX", options.fast_float_min_max);
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.h b/src/graphics/shader/recompiler/CodegenOptions.h
+index 345c7121..d5f2fbf9 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.h
++++ b/src/graphics/shader/recompiler/CodegenOptions.h
+@@ -113,6 +113,15 @@ struct CodegenOptions {
+ 	// Off: every register lives in workgroup memory between blocks.
+ 	// Writes to that memory which nothing reads again are dropped too.
+ 	bool indexed_vgpr_window = true;
++	// KYTY_GATHER_WRITES=1 (FastballX, default off): a lane-local compute program of one wave a group whose
++	// lanes each write several consecutive records of a buffer inside a loop keeps those records in
++	// workgroup memory and writes them out at its end, the whole group's in memory order
++	// (Spirv::Emitter::GatheredWrites). An NVIDIA GPU takes many small writes spread over memory much
++	// slower than the same bytes side by side: the hair simulation spent a fifth of its time on them.
++	// What the group's block does not cover each lane writes itself, so the bytes are the same whatever the
++	// records are. A program that reads the buffer is left alone; one that reads the same memory
++	// through another descriptor would see its own writes late, which no program is known to do.
++	bool gather_writes = false;
+ 	// KYTY_UNIFORM_LANE_READS (default on since claude/u59-gpu; =0 off): the shuffle result of V_READFIRSTLANE/V_READLANE
+ 	// (every lane already holds the same value) passes through OpGroupNonUniformBroadcastFirst,
+ 	// which returns it unchanged but lets the host compiler treat it and everything derived from
+diff --git a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+index 30f099c8..40fb15da 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+@@ -851,6 +851,9 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program,
+ 	if (program.stage != ShaderType::Compute) {
+ 		NoteGraphicsAddTid(program, state.lane_count, state.wave_clusters);
+ 	}
++	if (GetCodegenOptions().gather_writes) {
++		PlanGatheredWrites(state);
++	}
+ 	DefineModule(state);
+ 	EmitProgram(state);
+ 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
+index d0182595..a05fbae0 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
+@@ -649,16 +649,11 @@ std::unordered_set<const IR::Block*> SplitWaveUniformBranches(
+ 	return result;
+ }
+ 
+-size_t SplitWaveSyncInLoop(const IR::Program&                          program,
+-                           const std::unordered_set<const IR::Block*>& sync_blocks,
+-                           const std::unordered_set<const IR::Block*>& local_branches) {
+-	// Blocks on a cycle of the CFG: members of a strongly connected component of two or more
+-	// blocks, or blocks that branch to themselves (Tarjan's algorithm, iterative).
++std::vector<bool> BlocksInLoops(const IR::Program& program) {
++	// Members of a strongly connected component of two or more blocks, or blocks that branch to
++	// themselves (Tarjan's algorithm, iterative).
+ 	const auto& blocks = program.blocks;
+ 	const auto  count  = blocks.size();
+-	if (count == 0 || program.block_info.size() != count) {
+-		return 0;
+-	}
+ 	std::unordered_map<const IR::Block*, size_t> index;
+ 	for (size_t block = 0; block < count; block++) {
+ 		index.emplace(blocks[block], block);
+@@ -726,6 +721,18 @@ size_t SplitWaveSyncInLoop(const IR::Program&                          program,
+ 			}
+ 		}
+ 	}
++	return cyclic;
++}
++
++size_t SplitWaveSyncInLoop(const IR::Program&                          program,
++                           const std::unordered_set<const IR::Block*>& sync_blocks,
++                           const std::unordered_set<const IR::Block*>& local_branches) {
++	const auto& blocks = program.blocks;
++	const auto  count  = blocks.size();
++	if (count == 0 || program.block_info.size() != count) {
++		return 0;
++	}
++	const auto cyclic = BlocksInLoops(program);
+ 	// Each pass through such a block costs the split halves a rendezvous: a block that
+ 	// synchronizes them (barrier, cross-lane exchange), or a whole-wave branch (its condition is
+ 	// a ballot over both halves).
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterGather.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterGather.cpp
+new file mode 100644
+index 00000000..5311eaed
+--- /dev/null
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterGather.cpp
+@@ -0,0 +1,416 @@
++// KYTY_GATHER_WRITES (CodegenOptions::gather_writes): the records a group's lanes write to one buffer
++// are kept in workgroup memory and written out at the program's end, side by side in memory order.
++//
++// A guest wave writes a strand's points (40 bytes each, in three stores) lane by lane as its loop goes:
++// 64 lanes, 64 places far apart, 8 or 16 bytes at each. The host GPU takes 147 MB of such writes in
++// 1.02 ms and the same bytes gathered in 0.32 ms (RTX 3060 Ti, FastballX docs/port-notes.md 2026-12-23).
++//
++// Exactness. Every store to the buffer lies at a constant place inside its record, so a record is
++// either kept whole or never: kept when it is one of the lane's first `records` records from the first
++// one it wrote on, and all of it is in the buffer's range. Stores to other records go straight to the
++// buffer, and never touch a kept one. A lane's later store to the same bytes replaces its earlier one
++// in workgroup memory as it would in the buffer. At the end a unit is written only where its bit in
++// `written` is set.
++#include "graphics/shader/recompiler/CodegenOptions.h"
++#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
++#include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
++#include "graphics/shader/recompiler/ir/opcodes/ValueOpcodes.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <optional>
++
++namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
++namespace {
++
++constexpr uint32_t Lanes      = 64;
++constexpr uint32_t UnitBytes  = 8;
++constexpr uint32_t MaxRecords = 8;
++// A group's workgroup memory limits how many groups run at once: at most 20 KB with the two dwords a
++// lane beside its units. Just above that NVIDIA's compiler gave the hair simulation 203 registers
++// instead of 168, and the frame lost half of what gathering gained. The units also have to fit a
++// 64-bit mask.
++constexpr uint32_t LaneDwords    = 2;
++constexpr uint32_t MaxLaneUnits  = (20u * 1024u / Lanes - LaneDwords * 4u) / UnitBytes;
++static_assert(MaxLaneUnits == 39);
++
++// What the program does with one of its buffers.
++struct BufferUse {
++	bool                  other      = false; // anything but stores that can be kept
++	uint32_t              loop_bytes = 0;     // bytes a pass through every store in a loop writes
++	const IR::MemoryInfo* memory     = nullptr;
++};
++
++std::optional<uint32_t> ConstantValue(const IR::Value& value) {
++	const auto resolved = value.Resolve();
++	if (!resolved.IsImmediate() || resolved.GetType() != IR::Type::U32) {
++		return std::nullopt;
++	}
++	return resolved.U32();
++}
++
++// The byte inside its record a store writes from, when the program says so.
++std::optional<uint32_t> OffsetInRecord(const IR::Inst& inst, const IR::MemoryInfo& mem) {
++	const auto offset  = ConstantValue(inst.Arg(2));
++	const auto soffset = ConstantValue(inst.Arg(3));
++	if (!offset || !soffset || *offset >= 4096u || *soffset >= 4096u || mem.offset >= 4096u) {
++		return std::nullopt;
++	}
++	return mem.offset + *offset + *soffset;
++}
++
++bool CanKeep(const EmitterState& state, const IR::Inst& inst, const IR::MemoryInfo& mem) {
++	const auto components = IR::BufferComponentCount(inst.GetOpcode());
++	if (mem.kind != IR::ResourceKind::Buffer || components < 2u || mem.coherent || mem.data_bits != 32u) {
++		return false;
++	}
++	const auto dwords = WholeDwordsStored(state, mem, components);
++	const auto stride = StorageBufferPackedStride(state, mem) & 0x3fffu;
++	const auto offset = OffsetInRecord(inst, mem);
++	return (dwords == 2u || dwords == 4u) && offset && *offset % UnitBytes == 0u &&
++	       *offset + dwords * 4u <= stride;
++}
++
++// One block returns, so every lane of the group ends there (EmitReturn).
++bool ReturnsOnce(const IR::Program& program) {
++	const auto exists = [&](uint32_t id) {
++		return std::ranges::any_of(program.block_info,
++		                           [&](const IR::BlockInfo& info) { return info.id == id; });
++	};
++	uint32_t returns = 0;
++	for (const auto& info: program.block_info) {
++		const auto& term = info.terminator;
++		switch (term.kind) {
++			case CFG::TerminatorKind::Branch: returns += exists(term.true_block) ? 0u : 1u; break;
++			case CFG::TerminatorKind::ConditionalBranch:
++				if (!exists(term.true_block) || !exists(term.false_block) || info.condition.IsEmpty()) {
++					returns++;
++				}
++				break;
++			default: returns++; break;
++		}
++	}
++	return returns == 1u;
++}
++
++uint32_t Load(EmitterState& state, uint32_t type, uint32_t pointer) {
++	return Unary(state, spv::OpLoad, type, pointer);
++}
++
++uint32_t SharedPointer(EmitterState& state, uint32_t type, uint32_t variable, uint32_t index) {
++	return Binary(state, spv::OpAccessChain, TypePointer(state, spv::StorageClassWorkgroup, type),
++	              variable, index);
++}
++
++uint32_t LoadShared(EmitterState& state, uint32_t variable, uint32_t index) {
++	return Load(state, TypeU32(state), SharedPointer(state, TypeU32(state), variable, index));
++}
++
++// Runs `body(value)` for the values the loop's phis take. `first` are the phis' first values;
++// `next(phis)` gives the following ones and `more(phis)` whether there is another pass.
++template <size_t N, typename More, typename Body, typename Next>
++void EmitCountedLoop(EmitterState& state, const std::array<uint32_t, N>& first, More&& more, Body&& body,
++                     Next&& next) {
++	const auto              header   = state.builder.AllocateId();
++	const auto              inside   = state.builder.AllocateId();
++	const auto              cont     = state.builder.AllocateId();
++	const auto              merge    = state.builder.AllocateId();
++	const auto              entry    = state.current_label;
++	std::array<uint32_t, N> phis {};
++	std::array<uint32_t, N> nexts {};
++	state.builder.AddFunction(spv::OpBranch, header);
++	EmitLabel(state, header);
++	for (size_t i = 0; i < N; i++) {
++		phis[i]  = state.builder.AllocateId();
++		nexts[i] = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpPhi, TypeU32(state), phis[i], first[i], entry, nexts[i], cont);
++	}
++	const auto condition = more(phis);
++	state.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
++	state.builder.AddFunction(spv::OpBranchConditional, condition, inside, merge);
++	EmitLabel(state, inside);
++	body(phis);
++	state.builder.AddFunction(spv::OpBranch, cont);
++	EmitLabel(state, cont);
++	next(phis, nexts);
++	state.builder.AddFunction(spv::OpBranch, header);
++	EmitLabel(state, merge);
++}
++
++} // namespace
++
++void PlanGatheredWrites(EmitterState& state) {
++	const auto& program = state.program;
++	const auto* compute = program.stage == ShaderType::Compute ? state.input_info.compute : nullptr;
++	if (compute == nullptr || !program.lane_local || state.lane_count != 1u || state.split_wave ||
++	    state.batched || program.dispatcher_fallback || program.indexed_vgpr_count != 0u ||
++	    compute->threads_num[0] != Lanes || compute->threads_num[1] > 1u || compute->threads_num[2] > 1u ||
++	    (WideAccessMode() & 6u) != 6u || program.blocks.empty() ||
++	    program.block_info.size() != program.blocks.size() || !ReturnsOnce(program)) {
++		return;
++	}
++	std::vector<BufferUse> uses(program.info.buffers.size());
++	const auto             in_loop = BlocksInLoops(program);
++	for (size_t block = 0; block < program.blocks.size(); block++) {
++		for (const auto& inst: *program.blocks[block]) {
++			const auto op = inst.GetOpcode();
++			// Workgroup memory in use, or a point where other lanes may look at the buffer.
++			if (op == IR::ValueOpcode::Barrier || op == IR::ValueOpcode::SharedMemoryBarrier ||
++			    op == IR::ValueOpcode::DataCacheInvalidate ||
++			    IR::SharedAccessOf(op) != IR::SharedAccess::None) {
++				return;
++			}
++			const auto access = IR::BufferAccessOf(op);
++			if (access == IR::BufferAccess::None) {
++				continue;
++			}
++			const auto& mem = program.memory_info[inst.Flags<IR::MemoryFlags>().index];
++			if (mem.kind == IR::ResourceKind::IndirectBuffer && access != IR::BufferAccess::Read) {
++				return; // may write any of the buffers
++			}
++			if (mem.resource >= uses.size()) {
++				continue;
++			}
++			auto& use = uses[mem.resource];
++			if (access != IR::BufferAccess::Write || !CanKeep(state, inst, mem)) {
++				use.other = true;
++				continue;
++			}
++			use.memory = &mem;
++			if (in_loop[block]) {
++				use.loop_bytes += WholeDwordsStored(state, mem, IR::BufferComponentCount(op)) * 4u;
++			}
++		}
++	}
++	const BufferUse* best = nullptr;
++	for (size_t resource = 0; resource < uses.size(); resource++) {
++		const auto& use    = uses[resource];
++		const auto& buffer = program.info.buffers[resource];
++		const auto  packed = buffer.packed_stride;
++		if (use.other || use.memory == nullptr || use.loop_bytes == 0u || buffer.read || buffer.atomic ||
++		    buffer.image_alias != IR::BufferResource::NoImageAlias ||
++		    // swizzled, or the lane added to the index
++		    (packed & (1u << 14u)) != 0u || (packed & (1u << 20u)) != 0u ||
++		    (packed & 0x3fffu) % UnitBytes != 0u || (packed & 0x3fffu) > MaxLaneUnits / 2u * UnitBytes) {
++			continue;
++		}
++		if (best == nullptr || use.loop_bytes > best->loop_bytes) {
++			best = &use;
++		}
++	}
++	if (best == nullptr) {
++		return;
++	}
++	GatheredWrites plan;
++	plan.memory  = *best->memory;
++	plan.stride  = StorageBufferPackedStride(state, plan.memory) & 0x3fffu;
++	plan.units   = plan.stride / UnitBytes;
++	plan.records = std::min(MaxRecords, MaxLaneUnits / plan.units);
++	const auto shared_bytes = Lanes * (plan.LaneUnits() * UnitBytes + LaneDwords * 4u);
++	if (shared_bytes > GetHostComputeSharedMemoryLimit()) {
++		return;
++	}
++	static const bool log = std::getenv("KYTY_GATHER_WRITES_LOG") != nullptr;
++	if (log) {
++		std::printf("GatherWrites CS 0x%016" PRIx64 ": buffer %u, records of %u bytes, %u a lane, %u bytes a "
++		            "pass, %u bytes of workgroup memory\n",
++		            program.shader_hash, plan.memory.resource, plan.stride, plan.records, best->loop_bytes,
++		            shared_bytes);
++	}
++	state.gathered = plan;
++}
++
++void DefineGatheredWrites(EmitterState& state) {
++	auto&      plan  = *state.gathered;
++	const auto units = state.builder.Type(spv::OpTypeArray, TypeU32Vector(state, 2),
++	                                      ConstantU32(state, Lanes * plan.LaneUnits()));
++	const auto lanes = TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, Lanes);
++	plan.data_variable = state.builder.DefineGlobalVariable(
++	    TypePointer(state, spv::StorageClassWorkgroup, units), spv::StorageClassWorkgroup);
++	plan.first_shared = state.builder.DefineGlobalVariable(lanes, spv::StorageClassWorkgroup);
++	plan.count_shared = state.builder.DefineGlobalVariable(lanes, spv::StorageClassWorkgroup);
++	state.builder.AddName(plan.data_variable, "gathered_units");
++	state.builder.AddName(plan.first_shared, "gathered_first");
++	state.builder.AddName(plan.count_shared, "gathered_count");
++}
++
++void DefineGatheredWriteLocals(EmitterState& state) {
++	auto& plan          = *state.gathered;
++	plan.first_variable = state.builder.AllocateId();
++	plan.written        = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpVariable,
++	                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
++	                          plan.first_variable, spv::StorageClassFunction, ConstantU32(state, 0));
++	state.builder.AddFunction(spv::OpVariable,
++	                          TypePointer(state, spv::StorageClassFunction, TypeU64(state)), plan.written,
++	                          spv::StorageClassFunction, ConstantU64(state, 0));
++}
++
++void BeginGatheredWrites(EmitterState& state) {
++	auto&      plan   = *state.gathered;
++	const auto u32    = TypeU32(state);
++	const auto prefix = state.memory_byte_offsets[plan.memory.resource];
++	const auto bytes  = Binary(state, spv::OpShiftLeftLogical, u32,
++	                           PrepareBufferView(state, plan.memory, 32u).length, ConstantU32(state, 2));
++	const auto usable = Binary(
++	    state, spv::OpLogicalAnd, TypeBool(state),
++	    Binary(state, spv::OpIEqual, TypeBool(state),
++	           Binary(state, spv::OpBitwiseAnd, u32, prefix, ConstantU32(state, UnitBytes - 1u)),
++	           ConstantU32(state, 0)),
++	    Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), bytes, prefix));
++	plan.in_range = Select(state, u32, usable,
++	                       Binary(state, spv::OpUDiv, u32, Binary(state, spv::OpISub, u32, bytes, prefix),
++	                              ConstantU32(state, plan.stride)),
++	                       ConstantU32(state, 0));
++	plan.slots = Binary(state, spv::OpIMul, u32, EmitLocalInvocationIndex(state),
++	                    ConstantU32(state, plan.LaneUnits()));
++}
++
++uint32_t GatherStore(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
++                     std::span<const uint32_t> words) {
++	auto&       state  = ctx.state;
++	const auto& plan   = *state.gathered;
++	const auto  u32    = TypeU32(state);
++	const auto  u64    = TypeU64(state);
++	const auto  type   = TypeBool(state);
++	const auto  index  = ctx.Arg(inst, 1);
++	const auto  unit   = *OffsetInRecord(inst, mem) / UnitBytes;
++	const auto  mask   = Load(state, u64, plan.written);
++	const auto  empty  = Binary(state, spv::OpIEqual, type, mask, ConstantU64(state, 0));
++	const auto  first  = Select(state, u32, empty, index, Load(state, u32, plan.first_variable));
++	const auto  record = Binary(state, spv::OpISub, u32, index, first);
++	const auto  kept   = Binary(
++        state, spv::OpLogicalAnd, type, Binary(state, spv::OpULessThan, type, index, plan.in_range),
++        Binary(state, spv::OpULessThan, type, record, ConstantU32(state, plan.records)));
++	EmitIfCondition(state, kept, [&]() {
++		const auto at = EmitAddU32(state,
++		                           Binary(state, spv::OpIMul, u32, record, ConstantU32(state, plan.units)),
++		                           ConstantU32(state, unit));
++		const auto slot = EmitAddU32(state, plan.slots, at);
++		for (uint32_t pair = 0; pair < words.size() / 2u; pair++) {
++			const auto value = state.builder.AllocateId();
++			state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 2), value,
++			                          words[pair * 2u], words[pair * 2u + 1u]);
++			state.builder.AddFunction(
++			    spv::OpStore,
++			    SharedPointer(state, TypeU32Vector(state, 2), plan.data_variable,
++			                  pair == 0u ? slot : EmitAddU32(state, slot, ConstantU32(state, pair))),
++			    value);
++		}
++		const auto bits = Binary(state, spv::OpShiftLeftLogical, u64,
++		                         ConstantU64(state, words.size() == 4u ? 3u : 1u), at);
++		state.builder.AddFunction(spv::OpStore, plan.written,
++		                          Binary(state, spv::OpBitwiseOr, u64, mask, bits));
++		state.builder.AddFunction(spv::OpStore, plan.first_variable, first);
++	});
++	return kept;
++}
++
++void EmitGatheredWrites(EmitterState& state) {
++	const auto& plan   = *state.gathered;
++	const auto  u32    = TypeU32(state);
++	const auto  u64    = TypeU64(state);
++	const auto  type   = TypeBool(state);
++	const auto  zero   = ConstantU32(state, 0);
++	const auto  lanes  = ConstantU32(state, Lanes);
++	const auto  lane   = EmitLocalInvocationIndex(state);
++	const auto  first  = Load(state, u32, plan.first_variable);
++	const auto  mask   = Load(state, u64, plan.written);
++	const auto  words  = Unary(state, spv::OpBitcast, TypeU32Vector(state, 2), mask);
++	const auto  buffer = PrepareBufferView(state, plan.memory, 64u);
++	const auto  bits_of = [&](uint32_t word) {
++        const auto value = state.builder.AllocateId();
++        state.builder.AddFunction(spv::OpCompositeExtract, u32, value, words, word);
++        return Unary(state, spv::OpBitCount, u32, value);
++	};
++	// The units written are the first `own` ones without a gap: mask + 1 is a power of two.
++	const auto gapless = Binary(
++	    state, spv::OpIEqual, type,
++	    Binary(state, spv::OpBitwiseAnd, u64, mask,
++	           Binary(state, spv::OpIAdd, u64, mask, ConstantU64(state, 1))),
++	    ConstantU64(state, 0));
++	const auto own = Select(state, u32, gapless, EmitAddU32(state, bits_of(0), bits_of(1)), zero);
++	const auto first_unit = [&](uint32_t record) {
++		return Binary(state, spv::OpShiftRightLogical, u32,
++		              EmitAddU32(state,
++		                         Binary(state, spv::OpIMul, u32, record, ConstantU32(state, plan.stride)),
++		                         state.memory_byte_offsets[plan.memory.resource]),
++		              ConstantU32(state, 3));
++	};
++	const auto write_unit = [&](uint32_t unit, uint32_t slot) {
++		const auto value = Load(state, TypeU32Vector(state, 2),
++		                        SharedPointer(state, TypeU32Vector(state, 2), plan.data_variable, slot));
++		EmitAccessStore(state, buffer, EmitMemoryElementPointer(state, buffer, unit),
++		                Unary(state, spv::OpBitcast, u64, value));
++	};
++	state.builder.AddFunction(spv::OpStore, SharedPointer(state, u32, plan.first_shared, lane), first);
++	state.builder.AddFunction(spv::OpStore, SharedPointer(state, u32, plan.count_shared, lane), own);
++	const auto scope = ConstantU32(state, spv::ScopeWorkgroup);
++	state.builder.AddFunction(spv::OpControlBarrier, scope, scope,
++	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask |
++	                                                 spv::MemorySemanticsWorkgroupMemoryMask));
++
++	// The lanes that wrote as many units as lane 0 are written out together: unit `at` of lane `from`
++	// is unit from * count + at of the block, and this lane writes every 64th one from its own number
++	// on. Records that lie lane after lane in the buffer so go out in memory order.
++	const auto count = LoadShared(state, plan.count_shared, zero);
++	EmitIfCondition(state, Binary(state, spv::OpINotEqual, type, count, zero), [&]() {
++		const auto lanes_a_pass = Binary(state, spv::OpUDiv, u32, lanes, count);
++		const auto units_a_pass = Binary(state, spv::OpUMod, u32, lanes, count);
++		EmitCountedLoop<2>(
++		    state,
++		    {Binary(state, spv::OpUDiv, u32, lane, count), Binary(state, spv::OpUMod, u32, lane, count)},
++		    [&](const auto& phi) { return Binary(state, spv::OpULessThan, type, phi[0], lanes); },
++		    [&](const auto& phi) {
++			    const auto same = Binary(state, spv::OpIEqual, type,
++			                             LoadShared(state, plan.count_shared, phi[0]), count);
++			    EmitIfCondition(state, same, [&]() {
++				    write_unit(
++				        EmitAddU32(state, first_unit(LoadShared(state, plan.first_shared, phi[0])), phi[1]),
++				        EmitAddU32(state,
++				                   Binary(state, spv::OpIMul, u32, phi[0],
++				                          ConstantU32(state, plan.LaneUnits())),
++				                   phi[1]));
++			    });
++		    },
++		    [&](const auto& phi, const auto& next) {
++			    const auto at    = EmitAddU32(state, phi[1], units_a_pass);
++			    const auto over  = Binary(state, spv::OpUGreaterThanEqual, type, at, count);
++			    const auto moved = EmitAddU32(state, phi[0], lanes_a_pass);
++			    state.builder.AddFunction(spv::OpIAdd, u32, next[0], moved,
++			                              Select(state, u32, over, ConstantU32(state, 1), zero));
++			    state.builder.AddFunction(spv::OpISub, u32, next[1], at,
++			                              Select(state, u32, over, count, zero));
++		    });
++	});
++
++	// A lane with another count, or with gaps, writes its own units.
++	const auto alone = Binary(
++	    state, spv::OpLogicalAnd, type,
++	    Binary(state, spv::OpINotEqual, type, mask, ConstantU64(state, 0)),
++	    Binary(state, spv::OpLogicalOr, type, Binary(state, spv::OpIEqual, type, own, zero),
++	           Binary(state, spv::OpINotEqual, type, own, count)));
++	EmitIfCondition(state, alone, [&]() {
++		const auto start = first_unit(first);
++		EmitCountedLoop<1>(
++		    state, {zero},
++		    [&](const auto& phi) {
++			    return Binary(state, spv::OpULessThan, type, phi[0], ConstantU32(state, plan.LaneUnits()));
++		    },
++		    [&](const auto& phi) {
++			    const auto bit = Binary(state, spv::OpBitwiseAnd, u64,
++			                            Binary(state, spv::OpShiftRightLogical, u64, mask, phi[0]),
++			                            ConstantU64(state, 1));
++			    EmitIfCondition(
++			        state, Binary(state, spv::OpINotEqual, type, bit, ConstantU64(state, 0)), [&]() {
++				        write_unit(EmitAddU32(state, start, phi[0]), EmitAddU32(state, plan.slots, phi[0]));
++			        });
++		    },
++		    [&](const auto& phi, const auto& next) {
++			    state.builder.AddFunction(spv::OpIAdd, u32, next[0], phi[0], ConstantU32(state, 1));
++		    });
++	});
++}
++
++} // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+index 8f302c73..4ceff7ea 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+@@ -18,6 +18,7 @@
+ #include <cstring>
+ #include <iterator>
+ #include <map>
++#include <optional>
+ #include <spirv/unified1/GLSL.std.450.h>
+ #include <span>
+ #include <string>
+@@ -97,6 +98,26 @@ SpirvRequirements AnalyzeProgramRequirements(const IR::Program& program);
+ // (WideSpan) instead of one per dword.
+ uint32_t WideAccessMode();
+ 
++// KYTY_GATHER_WRITES (CodegenOptions::gather_writes): the buffer whose records the group keeps in
++// workgroup memory until the program's end, and how. A lane keeps the `records` records from the first
++// one it writes on, in units of 8 bytes; `first` and `written` say which.
++struct GatheredWrites {
++	IR::MemoryInfo memory; // of one of the stores; the offset is not used
++	uint32_t       stride  = 0;
++	uint32_t       units   = 0; // a record's
++	uint32_t       records = 0; // a lane's
++
++	uint32_t data_variable  = 0; // Workgroup: every lane's units
++	uint32_t first_shared   = 0; // Workgroup: each lane's first record
++	uint32_t count_shared   = 0; // Workgroup: its units when they are the first ones without a gap, or 0
++	uint32_t first_variable = 0; // Function u32
++	uint32_t written        = 0; // Function u64, a bit a unit
++	uint32_t in_range       = 0; // the buffer's whole records; 0 when its start is not 8-byte aligned
++	uint32_t slots          = 0; // the lane's first unit in data_variable
++
++	[[nodiscard]] uint32_t LaneUnits() const { return units * records; }
++};
++
+ struct EmitterState {
+ 	EmitterState(const IR::Program& program_, ShaderStageInputInfo input_info_)
+ 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
+@@ -136,6 +157,7 @@ struct EmitterState {
+ 	uint32_t                                         lane_count              = 1;
+ 	uint32_t                                         lane_half               = 0;
+ 	uint32_t                                         indexed_vgpr_variable   = 0;
++	std::optional<GatheredWrites>                    gathered; // KYTY_GATHER_WRITES
+ 	// KYTY_WAVE64_WARPS (split wave): a wave64 compute workgroup of one wave runs as two 32-wide
+ 	// host subgroups, one guest lane per invocation (lane_count 1). Cross-lane operations
+ 	// exchange the halves through workgroup memory (ExchangeWaveValue), and DS accesses
+@@ -567,6 +589,8 @@ bool IsWaterfallRead(const IR::Inst& inst);
+ size_t SplitWaveSyncInLoop(const IR::Program& program,
+                            const std::unordered_set<const IR::Block*>& sync_blocks,
+                            const std::unordered_set<const IR::Block*>& local_branches);
++// For each of the program's blocks, whether it lies on a cycle of the CFG.
++std::vector<bool> BlocksInLoops(const IR::Program& program);
+ 
+ inline constexpr auto EmitAddU32 = EmitNative<spv::OpIAdd, IR::Type::U32, uint32_t, uint32_t>;
+ 
+@@ -653,6 +677,23 @@ uint32_t EmitAccessLoad(EmitterState& state, const MemoryResourceAccess& access,
+ void     EmitAccessStore(EmitterState& state, const MemoryResourceAccess& access, uint32_t pointer,
+                          uint32_t value);
+ 
++// The view of a storage buffer in `bits`-wide elements (KYTY_WIDE_ACCESS).
++MemoryResourceAccess PrepareBufferView(EmitterState& state, const IR::MemoryInfo& mem, uint32_t bits);
++// The dwords a store of `components` components writes as they are, side by side (0: not that way).
++uint32_t WholeDwordsStored(const EmitterState& state, const IR::MemoryInfo& mem, uint32_t components);
++
++// KYTY_GATHER_WRITES. PlanGatheredWrites picks the buffer (state.gathered, once lane_count is known),
++// Define its variables, Begin the values every store needs. GatherStore keeps `words` where it can and
++// returns the condition under which it did, or 0 for a store of another buffer. EmitGatheredWrites
++// writes everything out; every lane of the group must reach it.
++void     PlanGatheredWrites(EmitterState& state);
++void     DefineGatheredWrites(EmitterState& state);
++void     DefineGatheredWriteLocals(EmitterState& state);
++void     BeginGatheredWrites(EmitterState& state);
++uint32_t GatherStore(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
++                     std::span<const uint32_t> words);
++void     EmitGatheredWrites(EmitterState& state);
++
+ uint32_t EmitTBufferBitcastU32ToI32(EmitterState& state, uint32_t value);
+ 
+ inline constexpr auto EmitTBufferSelectF32 =
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index 2654bc4a..19b157dd 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -1497,25 +1497,6 @@ struct WideSpan {
+ 	MemoryResourceAccess wide;
+ };
+ 
+-MemoryResourceAccess PrepareBufferView(EmitterState& state, const IR::MemoryInfo& mem, uint32_t bits) {
+-	auto access = PrepareStorageBufferResourceAccess(state, mem,
+-	                                                 bits == 128u  ? state.storage_buffer_vec4_variable
+-	                                                 : bits == 64u ? state.storage_buffer_u64_variable
+-	                                                               : state.storage_buffer_variable,
+-	                                                 bits);
+-	access.element_bits = bits;
+-	if (state.batched) {
+-		const auto end = Binary(state, spv::OpShiftRightLogical, TypeU32(state),
+-		                        state.memory_byte_ends[mem.resource],
+-		                        ConstantU32(state, std::countr_zero(bits / 8u)));
+-		access.length      = Select(state, TypeU32(state),
+-		                            Binary(state, spv::OpULessThan, TypeBool(state), end, access.length),
+-		                            end, access.length);
+-		access.job_bounded = true;
+-	}
+-	return access;
+-}
+-
+ uint32_t ShiftedAddress(EmitterState& state, uint32_t address, uint32_t add, uint32_t shift) {
+ 	if (add != 0u) {
+ 		address = Binary(state, spv::OpIAdd, TypeU32(state), address, ConstantU32(state, add));
+@@ -1798,32 +1779,45 @@ void StoreWideBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compo
+ 				StoreWordPrepared(ctx, inst, RebaseRawComponent(mem, component), resource, data);
+ 			}
+ 		};
+-		// Formatted: 32-bit components only, stored as they are; the whole element is written and
+-		// missing components are zero.
+-		const auto count = !formatted                       ? components
+-		                   : info.component_bits[0] == 32u ? WideFormatDwords(info)
+-		                                                   : 0u;
+-		// A block store writes all 16 bytes, so three dwords go as a pair and a single one.
+-		auto span = count >= 2u && !(count == 3u && (WideAccessMode() & 4u) == 0u)
+-		                ? PrepareWideSpan(ctx, inst, mem, count, true)
+-		                : std::nullopt;
+-		LogWideAccess(state, mem, true, components, count, span);
+-		if (!span) {
+-			narrow();
+-			return;
+-		}
++		const auto count = WholeDwordsStored(state, mem, components);
+ 		std::array<uint32_t, 4> words {};
+-		for (uint32_t component = 0; component < count; component++) {
+-			if (component >= components) {
+-				words[component] = ConstantU32(state, 0);
+-				continue;
++		const auto              extract_words = [&]() {
++			for (uint32_t component = 0; component < count; component++) {
++				if (component >= components) {
++					words[component] = ConstantU32(state, 0);
++					continue;
++				}
++				words[component] = state.builder.AllocateId();
++				state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), words[component],
++				                          composite, component);
++			}
++		};
++		const auto direct = [&](bool extract) {
++			// A block store writes all 16 bytes, so three dwords go as a pair and a single one.
++			auto span = count >= 2u && !(count == 3u && (WideAccessMode() & 4u) == 0u)
++			                ? PrepareWideSpan(ctx, inst, mem, count, true)
++			                : std::nullopt;
++			LogWideAccess(state, mem, true, components, count, span);
++			if (!span) {
++				narrow();
++				return;
+ 			}
+-			words[component] = state.builder.AllocateId();
+-			state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), words[component],
+-			                          composite, component);
++			if (extract) {
++				extract_words();
++			}
++			EmitIfCondition(state, span->usable, [&]() { StoreWideSpan(state, *span, words); });
++			EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), span->usable), narrow);
++		};
++		if (!state.gathered || mem.kind != IR::ResourceKind::Buffer ||
++		    mem.resource != state.gathered->memory.resource) {
++			direct(true);
++			return;
+ 		}
+-		EmitIfCondition(state, span->usable, [&]() { StoreWideSpan(state, *span, words); });
+-		EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), span->usable), narrow);
++		// KYTY_GATHER_WRITES: in workgroup memory until the program's end, where it fits there.
++		extract_words();
++		const auto kept = GatherStore(ctx, inst, mem, {words.data(), count});
++		EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), kept),
++		                [&]() { direct(false); });
+ 	});
+ }
+ 
+@@ -1891,6 +1885,37 @@ void StoreWideShared(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compo
+ 
+ } // namespace
+ 
++MemoryResourceAccess PrepareBufferView(EmitterState& state, const IR::MemoryInfo& mem, uint32_t bits) {
++	auto access = PrepareStorageBufferResourceAccess(state, mem,
++	                                                 bits == 128u  ? state.storage_buffer_vec4_variable
++	                                                 : bits == 64u ? state.storage_buffer_u64_variable
++	                                                               : state.storage_buffer_variable,
++	                                                 bits);
++	access.element_bits = bits;
++	if (state.batched) {
++		const auto end = Binary(state, spv::OpShiftRightLogical, TypeU32(state),
++		                        state.memory_byte_ends[mem.resource],
++		                        ConstantU32(state, std::countr_zero(bits / 8u)));
++		access.length      = Select(state, TypeU32(state),
++		                            Binary(state, spv::OpULessThan, TypeBool(state), end, access.length),
++		                            end, access.length);
++		access.job_bounded = true;
++	}
++	return access;
++}
++
++uint32_t WholeDwordsStored(const EmitterState& state, const IR::MemoryInfo& mem, uint32_t components) {
++	const auto info = Format::GetFormatInfo(
++	    !mem.formatted ? Prospero::BufferFormat::kInvalid
++	    : mem.typed    ? Format::DecodeTBufferFormat(mem.data_format, mem.number_format)
++	                   : StorageBufferFormat(state, mem));
++	// Formatted: 32-bit components only, stored as they are; the whole element is written and
++	// missing components are zero.
++	return info.type == Format::ComponentType::Unknown ? components
++	       : info.component_bits[0] == 32u             ? WideFormatDwords(info)
++	                                                   : 0u;
++}
++
+ uint32_t EmitDeviceAddressConstant(EmitterState& state, uint64_t value) {
+ 	return ConstantDeviceAddress(state, value);
+ }
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+index 1adae05a..9bc8f4d0 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+@@ -871,6 +871,9 @@ void DefineModule(EmitterState& state) {
+ 		    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, slots), spv::StorageClassWorkgroup);
+ 		state.builder.AddName(state.indexed_vgpr_variable, "indexed_vgprs");
+ 	}
++	if (state.gathered) {
++		DefineGatheredWrites(state);
++	}
+ 	if (state.split_wave) {
+ 		// Two alternating halves of one dword per guest lane (ExchangeWaveValue).
+ 		state.wave_exchange_variable = state.builder.DefineGlobalVariable(
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+index 7e1e958d..8edb9111 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+@@ -273,6 +273,9 @@ void EmitLoopGuardReport(EmitterState& state) {
+ }
+ 
+ void EmitReturn(ValueEmitContext& ctx) {
++	if (ctx.state.gathered) {
++		EmitGatheredWrites(ctx.state);
++	}
+ 	EmitLoopGuardReport(ctx.state);
+ 	EmitBvhNodeReport(ctx.state);
+ 	EmitKillIfPixelValidMaskInactive(ctx.state);
+@@ -1782,6 +1785,9 @@ void EmitProgram(EmitterState& state) {
+ 		                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
+ 		                          state.bvh_node_count_variable, spv::StorageClassFunction);
+ 	}
++	if (state.gathered) {
++		DefineGatheredWriteLocals(state);
++	}
+ 	for (uint32_t half = 0; half < state.lane_count; half++) {
+ 		auto& lane = half == 0 ? ctx : high;
+ 		if (state.program.dispatcher_fallback) {
+@@ -1846,6 +1852,9 @@ void EmitProgram(EmitterState& state) {
+ 		                                      ConstantU32(state, 0));
+ 	}
+ 	EmitMemoryOffsets(state);
++	if (state.gathered) {
++		BeginGatheredWrites(state);
++	}
+ 	if (program.blocks.empty()) {
+ 		EmitReturn(ctx);
+ 	} else if (state.program.dispatcher_fallback) {
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index d7ce39d1..7cf66007 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -44725,6 +44725,150 @@ void RunBufferRecordAccess(VulkanHarness *vulkan) {
+   std::printf("[compute] buffer record accesses: %u cases ok\n", count);
+ }
+ 
++// KYTY_GATHER_WRITES: each of 64 lanes writes `count` 40-byte records in a loop, `step` apart from
++// `first` on, in three stores a record, the last of them left out where the lane's `gaps` has the record's
++// bit. The buffer must hold what the lanes' own stores would leave there.
++struct GatherLane {
++  u32 first = 0, count = 0, step = 1, gaps = 0;
++};
++
++TestCase GatheredRecordStores(const char *name, const std::array<GatherLane, 64> &lanes, u32 records,
++                              u32 cut_bytes, u32 host_offset, bool gather) {
++  using O = ShaderOpcode;
++  constexpr u32 Stride = 40, Passes = 12, Vcc = 106, Exec = 126, Index = 20;
++  TestCase test;
++  test.name = name;
++  auto &code = test.code;
++  code.push_back(EncodeMubuf0(0x0eu, 0, true, false)); // v4-v7: the lane's first, count, step, gaps
++  code.push_back(EncodeMubuf1(4, 0, 0));
++  AppendVMovU32(&code, 1, 0); // a pass's number in the values below
++  code.push_back(EncodeVop1(0x01, 8, Vgpr(4)));
++  code.push_back(EncodeSMovB32(Index, InlineU32(0)));
++  const auto loop = static_cast<u32>(code.size());
++  code.push_back(EncodeVopc(0xc1u, Index, 5));             // index < count
++  code.push_back(EncodeSop1(0x24u, 22, Vcc));              // S_AND_SAVEEXEC_B64
++  code.push_back(EncodeVop2(0x1a, 9, InlineU32(16), 0));   // lane << 16
++  code.push_back(EncodeVop1(0x01, 1, Index));
++  code.push_back(EncodeVop2(0x1a, 1, InlineU32(8), 1));    // pass << 8
++  code.push_back(EncodeVop2(0x25, 9, Vgpr(9), 1));
++  for (u32 word = 0; word < Stride / 4u; word++) {
++    code.push_back(EncodeVop2(0x25, 20 + word, InlineU32(word), 9));
++  }
++  code.push_back(EncodeMubuf0(0x1du, 32, true, false)); // BUFFER_STORE_DWORDX2
++  code.push_back(EncodeMubuf1(28, 12, 8));
++  code.push_back(EncodeMubuf0(0x1eu, 0, true, false)); // BUFFER_STORE_DWORDX4
++  code.push_back(EncodeMubuf1(20, 12, 8));
++  code.push_back(EncodeVop2(0x16, 15, Index, 7));          // gaps >> pass
++  code.push_back(EncodeVop2(0x1b, 15, InlineU32(1), 15));
++  code.push_back(EncodeVopc(0xc2u, InlineU32(0), 15));
++  code.push_back(EncodeSop1(0x24u, 24, Vcc));
++  code.push_back(EncodeMubuf0(0x1eu, 16, true, false));
++  code.push_back(EncodeMubuf1(24, 12, 8));
++  code.push_back(EncodeSop1(0x04u, Exec, 24)); // S_MOV_B64
++  code.push_back(EncodeVop2(0x25, 8, Vgpr(8), 6));
++  code.push_back(EncodeSop1(0x04u, Exec, 22));
++  code.push_back(EncodeSop2(0x00, Index, Index, InlineU32(1)));
++  code.push_back(EncodeSopc(0x0a, Index, InlineU32(Passes)));
++  code.push_back(EncodeSopp(0x05, loop - static_cast<u32>(code.size()) - 1u));
++  AppendEnd(&code);
++  test.opcodes = {O::BUFFER_LOAD_DWORDX4, O::V_MOV_B32, O::S_MOV_B32, O::V_CMP_LT_U32,
++                  O::S_AND_SAVEEXEC_B64, O::V_LSHLREV_B32, O::V_ADD_NC_U32, O::BUFFER_STORE_DWORDX2,
++                  O::BUFFER_STORE_DWORDX4, O::V_LSHRREV_B32, O::V_AND_B32, O::V_CMP_EQ_U32,
++                  O::S_MOV_B64, O::S_ADD_U32, O::S_CMP_LT_U32, O::S_CBRANCH_SCC1, O::S_ENDPGM};
++
++  const u32 table_dword = (records * Stride / 4u + 8u + 255u) / 256u * 256u;
++  for (u32 i = 0; i < table_dword; i++) test.initial.push_back(0xc0000000u + i);
++  for (const auto &lane : lanes) {
++    for (const auto word : {lane.first, lane.count, lane.step, lane.gaps}) test.initial.push_back(word);
++  }
++  test.expected = test.initial;
++  const u32 bytes = records * Stride - cut_bytes;
++  for (u32 lane = 0; lane < lanes.size(); lane++) {
++    for (u32 pass = 0; pass < std::min(lanes[lane].count, Passes); pass++) {
++      const uint64_t record = static_cast<u32>(lanes[lane].first + pass * lanes[lane].step);
++      for (u32 word = 0; word < Stride / 4u; word++) {
++        const uint64_t at = record * Stride + word * 4u;
++        const bool left_out = word >= 4u && word < 8u && ((lanes[lane].gaps >> pass) & 1u) != 0u;
++        if (at + 4u <= bytes && !left_out) {
++          test.expected[(host_offset + at) / 4u] = (lane << 16u) + (pass << 8u) + word;
++        }
++      }
++    }
++  }
++  const auto table = MakeStructuredStorageBufferData(16, 64);
++  const auto target = MakeStructuredStorageBufferData(Stride, records);
++  std::copy_n(table.begin(), 4, test.user_data.begin());
++  std::copy_n(target.begin(), 4, test.user_data.begin() + 48);
++  test.user_data[0] = 0x100000u;
++  test.user_data[48] = 0x1000u + host_offset;
++  test.has_user_data = true;
++  test.storage_buffer_ranges = {{table_dword * 4u, 64u * 16u}, {0u, host_offset + bytes}};
++  test.storage_buffer_offsets = {0u, host_offset};
++  test.compute_info.lds_size_dwords = 0;
++  test.compute_info.wave_size = 64;
++  test.compute_info.thread_ids_num = 1;
++  test.compute_info.threads_num[0] = 64;
++  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
++  test.has_compute_info = true;
++  (gather ? test.required_spirv : test.forbidden_spirv) = {"gathered_units"};
++  return test;
++}
++
++void RunGatheredRecordStores(VulkanHarness *vulkan) {
++  const auto saved_options = ShaderRecompiler::GetCodegenOptions();
++  const auto saved_subgroups = ShaderRecompiler::GetHostComputeSubgroups32();
++  const auto saved_limit = ShaderRecompiler::GetHostComputeSharedMemoryLimit();
++  ShaderRecompiler::SetHostComputeSubgroups32(true);
++  ShaderRecompiler::SetHostComputeSharedMemoryLimit(32u * 1024u);
++  std::mt19937 random(26);
++  const auto below = [&](u32 limit) { return static_cast<u32>(random() % limit); };
++  enum Kind { Alike, Uneven, Long, Idle, HalfGroup, Gaps, Backwards, Apart, Shuffled, FarOut, Mixed, Kinds };
++  constexpr const char *names[Kinds] = {"GatherAlike", "GatherUneven", "GatherLong", "GatherIdle",
++                                        "GatherHalfGroup", "GatherGaps", "GatherBackwards",
++                                        "GatherApart", "GatherShuffled", "GatherFarOut", "GatherMixed"};
++  u32 count = 0;
++  for (u32 kind = 0; kind < Kinds; kind++) {
++    for (u32 round = 0; round < 12; round++) {
++      std::array<GatherLane, 64> lanes;
++      std::array<u32, 64> order;
++      std::iota(order.begin(), order.end(), 0u);
++      if (kind == Shuffled || kind == Mixed) std::shuffle(order.begin(), order.end(), random);
++      const u32 same = 1u + below(8);
++      const u32 active = kind == HalfGroup ? 1u + below(64) : 64u;
++      u32 next = below(3);
++      for (const auto lane : order) {
++        auto &at = lanes[lane];
++        const auto is = [&](Kind which) { return kind == which || (kind == Mixed && below(4) == 0); };
++        at.count = is(Uneven) ? 1u + below(8) : is(Long) ? 6u + below(7) : same;
++        if ((is(Idle) && below(3) == 0) || lane >= active) at.count = 0;
++        if (is(Gaps)) at.gaps = random() & 0xfffu;
++        const u32 step = is(Apart) ? 2u : 1u;
++        const bool backwards = is(Backwards) && below(2) == 0;
++        at.first = next + (backwards && at.count != 0u ? (at.count - 1u) * step : 0u);
++        at.step = backwards ? 0u - step : step;
++        next += at.count * step + (is(Apart) ? below(3) : 0u);
++        if (is(FarOut) && below(4) == 0) at.first = 0x10000000u + lane * 16u;
++      }
++      const u32 records = next + 2u;
++      // The whole buffer, one cut inside a record, and one that starts at an odd dword.
++      const u32 cut = round % 3u == 1u ? 4u * (1u + below(9)) + 40u * (next / 3u) : 0u;
++      const u32 host_offset = round % 3u == 2u ? 4u * (1u + below(3)) : 0u;
++      for (const bool gather : {false, true}) {
++        auto options = saved_options;
++        options.lane_local = true;
++        options.gather_writes = gather;
++        ShaderRecompiler::SetCodegenOptions(options);
++        RunCase(vulkan, GatheredRecordStores(names[kind], lanes, records, cut, host_offset, gather));
++        count++;
++      }
++    }
++  }
++  ShaderRecompiler::SetCodegenOptions(saved_options);
++  ShaderRecompiler::SetHostComputeSubgroups32(saved_subgroups);
++  ShaderRecompiler::SetHostComputeSharedMemoryLimit(saved_limit);
++  std::printf("[compute] gathered record stores: %u cases ok\n", count);
++}
++
+ TestCase BufferLoadFormatXyzwRejectsPartialRecord() {
+   using O = ShaderOpcode;
+ 
+@@ -59182,6 +59326,12 @@ int main(int argc, char **argv) {
+     RunBufferRecordAccess(&vulkan);
+     return 0;
+   }
++  if (argc == 2 && std::strcmp(argv[1], "--gather-writes-only") == 0) {
++    SetEnvironment("KYTY_WIDE_ACCESS", "15"); // before its first use
++    VulkanHarness vulkan;
++    RunGatheredRecordStores(&vulkan);
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--buffer-snorm-store-only") == 0) {
+     VulkanHarness vulkan;
+     RunCase(&vulkan, BufferStoreFormatXyzwSnorm16CapturedSkinningVectors());

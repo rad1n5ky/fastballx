@@ -245,6 +245,12 @@ rem shader cs:0x3883335b (384-thread groups, spills to per-lane LDS) went 3.45 -
 rem screen's GPU frame 32.5 -> 26.8 ms (cap-194357 -> cap-213650, different sessions). Changes the shader cache
 rem key: the first start after switching recompiles every shader. Set KYTY_LANE_LOCAL=0 to turn it off.
 if not defined KYTY_LANE_LOCAL set "KYTY_LANE_LOCAL=1"
+rem Gathered writes (FastballX, Kyty patch 0046; needs the two above): a program whose lanes each write a run of
+rem records, one lane's far from the next one's, collects them in shared memory and writes them out side by side
+rem at its end. Only the four hair simulation programs qualify. Close-ups, alternating replays: 23.37 to 22.78 and
+rem 20.09 to 19.74 ms a frame, wide shot unchanged, same picture pixel for pixel. Changes the shader cache key: the
+rem first start after switching recompiles every shader. Set KYTY_GATHER_WRITES=0 to turn it off.
+if not defined KYTY_GATHER_WRITES set "KYTY_GATHER_WRITES=1"
 rem Held pipelines (FastballX, Kyty patch 0016): the start-up pipeline journal replay keeps the graphics
 rem pipelines it builds (~440, ~0.2-0.4 s on background threads) instead of only warming the driver cache, so a
 rem draw's first use takes the ready pipeline instead of asking the NVIDIA driver on the command thread (~1 ms

@@ -2,6 +2,40 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – The hair simulation waited for its own small writes (Kyty 0046)
+
+**What it was not.** Variants of the shader, edited by hand and put in with `KYTY_SPIRV_OVERRIDE`: 128, 96 or 72 registers,
+no collision and no colour reads all took the same time (2.9 ms a frame with two batters).
+
+**What it was.** 64 strands are built at once and each writes its points as it goes: 8 or 16 bytes here, the next lane's a
+strand further on. On the RTX 3060 Ti the order alone decides what that costs. A program that only writes, 147 MB
+(`work/scratch/wb/write.comp`): 1.02 ms in the game's order in 8-byte pieces, 0.52 ms strand by strand in 16-byte
+pieces, 0.32 ms gathered and in memory order.
+
+**Fix.** The translator finds programs of that shape (it picked the four hair programs and no other). Each lane keeps its
+first 7 records in shared memory and notes which 8-byte units it wrote. At the end, after one barrier, the group
+writes them out side by side. Longer strands (up to 26 points; 77 % have 4) write the rest directly, as before.
+
+| replays, 3 alternating rounds | before | after |
+|---|---|---|
+| two batters | 23.37 ms | 22.78 ms |
+| one batter | 20.09 ms | 19.74 ms |
+| wide shot | 16.91 ms | 16.70 ms (within its noise) |
+
+**Checks.** 132 random groups with and without it against bytes computed on the CPU (uneven, long, backward, with gaps,
+idle lanes, cut and misaligned buffers). Pictures of the three recordings, pass 3 and pass 20: 0 of 921,600 pixels
+differ. `KYTY_DISPATCH_AHEAD=2`: 15,681 pieces compared, no mismatch.
+
+**What it taught.**
+
+- 8 records (20.5 KB with the notes) gave back half of the gain: just above 20 KB the driver raised the program from 168 to
+  203 registers. 4 records (11.5 KB) were as fast as 7.
+- Gathering the per-strand frames too was slower: one 48-byte record a lane is not worth the shared memory.
+- Lanes of a last, half-full group skip most of the program. A barrier in its middle waits for lanes that never
+  come; the one place all of them reach is the only return.
+- A shortcut that took every strand to have at most 8 points drew the whole scene as stretched triangles. Edited
+  shaders have to pass `spvtool val` before they are timed, and a timing counts only after its picture was compared.
+
 ## 2026-12-23 – Every shader's constants were loads into registers (Kyty 0045)
 
 **Found while asking the driver about the hair simulation** (`VK_KHR_pipeline_executable_properties`): 128 registers a

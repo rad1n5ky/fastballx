@@ -57,7 +57,8 @@ crowd draws 2.6 -> 2.1 ms.
 | 2 | **Commits on several threads behind the CP** (`parallel-commit.md`, step 3.3) | model 24.5 -> ~15 ms; ~1.5-2 ms realistic with what was built so far | wide shots | groundwork built; the synchronous versions were slower |
 | 3 | **Cost of switching pipelines on small draws:** ~400 draws a frame of ~75 triangles cost ~5 µs each, half that when the pipeline stays | ~1-2 ms | all | cause not known |
 | 4 | **Cloth's 24 dependent steps** | ~2.8-3.5 ms if hidden behind other work | close-ups | the compute-queue version lost the device; needs input tracking first |
-| 4b | **Shared memory each cloth group reserves** (40 KB: too few groups run at once) | -0.6 ms | two-batter close-up | **done** 2026-12-23: 25 KB, frame 22.71 -> 22.17 ms (Kyty 0042). Next: the same check on the hair programs |
+| 4b | **Shared memory each cloth group reserves** (40 KB: too few groups run at once) | -0.6 ms | two-batter close-up | **done** 2026-12-23: 25 KB, frame 22.71 -> 22.17 ms (Kyty 0042). The hair programs ask for none (the driver spills 5.4 KB there); not their limit |
+| 4c | **The hair simulation's scattered small writes** | -0.7 ms (edited by hand) | close-ups | **done** 2026-12-23: gathered and written side by side, 23.37 -> 22.78 and 20.09 -> 19.74 ms (Kyty 0046) |
 | 5 | **Hazard index of the dispatch groups** (FINDINGS) | ~1.3 ms CP | wide shots | **done** 2026-12-23: bucket index, flat GPU-write times and other hidden overheads, CP 15.5 -> 14.0 ms (Kyty 0040) |
 | 5b | **Morph jobs as runs** (~5,350 a frame, each its own command) | ~1.25 ms CP | wide shots | **done** 2026-12-23: one command per run, CP 14.2 -> 13.3 ms (Kyty 0041) |
 
@@ -69,5 +70,5 @@ crowd draws 2.6 -> 2.1 ms.
 - **Hair on the asynchronous compute queue:** correct results, 18 of 115 ms of true overlap, and 0.5-1.0 ms *slower*
   (26.4-26.9 -> 27.1-27.9 ms). Hair waits on memory and so do the shadow draws it overlaps with; and each frame's
   first piece waits for the skinning on the graphics queue.
-- Crowd depth pass, one hair build per frame, a GPU mirror for read bindings, plans for repeated draw groups, more
+- Crowd depth pass, a GPU mirror for read bindings, plans for repeated draw groups, more
   draw-prep workers or shorter spins: see FINDINGS "Dropped" and `command-processor-rework.md`.

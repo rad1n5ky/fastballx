@@ -25,6 +25,16 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Simulate each hair strand once and use it for the shadow map and the picture
+Status: Open (dropped 2026-12-22, reopened 2026-12-23)
+Found: 2026-12-22, close-up recordings `rec-20261222-121106` and `-121127`; live shader values 2026-12-23
+Issue: 46 % of the hair simulation's groups repeat an earlier job of the frame for another view. Only the camera and a
+colour flag differ. The strips are turned to face the camera, so the finished vertices cannot be shared (why this was
+dropped first), but the strand's own points can.
+Proposed fix: the first job of a pair keeps its finished points; the second does only the part that needs the camera.
+Expected gain: leaving the repeats out altogether (ceiling, wrong picture) took 23.69 -> 22.83 ms (two batters) and
+20.29 -> 19.7 ms (one batter). With the camera part still to do, an estimated 0.5-0.8 ms at best.
+
 ### First-time players have nothing to compile at start
 Status: Open (what is left of the "compiling shaders" step, Kyty 0043, `docs/shader-startup.md`)
 Found: 2026-12-23
@@ -471,13 +481,6 @@ and the frame from 27.1 to 26.8 and 31.7 to 31.5 ms (4 alternating pairs each, `
 pass first: the draw has 5.5 M triangles, ~1 ms to draw once more (0.2 ms per million, from its shadow draws), to save
 about as much hidden shading. The cost is the content: more triangles than shaded pixels (4.4 M left after clipping,
 4.2 M pixel shader runs).
-
-### Build each hair piece once and use it for the shadow map and the picture
-Status: Dropped (2026-12-22)
-Found: 2026-12-22, close-up recordings `rec-20261222-121106` and `-121127`: half of the hair jobs read the same large
-inputs as an earlier job of the frame, so half of the ~4-5 ms of hair building looked like repeated work.
-Why dropped: their constant blocks differ in the camera (the shadow map's 4096x12288 view, the 1920x1080 view). The
-strips are turned to face that camera, so the two results are different geometry; sharing one would change the picture.
 
 ### Table-mode buffer reads: entry reloads and missing read-only declaration
 Status: Dropped (2026-12-16)
