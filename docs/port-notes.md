@@ -2,6 +2,37 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – Hair strips run as mesh programs (Kyty 0050)
+
+**Where the time went.** With two batters the hair's depth and shadow passes draw 8 million triangles each. The shadow
+pass, ~1.0 ms, taken apart in replays: ~0.2 ms the game's vertex program, ~0.2 ms triangles and pixels, and ~0.45 ms the
+fixed path between them, which an almost empty vertex program costs too.
+
+**The change** (`KYTY_STRIP_MESH=1`, `pipeline/stripMeshProgram.h`). A large non-indexed strip or list goes around that
+path. Its own vertex program, taken from the finished SPIR-V, runs inside a mesh program: one subgroup of 32 lanes gives
+30 triangles, lanes read their neighbours' positions, and only triangles that may touch a sample are passed on. The check
+is conservative: a vertex may be off by the device's snapping. First the triangle's box against the sample grid; with
+four samples a pixel, small triangles also against the sample of each of up to three columns they cross. Order and
+primitive numbers stay, so hidden vertices (0047) work on top. Which draws qualify follows from their shape, never from a
+list.
+
+| ms a frame, median of 3 alternating rounds | off | on |
+|---|---:|---:|
+| two batters | 21.40 | 20.80 |
+| one batter | 18.85 | 18.39 |
+| wide shot | 17.46 | 17.27 (within the spread) |
+
+Depth pass 1.60 -> 0.97 ms, shadow pass 1.34 -> 1.12 ms (stamped). Pictures at passes 3 and 20 of the three recordings
+are the installed build's; a capture showed no large plain strip left. Not run under the Vulkan validation layer (not
+installed); the mesh programs pass the SPIR-V validator.
+
+**What did not work, and what the triangles look like.**
+
+- Groups of 128 lanes that share positions through workgroup memory: twice as slow as the vertex pipeline (3.0 ms).
+- The first exact check cost as much as it saved. The kept share decides: main hair 95 / 88 % by the box and 77 / 48 %
+  exactly (two pieces), shadow hair 27 % and 20 %. So the shadow pass checks the box only.
+- Most main hair triangles that touch a sample are then hidden by nearer hair. Only depth could tell, not shape.
+
 ## 2026-12-23 – Constant reads of mixed tables take the constant path too (Kyty 0049)
 
 A search for costs that every shader pays. Tested and without effect: image creation flags, the driver's bounds checks,

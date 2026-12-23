@@ -1,0 +1,1476 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0123673d..3fae5ada 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -856,6 +856,14 @@ add_executable(hidden_vertex_program_tests EXCLUDE_FROM_ALL
+ target_link_libraries(hidden_vertex_program_tests spirv-tools)
+ target_include_directories(hidden_vertex_program_tests PRIVATE ${inc_headers})
+ 
++# KYTY_STRIP_MESH: mesh programs made from vertex programs (pipeline/stripMeshProgram.h).
++add_executable(strip_mesh_program_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/StripMeshProgramTests.cpp"
++	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/stripMeshProgram.cpp"
++)
++target_link_libraries(strip_mesh_program_tests spirv-tools)
++target_include_directories(strip_mesh_program_tests PRIVATE ${inc_headers})
++
+ add_executable(pipeline_compile_queue_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PipelineCompileQueueTests.cpp")
+ target_include_directories(pipeline_compile_queue_tests PRIVATE ${inc_headers})
+ 
+@@ -1381,6 +1389,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME spirv_local_arrays COMMAND $<TARGET_FILE:spirv_local_arrays_tests>)
+ 	add_test(NAME spirv_cache_salt COMMAND $<TARGET_FILE:spirv_cache_salt_tests>)
+ 	add_test(NAME hidden_vertex_program COMMAND $<TARGET_FILE:hidden_vertex_program_tests>)
++	add_test(NAME strip_mesh_program COMMAND $<TARGET_FILE:strip_mesh_program_tests>)
+ 	add_test(NAME pipeline_compile_queue COMMAND $<TARGET_FILE:pipeline_compile_queue_tests>)
+ 	add_test(NAME shader_code_snapshot COMMAND $<TARGET_FILE:shader_code_snapshot_tests>)
+ 	add_test(NAME shader_precompile COMMAND $<TARGET_FILE:shader_precompile_tests>)
+@@ -2559,6 +2568,7 @@ if(BUILD_TESTING)
+ 		lru_cache_tests
+ 		spirv_local_arrays_tests
+ 		hidden_vertex_program_tests
++		strip_mesh_program_tests
+ 		pipeline_fast_first_tests
+ 		pipeline_snapshot_tests
+ 		pipeline_list_tests
+diff --git a/src/graphics/host_gpu/renderer/dispatchProbe.cpp b/src/graphics/host_gpu/renderer/dispatchProbe.cpp
+index e575b52b..cd6b6dbc 100644
+--- a/src/graphics/host_gpu/renderer/dispatchProbe.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchProbe.cpp
+@@ -113,6 +113,13 @@ bool LeaveOutSlow(uint64_t shader_hash) {
+ 	return std::ranges::find(LeftOutShaders(), shader_hash) != LeftOutShaders().end();
+ }
+ 
++const bool g_cull_all_on = std::getenv("KYTY_CULL_ALL") != nullptr;
++
++bool CullAllSlow(uint64_t shader_hash) {
++	static const std::vector<uint64_t> list = HashList("KYTY_CULL_ALL");
++	return std::ranges::find(list, shader_hash) != list.end();
++}
++
+ void ProbeOpSlow(const char* name, bool run_pending, bool morph_pending, bool absorbed) {
+ 	if (!g_probe.window || g_probe.file == nullptr || PerfCapture::Active() != g_probe.epoch) {
+ 		return;
+diff --git a/src/graphics/host_gpu/renderer/dispatchProbe.h b/src/graphics/host_gpu/renderer/dispatchProbe.h
+index 7b08ab52..3f7b4dc6 100644
+--- a/src/graphics/host_gpu/renderer/dispatchProbe.h
++++ b/src/graphics/host_gpu/renderer/dispatchProbe.h
+@@ -38,6 +38,12 @@ void ProbeOpSlow(const char* name, bool run_pending, bool morph_pending, bool ab
+ extern const bool g_leave_out_on;
+ [[nodiscard]] bool LeaveOutSlow(uint64_t shader_hash);
+ 
++// KYTY_CULL_ALL=<hex hash>,... (FastballX, measuring only, the picture is wrong): the draws with those
++// (first stage) vertex programs run them, and the device then discards every triangle (both faces
++// culled). What is left of their cost is the vertex program's; what the frame gains, the triangles'.
++extern const bool g_cull_all_on;
++[[nodiscard]] bool CullAllSlow(uint64_t shader_hash);
++
+ } // namespace Libs::Graphics
+ 
+ #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHPROBE_H_
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 708605f9..c574cceb 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -4187,7 +4187,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		for (const auto& binding: program.bindings.descriptors) {
+ 			descriptor_count += NativeDescriptorCount(binding);
+ 		}
+-		const auto shader_stage = NativeShaderStage(program.stage);
++		const auto shader_stage = pipeline.mesh_from_vertex && program.stage == ShaderType::Vertex
++		                              ? vk::ShaderStageFlagBits::eMeshEXT
++		                              : NativeShaderStage(program.stage);
+ 		push_stages |= shader_stage;
+ 		EXIT_IF((pipeline_bind_point == vk::PipelineBindPoint::eGraphics &&
+ 		         (shader_stage & GraphicsStages) == vk::ShaderStageFlags {}) ||
+@@ -4215,7 +4217,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 	for (auto* prepared: prepared_bindings) {
+ 		const auto& program       = *prepared->runtime->program;
+ 		auto&       descriptors   = *prepared;
+-		const auto  shader_stage  = NativeShaderStage(program.stage);
++		const auto  shader_stage  = pipeline.mesh_from_vertex && program.stage == ShaderType::Vertex
++		                                ? vk::ShaderStageFlagBits::eMeshEXT
++		                                : NativeShaderStage(program.stage);
+ 		const auto  shader_stages = ShaderPipelineStages(shader_stage);
+ 		if (descriptors.gds.buffer != nullptr) {
+ 			KYTY_GPU_OP_SITE("descriptors.gds_barrier");
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 6ded6d55..26831080 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -1592,6 +1592,8 @@ struct PipelineCache::Permutation {
+ 	};
+ 	mutable std::array<std::array<HiddenVertexVariant, static_cast<size_t>(HiddenVertexProgram::Count)>, 2>
+ 	    hidden_vertex {};
++	// KYTY_STRIP_MESH: a vertex program's mesh programs, by StripMeshKind (likewise).
++	mutable std::array<HiddenVertexVariant, StripMeshKind::Count> strip_mesh {};
+ };
+ 
+ bool DrawPrep::RefreshBatchStage(const PipelineCache::StagePrep& stage, const HW::ComputeShaderInfo& cs,
+@@ -2077,6 +2079,8 @@ struct PipelineCache::ProgramCache {
+ 		std::array<std::vector<uint32_t>, 2> own_words;
+ 		if (!stored && HiddenVerticesEnabled() && options.stage == ShaderType::Pixel) {
+ 			own_words = {emitted.spirv, emitted.spirv_plain};
++		} else if (!stored && StripMeshEnabled() && options.stage == ShaderType::Vertex) {
++			own_words[0] = emitted.spirv;
+ 		}
+ 		// KYTY_SPIRV_OVERRIDE=<dir> (diagnostic): a program's SPIR-V from <dir>/<guest hash>.spv, to try
+ 		// an edit by hand (tools/spvtool.cpp) without a build. The program cache keeps the emitted one.
+@@ -3995,6 +3999,9 @@ struct PipelineCache::ProgramCache {
+ 						if (variant.program) g_shader_modules.Destroy(device, variant.program.module);
+ 					}
+ 				}
++				for (const auto& variant: permutation.strip_mesh) {
++					if (variant.program) g_shader_modules.Destroy(device, variant.program.module);
++				}
+ 			});
+ 		}
+ 		for (const auto& [permutation, entry]: batched) {
+@@ -7679,6 +7686,39 @@ ShaderProgram PipelineCache::GetHiddenVertexProgram(const StagePrep& prep, bool
+ 	return variant.program;
+ }
+ 
++ShaderProgram PipelineCache::GetStripMeshProgram(const StagePrep& prep, StripMeshKind kind) {
++	if (prep.permutation == nullptr) return {};
++	const auto& permutation = *prep.permutation;
++	auto&       variant     = permutation.strip_mesh[kind.Index()];
++	if (variant.made) return variant.program;
++	variant.made = true;
++	std::vector<uint32_t>     copied;
++	std::span<const uint32_t> words(permutation.own_words[0]);
++	if (words.empty() && ProgramCache::CopyStoredWords(permutation.stored_words[0], copied)) words = copied;
++	const auto program = MakeStripMeshProgram(words, kind);
++	if (program.spirv.empty() || !ValidateShaderSpirv("strip mesh program", permutation.program.shader_hash,
++	                                                  program.spirv, m_graphics.maintenance8_enabled)) {
++		PipelineCacheLog("Strip mesh: shader 0x{:016x} stays a vertex program", permutation.program.shader_hash);
++		return {};
++	}
++	const auto module = CompileSPV(program.spirv, m_graphics.device);
++	EXIT_IF(module == nullptr);
++	g_shader_modules.Add(module, program.spirv);
++	const auto id = m_program_cache->next_shader_id.fetch_add(1, std::memory_order_relaxed) + 1u;
++	GpuOpProfiler::RegisterShader(id, ProgramCache::ProgramStageName(permutation.program.stage),
++	                              permutation.program.shader_hash);
++	variant.program = {.id                 = id,
++	                   .module             = module,
++	                   .extra_push_bytes   = StripMeshPushOffset + sizeof(StripMeshPush) -
++	                                         ShaderRecompiler::IR::NativePushConstantSize,
++	                   .mesh_from_vertex   = true,
++	                   .attribute_location = program.attribute_location};
++	PipelineCacheLog("Strip mesh: shader 0x{:016x} made ({}{}{})", permutation.program.shader_hash,
++	                 kind.strip ? "strip" : "list", kind.primitive_ids ? ", primitive ids" : "",
++	                 kind.four_samples ? ", 4 samples" : "");
++	return variant.program;
++}
++
+ // Pipeline: temporary acceptance of EXEC_ON_NOOP with the depth test enabled (first 16 draws).
+ static void NoteExecOnNoop(const RenderDepthInfo& depth, const ShaderPixelInputInfo* ps_input_info) {
+ 	if (ps_input_info != nullptr && depth.depth_test_enable && ps_input_info->ps_execute_on_noop) {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index c0d6a7fe..a29f8cd3 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -7,6 +7,7 @@
+ #include "common/threads.h"
+ #include "graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h"
++#include "graphics/host_gpu/renderer/pipeline/stripMeshProgram.h"
+ #include "graphics/host_gpu/renderer/renderTarget.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
+@@ -124,6 +125,10 @@ struct ShaderProgram {
+ 	bool             ids_only = false;
+ 	// A CountLost variant: its program writes every sample it is run for (PixelProgramKeepsSamples).
+ 	bool             keeps_samples = false;
++	// A mesh program made from the vertex program (stripMeshProgram.h): it takes the vertex stage's
++	// place, with its bindings. The vertex attribute it loads itself (-1: none).
++	bool             mesh_from_vertex   = false;
++	int32_t          attribute_location = -1;
+ 
+ 	explicit operator bool() const { return id != 0 && module != nullptr; }
+ };
+@@ -155,6 +160,8 @@ public:
+ 		bool                    no_blending           = false;
+ 		bool                    writes_all_colors     = false;
+ 		bool                    alpha_to_coverage     = false;
++		// Its vertex stage is a mesh program (ShaderProgram::mesh_from_vertex).
++		bool                    mesh_from_vertex      = false;
+ 	};
+ 
+ 	struct GraphicsPrograms {
+@@ -217,6 +224,8 @@ public:
+ 	// only.
+ 	[[nodiscard]] ShaderProgram GetHiddenVertexProgram(const StagePrep& prep, bool plain,
+ 	                                                   HiddenVertexProgram kind, uint32_t id_location);
++	// KYTY_STRIP_MESH: the mesh program for the prepared vertex program, as above.
++	[[nodiscard]] ShaderProgram GetStripMeshProgram(const StagePrep& prep, StripMeshKind kind);
+ 
+ 	GraphicsPrograms
+ 	GetGraphicsPrograms(const HW::VertexShaderInfo& vertex_regs,
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+index e7ac3711..536a3b77 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+@@ -228,7 +228,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	const bool with_depth = rendering.depth_format != vk::Format::eUndefined ||
+ 	                        rendering.stencil_format != vk::Format::eUndefined;
+ 	EXIT_IF(!vs_input_info.stage);
+-	const bool mesh = vs_input_info.stage.program->stage == ShaderType::Mesh;
++	pipeline.mesh_from_vertex = vertex_program.mesh_from_vertex;
++	const bool mesh = vs_input_info.stage.program->stage == ShaderType::Mesh || pipeline.mesh_from_vertex;
++	const auto vertex_stage = [&](ShaderType logical_stage) {
++		return pipeline.mesh_from_vertex ? vk::ShaderStageFlagBits::eMeshEXT : NativeShaderStage(logical_stage);
++	};
+ 	if (mesh && !graphics.mesh_shader_enabled) {
+ 		ExitWithoutMeshShaders(graphics);
+ 	}
+@@ -261,7 +265,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	uint32_t                          shader_stage_count = 0;
+ 	for (uint32_t i = 0; i < vertex_info.size(); i++) {
+ 		shader_stages[shader_stage_count++] = {.stage =
+-		                                           NativeShaderStage(vertex_info[i].logical_stage),
++		                                           vertex_stage(vertex_info[i].logical_stage),
+ 		                                       .module = programs.vertex[i].module,
+ 		                                       .pName  = "main"};
+ 	}
+@@ -290,6 +294,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 		if (!is_mesh && (stage.stage != vk::ShaderStageFlagBits::eFragment || !ps_input_info->stage)) {
+ 			continue;
+ 		}
++		if (is_mesh && pipeline.mesh_from_vertex) {
++			continue; // the size its vertex stage had
++		}
+ 		const auto wave_size = is_mesh ? vs_input_info.mesh.wave_size
+ 		                               : ps_input_info->stage.program->wave_size;
+ 		const auto required  = graphics.GraphicsSubgroupSize(stage.stage, wave_size);
+@@ -482,7 +489,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	vk::ShaderStageFlags graphics_stages = vk::ShaderStageFlagBits::eFragment;
+ 	bool                 texture_heap    = false;
+ 	for (const auto& stage: vertex_info) {
+-		const auto native_stage = NativeShaderStage(stage.logical_stage);
++		const auto native_stage = vertex_stage(stage.logical_stage);
+ 		AddLayoutBindings(descriptor_bindings, *stage.stage.program, native_stage);
+ 		graphics_stages |= native_stage;
+ 		texture_heap |= stage.stage.program->bindings.texture_heap;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/stripMeshProgram.cpp b/src/graphics/host_gpu/renderer/pipeline/stripMeshProgram.cpp
+new file mode 100644
+index 00000000..01cf3151
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/pipeline/stripMeshProgram.cpp
+@@ -0,0 +1,778 @@
++#include "graphics/host_gpu/renderer/pipeline/stripMeshProgram.h"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cstdlib>
++#include <initializer_list>
++#include <map>
++#include <spirv/unified1/GLSL.std.450.h>
++#include <spirv/unified1/spirv.hpp>
++#include <string_view>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++
++namespace Libs::Graphics {
++
++namespace {
++
++using Words = std::vector<uint32_t>;
++
++constexpr size_t   HeaderWords     = 5;
++constexpr uint32_t GroupLanes      = StripMeshLanes; // the vertices a group may give, too
++constexpr uint32_t PushDwords      = sizeof(StripMeshPush) / sizeof(uint32_t);
++constexpr uint32_t PushAttribute   = offsetof(StripMeshPush, attribute) / 4u;
++constexpr uint32_t PushStride      = offsetof(StripMeshPush, stride) / 4u;
++constexpr uint32_t PushVertices    = offsetof(StripMeshPush, vertices) / 4u;
++constexpr uint32_t PushFirstVertex = offsetof(StripMeshPush, first_vertex) / 4u;
++constexpr uint32_t PushInstance    = offsetof(StripMeshPush, first_instance) / 4u;
++constexpr uint32_t PushScale       = offsetof(StripMeshPush, scale) / 4u;
++constexpr uint32_t PushOffset      = offsetof(StripMeshPush, offset) / 4u;
++constexpr uint32_t PushMargin      = offsetof(StripMeshPush, margin) / 4u;
++constexpr uint32_t PushLastVertex  = offsetof(StripMeshPush, last_vertex) / 4u;
++// A triangle that crosses at most this many columns (or rows) of samples is checked against each.
++constexpr uint32_t ExactColumns    = 3;
++
++void Emit(Words& out, spv::Op op, const Words& operands) {
++	out.push_back((static_cast<uint32_t>(operands.size() + 1u) << 16u) | static_cast<uint32_t>(op));
++	out.insert(out.end(), operands.begin(), operands.end());
++}
++
++void EmitExtension(Words& out, std::string_view name) {
++	Words text((name.size() / 4u) + 1u, 0u);
++	for (size_t i = 0; i < name.size(); i++) {
++		text[i / 4u] |= static_cast<uint32_t>(static_cast<unsigned char>(name[i])) << (8u * (i % 4u));
++	}
++	Emit(out, spv::OpExtension, text);
++}
++
++class Rewriter {
++public:
++	Rewriter(std::span<const uint32_t> words, StripMeshKind kind)
++	    : m_words(words), m_strip(kind.strip), m_primitive_ids(kind.primitive_ids), m_four_samples(kind.four_samples) {}
++
++	[[nodiscard]] StripMeshProgram Run() {
++		StripMeshProgram program;
++		if (!Parse() || !Sort()) return program;
++		Declare();
++		Main();
++		program.spirv              = Assemble();
++		program.attribute_location = m_attribute != 0 ? static_cast<int32_t>(m_attribute_location) : -1;
++		return program;
++	}
++
++private:
++	struct Variable {
++		uint32_t id = 0, type = 0, storage = 0; // type: what the pointer points to
++		uint32_t builtin  = NoBuiltin;
++		uint32_t location = NoBuiltin;
++	};
++	static constexpr uint32_t NoBuiltin = 0xffffffffu;
++
++	[[nodiscard]] uint32_t OpAt(size_t at) const { return m_words[at] & 0xffffu; }
++	[[nodiscard]] uint32_t CountAt(size_t at) const { return m_words[at] >> 16u; }
++	[[nodiscard]] Words    Operands(size_t at) const {
++		return {m_words.begin() + static_cast<ptrdiff_t>(at) + 1,
++		        m_words.begin() + static_cast<ptrdiff_t>(at + CountAt(at))};
++	}
++
++	[[nodiscard]] bool Parse() {
++		if (m_words.size() <= HeaderWords || m_words[0] != spv::MagicNumber) return false;
++		m_next           = m_words[3];
++		uint32_t entries = 0, push_block = 0;
++		for (size_t i = HeaderWords; i < m_words.size();) {
++			const auto count = CountAt(i);
++			if (count == 0 || i + count > m_words.size()) return false;
++			const auto* w = &m_words[i];
++			switch (OpAt(i)) {
++				case spv::OpCapability: m_capabilities.insert(w[1]); break;
++				case spv::OpExtInstImport:
++					if (count == 6 && w[2] == 0x4c534c47u) m_glsl = w[1]; // "GLSL.std.450"
++					break;
++				case spv::OpMemoryModel:
++					if (w[1] != spv::AddressingModelLogical && w[1] != spv::AddressingModelPhysicalStorageBuffer64) return false;
++					if (w[2] != spv::MemoryModelGLSL450) return false;
++					break;
++				case spv::OpEntryPoint:
++					entries++;
++					if (w[1] != spv::ExecutionModelVertex) return false;
++					m_guest_main = w[2];
++					break;
++				case spv::OpTypeVoid:
++				case spv::OpTypeBool:
++				case spv::OpTypeInt:
++				case spv::OpTypeFloat:
++				case spv::OpTypeVector:
++				case spv::OpTypeFunction: {
++					auto key = Operands(i);
++					key[0]   = OpAt(i);
++					m_types.emplace(std::move(key), w[1]);
++					m_defined[w[1]] = i;
++					break;
++				}
++				case spv::OpTypeArray:
++				case spv::OpTypeStruct: m_defined[w[1]] = i; break;
++				case spv::OpConstant: m_defined[w[2]] = i; break;
++				case spv::OpTypePointer: m_defined[w[1]] = i; break;
++				case spv::OpVariable: {
++					if (m_functions != 0) break;
++					const auto pointer = m_defined.find(w[1]);
++					if (pointer == m_defined.end()) return false;
++					m_variables.push_back({.id = w[2], .type = m_words[pointer->second + 3], .storage = w[3]});
++					if (w[3] == spv::StorageClassPushConstant) {
++						if (m_push != 0) return false;
++						m_push     = w[2];
++						push_block = m_variables.back().type;
++					}
++					break;
++				}
++				case spv::OpFunction:
++					if (m_functions == 0) m_functions = i;
++					break;
++				default: break;
++			}
++			i += count;
++		}
++		if (entries != 1 || m_functions == 0 || m_glsl == 0 || m_push == 0) return false;
++		const auto block = m_defined.find(push_block);
++		if (block == m_defined.end() || OpAt(block->second) != spv::OpTypeStruct) return false;
++		m_push_block   = block->second;
++		m_push_members = CountAt(m_push_block) - 2u;
++		// The members added to the block may not show anywhere else.
++		return std::ranges::none_of(m_variables, [&](const Variable& variable) {
++			return variable.type == push_block && variable.id != m_push;
++		});
++	}
++
++	[[nodiscard]] uint32_t Scalar32(uint32_t type) const {
++		const auto at = m_defined.find(type);
++		if (at == m_defined.end()) return 0;
++		const auto op = OpAt(at->second);
++		return (op == spv::OpTypeInt || op == spv::OpTypeFloat) && m_words[at->second + 2] == 32u ? op : 0u;
++	}
++
++	// What becomes of each input and output.
++	[[nodiscard]] bool Sort() {
++		std::unordered_map<uint32_t, Variable*> named;
++		for (auto& variable: m_variables) named[variable.id] = &variable;
++		std::unordered_map<uint32_t, uint32_t> member_builtin; // of a struct's first member
++		for (size_t i = HeaderWords; i < m_functions; i += CountAt(i)) {
++			const auto* w = &m_words[i];
++			if (OpAt(i) == spv::OpDecorate) {
++				const auto at = named.find(w[1]);
++				if (at == named.end()) continue;
++				if (w[2] == spv::DecorationBuiltIn) at->second->builtin = w[3];
++				if (w[2] == spv::DecorationLocation) at->second->location = w[3];
++				if (w[2] == spv::DecorationComponent) return false;
++			} else if (OpAt(i) == spv::OpMemberDecorate && w[3] == spv::DecorationBuiltIn) {
++				if (w[2] != 0) return false; // one built-in to a block
++				member_builtin[w[1]] = w[4];
++			}
++		}
++		std::unordered_set<uint32_t> kept; // inputs that stay inputs
++		for (const auto& variable: m_variables) {
++			if (variable.storage == spv::StorageClassInput) {
++				if (variable.location != NoBuiltin) {
++					if (m_attribute != 0 || Scalar32(variable.type) == 0) return false;
++					m_attribute          = variable.id;
++					m_attribute_type     = variable.type;
++					m_attribute_location = variable.location;
++				} else {
++					switch (variable.builtin) {
++						case spv::BuiltInVertexIndex: m_vertex_index = &variable; break;
++						case spv::BuiltInInstanceIndex: m_instance_index = &variable; break;
++						case spv::BuiltInBaseInstance: m_base_instance = &variable; break;
++						case spv::BuiltInBaseVertex: m_base_vertex = &variable; break;
++						case spv::BuiltInSubgroupLocalInvocationId: m_guest_lane = variable.id; [[fallthrough]];
++						case spv::BuiltInSubgroupSize: kept.insert(variable.id); continue;
++						default: return false;
++					}
++					if (Scalar32(variable.type) != spv::OpTypeInt) return false;
++				}
++			} else if (variable.storage == spv::StorageClassOutput) {
++				if (variable.location != NoBuiltin) {
++					m_parameters.push_back(&variable);
++				} else if (variable.builtin == spv::BuiltInClipDistance) {
++					const auto at = m_defined.find(variable.type);
++					if (at == m_defined.end() || OpAt(at->second) != spv::OpTypeArray) return false;
++					m_clip = &variable;
++				} else {
++					const auto at = m_defined.find(variable.type);
++					if (at == m_defined.end() || OpAt(at->second) != spv::OpTypeStruct || CountAt(at->second) != 3u ||
++					    m_position != nullptr || !member_builtin.contains(variable.type) ||
++					    member_builtin[variable.type] != spv::BuiltInPosition) {
++						return false;
++					}
++					m_position = &variable;
++					m_undecorated.insert(variable.type);
++				}
++			} else {
++				continue;
++			}
++			m_private.insert(variable.id);
++			m_undecorated.insert(variable.id);
++		}
++		if (m_position == nullptr || m_parameters.size() > 16) return false;
++		// Every other Input pointer turns into a Private one, so an input that stays may only be loaded.
++		for (size_t i = m_functions; i < m_words.size(); i += CountAt(i)) {
++			const auto op = OpAt(i);
++			if (op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpCopyObject) {
++				if (kept.contains(m_words[i + 3])) return false;
++			} else if (op == spv::OpFunctionCall || op == spv::OpEntryPoint) {
++				return false; // one function, calling none
++			}
++		}
++		m_kept = std::move(kept);
++		return true;
++	}
++
++	uint32_t Id() { return m_next++; }
++	uint32_t Type(spv::Op op, const Words& operands) {
++		Words key {static_cast<uint32_t>(op)};
++		key.insert(key.end(), operands.begin(), operands.end());
++		if (const auto known = m_types.find(key); known != m_types.end()) return known->second;
++		const auto id = Id();
++		Words      all {id};
++		all.insert(all.end(), operands.begin(), operands.end());
++		Emit(m_globals, op, all);
++		m_types.emplace(std::move(key), id);
++		return id;
++	}
++	uint32_t Pointer(uint32_t storage, uint32_t type) {
++		auto& id = m_pointers[{storage, type}];
++		if (id == 0) {
++			id = Id();
++			Emit(m_globals, spv::OpTypePointer, {id, storage, type});
++		}
++		return id;
++	}
++	uint32_t Constant(uint32_t type, uint32_t value) {
++		auto& id = m_constants[{type, value}];
++		if (id == 0) {
++			id = Id();
++			Emit(m_globals, spv::OpConstant, {type, id, value});
++		}
++		return id;
++	}
++	uint32_t U(uint32_t value) { return Constant(m_uint, value); }
++	uint32_t Global(uint32_t storage, uint32_t type) {
++		const auto id = Id();
++		Emit(m_globals, spv::OpVariable, {Pointer(storage, type), id, storage});
++		m_interface.push_back(id);
++		return id;
++	}
++	uint32_t Array(uint32_t type, uint32_t length) {
++		const auto size = U(length);
++		const auto id   = Id();
++		Emit(m_globals, spv::OpTypeArray, {id, type, size});
++		return id;
++	}
++	uint32_t BuiltIn(uint32_t storage, uint32_t type, uint32_t builtin) {
++		const auto id = Global(storage, type);
++		Emit(m_annotations, spv::OpDecorate, {id, spv::DecorationBuiltIn, builtin});
++		return id;
++	}
++	// One element for each vertex or primitive.
++	uint32_t OutputBlock(const Words& members, uint32_t length, uint32_t& block) {
++		block = Id();
++		Words all {block};
++		all.insert(all.end(), members.begin(), members.end());
++		Emit(m_globals, spv::OpTypeStruct, all);
++		Emit(m_annotations, spv::OpDecorate, {block, spv::DecorationBlock});
++		return Global(spv::StorageClassOutput, Array(block, length));
++	}
++
++	void Declare() {
++		m_void   = Type(spv::OpTypeVoid, {});
++		m_bool   = Type(spv::OpTypeBool, {});
++		m_uint   = Type(spv::OpTypeInt, {32u, 0u});
++		m_int    = Type(spv::OpTypeInt, {32u, 1u});
++		m_float  = Type(spv::OpTypeFloat, {32u});
++		m_uint2  = Type(spv::OpTypeVector, {m_uint, 2u});
++		m_uint3  = Type(spv::OpTypeVector, {m_uint, 3u});
++		m_uint4  = Type(spv::OpTypeVector, {m_uint, 4u});
++		m_bool2  = Type(spv::OpTypeVector, {m_bool, 2u});
++		m_float2 = Type(spv::OpTypeVector, {m_float, 2u});
++		m_float3 = Type(spv::OpTypeVector, {m_float, 3u});
++		m_float4 = Type(spv::OpTypeVector, {m_float, 4u});
++		if (m_attribute != 0) m_ulong = Type(spv::OpTypeInt, {64u, 0u});
++
++		m_lane  = m_guest_lane != 0 ? m_guest_lane
++		                            : BuiltIn(spv::StorageClassInput, m_uint, spv::BuiltInSubgroupLocalInvocationId);
++		m_group = BuiltIn(spv::StorageClassInput, m_uint3, spv::BuiltInWorkgroupId);
++
++		uint32_t   block = 0;
++		const auto clip  = m_clip != nullptr;
++		m_out_vertices   = OutputBlock(clip ? Words {m_float4, m_clip->type} : Words {m_float4}, GroupLanes, block);
++		Emit(m_annotations, spv::OpMemberDecorate, {block, 0u, spv::DecorationBuiltIn, spv::BuiltInPosition});
++		Emit(m_annotations, spv::OpMemberDecorate, {block, 0u, spv::DecorationInvariant});
++		if (clip) Emit(m_annotations, spv::OpMemberDecorate, {block, 1u, spv::DecorationBuiltIn, spv::BuiltInClipDistance});
++		for (const auto* parameter: m_parameters) {
++			const auto id = Global(spv::StorageClassOutput, Array(parameter->type, GroupLanes));
++			Emit(m_annotations, spv::OpDecorate, {id, spv::DecorationLocation, parameter->location});
++			m_out_parameters.push_back(id);
++		}
++		m_out_triangles = BuiltIn(spv::StorageClassOutput, Array(m_uint3, MaxTriangles()),
++		                          spv::BuiltInPrimitiveTriangleIndicesEXT);
++		if (m_primitive_ids) {
++			m_out_primitives = OutputBlock({m_int}, MaxTriangles(), block);
++			Emit(m_annotations, spv::OpMemberDecorate, {block, 0u, spv::DecorationBuiltIn, spv::BuiltInPrimitiveId});
++			Emit(m_annotations, spv::OpMemberDecorate, {block, 0u, spv::DecorationPerPrimitiveEXT});
++		}
++		const auto push = m_words[m_push_block + 1];
++		for (uint32_t i = 0; i < PushDwords; i++) {
++			Emit(m_annotations, spv::OpMemberDecorate,
++			     {push, m_push_members + i, spv::DecorationOffset, StripMeshPushOffset + i * 4u});
++		}
++	}
++	[[nodiscard]] uint32_t MaxTriangles() const { return m_strip ? StripMeshGroupVertices : StripMeshGroupVertices / 3u; }
++
++	uint32_t Op(spv::Op op, uint32_t type, const Words& operands) {
++		const auto id = Id();
++		Words      all {type, id};
++		all.insert(all.end(), operands.begin(), operands.end());
++		Emit(m_body, op, all);
++		return id;
++	}
++	uint32_t Glsl(uint32_t instruction, uint32_t type, const Words& operands) {
++		Words all {m_glsl, instruction};
++		all.insert(all.end(), operands.begin(), operands.end());
++		return Op(spv::OpExtInst, type, all);
++	}
++	uint32_t Load(uint32_t type, uint32_t pointer) { return Op(spv::OpLoad, type, {pointer}); }
++	uint32_t At(uint32_t storage, uint32_t type, uint32_t base, const Words& indices) {
++		Words all {base};
++		all.insert(all.end(), indices.begin(), indices.end());
++		return Op(spv::OpAccessChain, Pointer(storage, type), all);
++	}
++	void     Store(uint32_t pointer, uint32_t value) { Emit(m_body, spv::OpStore, {pointer, value}); }
++	uint32_t Push(uint32_t dword, uint32_t type) {
++		const auto value = Load(m_uint, At(spv::StorageClassPushConstant, m_uint, m_push, {U(m_push_members + dword)}));
++		return type == m_uint ? value : Op(spv::OpBitcast, type, {value});
++	}
++	uint32_t PushPair(uint32_t dword) {
++		return Op(spv::OpCompositeConstruct, m_float2, {Push(dword, m_float), Push(dword + 1, m_float)});
++	}
++	void Label(uint32_t id) {
++		Emit(m_body, spv::OpLabel, {id});
++		m_block = id;
++	}
++	// Runs `then` where the condition holds.
++	template <typename Then>
++	void If(uint32_t condition, const Then& then) {
++		const auto inside = Id(), behind = Id();
++		Emit(m_body, spv::OpSelectionMerge, {behind, spv::SelectionControlMaskNone});
++		Emit(m_body, spv::OpBranchConditional, {condition, inside, behind});
++		Label(inside);
++		then();
++		Emit(m_body, spv::OpBranch, {behind});
++		Label(behind);
++	}
++	// What `then` gives where the condition holds, `other` elsewhere.
++	template <typename Then>
++	uint32_t Choose(uint32_t condition, uint32_t type, uint32_t other, const Then& then) {
++		const auto before = m_block;
++		uint32_t   value = 0, from = 0;
++		If(condition, [&] {
++			value = then();
++			from  = m_block;
++		});
++		return Op(spv::OpPhi, type, {value, from, other, before});
++	}
++	uint32_t Add(uint32_t a, uint32_t b) { return Op(spv::OpIAdd, m_uint, {a, b}); }
++	uint32_t And(uint32_t a, uint32_t b) { return Op(spv::OpBitwiseAnd, m_uint, {a, b}); }
++	uint32_t Both(uint32_t a, uint32_t b) { return Op(spv::OpLogicalAnd, m_bool, {a, b}); }
++	uint32_t Either(uint32_t a, uint32_t b) { return Op(spv::OpLogicalOr, m_bool, {a, b}); }
++	uint32_t BitOf(uint32_t lane) { return Op(spv::OpShiftLeftLogical, m_uint, {U(1), lane}); }
++	uint32_t Bits(uint32_t mask) { return Op(spv::OpBitCount, m_uint, {mask}); }
++	// Of a mask with a bit for each lane, how many are set below this one's: where its output goes.
++	uint32_t Place(uint32_t mask, uint32_t lane) {
++		return Bits(And(mask, Op(spv::OpISub, m_uint, {BitOf(lane), U(1)})));
++	}
++
++	void SetIndex(const Variable* variable, uint32_t value) {
++		if (variable == nullptr) return;
++		Store(variable->id, variable->type == m_uint ? value : Op(spv::OpBitcast, variable->type, {value}));
++	}
++
++	uint32_t F(float value) { return Constant(m_float, std::bit_cast<uint32_t>(value)); }
++	uint32_t Less(uint32_t a, uint32_t b) { return Op(spv::OpFOrdLessThanEqual, m_bool, {a, b}); }
++	uint32_t Pick(uint32_t type, uint32_t condition, uint32_t a, uint32_t b) {
++		return Op(spv::OpSelect, type, {condition, a, b});
++	}
++
++	// Whether a triangle covers a sample, for one whose box spans the sample columns `first` to `last`
++	// (at most ExactColumns), or rows when turned. A vertex may be off by the margin along each axis:
++	// what the device draws then lies within the triangle grown by that box, so a sample (column, row)
++	// it covers has a point of ours within the box around it. Between column - margin and
++	// column + margin the triangle reaches from the lowest to the highest point of its edges there.
++	uint32_t CoversSample(const std::array<uint32_t, 3>& xy, uint32_t first, uint32_t last, uint32_t turned,
++	                      uint32_t margin) {
++		// Across the columns, and along them in pixels: a column has one sample in each.
++		const auto              sub = [&](uint32_t a, uint32_t b) { return Op(spv::OpFSub, m_float, {a, b}); };
++		const auto              mul = [&](uint32_t a, uint32_t b) { return Op(spv::OpFMul, m_float, {a, b}); };
++		const auto              add = [&](uint32_t a, uint32_t b) { return Op(spv::OpFAdd, m_float, {a, b}); };
++		const auto              smaller = [&](uint32_t a, uint32_t b) { return Glsl(GLSLstd450FMin, m_float, {a, b}); };
++		const auto              larger  = [&](uint32_t a, uint32_t b) { return Glsl(GLSLstd450FMax, m_float, {a, b}); };
++		const auto              pixel   = F(1.0f / 4.0f);
++		std::array<uint32_t, 3> u {}, v {};
++		for (size_t i = 0; i < 3; i++) {
++			const auto x = Op(spv::OpCompositeExtract, m_float, {xy[i], 0u});
++			const auto y = Op(spv::OpCompositeExtract, m_float, {xy[i], 1u});
++			u[i]         = Pick(m_float, turned, y, x);
++			v[i]         = mul(Pick(m_float, turned, x, y), pixel);
++		}
++		const auto border = mul(margin, pixel);
++		const auto before = Op(spv::OpFNegate, m_float, {margin});
++		// An edge at a column is its point there, or its end if it ends within the margin of it, give or
++		// take what it rises within the margin.
++		struct Edge {
++			uint32_t from = 0, to = 0, scale = 0, start = 0, rise = 0, give = 0;
++		};
++		std::array<Edge, 3> edges {};
++		for (size_t i = 0; i < 3; i++) {
++			const auto j       = (i + 1) % 3;
++			const auto forward = Less(u[i], u[j]);
++			auto&      edge    = edges[i];
++			const auto from    = Pick(m_float, forward, u[i], u[j]);
++			const auto to      = Pick(m_float, forward, u[j], u[i]);
++			edge.start         = Pick(m_float, forward, v[i], v[j]);
++			edge.rise          = sub(Pick(m_float, forward, v[j], v[i]), edge.start);
++			edge.scale         = Op(spv::OpFDiv, m_float, {F(1.0f), larger(sub(to, from), F(1e-6f))});
++			edge.from          = from;
++			edge.to            = add(to, margin);
++			const auto within  = smaller(mul(margin, edge.scale), F(1.0f));
++			edge.give          = add(mul(Glsl(GLSLstd450FAbs, m_float, {edge.rise}), within), border);
++		}
++		const auto start = Op(spv::OpBitcast, m_uint, {Op(spv::OpConvertFToS, m_int, {first})});
++		// Which quarter of a pixel each of a pixel's four columns, or rows, has its sample in.
++		const auto quarters = Pick(m_uint, turned, U(0x8du), U(0x72u));
++		uint32_t   hit      = 0;
++		for (uint32_t k = 0; k < ExactColumns; k++) {
++			const auto column = k == 0 ? first : add(first, F(static_cast<float>(k)));
++			uint32_t   low = F(1e30f), high = F(-1e30f);
++			for (const auto& edge: edges) {
++				const auto behind = sub(column, edge.from);
++				const auto t      = Glsl(GLSLstd450FClamp, m_float, {mul(behind, edge.scale), F(0.0f), F(1.0f)});
++				const auto at     = add(edge.start, mul(t, edge.rise));
++				const auto here   = Both(Less(before, behind), Less(column, edge.to));
++				low               = Pick(m_float, here, smaller(low, sub(at, edge.give)), low);
++				high              = Pick(m_float, here, larger(high, add(at, edge.give)), high);
++			}
++			const auto slot    = And(k == 0 ? start : Add(start, U(k)), U(3));
++			const auto quarter = And(Op(spv::OpShiftRightLogical, m_uint, {quarters, Add(slot, slot)}), U(3));
++			const auto sample  = mul(Op(spv::OpConvertUToF, m_float, {quarter}), pixel);
++			const auto found   = Less(sub(low, sample), Glsl(GLSLstd450Floor, m_float, {sub(high, sample)}));
++			hit                = k == 0 ? found : Either(hit, Both(Less(column, last), found));
++		}
++		return hit;
++	}
++
++	// Whether triangle (a, b, c) of sample-space points (x, y, w), if it exists, may cover a sample.
++	uint32_t Visible(uint32_t exists, const std::array<uint32_t, 3>& points) {
++		std::array<uint32_t, 3> xy {}, w {};
++		for (size_t i = 0; i < 3; i++) {
++			xy[i] = Op(spv::OpVectorShuffle, m_float2, {points[i], points[i], 0u, 1u});
++			w[i]  = Op(spv::OpCompositeExtract, m_float, {points[i], 2u});
++		}
++		const auto margin = Push(PushMargin, m_float);
++		const auto grow   = Op(spv::OpCompositeConstruct, m_float2, {margin, margin});
++		const auto low  = Op(spv::OpFSub, m_float2,
++		                     {Glsl(GLSLstd450FMin, m_float2, {Glsl(GLSLstd450FMin, m_float2, {xy[0], xy[1]}), xy[2]}), grow});
++		const auto high = Op(spv::OpFAdd, m_float2,
++		                     {Glsl(GLSLstd450FMax, m_float2, {Glsl(GLSLstd450FMax, m_float2, {xy[0], xy[1]}), xy[2]}), grow});
++		const auto any  = [&](spv::Op compare, uint32_t a, uint32_t b) {
++			return Op(spv::OpAny, m_bool, {Op(compare, m_bool2, {a, b})});
++		};
++		// Along one axis no sample lies between its ends.
++		const auto first   = Glsl(GLSLstd450Ceil, m_float2, {low});
++		const auto last    = Glsl(GLSLstd450Floor, m_float2, {high});
++		const auto between = any(spv::OpFOrdGreaterThan, first, last);
++		// Beside the viewport.
++		const auto middle = PushPair(PushOffset);
++		const auto half   = Glsl(GLSLstd450FAbs, m_float2, {PushPair(PushScale)});
++		const auto beside = Either(any(spv::OpFOrdGreaterThan, low, Op(spv::OpFAdd, m_float2, {middle, half})),
++		                           any(spv::OpFOrdLessThan, high, Op(spv::OpFSub, m_float2, {middle, half})));
++		// Projected points mean something in front of the eye only. Behind it nothing shows.
++		const auto zero    = Constant(m_float, 0u);
++		const auto nearest = Glsl(GLSLstd450FMin, m_float, {Glsl(GLSLstd450FMin, m_float, {w[0], w[1]}), w[2]});
++		const auto deepest = Glsl(GLSLstd450FMax, m_float, {Glsl(GLSLstd450FMax, m_float, {w[0], w[1]}), w[2]});
++		const auto front   = Op(spv::OpFOrdGreaterThan, m_bool, {nearest, zero});
++		const auto behind  = Op(spv::OpFOrdLessThanEqual, m_bool, {deepest, zero});
++		const auto hidden  = Either(behind, Both(front, Either(between, beside)));
++		const auto open    = Both(exists, Op(spv::OpLogicalNot, m_bool, {hidden}));
++		if (!m_four_samples) return open;
++		// With four samples a pixel, a small one is worth a closer look along the side with fewer columns.
++		const auto span   = Op(spv::OpFSub, m_float2, {last, first});
++		const auto part   = [&](uint32_t of, uint32_t i) { return Op(spv::OpCompositeExtract, m_float, {of, i}); };
++		const auto x = part(span, 0), y = part(span, 1);
++		const auto turned = Op(spv::OpFOrdLessThan, m_bool, {y, x});
++		const auto few    = Less(Pick(m_float, turned, y, x), F(static_cast<float>(ExactColumns - 1u)));
++		return Choose(Both(Both(open, front), few), m_bool, open, [&] {
++			return CoversSample(xy, Pick(m_float, turned, part(first, 1), part(first, 0)),
++			                    Pick(m_float, turned, part(last, 1), part(last, 0)), turned, margin);
++		});
++	}
++
++	void Main() {
++		m_main = Id();
++		Emit(m_body, spv::OpFunction,
++		     {m_void, m_main, spv::FunctionControlMaskNone, Type(spv::OpTypeFunction, {m_void})});
++		Label(Id());
++		const auto lane     = Load(m_uint, m_lane);
++		const auto group    = Op(spv::OpCompositeExtract, m_uint, {Load(m_uint3, m_group), 0u});
++		const auto first    = Op(spv::OpIMul, m_uint, {group, U(StripMeshGroupVertices)});
++		const auto left     = Op(spv::OpISub, m_uint, {Push(PushVertices, m_uint), first});
++		const auto vertices = Glsl(GLSLstd450UMin, m_uint, {left, U(m_strip ? GroupLanes : StripMeshGroupVertices)});
++		// Every lane runs the program, those past the end for the last vertex again: it may count on
++		// its subgroup being full.
++		const auto own    = Glsl(GLSLstd450UMin, m_uint, {lane, Op(spv::OpISub, m_uint, {vertices, U(1)})});
++		const auto vertex = Add(first, own);
++
++		const auto first_vertex = Push(PushFirstVertex, m_uint);
++		const auto instance     = Push(PushInstance, m_uint);
++		SetIndex(m_vertex_index, Add(first_vertex, vertex));
++		SetIndex(m_base_vertex, first_vertex);
++		SetIndex(m_instance_index, instance);
++		SetIndex(m_base_instance, instance);
++		if (m_attribute != 0) {
++			const auto pair = Op(spv::OpCompositeConstruct, m_uint2,
++			                     {Push(PushAttribute, m_uint), Push(PushAttribute + 1, m_uint)});
++			const auto offset = Op(spv::OpIMul, m_ulong,
++			                       {Op(spv::OpUConvert, m_ulong, {vertex}), Op(spv::OpUConvert, m_ulong, {Push(PushStride, m_uint)})});
++			const auto address = Op(spv::OpIAdd, m_ulong, {Op(spv::OpBitcast, m_ulong, {pair}), offset});
++			const auto pointer = Op(spv::OpConvertUToPtr,
++			                        Pointer(spv::StorageClassPhysicalStorageBuffer, m_attribute_type), {address});
++			Store(m_attribute, Op(spv::OpLoad, m_attribute_type, {pointer, spv::MemoryAccessAlignedMask, 4u}));
++		}
++		(void)Op(spv::OpFunctionCall, m_void, {m_guest_main});
++
++		const auto position = Load(m_float4, At(spv::StorageClassPrivate, m_float4, m_position->id, {U(0)}));
++		const auto w        = Op(spv::OpCompositeExtract, m_float, {position, 3u});
++		const auto device   = Op(spv::OpFDiv, m_float2,
++		                         {Op(spv::OpVectorShuffle, m_float2, {position, position, 0u, 1u}),
++		                          Op(spv::OpCompositeConstruct, m_float2, {w, w})});
++		const auto point    = Op(spv::OpFAdd, m_float2,
++		                         {Op(spv::OpFMul, m_float2, {device, PushPair(PushScale)}), PushPair(PushOffset)});
++		const auto mine     = Op(spv::OpCompositeConstruct, m_float3, {point, w});
++		const auto subgroup = U(spv::ScopeSubgroup);
++
++		// The lane's triangle.
++		const auto corner = m_strip ? lane : Op(spv::OpIMul, m_uint, {lane, U(3)});
++		const auto exists = Op(spv::OpULessThan, m_bool, {Add(corner, U(2)), vertices});
++		std::array<uint32_t, 3> corners {corner, Add(corner, U(1)), Add(corner, U(2))};
++		std::array<uint32_t, 3> points {};
++		for (size_t i = 0; i < 3; i++) {
++			if (m_strip) {
++				points[i] = i == 0 ? mine
++				                   : Op(spv::OpGroupNonUniformShuffleDown, m_float3, {subgroup, mine, U(static_cast<uint32_t>(i))});
++			} else {
++				const auto from = Pick(m_uint, exists, corners[i], U(0));
++				points[i]       = Op(spv::OpGroupNonUniformShuffle, m_float3, {subgroup, mine, from});
++			}
++		}
++		const auto keep  = Visible(exists, points);
++		const auto shown = [&](uint32_t mask, uint32_t of) {
++			return Op(spv::OpINotEqual, m_bool, {And(mask, BitOf(of)), U(0)});
++		};
++		// A bit for each triangle that stays, and for each vertex they use.
++		const auto triangles = Op(spv::OpCompositeExtract, m_uint, {Op(spv::OpGroupNonUniformBallot, m_uint4, {subgroup, keep}), 0u});
++		uint32_t   used = 0, used_lane = 0, place = 0, used_count = 0;
++		if (m_strip) {
++			// Vertex i is in triangles i - 2, i - 1 and i.
++			used = triangles;
++			for (uint32_t shift = 1; shift <= 2; shift++) {
++				used = Op(spv::OpBitwiseOr, m_uint, {used, Op(spv::OpShiftLeftLogical, m_uint, {triangles, U(shift)})});
++			}
++			used_lane  = shown(used, lane);
++			used_count = Bits(used);
++			place      = Place(used, lane);
++		} else {
++			const auto triangle = Op(spv::OpUDiv, m_uint, {lane, U(3)});
++			used_lane           = shown(triangles, triangle);
++			used_count          = Op(spv::OpIMul, m_uint, {Bits(triangles), U(3)});
++			place               = Add(Op(spv::OpIMul, m_uint, {Place(triangles, triangle), U(3)}),
++			                          Op(spv::OpUMod, m_uint, {lane, U(3)}));
++		}
++		Emit(m_body, spv::OpSetMeshOutputsEXT, {used_count, Bits(triangles)});
++		If(used_lane, [&] {
++			Store(At(spv::StorageClassOutput, m_float4, m_out_vertices, {place, U(0)}), position);
++			if (m_clip != nullptr) {
++				Store(At(spv::StorageClassOutput, m_clip->type, m_out_vertices, {place, U(1)}), Load(m_clip->type, m_clip->id));
++			}
++			for (size_t i = 0; i < m_parameters.size(); i++) {
++				const auto type = m_parameters[i]->type;
++				Store(At(spv::StorageClassOutput, type, m_out_parameters[i], {place}), Load(type, m_parameters[i]->id));
++			}
++		});
++		If(keep, [&] {
++			std::array<uint32_t, 3> order {};
++			const auto              out = Place(triangles, lane);
++			if (m_strip) {
++				for (size_t i = 0; i < 3; i++) order[i] = Place(used, corners[i]);
++				// An odd triangle turns around: (0, 2, 1), or with the last vertex provoking (1, 0, 2).
++				const auto odd  = Op(spv::OpINotEqual, m_bool, {And(lane, U(1)), U(0)});
++				const auto last = Op(spv::OpINotEqual, m_bool, {Push(PushLastVertex, m_uint), U(0)});
++				const auto turn = Both(odd, last), swap = Both(odd, Op(spv::OpLogicalNot, m_bool, {last}));
++				const auto a = order[0], b = order[1], c = order[2];
++				order[0] = Op(spv::OpSelect, m_uint, {turn, b, a});
++				order[1] = Op(spv::OpSelect, m_uint, {turn, a, Op(spv::OpSelect, m_uint, {swap, c, b})});
++				order[2] = Op(spv::OpSelect, m_uint, {swap, b, c});
++			} else {
++				order[0] = Op(spv::OpIMul, m_uint, {out, U(3)});
++				order[1] = Add(order[0], U(1));
++				order[2] = Add(order[0], U(2));
++			}
++			Store(At(spv::StorageClassOutput, m_uint3, m_out_triangles, {out}),
++			      Op(spv::OpCompositeConstruct, m_uint3, {order[0], order[1], order[2]}));
++			if (m_primitive_ids) {
++				const auto number = Add(Op(spv::OpIMul, m_uint, {group, U(MaxTriangles())}), lane);
++				Store(At(spv::StorageClassOutput, m_int, m_out_primitives, {out, U(0)}), Op(spv::OpBitcast, m_int, {number}));
++			}
++		});
++		Emit(m_body, spv::OpReturn, {});
++		Emit(m_body, spv::OpFunctionEnd, {});
++	}
++
++	[[nodiscard]] Words Assemble() {
++		Words out(m_words.begin(), m_words.begin() + HeaderWords);
++		out[1]                 = std::max(out[1], 0x00010400u);
++		bool       started     = false; // the capabilities are over
++		bool       modes_done  = false;
++		bool       types_begun = false;
++		const auto annotation  = [](uint32_t op) {
++			return (op >= spv::OpDecorate && op <= spv::OpGroupMemberDecorate) || op == spv::OpDecorateId ||
++			       op == spv::OpDecorateString || op == spv::OpMemberDecorateString;
++		};
++		const auto preamble = [&](uint32_t op) {
++			return op == spv::OpExtension || op == spv::OpExtInstImport || op == spv::OpMemoryModel ||
++			       op == spv::OpEntryPoint || op == spv::OpExecutionMode || op == spv::OpExecutionModeId ||
++			       (op >= spv::OpSourceContinued && op <= spv::OpLine) || op == spv::OpModuleProcessed ||
++			       op == spv::OpNoLine || annotation(op);
++		};
++		for (size_t i = HeaderWords; i < m_functions; i += CountAt(i)) {
++			const auto  op = OpAt(i);
++			const auto* w  = &m_words[i];
++			if (op != spv::OpCapability && !started) {
++				started = true;
++				Words wanted {spv::CapabilityMeshShadingEXT, spv::CapabilityGroupNonUniform,
++				              spv::CapabilityGroupNonUniformBallot,
++				              static_cast<uint32_t>(m_strip ? spv::CapabilityGroupNonUniformShuffleRelative
++				                                            : spv::CapabilityGroupNonUniformShuffle)};
++				if (m_attribute != 0) {
++					wanted.push_back(spv::CapabilityInt64);
++					wanted.push_back(spv::CapabilityPhysicalStorageBufferAddresses);
++				}
++				for (const auto capability: wanted) {
++					if (!m_capabilities.contains(capability)) Emit(out, spv::OpCapability, {capability});
++				}
++				// Naming an extension twice, or one the version includes, is allowed.
++				EmitExtension(out, "SPV_EXT_mesh_shader");
++				if (m_attribute != 0) EmitExtension(out, "SPV_KHR_physical_storage_buffer");
++			}
++			if (started && !modes_done && op != spv::OpExtension && op != spv::OpExtInstImport &&
++			    op != spv::OpMemoryModel && op != spv::OpEntryPoint && op != spv::OpExecutionMode &&
++			    op != spv::OpExecutionModeId) {
++				modes_done = true;
++				Emit(out, spv::OpExecutionMode, {m_main, spv::ExecutionModeLocalSize, GroupLanes, 1u, 1u});
++				Emit(out, spv::OpExecutionMode, {m_main, spv::ExecutionModeOutputVertices, GroupLanes});
++				Emit(out, spv::OpExecutionMode, {m_main, spv::ExecutionModeOutputPrimitivesEXT, MaxTriangles()});
++				Emit(out, spv::OpExecutionMode, {m_main, spv::ExecutionModeOutputTrianglesEXT});
++			}
++			if (started && !types_begun && !preamble(op)) {
++				types_begun = true;
++				out.insert(out.end(), m_annotations.begin(), m_annotations.end());
++			}
++			auto operands = Operands(i);
++			switch (op) {
++				case spv::OpMemoryModel:
++					if (m_attribute != 0) operands[0] = spv::AddressingModelPhysicalStorageBuffer64;
++					break;
++				case spv::OpEntryPoint: {
++					operands = {spv::ExecutionModelMeshEXT, m_main, 0x6e69616du, 0u}; // "main"
++					for (const auto& variable: m_variables) operands.push_back(variable.id);
++					operands.insert(operands.end(), m_interface.begin(), m_interface.end());
++					break;
++				}
++				case spv::OpExecutionMode:
++				case spv::OpExecutionModeId:
++					if (operands[0] == m_guest_main) operands[0] = m_main;
++					break;
++				case spv::OpDecorate:
++				case spv::OpMemberDecorate:
++					if (m_undecorated.contains(w[1])) continue;
++					break;
++				case spv::OpTypePointer:
++					if (w[2] == spv::StorageClassInput || w[2] == spv::StorageClassOutput) {
++						operands[1] = spv::StorageClassPrivate;
++					}
++					break;
++				case spv::OpVariable:
++					if (m_private.contains(w[2])) operands[2] = spv::StorageClassPrivate;
++					if (m_kept.contains(w[2])) {
++						const auto pointer = Id();
++						Emit(out, spv::OpTypePointer, {pointer, spv::StorageClassInput, m_words[m_defined.at(w[1]) + 3]});
++						operands[0] = pointer;
++					}
++					break;
++				case spv::OpTypeStruct:
++					if (i == m_push_block) {
++						// Its members are written by hand: the added ones need the 32-bit type, which stands before it.
++						operands.insert(operands.end(), PushDwords, m_uint);
++					}
++					break;
++				default: break;
++			}
++			Emit(out, static_cast<spv::Op>(op), operands);
++		}
++		out.insert(out.end(), m_globals.begin(), m_globals.end());
++		out.insert(out.end(), m_words.begin() + static_cast<ptrdiff_t>(m_functions), m_words.end());
++		out.insert(out.end(), m_body.begin(), m_body.end());
++		out[3] = m_next;
++		return out;
++	}
++
++	std::span<const uint32_t> m_words;
++	bool                      m_strip;
++	bool                      m_primitive_ids;
++	bool                      m_four_samples;
++	uint32_t                  m_next = 0;
++
++	std::unordered_set<uint32_t>         m_capabilities;
++	std::map<Words, uint32_t>            m_types;   // operation and operands -> id
++	std::unordered_map<uint32_t, size_t> m_defined; // types and constants -> their instruction
++	std::vector<Variable>                m_variables;
++	size_t                               m_functions = 0, m_push_block = 0;
++	uint32_t                             m_glsl = 0, m_guest_main = 0, m_push = 0, m_push_members = 0;
++
++	const Variable *             m_vertex_index = nullptr, *m_instance_index = nullptr, *m_base_instance = nullptr,
++	               *m_base_vertex = nullptr, *m_position = nullptr, *m_clip = nullptr;
++	std::vector<const Variable*> m_parameters;
++	uint32_t                     m_attribute = 0, m_attribute_type = 0, m_attribute_location = 0;
++	std::unordered_set<uint32_t> m_kept, m_private, m_undecorated;
++
++	Words                                              m_annotations, m_globals, m_body;
++	std::vector<uint32_t>                              m_interface, m_out_parameters;
++	std::map<std::pair<uint32_t, uint32_t>, uint32_t> m_pointers, m_constants;
++	uint32_t m_void = 0, m_bool = 0, m_uint = 0, m_int = 0, m_float = 0, m_ulong = 0, m_uint2 = 0, m_uint3 = 0,
++	         m_uint4 = 0, m_bool2 = 0, m_float2 = 0, m_float3 = 0, m_float4 = 0;
++	uint32_t m_main = 0, m_block = 0, m_lane = 0, m_guest_lane = 0, m_group = 0, m_out_vertices = 0, m_out_triangles = 0,
++	         m_out_primitives = 0;
++};
++
++} // namespace
++
++bool StripMeshEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_STRIP_MESH");
++		return value != nullptr && value[0] == '1';
++	}();
++	return enabled;
++}
++
++StripMeshProgram MakeStripMeshProgram(std::span<const uint32_t> spirv, StripMeshKind kind) {
++	return Rewriter(spirv, kind).Run();
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/pipeline/stripMeshProgram.h b/src/graphics/host_gpu/renderer/pipeline/stripMeshProgram.h
+new file mode 100644
+index 00000000..1d73692c
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/pipeline/stripMeshProgram.h
+@@ -0,0 +1,65 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_STRIPMESHPROGRAM_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_STRIPMESHPROGRAM_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <span>
++#include <vector>
++
++namespace Libs::Graphics {
++
++// KYTY_STRIP_MESH=1: a large non-indexed triangle strip or list runs as a mesh program made from its
++// vertex program's finished SPIR-V. Each workgroup runs the vertex program for its share of the
++// vertices and leaves out the triangles that cannot touch a sample: the fixed vertex path costs the
++// same for each of them, and hair is hundreds of thousands of triangles thinner than a sample's
++// distance. What is drawn, its order and its primitive numbers stay the vertex pipeline's.
++[[nodiscard]] bool StripMeshEnabled();
++
++// Push constants the program reads, behind the native block and the pixel variants' part
++// (HiddenVertexPush). Sample coordinates: the viewport transform scaled and moved so that along each
++// axis every sample lies at a whole number.
++struct StripMeshPush {
++	uint64_t attribute      = 0; // address of the draw's first vertex in the program's vertex buffer
++	uint32_t stride         = 0; // of it
++	uint32_t vertices       = 0;
++	uint32_t first_vertex   = 0;
++	uint32_t first_instance = 0;
++	float    scale[2]       = {}; // from normalized device coordinates to sample coordinates
++	float    offset[2]      = {};
++	float    margin         = 0; // what the device's snapping may move a vertex, in sample coordinates
++	uint32_t last_vertex    = 0; // the last vertex is the provoking one
++};
++inline constexpr uint32_t StripMeshPushOffset = 160;
++static_assert(sizeof(StripMeshPush) == 48);
++
++struct StripMeshProgram {
++	std::vector<uint32_t> spirv; // empty: the vertex program has a shape the rewrite does not handle
++	// The one vertex attribute it reads, a 32-bit scalar loaded through StripMeshPush; -1: none.
++	int32_t attribute_location = -1;
++};
++
++struct StripMeshKind {
++	bool strip         = true;  // a triangle strip, else a list
++	bool primitive_ids = false; // the pixel program reads the primitive number
++	bool four_samples  = false; // a pixel, at the standard places (else one, in the middle)
++
++	static constexpr uint32_t Count = 8;
++	[[nodiscard]] constexpr uint32_t Index() const {
++		return (strip ? 1u : 0u) + (primitive_ids ? 2u : 0u) + (four_samples ? 4u : 0u);
++	}
++};
++[[nodiscard]] StripMeshProgram MakeStripMeshProgram(std::span<const uint32_t> spirv, StripMeshKind kind);
++
++// A workgroup is one subgroup: its lanes read each other's vertices without shared memory. The device's
++// graphics subgroups must have this many lanes.
++inline constexpr uint32_t StripMeshLanes         = 32;
++inline constexpr uint32_t StripMeshGroupVertices = 30; // a workgroup's start behind the one before
++// Workgroups of a draw.
++[[nodiscard]] constexpr uint32_t StripMeshGroups(uint32_t vertices, bool strip) {
++	const uint32_t used = strip ? (vertices < 3 ? 0u : vertices - 2u) : vertices - vertices % 3u;
++	return (used + StripMeshGroupVertices - 1u) / StripMeshGroupVertices;
++}
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_STRIPMESHPROGRAM_H_
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 0edfb323..6c7b6a07 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -3717,6 +3717,62 @@ static void CommitIndexBuffer(const CommandSink& vk_buffer, const PreparedIndexB
+ 	vk_buffer.bindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
+ }
+ 
++// KYTY_STRIP_MESH (stripMeshProgram.h). Below this many vertices the saving is not worth another
++// pipeline.
++static constexpr uint32_t StripMeshMinVertices = 3000;
++
++static uint32_t StripMeshSamples(const DrawRenderState& state) {
++	if (state.depth_info.image_id) return state.depth_info.desc.info.samples;
++	return state.color_count != 0 ? state.color_info[0].desc.info.samples : 0u;
++}
++
++// Whether a non-indexed direct draw may run as a mesh program and lose nothing: every triangle left
++// out covers no sample, so whatever its pixels would have done is not done either.
++static bool StripMeshFits(const GraphicContext& graphics, const HW::Context& registers, const DrawRenderState& state,
++                          const DrawCallInfo& draw, vk::PrimitiveTopology topology, size_t vertex_stages) {
++	const auto& limits  = graphics.mesh_shader_properties;
++	const auto  samples = StripMeshSamples(state);
++	const auto  strip   = topology == vk::PrimitiveTopology::eTriangleStrip;
++	return graphics.mesh_shader_enabled && vertex_stages == 1 && draw.instance_count == 1 &&
++	       (strip || topology == vk::PrimitiveTopology::eTriangleList) && 
++	       (samples == 1 ||
++	        (samples == 4 && graphics.GetPhysicalDeviceProperties().limits.standardSampleLocations == VK_TRUE)) &&
++	       registers.GetModeControl().poly_mode == 0 && state.vertex_info[0].user_clip_planes == 0 &&
++	       StripMeshGroups(draw.index_count, strip) <= limits.maxMeshWorkGroupCount[0] &&
++	       graphics.subgroup_size == StripMeshLanes &&
++	       graphics.GetPhysicalDeviceProperties().limits.maxPushConstantsSize >=
++	           StripMeshPushOffset + sizeof(StripMeshPush) &&
++	       !HasShaderBufferWrites(state.vertex_info[0].stage);
++}
++
++// What the mesh program reads of the draw, but for the viewport. False: its attribute cannot be
++// loaded as a 32-bit value a vertex, or its buffer ends before the draw does.
++static bool PrepareStripMesh(const GraphicContext& graphics, const ShaderVertexInputInfo& vertex_info,
++                             const PreparedVertexBuffers& vertex_buffers, int32_t location, const DrawCallInfo& draw,
++                             const DrawEmitInfo& emit, StripMeshPush& push) {
++	push.vertices       = draw.index_count;
++	push.first_vertex   = emit.first_vertex;
++	push.first_instance = emit.first_instance;
++	if (location < 0) return true;
++	if (location >= vertex_info.resources_num) return false;
++	const auto format = VulkanFormat(vertex_info.resources[location].Format());
++	if (format != vk::Format::eR32Uint && format != vk::Format::eR32Sint && format != vk::Format::eR32Sfloat) return false;
++	for (int binding = 0; binding < vertex_info.buffers_num; binding++) {
++		const auto& source = vertex_info.buffers[binding];
++		for (int i = 0; i < source.attr_num; i++) {
++			if (source.attr_indices[i] != location) continue;
++			const auto offset = source.attr_offsets[i] + uint64_t {emit.first_vertex} * source.stride;
++			const auto end    = offset + uint64_t {draw.index_count - 1u} * source.stride + sizeof(uint32_t);
++			if (source.fetch_index != 0 || end > vertex_buffers.sizes[binding]) return false;
++			const vk::BufferDeviceAddressInfo info {.buffer = vertex_buffers.buffers[binding]};
++			push.attribute = graphics.device.getBufferAddress(info) + vertex_buffers.offsets[binding] + offset;
++			push.stride    = source.stride;
++			return push.attribute % sizeof(uint32_t) == 0 && source.stride % sizeof(uint32_t) == 0;
++		}
++	}
++	return false;
++}
++
+ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo& draw,
+ 	                             const DrawRenderState& state, uint32_t index_type_and_size,
+                                  const void* index_addr) {
+@@ -4653,6 +4709,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	bool                           hidden_only_ids = false; // Ids, and no guest target is written
+ 	bool                           hidden_keeps    = false; // Check: the program writes every sample
+ 	const PipelineCache::Pipeline* hidden_pipeline = nullptr;
++	ShaderProgram                  hidden_pixel; // Ids: its variant
+ 	if (HiddenVerticesEnabled() && m_hidden_vertices == nullptr && m_hidden_vertices_supported) {
+ 		// Made by the first draw: the executor is older than the device.
+ 		const auto& graphics        = m_context.GetGraphics();
+@@ -4747,10 +4804,48 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 			if (hidden_pipeline == nullptr) {
+ 				hidden_role = HiddenRole::None;
+ 			} else if (hidden_role == HiddenRole::Ids) {
++				hidden_pixel = hidden_programs.pixel;
+ 				m_hidden_vertices->PlaceIds(buffer);
+ 			}
+ 		}
+ 	}
++	// KYTY_STRIP_MESH: a large strip or list runs as a mesh program, whose pipeline replaces the plan's.
++	StripMeshPush strip_push;
++	uint32_t      strip_groups = 0;
++	if (StripMeshEnabled() && (hidden_role == HiddenRole::None || hidden_role == HiddenRole::Ids) &&
++	    draw.index_count >= StripMeshMinVertices && !draw.IsIndexed() && indirect == nullptr && !mesh_active &&
++	    !CommitWorker::Active()) {
++		if (StripMeshFits(m_context.GetGraphics(), buffer.GetRegisters(), state, draw, topology, vertex_stages.size())) {
++			const bool strip            = topology == vk::PrimitiveTopology::eTriangleStrip;
++			auto       mesh_programs    = *programs;
++			const auto reads_primitives = [&] {
++				const auto& inputs = state.ps_input_info.stage.program->info.inputs;
++				return std::ranges::any_of(inputs, [](const auto& input) {
++					return input.kind == ShaderRecompiler::IR::StageInputKind::PrimitiveId;
++				});
++			};
++			if (hidden_role == HiddenRole::Ids) mesh_programs.pixel = hidden_pixel;
++			mesh_programs.vertex[0] = pipeline_cache.GetStripMeshProgram(
++			    state.stage_preps.vertex[0],
++			    {.strip         = strip,
++			     .primitive_ids = hidden_role == HiddenRole::Ids || (state.ps_active && reads_primitives()),
++			     .four_samples  = StripMeshSamples(state) == 4u});
++			if (mesh_programs.vertex[0] &&
++			    PrepareStripMesh(m_context.GetGraphics(), state.vertex_info[0], vertex_bindings,
++			                     mesh_programs.vertex[0].attribute_location, draw, emit, strip_push)) {
++				hidden_pair = true; // no run goes on behind it, so the next one can take this way too
++				if (const auto* mesh_pipeline =
++				        m_run_active ? nullptr
++				                     : pipeline_cache.FindGraphicsPipelineVariant(
++				                           colors_span, state.depth_info, vertex_stages, buffer, ps_input, topology,
++				                           primitive_restart_enable, mesh_programs);
++				    mesh_pipeline != nullptr) {
++					hidden_pipeline = mesh_pipeline;
++					strip_groups    = StripMeshGroups(draw.index_count, strip);
++				}
++			}
++		}
++	}
+ 	const auto* planned_pipeline =
+ 	    hidden_pipeline == nullptr && plan_stages && plan->pipeline != nullptr
+ 	        ? DrawPrep::PlannedPipeline(pipeline_cache, *plan, colors_span, state.depth_info,
+@@ -5054,6 +5149,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 			}
+ 		}
+ 	}
++	if (g_cull_all_on && PipelineDynamicRasterStateEnabled() &&
++	    CullAllSlow(state.vertex_info[0].stage.program->shader_hash)) [[unlikely]] {
++		m_dynamic_state.cull_mode = vk::CullModeFlagBits::eFrontAndBack;
++		vk_buffer.setCullMode(vk::CullModeFlagBits::eFrontAndBack);
++	}
+ 	if (m_run_verify && run_verify_images && run_dynamic &&
+ 	    g_dynamic_state_emitted != run_dynamic_emitted) {
+ 		DrawRun::CountVerifyCheck();
+@@ -5117,9 +5217,29 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	}
+ 	if (hidden_role == HiddenRole::Ids || hidden_role == HiddenRole::Check) {
+ 		vk_buffer.pushConstants(pipeline.pipeline_layout,
+-		                        vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eVertex,
++		                        vk::ShaderStageFlagBits::eFragment |
++		                            (pipeline.mesh_from_vertex ? vk::ShaderStageFlagBits::eMeshEXT
++		                                                       : vk::ShaderStageFlagBits::eVertex),
+ 		                        HiddenVertexPushOffset, sizeof(HiddenVertexPush), &m_hidden_vertices->Push());
+ 	}
++	if (strip_groups != 0) {
++		// The viewport the dynamic state above set, in sample coordinates (stripMeshProgram.h): along
++		// each axis a pixel's n samples lie at (k + 1/2) / n.
++		const auto& viewport = m_dynamic_state.viewports[0];
++		const auto  samples  = static_cast<float>(StripMeshSamples(state));
++		strip_push.scale[0]  = viewport.width * 0.5f * samples;
++		strip_push.scale[1]  = viewport.height * 0.5f * samples;
++		strip_push.offset[0] = (viewport.x + viewport.width * 0.5f) * samples - 0.5f;
++		strip_push.offset[1] = (viewport.y + viewport.height * 0.5f) * samples - 0.5f;
++		// The device rounds to 1/256 of a pixel; both sides' arithmetic adds a few units in the last place.
++		const auto reach = std::max(std::fabs(viewport.x) + std::fabs(viewport.width),
++		                            std::fabs(viewport.y) + std::fabs(viewport.height));
++		strip_push.margin      = (1.0f / 128.0f + reach * 0x1p-21f) * samples;
++		strip_push.last_vertex = buffer.GetRegisters().GetModeControl().provoking_vtx_last ? 1u : 0u;
++		vk_buffer.pushConstants(pipeline.pipeline_layout,
++		                        vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eMeshEXT,
++		                        StripMeshPushOffset, sizeof(StripMeshPush), &strip_push);
++	}
+ 	// Mesh programs with split_groups read a seventh draw dword (MeshFirstGroupDword).
+ 	const uint32_t mesh_draw_dwords =
+ 	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwords(
+@@ -5190,6 +5310,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		}
+ 	} else if (indirect != nullptr) {
+ 		EmitIndirectDraw(vk_buffer, *indirect, indirect_buffers);
++	} else if (strip_groups != 0) {
++		vk_buffer.drawMeshTasksEXT(strip_groups, 1, 1);
+ 	} else if (hidden_role == HiddenRole::Skip) {
+ 		m_hidden_vertices->DrawTriangles(vk_buffer);
+ 	} else {
+diff --git a/tests/StripMeshProgramTests.cpp b/tests/StripMeshProgramTests.cpp
+new file mode 100644
+index 00000000..121a1abf
+--- /dev/null
++++ b/tests/StripMeshProgramTests.cpp
+@@ -0,0 +1,185 @@
++// KYTY_STRIP_MESH programs (stripMeshProgram.h): the mesh program made from a small vertex program is
++// valid SPIR-V, and programs the rewrite must refuse give nothing.
++//   strip_mesh_program_tests [--out <dir>] [file.spv...]   also checks these programs
++
++#include "graphics/host_gpu/renderer/pipeline/stripMeshProgram.h"
++
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <spirv-tools/libspirv.hpp>
++#include <string>
++#include <vector>
++
++using Libs::Graphics::MakeStripMeshProgram;
++using Libs::Graphics::StripMeshGroups;
++using Libs::Graphics::StripMeshKind;
++
++namespace {
++
++int g_failures = 0;
++int g_checks   = 0;
++
++void Check(bool ok, const std::string& what) {
++	g_checks++;
++	if (!ok) {
++		g_failures++;
++		std::printf("FAILED: %s\n", what.c_str());
++	}
++}
++
++bool Valid(const std::vector<uint32_t>& words) {
++	static spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
++	tools.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t& at, const char* message) {
++		std::printf("  %zu: %s\n", at.index, message);
++	});
++	spvtools::ValidatorOptions options;
++	options.SetUniformBufferStandardLayout(true);
++	options.SetScalarBlockLayout(true);
++	return tools.Validate(words.data(), words.size(), options);
++}
++
++struct Vertex {
++	uint32_t attributes = 1;
++	bool     clip       = false; // writes a clip distance
++	bool     layer      = false; // an output the rewrite does not know
++	bool     lane       = false; // reads its subgroup lane
++	bool     draw_index = false; // an input the rewrite does not know
++	bool     vector     = false; // its attribute is a vector
++	bool     push       = true;
++};
++
++std::string VertexProgram(const Vertex& has) {
++	std::string text = "OpCapability Shader\nOpCapability DrawParameters\n";
++	text += has.clip ? "OpCapability ClipDistance\n" : "";
++	text += has.lane ? "OpCapability GroupNonUniform\n" : "";
++	text += has.layer ? "OpCapability ShaderLayer\n" : "";
++	text += "%glsl = OpExtInstImport \"GLSL.std.450\"\nOpMemoryModel Logical GLSL450\n"
++	        "OpEntryPoint Vertex %main \"main\" %index %out %param";
++	text += has.push ? " %push" : "";
++	for (uint32_t i = 0; i < has.attributes; i++) text += " %attr" + std::to_string(i);
++	text += has.clip ? " %clip" : "";
++	text += has.lane ? " %lane" : "";
++	text += has.layer ? " %layer" : "";
++	text += has.draw_index ? " %drawid" : "";
++	text += "\nOpDecorate %index BuiltIn VertexIndex\nOpMemberDecorate %pervertex 0 BuiltIn Position\n"
++	        "OpDecorate %pervertex Block\nOpDecorate %param Location 0\n";
++	text += has.push ? "OpDecorate %words ArrayStride 4\nOpMemberDecorate %block 0 Offset 0\nOpDecorate %block Block\n" : "";
++	for (uint32_t i = 0; i < has.attributes; i++) {
++		text += "OpDecorate %attr" + std::to_string(i) + " Location " + std::to_string(i) + "\n";
++	}
++	text += has.clip ? "OpDecorate %clip BuiltIn ClipDistance\n" : "";
++	text += has.lane ? "OpDecorate %lane BuiltIn SubgroupLocalInvocationId\n" : "";
++	text += has.layer ? "OpDecorate %layer BuiltIn Layer\n" : "";
++	text += has.draw_index ? "OpDecorate %drawid BuiltIn DrawIndex\n" : "";
++	text += R"(
++%void = OpTypeVoid
++%fn = OpTypeFunction %void
++%uint = OpTypeInt 32 0
++%int = OpTypeInt 32 1
++%float = OpTypeFloat 32
++%v4 = OpTypeVector %float 4
++%u2 = OpTypeVector %uint 2
++%u0 = OpConstant %uint 0
++%u1 = OpConstant %uint 1
++%u32 = OpConstant %uint 32
++%f1 = OpConstant %float 1
++%pint = OpTypePointer Input %int
++%puint = OpTypePointer Input %uint
++%pu2 = OpTypePointer Input %u2
++%index = OpVariable %pint Input
++%pervertex = OpTypeStruct %v4
++%pblock = OpTypePointer Output %pervertex
++%out = OpVariable %pblock Output
++%pv4 = OpTypePointer Output %v4
++%param = OpVariable %pv4 Output
++%pfloat = OpTypePointer Output %float
++)";
++	text += has.push ? "%words = OpTypeArray %uint %u32\n%block = OpTypeStruct %words\n"
++	                   "%ppush = OpTypePointer PushConstant %block\n%push = OpVariable %ppush PushConstant\n"
++	                 : "";
++	for (uint32_t i = 0; i < has.attributes; i++) {
++		text += "%attr" + std::to_string(i) + " = OpVariable " + (has.vector ? "%pu2" : "%puint") + " Input\n";
++	}
++	text += has.clip ? "%floats = OpTypeArray %float %u1\n%pclip = OpTypePointer Output %floats\n"
++	                   "%clip = OpVariable %pclip Output\n"
++	                 : "";
++	text += has.lane ? "%lane = OpVariable %puint Input\n" : "";
++	text += has.layer ? "%pintout = OpTypePointer Output %int\n%layer = OpVariable %pintout Output\n%i0 = OpConstant %int 0\n" : "";
++	text += has.draw_index ? "%drawid = OpVariable %pint Input\n" : "";
++	text += "%main = OpFunction %void None %fn\n%entry = OpLabel\n%i = OpLoad %int %index\n%x = OpConvertSToF %float %i\n";
++	text += has.lane ? "%l = OpLoad %uint %lane\n" : "";
++	text += has.attributes != 0 && !has.vector ? "%a = OpLoad %uint %attr0\n" : "";
++	text += "%p = OpCompositeConstruct %v4 %x %x %f1 %f1\n%at = OpAccessChain %pv4 %out %u0\nOpStore %at %p\n"
++	        "OpStore %param %p\n";
++	text += has.clip ? "%c = OpAccessChain %pfloat %clip %u0\nOpStore %c %f1\n" : "";
++	text += has.layer ? "OpStore %layer %i0\n" : "";
++	text += "OpReturn\nOpFunctionEnd\n";
++	return text;
++}
++
++// Which of the programs (StripMeshKind) there are, as a mask; every one must be valid.
++uint32_t Programs(const std::vector<uint32_t>& words, const std::string& name, const std::string& out, int32_t attribute) {
++	uint32_t made = 0;
++	for (uint32_t i = 0; i < StripMeshKind::Count; i++) {
++		const StripMeshKind kind {.strip = (i & 1u) != 0, .primitive_ids = (i & 2u) != 0, .four_samples = (i & 4u) != 0};
++		const auto          program = MakeStripMeshProgram(words, kind);
++		if (program.spirv.empty()) continue;
++		made |= 1u << kind.Index();
++		const auto label = name + "-" + (kind.strip ? "strip" : "list") + (kind.primitive_ids ? "-ids" : "") +
++		                   (kind.four_samples ? "-4" : "");
++		Check(Valid(program.spirv), label + ": the program is valid");
++		Check(attribute == -2 || program.attribute_location == attribute, label + ": its attribute");
++		if (!out.empty()) {
++			std::ofstream file(out + "/" + label + ".spv", std::ios::binary);
++			file.write(reinterpret_cast<const char*>(program.spirv.data()),
++			           static_cast<std::streamsize>(program.spirv.size() * sizeof(uint32_t)));
++		}
++	}
++	return made;
++}
++
++} // namespace
++
++int main(int argc, char** argv) {
++	std::string              out;
++	std::vector<std::string> files;
++	for (int i = 1; i < argc; i++) {
++		if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
++			out = argv[++i];
++		} else {
++			files.emplace_back(argv[i]);
++		}
++	}
++	const auto check = [&](const std::string& name, const Vertex& has, bool made) {
++		std::vector<uint32_t> words;
++		const spvtools::SpirvTools assembler(SPV_ENV_UNIVERSAL_1_6);
++		Check(assembler.Assemble(VertexProgram(has), &words) && Valid(words), name + ": the test program itself is valid");
++		Check(Programs(words, name, out, has.attributes == 0 ? -1 : 0) == (made ? 255u : 0u), name + ": whether it is taken");
++	};
++	check("plain", {}, true);
++	check("no-attribute", {.attributes = 0}, true);
++	check("clip", {.clip = true}, true);
++	check("lane", {.lane = true}, true);
++	check("two-attributes", {.attributes = 2}, false);
++	check("vector-attribute", {.vector = true}, false);
++	check("draw-index", {.draw_index = true}, false);
++	check("layer", {.layer = true}, false);
++	check("no-push", {.push = false}, false);
++	Check(MakeStripMeshProgram({}, {}).spirv.empty(), "no words, no program");
++	Check(StripMeshGroups(2, true) == 0 && StripMeshGroups(3, true) == 1 && StripMeshGroups(32, true) == 1 &&
++	          StripMeshGroups(33, true) == 2 && StripMeshGroups(30, false) == 1 && StripMeshGroups(33, false) == 2 &&
++	          StripMeshGroups(32, false) == 1,
++	      "workgroups of a draw");
++	for (const auto& path: files) {
++		std::ifstream     file(path, std::ios::binary);
++		const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
++		std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
++		std::memcpy(words.data(), bytes.data(), words.size() * sizeof(uint32_t));
++		const auto name = path.substr(path.find_last_of("/\\") + 1);
++		std::printf("%s: programs %x\n", name.c_str(), Programs(words, name.substr(0, name.find('.')), out, -2));
++	}
++	std::printf("%d checks, %d failed\n", g_checks, g_failures);
++	return g_failures == 0 ? 0 : 1;
++}

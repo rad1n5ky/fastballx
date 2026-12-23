@@ -261,6 +261,11 @@ rem real shader. The second draw now draws only the triangles the first one left
 rem replays: 22.80 to 21.44 and 19.67 to 18.99 ms a frame, wide shot unchanged; no pixel differs by more than 5 of
 rem 255. The shader cache stays valid. Set KYTY_HIDDEN_VERTICES=0 to turn it off.
 if not defined KYTY_HIDDEN_VERTICES set "KYTY_HIDDEN_VERTICES=1"
+rem Strips as mesh programs (FastballX, Kyty patch 0050): a large non-indexed strip or list (hair) runs its own vertex
+rem program in a mesh shader, 30 triangles a group, and leaves out the triangles that touch no sample. Close-ups,
+rem alternating replays: 21.40 to 20.80 and 18.85 to 18.39 ms a frame, wide shot unchanged, same picture pixel for
+rem pixel. The shader cache stays valid. Set KYTY_STRIP_MESH=0 to turn it off.
+if not defined KYTY_STRIP_MESH set "KYTY_STRIP_MESH=1"
 rem Held pipelines (FastballX, Kyty patch 0016): the start-up pipeline journal replay keeps the graphics
 rem pipelines it builds (~440, ~0.2-0.4 s on background threads) instead of only warming the driver cache, so a
 rem draw's first use takes the ready pipeline instead of asking the NVIDIA driver on the command thread (~1 ms
