@@ -59,13 +59,11 @@ crowd draws 2.6 -> 2.1 ms.
 | 4 | **Cloth's 24 dependent steps** | ~2.8-3.5 ms if hidden behind other work | close-ups | the compute-queue version lost the device; needs input tracking first |
 | 4b | **Shared memory each cloth group reserves** (40 KB: too few groups run at once) | -0.6 ms | two-batter close-up | **done** 2026-12-23: 25 KB, frame 22.71 -> 22.17 ms (Kyty 0042). The hair programs ask for none (the driver spills 5.4 KB there); not their limit |
 | 4c | **The hair simulation's scattered small writes** | -0.7 ms (edited by hand) | close-ups | **done** 2026-12-23: gathered and written side by side, 23.37 -> 22.78 and 20.09 -> 19.74 ms (Kyty 0046) |
+| 4d | **Shading hair that does not show** (8.7 M vertices for ~20,000 pixels) | -2.35 / -1.5 ms (the draws left out) | close-ups | **done** 2026-12-23: only the triangles that show, 22.80 -> 21.44 and 19.67 -> 18.99 ms (Kyty 0047) |
 | 5 | **Hazard index of the dispatch groups** (FINDINGS) | ~1.3 ms CP | wide shots | **done** 2026-12-23: bucket index, flat GPU-write times and other hidden overheads, CP 15.5 -> 14.0 ms (Kyty 0040) |
 | 5b | **Morph jobs as runs** (~5,350 a frame, each its own command) | ~1.25 ms CP | wide shots | **done** 2026-12-23: one command per run, CP 14.2 -> 13.3 ms (Kyty 0041) |
 
 ## Measured and not worth building
-
-- **Skipping the vertices of hidden hair** (FINDINGS "Dropped"): right picture, 0.2-0.3 ms *slower*. Marking what shows and
-  splitting the pass cost ~0.65 ms, the skipped vertices give back ~0.45.
 
 - **Hair on the asynchronous compute queue:** correct results, 18 of 115 ms of true overlap, and 0.5-1.0 ms *slower*
   (26.4-26.9 -> 27.1-27.9 ms). Hair waits on memory and so do the shadow draws it overlaps with; and each frame's

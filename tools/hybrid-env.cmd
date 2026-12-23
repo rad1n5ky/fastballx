@@ -251,6 +251,11 @@ rem at its end. Only the four hair simulation programs qualify. Close-ups, alter
 rem 20.09 to 19.74 ms a frame, wide shot unchanged, same picture pixel for pixel. Changes the shader cache key: the
 rem first start after switching recompiles every shader. Set KYTY_GATHER_WRITES=0 to turn it off.
 if not defined KYTY_GATHER_WRITES set "KYTY_GATHER_WRITES=1"
+rem Hidden vertices (FastballX, Kyty patch 0047): the game draws each hair piece twice, depth first and then with the
+rem real shader. The second draw now draws only the triangles the first one left visible. Close-ups, alternating
+rem replays: 22.80 to 21.44 and 19.67 to 18.99 ms a frame, wide shot unchanged; no pixel differs by more than 5 of
+rem 255. The shader cache stays valid. Set KYTY_HIDDEN_VERTICES=0 to turn it off.
+if not defined KYTY_HIDDEN_VERTICES set "KYTY_HIDDEN_VERTICES=1"
 rem Held pipelines (FastballX, Kyty patch 0016): the start-up pipeline journal replay keeps the graphics
 rem pipelines it builds (~440, ~0.2-0.4 s on background threads) instead of only warming the driver cache, so a
 rem draw's first use takes the ready pipeline instead of asking the NVIDIA driver on the command thread (~1 ms

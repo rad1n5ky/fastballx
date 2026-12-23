@@ -374,6 +374,17 @@ Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-p
 
 ## Fixed
 
+### Hidden hair costs as much as visible hair
+Status: Fixed (2026-12-23, Kyty 0047, `KYTY_HIDDEN_VERTICES=1`; port notes). Not yet seen in a match by the player
+Found: 2026-12-22, close-up recordings `rec-20261222-121106` (two batters) and `-121127` (one batter), draw counters of
+`KYTY_GPU_OP_DRAW_STATS=1`
+Issue: every hair piece (~70 a frame) is drawn twice in a row with the same vertices: `vs:3e6732f6|ps:b67213ab` (depth,
+alpha to coverage), then `vs:017a9ce4|ps:a0fbcda2` (shaded, EQUAL): 8.7 million vertices and 3 ms for ~20,000 pixels.
+Result: the depth draw notes which triangle each sample shows, and the shaded draw draws only those: 3.0 -> 0.5 ms. Frame
+22.80 -> 21.44 ms (two batters) and 19.67 -> 18.99 ms (one), wide shot unchanged.
+It was dropped twice before (marks made by the depth draw's pixel shader, with the vertices leaving early or with index
+lists: 0 to +0.3 ms). Those marks come before the depth test, so covered hair was marked too.
+
 ### No complete "compiling shaders" step at game start
 Status: Fixed (2026-12-23, Kyty 0043, `KYTY_SHADER_STEP`, `KYTY_PIPELINE_JOURNAL_RETARGET`, `KYTY_DISPATCH_GROUP_ASYNC`;
 port notes)
@@ -446,23 +457,6 @@ The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.3
 command-thread time a frame.
 
 ## Dropped
-
-### Hidden hair costs as much as visible hair
-Status: Dropped (2026-12-23)
-Found: 2026-12-22, close-up recordings `rec-20261222-121106` (two batters) and `-121127` (one batter), draw counters of
-`KYTY_GPU_OP_DRAW_STATS=1` (`work/scratch/cw-*-s`)
-Issue: every hair piece (40-53 a frame) is drawn twice in a row with the same vertices: `vs:3e6732f6|ps:b67213ab`
-(depth, alpha to coverage), then `vs:017a9ce4|ps:a0fbcda2` (shaded, EQUAL): 2.3 / 1.6 ms a frame for ~10,000 pixels.
-Tried: the depth draw's pixel shader marks each triangle it runs for, the shaded draw's vertex shader leaves early when
-none of its triangles has a mark, and the shaded draws wait for the marks (~17 pass splits a frame).
-Result: the picture is right (one two-batter frame identical in every pixel, no visible pixel lost in the three
-recordings) but the frame is slower: 23.6 -> 23.8 and 20.2 -> 20.5 ms, wide shot the same within its noise. Marking alone
-costs 0.3 ms and the splits alone 0.35, and leaving early gives back ~0.45 where the ceiling was 1.4 / 0.8 (every vertex
-leaving at once). Likely reason, not measured: the marks are made before the depth test, so covered hair is marked too.
-Exact marks at no cost would still leave at most ~0.7 / 0.15 ms.
-Not tried: skipping whole hidden pieces with a query (`VK_EXT_conditional_rendering`). It frees at most 1.0 / 0.6 ms and
-pays for the same kind of splits.
-Code: `work/scratch/hidden-vertices.patch`, on top of Kyty 0044 (not tracked). What it taught: `docs/port-notes.md`.
 
 ### Hair (and cloth) on the GPU's asynchronous compute queue
 Status: Dropped (2026-12-23)

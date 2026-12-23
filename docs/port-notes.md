@@ -2,6 +2,52 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – Only the hair triangles that show are shaded (Kyty 0047)
+
+**The cost.** The game draws every hair piece twice in a row: depth first, then the same vertices with the real shader and
+an EQUAL depth test. Close up that second draw computed 8.7 million vertices a frame for about 20,000 pixels.
+
+**How it works now** (`renderer/hiddenVertices.h`).
+
+1. The depth draw also writes a number for its triangle to an extra colour target. Whatever wins the depth test leaves
+   its number, so afterwards each sample names the triangle it shows. Numbers go on counting, so the target is never
+   cleared.
+2. A compute pass reads the target and sets a bit per triangle that shows; another makes index lists of those.
+3. The shaded draw becomes indirect draws of the lists, with the game's own shaders.
+
+**What made it pay.** Reading the target costs ~75 us (1920x1080, 4 samples) however little hair there is:
+
+| version | reads a frame | two batters |
+|---|---|---|
+| one read per piece | 67 | +3.2 ms |
+| shaded draws held across the game's plain memory barriers | 25 | 0 |
+| small blended cards (lashes, brows) held as well | 7 | -1.3 ms |
+
+The cards blend and write depth, so hair could not move behind them. But the only colour in the way was the depth draw's,
+which the shaded draw always overwrites. Once a pair is approved its depth draw writes no colour, and the order of the
+rest no longer matters (the argument is in the class comment). Needed for that: the shaded program discards nothing. Its
+one `OpKill` hangs on a flag that is only ever set, which `PixelProgramKeepsSamples` proves.
+
+Small pieces ride along only when large ones (100,000 vertices) are near, so players far away cost nothing.
+
+| replays, 3 alternating rounds (wide shot 5) | off | on |
+|---|---|---|
+| two batters | 22.80 ms | 21.44 ms |
+| one batter | 19.67 ms | 18.99 ms |
+| wide shot | 17.02 ms | 16.83 ms (within its noise) |
+
+**Checks.** Pairs are learned, not listed, and a new one is checked on the GPU first: its shaded draws draw everything and
+count the pixels whose triangle the target does not show. Verify mode, one batter: 13,179 of 6.9 million. Those are
+ties: a strand with exactly the depth the pixel already had, and too little alpha for the depth draw to leave a sample.
+Pictures at pass 3 and 20: two batters 5,440 and 5,609 of 921,600 pixels differ, one batter 545 and 620, none by more than
+5 of 255; wide shot identical. No validation-layer run (not installed here).
+
+**What it taught.**
+
+- The hair is drawn to 4-sample targets. A condition for one sample made the first version do nothing, with a perfect
+  picture: check that a feature engaged before believing its picture.
+- A cost that repeats is worth counting before it is made faster: 67 reads became 7.
+
 ## 2026-12-23 – The hair simulation waited for its own small writes (Kyty 0046)
 
 **What it was not.** Variants of the shader, edited by hand and put in with `KYTY_SPIRV_OVERRIDE`: 128, 96 or 72 registers,
@@ -59,10 +105,10 @@ the SPIR-V on its way to the driver, so the shader cache stays valid. Hair simul
 The gain is in the other shaders: the hair simulation took as long as before (2.9 ms), so registers were not its limit.
 Pictures of the three recordings: 0 of 921,600 pixels differ.
 
-## 2026-12-23 – Skipping hidden hair: right, but not faster (dropped)
+## 2026-12-23 – Skipping hidden hair, first try: right, but not faster (replaced by Kyty 0047, above)
 
-The idea, the numbers and why it was dropped are in FINDINGS ("Hidden hair costs as much as visible hair"). What is worth
-keeping:
+The depth draw's pixel shader marked each triangle it ran for, and vertices of triangles without a mark left early:
+23.6 -> 23.8 and 20.2 -> 20.5 ms. What is worth keeping:
 
 - **A guest vertex shader counts its wave.** It starts with a ballot of all invocations and takes those whose number is
   below the count as its vertices (the PS5's merged wave info). Code put in front that lets some vertices leave makes the

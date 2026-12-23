@@ -1,0 +1,2796 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c5db2428..0123673d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -533,6 +533,31 @@ add_custom_command(
+ )
+ list(APPEND kyty_emulator_src "${gpu_morph_batch_header}")
+ 
++# Hidden-vertex cull (KYTY_HIDDEN_VERTICES, renderer/hiddenVertices.h): the triangles an id target
++# shows, and index lists of them.
++foreach(hidden_shader gpu_triangle_ids gpu_triangle_ids_ms gpu_marked_triangles)
++	string(REGEX REPLACE "_ms$" "" hidden_source "${hidden_shader}")
++	set(hidden_source "${gpu_tiler_shader_dir}/${hidden_source}.comp")
++	set(hidden_defines "")
++	if(hidden_shader MATCHES "_ms$")
++		set(hidden_defines "-DID_SAMPLES")
++	endif()
++	set(hidden_spv "${gpu_mesh_generated_dir}/${hidden_shader}.spv")
++	set(hidden_header "${gpu_mesh_generated_dir}/${hidden_shader}_spv.h")
++	string(TOUPPER "${hidden_shader}_spv" hidden_symbol)
++	add_custom_command(
++		OUTPUT "${hidden_header}"
++		COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_mesh_generated_dir}"
++		COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os ${hidden_defines}
++		        -o "${hidden_spv}" "${hidden_source}"
++		COMMAND ${CMAKE_COMMAND} -DINPUT=${hidden_spv} -DOUTPUT=${hidden_header}
++		        -DSYMBOL=${hidden_symbol} -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
++		DEPENDS "${hidden_source}"
++		VERBATIM
++	)
++	list(APPEND kyty_emulator_src "${hidden_header}")
++endforeach()
++
+ # Persistent program cache (KYTY_PROGRAM_CACHE, pipeline/programDiskCache.h): the codegen version
+ # (recompiler/CodegenFingerprint.h) hashes these files, the code that determines what translating
+ # a program produces. src/codegen_version.cmake fails the build when one of them includes a
+@@ -823,6 +848,14 @@ add_executable(spirv_cache_salt_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SpirvC
+ target_link_libraries(spirv_cache_salt_tests spirv-tools)
+ target_include_directories(spirv_cache_salt_tests PRIVATE ${inc_headers})
+ 
++# KYTY_HIDDEN_VERTICES: the program variants of the hidden-vertex cull (pipeline/hiddenVertexPrograms.h).
++add_executable(hidden_vertex_program_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/HiddenVertexProgramTests.cpp"
++	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.cpp"
++)
++target_link_libraries(hidden_vertex_program_tests spirv-tools)
++target_include_directories(hidden_vertex_program_tests PRIVATE ${inc_headers})
++
+ add_executable(pipeline_compile_queue_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PipelineCompileQueueTests.cpp")
+ target_include_directories(pipeline_compile_queue_tests PRIVATE ${inc_headers})
+ 
+@@ -1347,6 +1380,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
+ 	add_test(NAME spirv_local_arrays COMMAND $<TARGET_FILE:spirv_local_arrays_tests>)
+ 	add_test(NAME spirv_cache_salt COMMAND $<TARGET_FILE:spirv_cache_salt_tests>)
++	add_test(NAME hidden_vertex_program COMMAND $<TARGET_FILE:hidden_vertex_program_tests>)
+ 	add_test(NAME pipeline_compile_queue COMMAND $<TARGET_FILE:pipeline_compile_queue_tests>)
+ 	add_test(NAME shader_code_snapshot COMMAND $<TARGET_FILE:shader_code_snapshot_tests>)
+ 	add_test(NAME shader_precompile COMMAND $<TARGET_FILE:shader_precompile_tests>)
+@@ -2524,6 +2558,7 @@ if(BUILD_TESTING)
+ 		u59_preset_tests
+ 		lru_cache_tests
+ 		spirv_local_arrays_tests
++		hidden_vertex_program_tests
+ 		pipeline_fast_first_tests
+ 		pipeline_snapshot_tests
+ 		pipeline_list_tests
+diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
+index 1f7d5982..c917165b 100644
+--- a/src/graphics/host_gpu/graphicContext.h
++++ b/src/graphics/host_gpu/graphicContext.h
+@@ -104,6 +104,8 @@ struct GraphicContext {
+ 	bool                               supports_block_texel_view              = false;
+ 	// shaderStorageImageReadWithoutFormat (TileManager::TileFromImage).
+ 	bool                               storage_image_read_without_format_enabled = false;
++	// geometryShader: gl_PrimitiveID in pixel shaders (hiddenVertices.h).
++	bool                               pixel_primitive_id_enabled            = false;
+ 	// Vulkan 1.2 samplerFilterMinmax: S# FILTER_MODE min/max (SamplerCache).
+ 	bool                               sampler_filter_minmax_enabled         = false;
+ 	// Vulkan 1.2 shaderStorageBufferArrayNonUniformIndexing, enabled when supported (upstream
+diff --git a/src/graphics/host_gpu/renderer/context.cpp b/src/graphics/host_gpu/renderer/context.cpp
+index 56b5f4ff..efa4d76d 100644
+--- a/src/graphics/host_gpu/renderer/context.cpp
++++ b/src/graphics/host_gpu/renderer/context.cpp
+@@ -312,6 +312,9 @@ CommandSink CommandBuffer::EmissionSink() const {
+ 
+ void CommandBuffer::OpenDirectWindow(const void* caller) const {
+ 	EXIT_IF(m_recorder == nullptr || m_direct_window);
++	if (m_held_fragment != nullptr) {
++		FlushHeldDraws();
++	}
+ 	RunStats::Note(RunStats::Event::DirectWindow);
+ 	// Drain attribution: the GpuOpProfiler site when active, else the caller of Handle().
+ 	const void* site  = nullptr;
+@@ -412,6 +415,103 @@ void CommandBuffer::ForgetAfterFragments() {
+ 	m_overlap_open         = false;
+ }
+ 
++void CommandBuffer::SwapHeldState() {
++	std::swap(m_bound_pipelines, m_held_state.pipelines);
++	std::swap(m_descriptor_states, m_held_state.descriptors);
++	std::swap(m_push_constants, m_held_state.push_constants);
++	// Descriptors pushed before the swap are not the ones in effect behind it.
++	for (auto& epoch: m_descriptor_epochs) {
++		epoch++;
++	}
++}
++
++// The same targets, whether one of the two also writes triangle ids or not.
++static bool SameGuestTargets(const RenderState& a, const RenderState& b) {
++	const auto colors = [](const RenderState& state) { return state.num_color_attachments - (state.id_target ? 1u : 0u); };
++	return colors(a) == colors(b) && a.width == b.width && a.height == b.height && a.num_layers == b.num_layers &&
++	       a.depth_stencil_attachment == b.depth_stencil_attachment &&
++	       std::equal(a.color_attachments.begin(), a.color_attachments.begin() + colors(a), b.color_attachments.begin());
++}
++
++bool CommandBuffer::BeginHeldDraw(HeldDrawWork& work, const RenderState& state) {
++	EXIT_IF(m_held_return != nullptr || (m_held_fragment != nullptr && m_held_work != &work));
++	if (m_recorder == nullptr || !Encoding() || !m_rendering || m_internal_recording != 0 || !BarrierBatchEnabled() ||
++	    !m_pending.OnlyMemory() || m_feedback_keep || state.id_target ||
++	    !SameGuestTargets(m_render_state, state)) {
++		return false;
++	}
++	m_held_targets = state; // everything held has these: another instance's puts it back
++	if (m_held_encoder == nullptr) {
++		m_held_encoder = std::make_shared<CommandStream::Encoder>(m_recorder->FragmentEncoder().GetOptions());
++	}
++	if (m_held_fragment == nullptr) {
++		m_held_fragment = m_recorder->AcquireWorkerFragment();
++		m_held_encoder->Retarget(m_held_fragment);
++		m_held_state = {};
++	}
++	m_held_work   = &work;
++	m_held_return = m_encoder;
++	m_encoder     = m_held_encoder.get();
++	SwapHeldState();
++	return true;
++}
++
++bool CommandBuffer::EndHeldDraw() {
++	if (m_held_return == nullptr) {
++		return false;
++	}
++	m_encoder     = m_held_return;
++	m_held_return = nullptr;
++	SwapHeldState();
++	return true;
++}
++
++void CommandBuffer::HeldDrawBarrier() const {
++	constexpr auto stages = vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader |
++	                        vk::PipelineStageFlagBits2::eTransfer;
++	RequestMemoryBarrier(stages, vk::AccessFlagBits2::eMemoryWrite, stages,
++	                     vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
++	                     BarrierOrigin::ShaderWrite);
++}
++
++void CommandBuffer::FlushHeldDraws() const {
++	if (m_held_fragment == nullptr) {
++		return;
++	}
++	EXIT_IF(!m_rendering || m_direct_window);
++	auto* const fragment = m_held_fragment;
++	m_held_fragment      = nullptr; // EndRendering() below comes back here
++	// A draw being held: its commands so far are the stream's last ones and what follows them goes
++	// behind the splice, so the bound state stays the held stream's.
++	const bool drawing = m_held_return != nullptr;
++	if (drawing) {
++		m_encoder     = m_held_return;
++		m_held_return = nullptr;
++	}
++	// What is pending belongs behind the held draws, which came before its requests.
++	PendingBarriers pending;
++	std::swap(pending, m_pending);
++	auto keep = std::exchange(m_feedback_keep, std::nullopt);
++	{
++		KYTY_GPU_OP_SITE("render.held_draws");
++		EndRendering();
++		HeldDrawBarrier();
++		m_held_work->Record(const_cast<CommandBuffer&>(*this));
++		m_held_running = true;
++		BeginRendering(m_held_targets);
++		m_held_running = false;
++	}
++	m_recorder->SpliceWorkerFragment(*fragment);
++	m_held_encoder->Retarget(nullptr);
++	NoteForeignCommand();
++	m_last_memory_valid = false;
++	std::swap(pending, m_pending);
++	m_feedback_keep = keep;
++	if (!drawing) {
++		const_cast<CommandBuffer*>(this)->ForgetBoundState();
++	}
++}
++
+ void CommandBuffer::CloseDirectWindow() const {
+ 	if (m_direct_window) {
+ 		m_direct_window = false;
+@@ -1168,6 +1268,22 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
+ 	EXIT_IF(state.width == 0 || state.height == 0 || state.num_layers == 0 ||
+ 	        state.num_color_attachments > RENDER_COLOR_ATTACHMENTS_MAX);
+ 	if (m_rendering) {
++		// Held draws stay held across instances of their targets, with nothing or a plain memory
++		// barrier between (render.h). Layout transitions and copies may be of what they read.
++		m_held_stay = m_held_fragment != nullptr && m_held_return == nullptr && !m_feedback_keep &&
++		              m_pending.OnlyMemory() && SameGuestTargets(m_held_targets, state);
++		if (m_held_stay && m_render_state.id_target != state.id_target) {
++			// The new instance draws over the old one's attachments.
++			constexpr auto stages = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
++			                        vk::PipelineStageFlagBits2::eEarlyFragmentTests |
++			                        vk::PipelineStageFlagBits2::eLateFragmentTests;
++			constexpr auto writes = vk::AccessFlagBits2::eColorAttachmentWrite |
++			                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
++			RequestMemoryBarrier(stages, writes, stages,
++			                     writes | vk::AccessFlagBits2::eColorAttachmentRead |
++			                         vk::AccessFlagBits2::eDepthStencilAttachmentRead,
++			                     BarrierOrigin::ShaderWrite);
++		}
+ 		// Attribution of the end (GpuOps.EndRendering.<site>): a pending barrier that could not
+ 		// be sunk, or different targets/state/occlusion control.
+ 		if (barrier_split) {
+@@ -1180,6 +1296,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
+ 			KYTY_GPU_OP_SITE("render.state_change");
+ 			EndRendering();
+ 		}
++		m_held_stay = false;
+ 	}
+ 	if (m_feedback_keep) {
+ 		// Unreachable (NoteFeedbackKeep needs an active instance, and ending it queues this
+@@ -1194,7 +1311,9 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
+ 	// Query bookkeeping recorded by the occlusion counter below does not access memory that
+ 	// draws access; it is neither a flush point nor a foreign command.
+ 	++m_internal_recording;
+-	m_context.GetOcclusionCounter().Prepare(count_control);
++	if (!m_held_running) { // held draws are not counted ones (renderDraw.cpp)
++		m_context.GetOcclusionCounter().Prepare(count_control);
++	}
+ 
+ 	std::array<vk::RenderingAttachmentInfo, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
+ 	for (uint32_t i = 0; i < state.num_color_attachments; i++) {
+@@ -1277,6 +1396,9 @@ void CommandBuffer::EndRendering() const {
+ 	if (!m_rendering) {
+ 		return;
+ 	}
++	if (m_held_fragment != nullptr && !m_held_stay) {
++		FlushHeldDraws();
++	}
+ 	GpuOpProfiler::CountEndRendering();
+ 	// The occlusion counter may also record a query reduction here (Accumulate): foreign work.
+ 	++m_internal_recording;
+diff --git a/src/graphics/host_gpu/renderer/hiddenVertices.cpp b/src/graphics/host_gpu/renderer/hiddenVertices.cpp
+new file mode 100644
+index 00000000..8c58b445
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/hiddenVertices.cpp
+@@ -0,0 +1,557 @@
++#include "graphics/host_gpu/renderer/hiddenVertices.h"
++
++#include "common/alignment.h"
++#include "common/assert.h"
++#include "gpu_mesh_shaders/gpu_marked_triangles_spv.h"
++#include "gpu_mesh_shaders/gpu_triangle_ids_ms_spv.h"
++#include "gpu_mesh_shaders/gpu_triangle_ids_spv.h"
++#include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
++#include "graphics/host_gpu/renderer/commandScheduler.h"
++#include "graphics/host_gpu/renderer/gpuOpProfiler.h"
++#include "graphics/host_gpu/renderer/render.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cinttypes>
++#include <cstdio>
++#include <cstring>
++
++namespace Libs::Graphics {
++
++namespace {
++
++// Ids one Record() covers. The game draws ~6 million triangles of hair a frame with two batters close
++// up, in several passes. Each may take 6 bytes of index list, shown or not, and has a bit.
++constexpr uint32_t MaxIds     = 1u << 23u;
++constexpr uint64_t IndexBytes = uint64_t {MaxIds} * 3u * sizeof(uint16_t);
++constexpr uint64_t BitBytes   = MaxIds / 8u;
++// gpu_marked_triangles.comp reads 128 bits at once, and makes a draw command of each group.
++constexpr uint32_t IdAlignment    = 128;
++constexpr uint32_t GroupTriangles = 16384;
++constexpr uint32_t CommandBytes   = sizeof(vk::DrawIndexedIndirectCommand);
++constexpr uint32_t MaxCommands    = 16384;
++static_assert(CommandBytes == 20 &&
++              MaxCommands > MaxIds / (HiddenVertexCull::MinVertices / 3u) + MaxIds / GroupTriangles);
++constexpr uint64_t CommandsAt = IndexBytes;
++constexpr uint64_t BitsAt     = Common::AlignUp(CommandsAt + uint64_t {MaxCommands} * CommandBytes, uint64_t {256});
++constexpr vk::Format IdFormat = vk::Format::eR32Uint;
++constexpr auto IdUsage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled;
++constexpr uint32_t Slots      = 256;
++constexpr uint32_t SlotBytes  = 4 * sizeof(uint32_t); // HiddenVertexPush::counters, one unused
++
++// Push constants of gpu_triangle_ids.comp and gpu_marked_triangles.comp, in declaration order.
++struct IdsPush {
++	uint64_t bits     = 0;
++	uint64_t copy     = 0;
++	uint32_t first_id = 0;
++	uint32_t id_count = 0;
++	uint32_t width    = 0;
++	uint32_t height   = 0;
++	uint32_t samples  = 0;
++	uint32_t unused   = 0;
++};
++static_assert(sizeof(IdsPush) == 40);
++struct ListPush {
++	uint64_t bits           = 0;
++	uint64_t commands       = 0;
++	uint64_t indices        = 0;
++	uint32_t triangles      = 0;
++	uint32_t strip          = 0;
++	uint32_t first_index    = 0;
++	uint32_t first_vertex   = 0;
++	uint32_t first_instance = 0;
++	uint32_t unused         = 0;
++};
++static_assert(sizeof(ListPush) == 48);
++
++// Consecutive appearances before a pair's draws get ids, the draws of one round of checks, the
++// pixels a round must have counted, and the rounds without enough of them before giving up.
++constexpr uint32_t LearnDraws   = 4;
++constexpr uint32_t CheckDraws   = 64;
++constexpr uint32_t CheckPixels  = 2000;
++constexpr uint32_t CheckRounds  = 32;
++constexpr uint32_t TieShare     = 20; // one pixel in so many may be a tie (class comment); ~1 in 50 is
++
++} // namespace
++
++HiddenVertexCull::HiddenVertexCull(GraphicContext& graphics, CommandScheduler& scheduler)
++    : m_graphics(graphics), m_scheduler(scheduler) {
++	vk::ImageFormatProperties id_images {};
++	if (graphics.physical_device.getImageFormatProperties(IdFormat, vk::ImageType::e2D, vk::ImageTiling::eOptimal, IdUsage,
++	                                                      {}, &id_images) == vk::Result::eSuccess) {
++		m_samples = static_cast<uint32_t>(id_images.sampleCounts);
++	}
++}
++
++HiddenVertexCull::~HiddenVertexCull() {
++	if (m_totals.marked != 0) {
++		std::printf("Hidden vertices: %" PRIu64 " draws with ids, %" PRIu64 " culled, %" PRIu64 " checked, %" PRIu64
++		            " before their pipeline was built, %" PRIu64 " compute passes\n",
++		            m_totals.marked, m_totals.skipped, m_totals.checked, m_totals.not_ready, m_totals.records);
++	}
++	const auto device = m_graphics.device;
++	for (const auto& target: m_targets) {
++		device.destroyImageView(target->view);
++		m_graphics.DeleteImage(*target->image);
++	}
++	if (m_ids_pipeline) device.destroyPipeline(m_ids_pipeline);
++	if (m_ids_samples_pipeline) device.destroyPipeline(m_ids_samples_pipeline);
++	if (m_lists_pipeline) device.destroyPipeline(m_lists_pipeline);
++	if (m_ids_layout) device.destroyPipelineLayout(m_ids_layout);
++	if (m_lists_layout) device.destroyPipelineLayout(m_lists_layout);
++	if (m_descriptors) device.destroyDescriptorSetLayout(m_descriptors);
++}
++
++uint32_t HiddenVertexCull::Triangles(const Draw& draw) {
++	return draw.topology == vk::PrimitiveTopology::eTriangleStrip ? draw.vertices - 2u : draw.vertices / 3u;
++}
++
++void HiddenVertexCull::MakePipelines() {
++	const auto                           device = m_graphics.device;
++	const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eSampledImage, 1,
++	                                              vk::ShaderStageFlagBits::eCompute};
++	vk::DescriptorSetLayoutCreateInfo    descriptors {};
++	descriptors.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
++	descriptors.bindingCount = 1;
++	descriptors.pBindings    = &binding;
++	RequireVulkanSuccess(device.createDescriptorSetLayout(&descriptors, nullptr, &m_descriptors),
++	                     "create triangle-id descriptors");
++	const auto make = [&](std::span<const uint32_t> code, uint32_t push_bytes, uint32_t sets, const char* name,
++	                      vk::PipelineLayout& layout, vk::Pipeline& pipeline) {
++		if (!layout) {
++			const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0, push_bytes};
++			vk::PipelineLayoutCreateInfo layout_info {};
++			layout_info.setLayoutCount         = sets;
++			layout_info.pSetLayouts            = &m_descriptors;
++			layout_info.pushConstantRangeCount = 1;
++			layout_info.pPushConstantRanges    = &push;
++			RequireVulkanSuccess(device.createPipelineLayout(&layout_info, nullptr, &layout), name);
++		}
++		const auto                   module = CompileSPV(code, device);
++		vk::ComputePipelineCreateInfo info {};
++		info.layout       = layout;
++		info.stage.stage  = vk::ShaderStageFlagBits::eCompute;
++		info.stage.module = module;
++		info.stage.pName  = "main";
++		const auto result = device.createComputePipelines(nullptr, 1, &info, nullptr, &pipeline);
++		device.destroyShaderModule(module);
++		RequireVulkanSuccess(result, name);
++		SetVulkanObjectNameF(device, pipeline, "%s", name);
++	};
++	make(GPU_TRIANGLE_IDS_SPV, sizeof(IdsPush), 1, "Kyty.TriangleIds", m_ids_layout, m_ids_pipeline);
++	make(GPU_TRIANGLE_IDS_MS_SPV, sizeof(IdsPush), 1, "Kyty.TriangleIdsMs", m_ids_layout, m_ids_samples_pipeline);
++	make(GPU_MARKED_TRIANGLES_SPV, sizeof(ListPush), 0, "Kyty.MarkedTriangles", m_lists_layout, m_lists_pipeline);
++}
++
++void HiddenVertexCull::AddTarget(CommandBuffer& buffer, RenderState& rendering) {
++	EXIT_IF(rendering.num_layers != 1 || rendering.num_color_attachments >= RENDER_COLOR_ATTACHMENTS_MAX ||
++	        rendering.id_target);
++	const auto samples = m_previous.draw.samples;
++	Target*    target  = nullptr;
++	for (const auto& known: m_targets) {
++		if (known->width == rendering.width && known->height == rendering.height && known->samples == samples) {
++			target = known.get();
++		}
++	}
++	if (target == nullptr) {
++		auto made    = std::make_unique<Target>();
++		made->width  = rendering.width;
++		made->height = rendering.height;
++		made->samples = samples;
++		made->image  =std::make_unique<VulkanImage>();
++		vk::ImageCreateInfo create {};
++		create.imageType   = vk::ImageType::e2D;
++		create.extent      = vk::Extent3D {made->width, made->height, 1};
++		create.mipLevels   = 1;
++		create.arrayLayers = 1;
++		create.format      = IdFormat;
++		create.tiling      = vk::ImageTiling::eOptimal;
++		create.usage       = IdUsage;
++		create.samples     = static_cast<vk::SampleCountFlagBits>(samples);
++		if (!m_graphics.CreateImage(create, *made->image)) {
++			EXIT("hidden vertices: no memory for the id target\n");
++		}
++		const vk::ImageSubresourceRange whole {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++		vk::ImageViewCreateInfo         view {};
++		view.image            = made->image->image;
++		view.viewType         = vk::ImageViewType::e2D;
++		view.format           = IdFormat;
++		view.subresourceRange = whole;
++		RequireVulkanSuccess(m_graphics.device.createImageView(&view, nullptr, &made->view), "create id target view");
++		SetVulkanObjectNameF(m_graphics.device, made->image->image, "Kyty.TriangleIds.%ux%ux%u", made->width,
++		                     made->height, samples);
++		// Used in one layout. Its first contents do not matter: any value is an old id.
++		vk::ImageMemoryBarrier2 barrier {};
++		barrier.srcStageMask        = vk::PipelineStageFlagBits2::eTopOfPipe;
++		barrier.dstStageMask        = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
++		barrier.dstAccessMask       = vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
++		barrier.oldLayout           = vk::ImageLayout::eUndefined;
++		barrier.newLayout           = vk::ImageLayout::eGeneral;
++		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		barrier.image               = made->image->image;
++		barrier.subresourceRange    = whole;
++		vk::DependencyInfo dependency {};
++		dependency.imageMemoryBarrierCount = 1;
++		dependency.pImageMemoryBarriers    = &barrier;
++		buffer.EndRendering();
++		buffer.Sink().pipelineBarrier2(dependency);
++		target = m_targets.emplace_back(std::move(made)).get();
++	}
++	auto& attachment        = rendering.color_attachments[rendering.num_color_attachments++];
++	attachment              = {};
++	attachment.image_view   = target->view;
++	attachment.image_layout = vk::ImageLayout::eGeneral;
++	rendering.id_target     = true;
++	m_previous.target       = target;
++}
++
++void HiddenVertexCull::PlaceTriangles(uint32_t first_instance) {
++	EXIT_IF(!m_previous.marked || m_previous.target == nullptr);
++	if (m_memory == nullptr) {
++		m_memory = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
++		                                    vk::BufferUsageFlagBits::eStorageBuffer |
++		                                        vk::BufferUsageFlagBits::eIndexBuffer |
++		                                        vk::BufferUsageFlagBits::eIndirectBuffer |
++		                                        vk::BufferUsageFlagBits::eTransferDst |
++		                                        vk::BufferUsageFlagBits::eShaderDeviceAddress,
++		                                    BitsAt + 2u * BitBytes);
++		m_dirty  = {BitBytes, BitBytes};
++	}
++	const auto& draw       = m_previous.draw; // the depth draw's: the same shape
++	m_piece.first_id       = m_previous.first_id;
++	m_piece.triangles      = Triangles(draw);
++	m_piece.first_command  = m_commands_used;
++	m_piece.groups         = (m_piece.triangles + GroupTriangles - 1u) / GroupTriangles;
++	m_piece.first_vertex   = draw.first_vertex;
++	m_piece.first_instance = first_instance;
++	m_piece.strip          = draw.topology == vk::PrimitiveTopology::eTriangleStrip;
++	m_commands_used += m_piece.groups;
++	EXIT_IF(m_commands_used > MaxCommands);
++	m_pieces.push_back(m_piece);
++	m_scan_target = m_previous.target;
++	// The held draws were put back between the two draws of the pair: its ids are looked for now.
++	if (static_cast<int32_t>(m_piece.first_id - m_range_first) < 0) {
++		EXIT_IF(m_pieces.size() != 1);
++		m_range_first = m_piece.first_id;
++	}
++}
++
++void HiddenVertexCull::DrawTriangles(const CommandSink& sink) const {
++	sink.bindIndexBuffer(m_memory->Handle(), 0, vk::IndexType::eUint16);
++	sink.drawIndexedIndirect(m_memory->Handle(), CommandsAt + uint64_t {m_piece.first_command} * CommandBytes,
++	                         m_piece.groups, CommandBytes);
++}
++
++void HiddenVertexCull::PlaceCheck() {
++	EXIT_IF(!m_previous.marked || m_previous.target == nullptr);
++	auto& target = *m_previous.target;
++	if (target.copy == nullptr) {
++		target.copy = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
++		                                       vk::BufferUsageFlagBits::eStorageBuffer |
++		                                           vk::BufferUsageFlagBits::eShaderDeviceAddress,
++		                                       uint64_t {target.width} * target.height * HiddenVertexSamples * sizeof(uint32_t));
++	}
++	m_scan_target = &target;
++	m_check       = true;
++	m_push.ids    = target.copy->BufferDeviceAddress();
++	m_push.width  = target.width;
++}
++
++void HiddenVertexCull::Record(CommandBuffer& buffer) {
++	if (m_pieces.empty() && !m_check) {
++		return;
++	}
++	KYTY_GPU_OP_SITE("draw.marked_triangles");
++	if (!m_ids_pipeline) {
++		MakePipelines();
++	}
++	m_totals.records++;
++	const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
++	const auto write   = vk::AccessFlagBits2::eShaderStorageWrite;
++	const auto read    = vk::AccessFlagBits2::eShaderStorageRead;
++	const auto ids     = m_pieces.empty() ? 0u : m_next_id - m_range_first;
++	EXIT_IF(ids > MaxIds);
++	const auto base = m_memory != nullptr ? m_memory->BufferDeviceAddress() : 0;
++	const auto bits = base + BitsAt + m_set * BitBytes;
++	if (ids != 0) {
++		// This set was cleared while the other one was in use; the other one is, now.
++		const auto clear = [&](uint32_t set) {
++			if (m_dirty[set] != 0) {
++				buffer.Sink().fillBuffer(m_memory->Handle(), BitsAt + set * BitBytes, m_dirty[set], 0);
++				m_dirty[set] = 0;
++				return true;
++			}
++			return false;
++		};
++		if (clear(m_set)) { // the first time only
++			buffer.RequestMemoryBarrier(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
++			                            compute, read | write, BarrierOrigin::ShaderWrite);
++		}
++		(void)clear(1u - m_set);
++		m_dirty[m_set] = Common::AlignUp(uint64_t {ids} / 8u + 1u, uint64_t {16});
++	}
++	{
++		const vk::DescriptorImageInfo image {nullptr, m_scan_target->view, vk::ImageLayout::eGeneral};
++		vk::WriteDescriptorSet        descriptor {};
++		descriptor.dstBinding      = 0;
++		descriptor.descriptorCount = 1;
++		descriptor.descriptorType  = vk::DescriptorType::eSampledImage;
++		descriptor.pImageInfo      = &image;
++		buffer.BindPipeline(vk::PipelineBindPoint::eCompute,
++		                    m_scan_target->samples > 1 ? m_ids_samples_pipeline : m_ids_pipeline);
++		(void)buffer.PushDescriptors(vk::PipelineBindPoint::eCompute, m_ids_layout, 0, 1, &descriptor);
++		IdsPush push;
++		push.bits       = bits;
++		push.copy       = m_check ? m_scan_target->copy->BufferDeviceAddress() : 0;
++		push.first_id   = m_range_first;
++		push.id_count   = ids;
++		push.width      = m_scan_target->width;
++		push.height     = m_scan_target->height;
++		push.samples    = m_scan_target->samples;
++		const auto sink = buffer.Sink();
++		sink.pushConstants(m_ids_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
++		sink.dispatch((push.width + 7u) / 8u, (push.height + 7u) / 8u, 1);
++	}
++	if (ids != 0) {
++		buffer.RequestMemoryBarrier(compute, write, compute, read, BarrierOrigin::ShaderWrite);
++		buffer.BindPipeline(vk::PipelineBindPoint::eCompute, m_lists_pipeline);
++		const auto sink = buffer.Sink();
++		for (const auto& piece: m_pieces) {
++			const auto first = piece.first_id - m_range_first;
++			ListPush   push;
++			push.bits           = bits + first / 8u;
++			push.commands       = base + CommandsAt + uint64_t {piece.first_command} * CommandBytes;
++			push.indices        = base + uint64_t {first} * 3u * sizeof(uint16_t);
++			push.triangles      = piece.triangles;
++			push.strip          = piece.strip ? 1u : 0u;
++			push.first_index    = first * 3u;
++			push.first_vertex   = piece.first_vertex;
++			push.first_instance = piece.first_instance;
++			sink.pushConstants(m_lists_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
++			sink.dispatch(piece.groups, 1, 1);
++		}
++		m_set = 1u - m_set;
++	}
++	// The next Record() writes the same memory behind another barrier, which these draws are before.
++	buffer.RequestMemoryBarrier(compute, write, vk::PipelineStageFlagBits2::eAllGraphics,
++	                            vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eIndexRead | read,
++	                            BarrierOrigin::IndirectArgs);
++	m_pieces.clear();
++	m_commands_used = 0;
++	m_check         = false;
++	m_range_first   = m_next_id;
++}
++
++uint64_t HiddenVertexCull::Key(uint64_t a, uint64_t b) {
++	return (a * 0x9e3779b97f4a7c15ull) ^ (b + 0x517cc1b727220a95ull + (a << 6u) + (a >> 2u));
++}
++
++bool HiddenVertexCull::Follows(const Draw& draw, const HW::ScreenViewport& viewport) const {
++	const auto& first = m_previous.draw;
++	if (!m_previous.valid) {
++		m_totals.alone++;
++		return false;
++	}
++	if (draw.vertices != first.vertices || draw.first_vertex != first.first_vertex ||
++	    draw.topology != first.topology || draw.depth_image != first.depth_image || draw.samples != first.samples) {
++		m_totals.other_shape++;
++		return false;
++	}
++	if (std::memcmp(&viewport, &m_previous.viewport, sizeof(viewport)) != 0) {
++		m_totals.other_viewport++;
++		return false;
++	}
++	const auto begin = draw.sources.begin();
++	const auto end   = begin + draw.source_count;
++	if (first.source_count == 0 ||
++	    !std::all_of(first.sources.begin(), first.sources.begin() + first.source_count,
++	                 [&](uint64_t source) { return std::find(begin, end, source) != end; })) {
++		if (m_totals.other_buffers++ == 0 && GetHiddenVerticesMode() == HiddenVerticesMode::Verify) {
++			std::printf("Hidden vertices: other buffers:");
++			for (uint32_t i = 0; i < first.source_count; i++) std::printf(" 0x%" PRIx64, first.sources[i]);
++			std::printf(" then");
++			for (uint32_t i = 0; i < draw.source_count; i++) std::printf(" 0x%" PRIx64, draw.sources[i]);
++			std::printf("\n");
++		}
++		return false;
++	}
++	return true;
++}
++
++void HiddenVertexCull::ReportTotals() {
++	const auto now = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1));
++	if (m_reported_ns != 0 && now - m_reported_ns < 10'000'000'000ull) return;
++	m_reported_ns   = now;
++	const auto& t   = m_totals;
++	std::printf("Hidden vertices so far: %" PRIu64 " first draws, %" PRIu64 " EQUAL draws (%" PRIu64
++	            " not behind one, %" PRIu64 " other vertices, %" PRIu64 " other viewport, %" PRIu64
++	            " other buffers); %" PRIu64 " with ids, %" PRIu64 " culled, %" PRIu64 " checked, %" PRIu64
++	            " not ready, %" PRIu64 " compute passes\n",
++	            t.first, t.equal, t.alone, t.other_shape, t.other_viewport, t.other_buffers, t.marked, t.skipped,
++	            t.checked, t.not_ready, t.records);
++	std::fflush(stdout);
++}
++
++void HiddenVertexCull::Unfollowed() {
++	if (!m_previous.valid || !m_previous.marked) return;
++	auto& pair = *m_previous.pair;
++	if (m_previous.only_ids && !pair.alone) {
++		Report(pair, "came without its second draw: its first draws write their colours from now on");
++	}
++	pair.alone = true;
++}
++
++HiddenVertexCull::Role HiddenVertexCull::Next(const Draw& draw, const HW::ScreenViewport& viewport) {
++	m_current = nullptr;
++	if (GetHiddenVerticesMode() != HiddenVerticesMode::On) ReportTotals();
++	if (draw.depth_write) {
++		m_totals.first++;
++		Unfollowed();
++		if (draw.vertices >= LargeVertices) {
++			m_small_left = SmallDraws + 1u;
++		}
++		// A first draw: it gets ids when a known pair starts with it.
++		m_previous.valid = m_small_left != 0 && (draw.depth_compare == vk::CompareOp::eLessOrEqual ||
++		                                         draw.depth_compare == vk::CompareOp::eGreaterOrEqual);
++		if (m_small_left != 0) m_small_left--;
++		if (!m_previous.valid) return Role::None;
++		m_previous.target   = nullptr;
++		m_previous.marked   = false;
++		m_previous.only_ids = false;
++		m_previous.draw     = draw;
++		m_previous.viewport = viewport;
++		m_previous.pair     = nullptr;
++		if (const auto found = m_expected.find(Key(draw.vertex_program, draw.pixel_program));
++		    found != m_expected.end()) {
++			auto& pair = *found->second;
++			if (pair.state == State::Waiting) Evaluate(pair);
++			if (pair.state == State::Checking || pair.state == State::Approved) {
++				m_current       = &pair;
++				m_previous.pair = &pair;
++				return Role::Ids;
++			}
++		}
++		return Role::None;
++	}
++	const bool equal   = draw.depth_compare == vk::CompareOp::eEqual;
++	const bool follows = equal && Follows(draw, viewport);
++	if (!follows) Unfollowed();
++	m_previous.valid  = false;
++	if (equal) m_totals.equal++;
++	if (!follows) return Role::None;
++	const auto& first  = m_previous.draw;
++	const auto  before = Key(first.vertex_program, first.pixel_program);
++	auto&       slot   = m_pairs[Key(before, Key(draw.vertex_program, draw.pixel_program))];
++	if (slot == nullptr) {
++		slot           = std::make_unique<Pair>();
++		slot->programs = {first.vertex_program, first.pixel_program, draw.vertex_program, draw.pixel_program};
++	}
++	auto& pair = *slot;
++	if (pair.state == State::Learning) {
++		if (++pair.seen >= LearnDraws && m_slots < Slots) {
++			pair.slot          = m_slots++;
++			pair.state         = State::Checking;
++			m_expected[before] = &pair;
++		}
++		return Role::None;
++	}
++	if (!m_previous.marked || m_previous.pair != &pair) {
++		// Another pair with the same first draw: ids for the one seen last.
++		if (m_previous.marked) m_previous.pair->alone = true;
++		if (pair.state != State::Rejected) m_expected[before] = &pair;
++		return Role::None;
++	}
++	m_current = &pair;
++	return pair.state == State::Approved ? Role::Skip : pair.state == State::Checking ? Role::Check : Role::None;
++}
++
++void HiddenVertexCull::NoProgram() {
++	EXIT_IF(m_current == nullptr);
++	m_current->state = State::Rejected;
++	Report(*m_current, "cannot be used (no program variant)");
++}
++
++void HiddenVertexCull::NotReady() {
++	m_totals.not_ready++;
++}
++
++void HiddenVertexCull::PlaceIds(CommandBuffer& buffer) {
++	if (m_counters == nullptr) {
++		m_counters = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
++		                                      vk::BufferUsageFlagBits::eStorageBuffer |
++		                                          vk::BufferUsageFlagBits::eShaderDeviceAddress,
++		                                      static_cast<uint64_t>(Slots) * SlotBytes);
++		EXIT_IF(m_counters->Mapped().empty());
++		std::memset(m_counters->Mapped().data(), 0, m_counters->Mapped().size());
++		m_counters->Flush(0, m_counters->Size());
++	}
++	const auto triangles = Triangles(m_previous.draw);
++	const auto ids       = Common::AlignUp(triangles, IdAlignment);
++	if (!m_pieces.empty() && m_next_id - m_range_first + ids > MaxIds) {
++		buffer.FlushHeldDraws();
++		EXIT_IF(!m_pieces.empty());
++	}
++	if (m_pieces.empty()) {
++		m_range_first = m_next_id;
++	}
++	m_push.counters     = m_counters->BufferDeviceAddress() + static_cast<uint64_t>(m_current->slot) * SlotBytes;
++	m_push.first_id     = m_next_id;
++	m_push.primitives   = triangles;
++	m_previous.first_id = m_next_id;
++	m_next_id += ids;
++	m_previous.marked = true;
++	m_totals.marked++;
++}
++
++void HiddenVertexCull::Recorded(Role role) {
++	if (role == Role::Skip) {
++		m_totals.skipped++;
++		return;
++	}
++	EXIT_IF(role != Role::Check || m_current == nullptr);
++	m_totals.checked++;
++	auto& pair = *m_current;
++	pair.tick  = m_scheduler.CurrentTick();
++	if (++pair.checks >= CheckDraws) {
++		pair.checks = 0;
++		pair.state  = State::Waiting;
++	}
++}
++
++void HiddenVertexCull::Evaluate(Pair& pair) {
++	if (!m_scheduler.IsFree(pair.tick)) return;
++	const auto                offset = static_cast<uint64_t>(pair.slot) * SlotBytes;
++	std::array<uint32_t, SlotBytes / sizeof(uint32_t)> counted {};
++	m_counters->Invalidate(offset, SlotBytes);
++	std::memcpy(counted.data(), m_counters->Mapped().data() + offset, SlotBytes);
++	std::memset(m_counters->Mapped().data() + offset, 0, SlotBytes);
++	m_counters->Flush(offset, SlotBytes);
++	pair.draws += counted[0];
++	pair.missed += counted[1];
++	pair.rounds++;
++	pair.state = State::Checking;
++	const bool match = pair.missed * TieShare <= pair.draws;
++	if (GetHiddenVerticesMode() != HiddenVerticesMode::On) {
++		if (!match || pair.rounds % 32u == 1u) Report(pair, match ? "checked" : "DO NOT MATCH");
++		return;
++	}
++	if (pair.draws >= CheckPixels) {
++		pair.state = match ? State::Approved : State::Rejected;
++		Report(pair, match ? "approved" : "rejected: the second draw shows triangles the first one does not");
++	} else if (pair.rounds >= CheckRounds) {
++		pair.state = State::Rejected;
++		Report(pair, "dropped: too few pixels to check");
++	}
++}
++
++void HiddenVertexCull::Report(const Pair& pair, const char* what) const {
++	std::printf("Hidden vertices: programs %" PRIu64 "/%" PRIu64 " then %" PRIu64 "/%" PRIu64
++	            " %s (%" PRIu64 " pixels in %u rounds of checks, %" PRIu64 " lost)\n",
++	            pair.programs[0], pair.programs[1], pair.programs[2], pair.programs[3], what, pair.draws,
++	            pair.rounds, pair.missed);
++	std::fflush(stdout);
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/hiddenVertices.h b/src/graphics/host_gpu/renderer/hiddenVertices.h
+new file mode 100644
+index 00000000..455d0988
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/hiddenVertices.h
+@@ -0,0 +1,239 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_HIDDENVERTICES_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_HIDDENVERTICES_H_
++
++#include "graphics/guest_gpu/hardwareContext.h"
++#include "graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h"
++#include "graphics/host_gpu/renderer/render.h"
++#include "graphics/host_gpu/vulkanCommon.h"
++
++#include <array>
++#include <cstdint>
++#include <memory>
++#include <unordered_map>
++#include <vector>
++
++namespace Libs::Graphics {
++
++struct GraphicContext;
++struct RenderState;
++struct VulkanImage;
++class Buffer;
++class CommandScheduler;
++
++// Hidden-vertex cull (KYTY_HIDDEN_VERTICES, FastballX).
++//
++// MLB The Show 26 draws every piece of hair twice in a row: a depth draw, then the same vertices with
++// the real shader, depth test EQUAL and no depth write. A piece is a strip of ~120,000 vertices of
++// which a few hundred pixels are seen, and the second draw computes tangents, normals and shadow
++// coordinates for all of them: ~2 ms of a 22 ms frame with two batters close up, ~0.1 ms of it for
++// pixels.
++//
++// A triangle of the second draw can only show where the first one left the same triangle. So:
++//  - the depth draw also writes the number of its triangle to an extra colour target, which the depth
++//    test leaves holding the triangle each pixel shows. Every draw takes the next numbers (ids) of
++//    one running count, so the target is never cleared: an old id is outside the range asked for;
++//  - a compute pass (gpu_triangle_ids.comp) sets a bit per id the target shows, another one
++//    (gpu_marked_triangles.comp) writes index lists of the triangles with a bit, in their order, and
++//    the second draw becomes indirect draws of those, with its own programs;
++//  - a render pass cannot wait for its own target. The second draws are held
++//    (CommandBuffer::BeginHeldDraw) until something comes that they cannot move behind, so that one
++//    compute pass serves many pieces. Behind a draw that writes depth and every colour component, a
++//    held draw gives the same picture: where that draw passed the depth test it replaced the held
++//    draw's colour, and the held draw now fails its EQUAL test there. (Different geometry at exactly
++//    the same depth is the exception: one sample of one of the two.)
++//  - between pieces the game blends small cards (lashes, brows) over what is there. They cannot move
++//    behind a draw that writes colour, but the first draw's colour is never seen: when the second
++//    one writes every sample it is run for, the first one leaves the colours alone (OnlyIds()).
++//    Then any draw X with the same direction of depth test (and no stencil) may be held as well.
++//    Where the first draw is behind an X that wrote depth, or fails, nothing changes; where it is
++//    in front, X was overwritten by the second draw, which still comes after X, and is again; and
++//    what the first draw covers, X no longer touches or is overwritten just the same.
++// Where two triangles of a pair have exactly the same depth, the depth draw's test (which must accept
++// equal depths) leaves the later one, as the second draw's EQUAL test does.
++//
++// Which draws form such a pair is learned, never listed: the second must directly follow the first
++// with the same vertices, topology, viewport and guest vertex buffers. That does not prove that both
++// shaders place the vertices alike, so a new pair is checked first: its second draws draw everything
++// while their pixel shader counts the invocations that pass the EQUAL test, and those whose pixel
++// shows neither their triangle nor a later one of the draw in any sample. A few of those are ties:
++// hundreds of strands cross a pixel, and one of them has exactly the depth the pixel already had (of
++// the skin, or of another strand) but too little alpha for the depth draw's alpha to coverage to
++// leave a sample of it. The second draw adds that faint fragment, the cull does not. A pair with more
++// than a few percent of them does not match, and is dropped for the session. Checks are drawn in
++// their place, not held: at a pixel where a later draw left exactly the depth of one of the second
++// draw's triangles, that triangle would pass the EQUAL test. (Held and left out it does not show,
++// which is the picture the original order gives.)
++// KYTY_HIDDEN_VERTICES=verify checks forever and approves nothing.
++class HiddenVertexCull final: public HeldDrawWork {
++public:
++	HiddenVertexCull(GraphicContext& graphics, CommandScheduler& scheduler);
++	~HiddenVertexCull() override;
++	KYTY_CLASS_NO_COPY(HiddenVertexCull);
++
++	// Reading the ids costs the same (~75 us) however few triangles are left out. That pays for large
++	// draws (close up, 90 % of the hair's vertices are in pieces of 100,000 and more); the hair of
++	// players far away has none. Smaller ones share the large ones' passes: they count for the next
++	// SmallDraws first draws behind a large one. The largest take too much of one pass's ids.
++	static constexpr uint32_t MinVertices   = 3000;
++	static constexpr uint32_t LargeVertices = 100000;
++	static constexpr uint32_t MaxVertices   = 2u << 20u;
++	static constexpr uint32_t SmallDraws    = 64;
++
++	static constexpr uint32_t MaxSources = 24;
++	struct Draw {
++		uint64_t              vertex_program = 0;
++		uint64_t              pixel_program  = 0;
++		vk::PrimitiveTopology topology       = vk::PrimitiveTopology::eTriangleStrip;
++		uint32_t              vertices       = 0;
++		uint32_t              first_vertex   = 0;
++		vk::CompareOp         depth_compare  = vk::CompareOp::eNever;
++		bool                  depth_write    = false;
++		uint64_t              depth_image    = 0; // the depth target's guest address
++		uint32_t              samples        = 1; // of every target
++		// Guest addresses of the vertex stage's geometry: its buffers of at least a byte a vertex.
++		std::array<uint64_t, MaxSources> sources {};
++		uint32_t                         source_count = 0;
++	};
++	enum class Role : uint8_t { None, Ids, Skip, Check };
++
++	// The next draw (every draw of the executor goes through Next or Other, in order). Ids: draw with
++	// the WritePrimitiveId pixel program, after PlaceIds() and with AddTarget()'s target. Skip: draw
++	// the triangles that show of the draw before it, with PlaceTriangles() and DrawTriangles().
++	// Check: draw with CountLost, after PlaceCheck(). Push() holds what the pixel programs read.
++	[[nodiscard]] Role Next(const Draw& draw, const HW::ScreenViewport& viewport);
++	void Other() {
++		Unfollowed();
++		m_previous.valid = false;
++	}
++	// Ids: the draw need not write the guest's targets, its second draw will write every sample it
++	// leaves (class comment). Asked once a draw, after Next().
++	[[nodiscard]] bool OnlyIds() {
++		return m_previous.only_ids = m_current != nullptr && m_current->state == State::Approved &&
++		                             m_current->covers && !m_current->alone &&
++		                             m_previous.draw.depth_compare == vk::CompareOp::eLessOrEqual;
++	}
++	// Check, Skip: whether the second draw writes every component of every sample it is run for.
++	void Covers(bool covers) { m_current->covers = m_current->covers && covers; }
++	// Whether an id target may have this many samples.
++	[[nodiscard]] bool SupportsSamples(uint32_t samples) const {
++		return samples <= MaxSamples && (m_samples & samples) != 0;
++	}
++	// The variant's program does not exist: the pair is dropped. Its pipeline is not built yet: the
++	// draw is an ordinary one.
++	void NoProgram();
++	void NotReady();
++	// Ids: the draw's ids, before its targets are acquired (this may put the held draws back).
++	void PlaceIds(CommandBuffer& buffer);
++	// Ids: adds the id target to the draw's rendering state (the first of a size ends the instance).
++	void AddTarget(CommandBuffer& buffer, RenderState& rendering);
++	[[nodiscard]] const HiddenVertexPush& Push() const noexcept { return m_push; }
++	// Skip: a place for the index list of the draw's triangles, which Record() writes.
++	void PlaceTriangles(uint32_t first_instance);
++	// Skip: the draw itself, a triangle list, in place of its non-indexed one.
++	void DrawTriangles(const CommandSink& sink) const;
++	// Check: Record() copies the id target for the pixel program.
++	void PlaceCheck();
++	// Outside rendering, behind the barrier that orders the id target's draws before it: writes what
++	// was placed since the last call, and requests the barrier before the draws that read it.
++	void Record(CommandBuffer& buffer) override;
++	// The Skip or Check draw was recorded.
++	void Recorded(Role role);
++
++private:
++	enum class State : uint8_t { Learning, Checking, Waiting, Approved, Rejected };
++	struct Pair {
++		State    state        = State::Learning;
++		uint32_t seen         = 0;
++		uint32_t slot         = 0;
++		uint32_t checks       = 0;
++		uint32_t rounds       = 0;
++		uint64_t tick         = 0; // the last check's
++		uint64_t draws        = 0; // counted so far
++		uint64_t missed       = 0;
++		bool     covers       = true;  // the second draw writes every sample the first one leaves
++		bool     alone        = false; // a first draw with ids came without the second
++		std::array<uint64_t, 4> programs {};
++	};
++	struct Target {
++		std::unique_ptr<VulkanImage> image;
++		vk::ImageView                view;
++		uint32_t                     width  = 0;
++		uint32_t                     height = 0;
++		uint32_t                     samples = 1;
++		std::unique_ptr<Buffer>      copy; // of its ids, for checks (made by the first)
++	};
++	struct Previous {
++		bool               valid  = false;
++		bool               marked = false; // it writes ids, from first_id on
++		bool               only_ids = false;
++		Draw               draw;
++		HW::ScreenViewport viewport;
++		Pair*              pair     = nullptr;
++		uint32_t           first_id = 0;
++		Target*            target   = nullptr;
++	};
++
++	[[nodiscard]] static uint64_t Key(uint64_t a, uint64_t b);
++	[[nodiscard]] static uint32_t Triangles(const Draw& draw);
++	[[nodiscard]] bool            Follows(const Draw& draw, const HW::ScreenViewport& viewport) const;
++	void                          Unfollowed(); // the draw after a first draw is not its second
++	void                          Evaluate(Pair& pair);
++	void                          Report(const Pair& pair, const char* what) const;
++	void                          MakePipelines();
++
++	GraphicContext&         m_graphics;
++	CommandScheduler&       m_scheduler;
++	std::unique_ptr<Buffer> m_counters; // HiddenVertexPush::counters of each pair slot, host memory
++	uint32_t                m_slots = 0;
++
++	std::unordered_map<uint64_t, std::unique_ptr<Pair>> m_pairs;    // by all four programs
++	std::unordered_map<uint64_t, Pair*>                 m_expected; // by the first draw's two
++	Previous                                            m_previous;
++	uint32_t                                            m_small_left = 0; // of SmallDraws
++	Pair*                                               m_current = nullptr; // Next()'s pair
++	HiddenVertexPush                                    m_push;
++
++	std::vector<std::unique_ptr<Target>> m_targets; // by size, kept
++	uint32_t                             m_next_id     = 0; // wraps: ranges are compared by difference
++	uint32_t                             m_range_first = 0; // the first id the next Record() looks for
++
++	struct Piece {
++		uint32_t first_id       = 0;
++		uint32_t triangles      = 0;
++		uint32_t first_command  = 0;
++		uint32_t groups         = 0;
++		uint32_t first_vertex   = 0;
++		uint32_t first_instance = 0;
++		bool     strip          = false;
++	};
++	std::vector<Piece> m_pieces;                // placed, not recorded yet
++	uint32_t           m_commands_used = 0;     // of those
++	Piece              m_piece;                 // the last one
++	const Target*      m_scan_target = nullptr; // theirs, or the check's
++	bool               m_check       = false;
++
++	// One Record()'s index lists and draw commands, then the bits: two sets that take turns, so that
++	// one is cleared while the other is used.
++	std::unique_ptr<Buffer>  m_memory;
++	std::array<uint64_t, 2>  m_dirty {}; // bytes of each set to clear
++	uint32_t                 m_set = 0;  // the next Record()'s
++	vk::DescriptorSetLayout  m_descriptors;
++	vk::PipelineLayout       m_ids_layout, m_lists_layout;
++	vk::Pipeline             m_ids_pipeline, m_ids_samples_pipeline, m_lists_pipeline;
++
++	static constexpr uint32_t MaxSamples = HiddenVertexSamples;
++	uint32_t                  m_samples  = 0; // the counts an id target may have, as bits
++
++	struct Totals {
++		uint64_t marked = 0, skipped = 0, checked = 0, not_ready = 0, records = 0;
++		// Draws of some size: first ones, EQUAL ones, and why an EQUAL one did not follow a first one.
++		uint64_t first = 0, equal = 0, alone = 0, other_shape = 0, other_viewport = 0, other_buffers = 0;
++	};
++	mutable Totals m_totals;
++	uint64_t       m_reported_ns = 0;
++	void           ReportTotals(); // every 10 s, in verify mode
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_HIDDENVERTICES_H_
+diff --git a/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.cpp b/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.cpp
+new file mode 100644
+index 00000000..6a11b5a8
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.cpp
+@@ -0,0 +1,529 @@
++#include "graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdlib>
++#include <cstring>
++#include <initializer_list>
++#include <iterator>
++#include <spirv/unified1/spirv.hpp>
++#include <string_view>
++#include <unordered_map>
++#include <utility>
++
++namespace Libs::Graphics {
++
++namespace {
++
++constexpr size_t HeaderWords = 5;
++
++using Words = std::vector<uint32_t>;
++
++void Emit(Words& out, spv::Op op, std::initializer_list<uint32_t> operands) {
++	out.push_back((static_cast<uint32_t>(operands.size() + 1u) << 16u) | static_cast<uint32_t>(op));
++	out.insert(out.end(), operands);
++}
++
++[[nodiscard]] bool IsAnnotation(uint32_t op) {
++	return (op >= spv::OpDecorate && op <= spv::OpGroupMemberDecorate) || op == spv::OpDecorateId ||
++	       op == spv::OpDecorateString || op == spv::OpMemberDecorateString;
++}
++
++// What the rewrite needs to know of a module, by one walk over its instructions.
++struct Module {
++	std::span<const uint32_t> words;
++
++	uint32_t version = 0;
++	uint32_t bound   = 0;
++
++	size_t capabilities_end = 0; // after the last OpCapability
++	size_t memory_model     = 0;
++	size_t entry_point      = 0;
++	size_t types_begin      = 0; // the first instruction after the annotations
++	size_t functions_begin  = 0; // the first OpFunction
++	size_t entry_label      = 0; // OpLabel of the entry function's first block
++
++	uint32_t entry_id    = 0;
++	uint32_t model       = 0;
++	bool     early_tests = false;
++
++	uint32_t t_bool = 0, t_u32 = 0, t_u64 = 0, t_f32 = 0, t_vec2u = 0, t_vec4f = 0;
++
++	uint32_t push_variable = 0, push_struct = 0;
++	size_t   push_struct_at      = 0;
++	uint32_t push_struct_members = 0;
++	bool     has_primitive_id    = false;
++	uint32_t frag_coord          = 0; // the program's own variable, if it has one
++
++	std::vector<std::pair<uint32_t, uint32_t>> locations; // variable, location
++	std::vector<uint32_t>                      outputs;
++	[[nodiscard]] bool WritesLocation(uint32_t location) const {
++		return std::ranges::any_of(locations, [&](const auto& at) {
++			return at.second == location && std::ranges::find(outputs, at.first) != outputs.end();
++		});
++	}
++
++	std::vector<uint32_t> capabilities;
++	struct Pointer {
++		uint32_t id = 0, storage = 0, type = 0;
++	};
++	std::vector<Pointer> pointers;
++
++	[[nodiscard]] uint32_t PointerTo(uint32_t storage, uint32_t type) const {
++		for (const auto& pointer: pointers) {
++			if (pointer.storage == storage && pointer.type == type) return pointer.id;
++		}
++		return 0;
++	}
++	[[nodiscard]] const Pointer* PointerType(uint32_t id) const {
++		for (const auto& pointer: pointers) {
++			if (pointer.id == id) return &pointer;
++		}
++		return nullptr;
++	}
++
++	[[nodiscard]] bool Parse(std::span<const uint32_t> spirv) {
++		words = spirv;
++		if (words.size() <= HeaderWords || words[0] != spv::MagicNumber) return false;
++		version = words[1];
++		bound   = words[3];
++		uint32_t entries = 0, function = 0;
++		for (size_t i = HeaderWords; i < words.size();) {
++			const auto op    = words[i] & 0xffffu;
++			const auto count = words[i] >> 16u;
++			if (count == 0 || i + count > words.size()) return false;
++			const auto* w = &words[i];
++			switch (op) {
++				case spv::OpCapability:
++					capabilities.push_back(w[1]);
++					capabilities_end = i + count;
++					break;
++				case spv::OpMemoryModel: memory_model = i; break;
++				case spv::OpEntryPoint:
++					entries++;
++					entry_point = i;
++					model       = w[1];
++					entry_id    = w[2];
++					break;
++				case spv::OpExecutionMode:
++					early_tests = early_tests || w[2] == spv::ExecutionModeEarlyFragmentTests;
++					break;
++				case spv::OpDecorate:
++					if (w[2] == spv::DecorationBuiltIn && w[3] == spv::BuiltInPrimitiveId) has_primitive_id = true;
++					if (w[2] == spv::DecorationBuiltIn && w[3] == spv::BuiltInFragCoord) frag_coord = w[1];
++					if (w[2] == spv::DecorationLocation) locations.emplace_back(w[1], w[3]);
++					break;
++				case spv::OpTypeBool: t_bool = w[1]; break;
++				case spv::OpTypeInt:
++					if (w[2] == 32 && w[3] == 0) t_u32 = w[1];
++					if (w[2] == 64 && w[3] == 0) t_u64 = w[1];
++					break;
++				case spv::OpTypeFloat:
++					if (w[2] == 32) t_f32 = w[1];
++					break;
++				case spv::OpTypeVector:
++					if (t_u32 != 0 && w[2] == t_u32 && w[3] == 2) t_vec2u = w[1];
++					if (t_f32 != 0 && w[2] == t_f32 && w[3] == 4) t_vec4f = w[1];
++					break;
++				case spv::OpTypePointer: pointers.push_back({w[1], w[2], w[3]}); break;
++				case spv::OpVariable: {
++					if (function != 0) break;
++					const auto* pointer = PointerType(w[1]);
++					if (pointer == nullptr) return false;
++					if (w[3] == spv::StorageClassPushConstant) {
++						if (push_variable != 0) return false;
++						push_variable = w[2];
++						push_struct   = pointer->type;
++					}
++					if (w[3] == spv::StorageClassOutput) outputs.push_back(w[2]);
++					break;
++				}
++				case spv::OpFunction:
++					function = w[2];
++					if (functions_begin == 0) functions_begin = i;
++					break;
++				case spv::OpLabel:
++					if (function == entry_id && entry_label == 0) entry_label = i;
++					break;
++				default: break;
++			}
++			const bool preamble = op == spv::OpCapability || op == spv::OpExtension ||
++			                      op == spv::OpExtInstImport || op == spv::OpMemoryModel ||
++			                      op == spv::OpEntryPoint || op == spv::OpExecutionMode ||
++			                      op == spv::OpExecutionModeId || (op >= spv::OpSourceContinued && op <= spv::OpLine) ||
++			                      op == spv::OpModuleProcessed || op == spv::OpNoLine || IsAnnotation(op);
++			if (types_begin == 0 && !preamble) types_begin = i;
++			i += count;
++		}
++		if (push_struct != 0) {
++			for (size_t i = types_begin; i < functions_begin; i += words[i] >> 16u) {
++				if ((words[i] & 0xffffu) == spv::OpTypeStruct && words[i + 1] == push_struct) {
++					push_struct_at      = i;
++					push_struct_members = (words[i] >> 16u) - 2u;
++				}
++			}
++			if (push_struct_at == 0) return false;
++			// The struct may only be the push block's: members added to it change nothing else.
++			for (const auto& pointer: pointers) {
++				if (pointer.type == push_struct && pointer.storage != spv::StorageClassPushConstant) return false;
++			}
++		}
++		return entries == 1 && capabilities_end != 0 && memory_model != 0 && types_begin != 0 &&
++		       functions_begin != 0 && entry_label != 0 &&
++		       words[memory_model + 1] == spv::AddressingModelLogical &&
++		       words[memory_model + 2] == spv::MemoryModelGLSL450;
++	}
++};
++
++constexpr uint32_t PushMembers    = sizeof(HiddenVertexPush) / sizeof(uint32_t);
++constexpr uint32_t PushIds        = offsetof(HiddenVertexPush, ids) / sizeof(uint32_t);
++constexpr uint32_t PushCounters   = offsetof(HiddenVertexPush, counters) / sizeof(uint32_t);
++constexpr uint32_t PushFirstId    = offsetof(HiddenVertexPush, first_id) / sizeof(uint32_t);
++constexpr uint32_t PushPrimitives = offsetof(HiddenVertexPush, primitives) / sizeof(uint32_t);
++constexpr uint32_t PushWidth      = offsetof(HiddenVertexPush, width) / sizeof(uint32_t);
++
++class Rewriter {
++public:
++	Rewriter(const Module& module, HiddenVertexProgram kind, uint32_t id_location)
++	    : m_module(module), m_count(kind == HiddenVertexProgram::CountLost), m_id_location(id_location),
++	      m_next(module.bound) {}
++
++	[[nodiscard]] Words Run() {
++		if (m_module.model != spv::ExecutionModelFragment || m_module.has_primitive_id || m_module.t_u32 == 0) {
++			return {};
++		}
++		if (m_count ? !m_module.early_tests : m_module.WritesLocation(m_id_location)) return {};
++		DefineTypes();
++		Body();
++		return Assemble();
++	}
++
++private:
++	uint32_t Id() { return m_next++; }
++
++	uint32_t Constant(uint32_t type, uint32_t value) {
++		const auto id = Id();
++		Emit(m_globals, spv::OpConstant, {type, id, value});
++		return id;
++	}
++	uint32_t Constant64(uint64_t value) {
++		const auto id = Id();
++		Emit(m_globals, spv::OpConstant,
++		     {m_u64, id, static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32u)});
++		return id;
++	}
++	uint32_t Pointer(uint32_t storage, uint32_t type) {
++		if (const auto known = m_module.PointerTo(storage, type); known != 0) return known;
++		for (const auto& pointer: m_new_pointers) {
++			if (pointer.storage == storage && pointer.type == type) return pointer.id;
++		}
++		const auto id = Id();
++		Emit(m_globals, spv::OpTypePointer, {id, storage, type});
++		m_new_pointers.push_back({id, storage, type});
++		return id;
++	}
++
++	void DefineTypes() {
++		const auto define = [&](uint32_t known, spv::Op op, std::initializer_list<uint32_t> operands) {
++			if (known != 0) return known;
++			const auto            id = Id();
++			std::vector<uint32_t> all {id};
++			all.insert(all.end(), operands);
++			m_globals.push_back((static_cast<uint32_t>(all.size() + 1u) << 16u) | static_cast<uint32_t>(op));
++			m_globals.insert(m_globals.end(), all.begin(), all.end());
++			return id;
++		};
++		m_u32          = m_module.t_u32;
++		m_push_pointer = Pointer(spv::StorageClassPushConstant, m_u32);
++		if (m_count) {
++			m_bool           = define(m_module.t_bool, spv::OpTypeBool, {});
++			m_u64            = define(m_module.t_u64, spv::OpTypeInt, {64u, 0u});
++			m_f32            = define(m_module.t_f32, spv::OpTypeFloat, {32u});
++			m_vec2u          = define(m_module.t_vec2u, spv::OpTypeVector, {m_u32, 2u});
++			m_vec4f          = define(m_module.t_vec4f, spv::OpTypeVector, {m_f32, 4u});
++			m_memory_pointer = Pointer(spv::StorageClassPhysicalStorageBuffer, m_u32);
++			m_frag_coord     = m_module.frag_coord;
++			if (m_frag_coord == 0) {
++				m_frag_coord = Id();
++				Emit(m_globals, spv::OpVariable,
++				     {Pointer(spv::StorageClassInput, m_vec4f), m_frag_coord, spv::StorageClassInput});
++				Emit(m_annotations, spv::OpDecorate, {m_frag_coord, spv::DecorationBuiltIn, spv::BuiltInFragCoord});
++				m_interface.push_back(m_frag_coord);
++			}
++		} else {
++			m_id_output = Id();
++			Emit(m_globals, spv::OpVariable,
++			     {Pointer(spv::StorageClassOutput, m_u32), m_id_output, spv::StorageClassOutput});
++			Emit(m_annotations, spv::OpDecorate, {m_id_output, spv::DecorationLocation, m_id_location});
++			m_interface.push_back(m_id_output);
++		}
++		if (m_module.push_variable != 0) {
++			m_push_variable = m_module.push_variable;
++			m_push_first    = m_module.push_struct_members;
++			AnnotatePush(m_module.push_struct);
++		} else {
++			const auto block = Id();
++			Emit(m_globals, spv::OpTypeStruct, {block, m_u32, m_u32, m_u32, m_u32, m_u32, m_u32, m_u32, m_u32});
++			static_assert(PushMembers == 8);
++			AnnotatePush(block);
++			Emit(m_annotations, spv::OpDecorate, {block, spv::DecorationBlock});
++			m_push_variable = Id();
++			Emit(m_globals, spv::OpVariable,
++			     {Pointer(spv::StorageClassPushConstant, block), m_push_variable, spv::StorageClassPushConstant});
++			if (m_module.version >= 0x00010400u) m_interface.push_back(m_push_variable);
++		}
++		m_primitive_id = Id();
++		Emit(m_globals, spv::OpVariable,
++		     {Pointer(spv::StorageClassInput, m_u32), m_primitive_id, spv::StorageClassInput});
++		Emit(m_annotations, spv::OpDecorate, {m_primitive_id, spv::DecorationBuiltIn, spv::BuiltInPrimitiveId});
++		Emit(m_annotations, spv::OpDecorate, {m_primitive_id, spv::DecorationFlat});
++		m_interface.push_back(m_primitive_id);
++	}
++	void AnnotatePush(uint32_t block) {
++		for (uint32_t i = 0; i < PushMembers; i++) {
++			Emit(m_annotations, spv::OpMemberDecorate,
++			     {block, m_push_first + i, spv::DecorationOffset,
++			      HiddenVertexPushOffset + i * static_cast<uint32_t>(sizeof(uint32_t))});
++		}
++	}
++
++	uint32_t LoadPush(uint32_t dword) {
++		const auto pointer = Id();
++		Emit(m_body, spv::OpAccessChain,
++		     {m_push_pointer, pointer, m_push_variable, Constant(m_u32, m_push_first + dword)});
++		const auto value = Id();
++		Emit(m_body, spv::OpLoad, {m_u32, value, pointer});
++		return value;
++	}
++	uint32_t LoadPushAddress(uint32_t dword) {
++		const auto low  = LoadPush(dword);
++		const auto high = LoadPush(dword + 1);
++		const auto pair = Id();
++		Emit(m_body, spv::OpCompositeConstruct, {m_vec2u, pair, low, high});
++		const auto address = Id();
++		Emit(m_body, spv::OpBitcast, {m_u64, address, pair});
++		return address;
++	}
++
++	// Straight-line code at the start of the entry block, after its variables.
++	void Body() {
++		const auto primitive = Id();
++		Emit(m_body, spv::OpLoad, {m_u32, primitive, m_primitive_id});
++		const auto first_id  = LoadPush(PushFirstId);
++		const auto operation = [&](spv::Op op, uint32_t type, std::initializer_list<uint32_t> operands) {
++			const auto            id = Id();
++			std::vector<uint32_t> all {type, id};
++			all.insert(all.end(), operands);
++			m_body.push_back((static_cast<uint32_t>(all.size() + 1u) << 16u) | static_cast<uint32_t>(op));
++			m_body.insert(m_body.end(), all.begin(), all.end());
++			return id;
++		};
++		if (!m_count) {
++			Emit(m_body, spv::OpStore, {m_id_output, operation(spv::OpIAdd, m_u32, {first_id, primitive})});
++			return;
++		}
++		// The id the pixel shows.
++		const auto coord = operation(spv::OpLoad, m_vec4f, {m_frag_coord});
++		const auto x     = operation(spv::OpConvertFToU, m_u32, {operation(spv::OpCompositeExtract, m_f32, {coord, 0u})});
++		const auto y     = operation(spv::OpConvertFToU, m_u32, {operation(spv::OpCompositeExtract, m_f32, {coord, 1u})});
++		const auto row   = operation(spv::OpIMul, m_u32, {y, LoadPush(PushWidth)});
++		const auto pixel = operation(spv::OpIAdd, m_u32, {row, x});
++		const auto bytes = operation(spv::OpIMul, m_u64,
++		                             {operation(spv::OpUConvert, m_u64, {pixel}), Constant64(HiddenVertexSamples * 4u)});
++		const auto at    = operation(spv::OpIAdd, m_u64, {LoadPushAddress(PushIds), bytes});
++		const auto left  = operation(spv::OpISub, m_u32, {LoadPush(PushPrimitives), primitive});
++		// Not in a sample: neither this primitive nor a later one,
++		// shown - first_id - primitive >= primitives - primitive.
++		uint32_t lost = 0;
++		for (uint32_t sample = 0; sample < HiddenVertexSamples; sample++) {
++			const auto pointer = operation(spv::OpConvertUToPtr, m_memory_pointer,
++			                               {operation(spv::OpIAdd, m_u64, {at, Constant64(sample * 4u)})});
++			const auto shown   = operation(spv::OpLoad, m_u32, {pointer, spv::MemoryAccessAlignedMask, 4u});
++			const auto later   = operation(spv::OpISub, m_u32, {operation(spv::OpISub, m_u32, {shown, first_id}), primitive});
++			const auto missing = operation(spv::OpUGreaterThanEqual, m_bool, {later, left});
++			lost               = lost == 0 ? missing : operation(spv::OpLogicalAnd, m_bool, {lost, missing});
++		}
++		const auto one   = Constant(m_u32, 1);
++		const auto zero  = Constant(m_u32, 0);
++		const auto scope = Constant(m_u32, spv::ScopeDevice);
++		const auto counters = LoadPushAddress(PushCounters);
++		const auto counter  = [&](uint64_t offset) {
++			return operation(spv::OpConvertUToPtr, m_memory_pointer,
++			                 {operation(spv::OpIAdd, m_u64, {counters, Constant64(offset)})});
++		};
++		(void)operation(spv::OpAtomicIAdd, m_u32, {counter(0), scope, zero, one});
++		(void)operation(spv::OpAtomicIAdd, m_u32,
++		                {counter(4), scope, zero, operation(spv::OpSelect, m_u32, {lost, one, zero})});
++		const auto named = operation(spv::OpIAdd, m_u32, {primitive, one});
++		(void)operation(spv::OpAtomicUMax, m_u32,
++		                {counter(8), scope, zero, operation(spv::OpSelect, m_u32, {lost, named, zero})});
++	}
++
++	[[nodiscard]] Words Assemble() {
++		const auto words = m_module.words;
++		const auto copy  = [&](Words& out, size_t begin, size_t end) {
++			out.insert(out.end(), words.begin() + static_cast<ptrdiff_t>(begin),
++			           words.begin() + static_cast<ptrdiff_t>(end));
++		};
++		Words out;
++		out.reserve(words.size() + m_globals.size() + m_annotations.size() + m_body.size() + 64);
++		copy(out, 0, m_module.capabilities_end);
++		const auto capability = [&](spv::Capability value) {
++			if (std::ranges::find(m_module.capabilities, static_cast<uint32_t>(value)) == m_module.capabilities.end()) {
++				Emit(out, spv::OpCapability, {static_cast<uint32_t>(value)});
++			}
++		};
++		capability(spv::CapabilityGeometry); // gl_PrimitiveID in a pixel shader
++		if (m_count) {
++			capability(spv::CapabilityInt64);
++			capability(spv::CapabilityPhysicalStorageBufferAddresses);
++			// Naming an extension twice, or one the version includes, is allowed.
++			constexpr std::string_view name = "SPV_KHR_physical_storage_buffer";
++			Words                      text((name.size() / 4u) + 1u, 0u);
++			for (size_t i = 0; i < name.size(); i++) {
++				text[i / 4u] |= static_cast<uint32_t>(static_cast<unsigned char>(name[i])) << (8u * (i % 4u));
++			}
++			out.push_back((static_cast<uint32_t>(text.size() + 1u) << 16u) | static_cast<uint32_t>(spv::OpExtension));
++			out.insert(out.end(), text.begin(), text.end());
++			copy(out, m_module.capabilities_end, m_module.memory_model);
++			Emit(out, spv::OpMemoryModel, {spv::AddressingModelPhysicalStorageBuffer64, spv::MemoryModelGLSL450});
++			copy(out, m_module.memory_model + 3, m_module.entry_point);
++		} else {
++			copy(out, m_module.capabilities_end, m_module.entry_point);
++		}
++		const auto entry_words = words[m_module.entry_point] >> 16u;
++		out.push_back(((entry_words + static_cast<uint32_t>(m_interface.size())) << 16u) |
++		              static_cast<uint32_t>(spv::OpEntryPoint));
++		copy(out, m_module.entry_point + 1, m_module.entry_point + entry_words);
++		out.insert(out.end(), m_interface.begin(), m_interface.end());
++		copy(out, m_module.entry_point + entry_words, m_module.types_begin);
++		out.insert(out.end(), m_annotations.begin(), m_annotations.end());
++		if (m_module.push_struct_at != 0) {
++			const auto struct_words = words[m_module.push_struct_at] >> 16u;
++			copy(out, m_module.types_begin, m_module.push_struct_at);
++			out.push_back(((struct_words + PushMembers) << 16u) | static_cast<uint32_t>(spv::OpTypeStruct));
++			copy(out, m_module.push_struct_at + 1, m_module.push_struct_at + struct_words);
++			out.insert(out.end(), PushMembers, m_u32);
++			copy(out, m_module.push_struct_at + struct_words, m_module.functions_begin);
++		} else {
++			copy(out, m_module.types_begin, m_module.functions_begin);
++		}
++		out.insert(out.end(), m_globals.begin(), m_globals.end());
++
++		// The entry function: its first label and the variables behind it stay first.
++		size_t variables_end = m_module.entry_label + 2;
++		while ((words[variables_end] & 0xffffu) == spv::OpVariable) variables_end += words[variables_end] >> 16u;
++		copy(out, m_module.functions_begin, variables_end);
++		out.insert(out.end(), m_body.begin(), m_body.end());
++		copy(out, variables_end, words.size());
++		out[3] = m_next;
++		return out;
++	}
++
++	const Module& m_module;
++	bool          m_count; // CountLost, else WritePrimitiveId
++	uint32_t      m_id_location;
++	uint32_t      m_next;
++
++	Words m_annotations, m_globals, m_body;
++	std::vector<uint32_t>        m_interface;
++	std::vector<Module::Pointer> m_new_pointers;
++
++	uint32_t m_u32 = 0, m_u64 = 0, m_f32 = 0, m_bool = 0, m_vec2u = 0, m_vec4f = 0;
++	uint32_t m_memory_pointer = 0, m_push_pointer = 0;
++	uint32_t m_push_variable = 0, m_push_first = 0;
++	uint32_t m_primitive_id = 0, m_frag_coord = 0, m_id_output = 0;
++};
++
++} // namespace
++
++HiddenVerticesMode GetHiddenVerticesMode() {
++	static const auto mode = [] {
++		const char* value = std::getenv("KYTY_HIDDEN_VERTICES");
++		if (value == nullptr || value[0] == '\0' || value[0] == '0') return HiddenVerticesMode::Off;
++		return std::strcmp(value, "verify") == 0 ? HiddenVerticesMode::Verify : HiddenVerticesMode::On;
++	}();
++	return mode;
++}
++
++std::vector<uint32_t> MakeHiddenVertexProgram(std::span<const uint32_t> spirv, HiddenVertexProgram kind,
++                                              uint32_t id_location) {
++	Module module;
++	if (!module.Parse(spirv)) return {};
++	return Rewriter(module, kind, id_location).Run();
++}
++
++bool PixelProgramKeepsSamples(std::span<const uint32_t> spirv) {
++	if (spirv.size() <= HeaderWords || spirv[0] != spv::MagicNumber) return false;
++	std::unordered_map<uint32_t, size_t> defined; // id -> its instruction, of the kinds followed below
++	std::vector<uint32_t>                kills;   // the blocks that discard
++	std::vector<size_t>                  branches;
++	uint32_t                             block = 0;
++	for (size_t i = HeaderWords; i < spirv.size();) {
++		const auto* w     = &spirv[i];
++		const auto  count = w[0] >> 16u;
++		if (count == 0 || i + count > spirv.size()) return false;
++		switch (w[0] & 0xffffu) {
++			case spv::OpConstant:
++			case spv::OpConstantTrue:
++			case spv::OpSelect:
++			case spv::OpINotEqual:
++			case spv::OpLoad: defined[w[2]] = i; break;
++			case spv::OpDecorate:
++				if (w[2] == spv::DecorationBuiltIn && w[3] == spv::BuiltInSampleMask) return false;
++				break;
++			case spv::OpLabel: block = w[1]; break;
++			case spv::OpKill: kills.push_back(block); break;
++			case spv::OpTerminateInvocation:
++			case spv::OpDemoteToHelperInvocation: return false;
++			case spv::OpBranch:
++			case spv::OpBranchConditional:
++			case spv::OpSwitch: branches.push_back(i); break;
++			default: break;
++		}
++		i += count;
++	}
++	const auto op = [&](uint32_t id) {
++		const auto at = defined.find(id);
++		return at == defined.end() ? 0u : spirv[at->second] & 0xffffu;
++	};
++	const auto constant = [&](uint32_t id, bool zero) {
++		return op(id) == spv::OpConstant && (spirv[defined[id]] >> 16u) == 4u && (spirv[defined[id] + 3] == 0) == zero;
++	};
++	const auto sets = [&](uint32_t id) { // a value that is never zero
++		if (op(id) != spv::OpSelect) return constant(id, false);
++		const auto* w = &spirv[defined[id]];
++		return op(w[3]) == spv::OpConstantTrue && constant(w[4], false);
++	};
++	const auto always = [&](uint32_t id) { // a condition that always holds: flag != 0
++		if (op(id) == spv::OpConstantTrue) return true;
++		if (op(id) != spv::OpINotEqual) return false;
++		const auto* w = &spirv[defined[id]];
++		if (op(w[3]) != spv::OpLoad || !constant(w[4], true)) return false;
++		const auto flag  = spirv[defined[w[3]] + 3];
++		uint32_t   count = 0;
++		for (size_t i = HeaderWords; i < spirv.size(); i += spirv[i] >> 16u) {
++			const auto  what = spirv[i] & 0xffffu;
++			const auto  size = spirv[i] >> 16u;
++			const auto* use  = &spirv[i];
++			if (what == spv::OpStore && use[1] == flag) {
++				if (!sets(use[2])) return false;
++				count++;
++			} else if ((what == spv::OpAccessChain || what == spv::OpInBoundsAccessChain || what == spv::OpCopyObject ||
++			            what == spv::OpFunctionCall || what == spv::OpCopyMemory) &&
++			           std::find(use + 1, use + size, flag) != use + size) {
++				return false;
++			}
++		}
++		return count != 0;
++	};
++	return std::ranges::all_of(branches, [&](size_t at) {
++		const auto*    w    = &spirv[at];
++		const uint32_t size = w[0] >> 16u;
++		const auto     kill = [&](uint32_t label) { return std::ranges::find(kills, label) != kills.end(); };
++		if ((w[0] & 0xffffu) == spv::OpBranchConditional) return !kill(w[2]) && (!kill(w[3]) || always(w[1]));
++		return std::none_of(w + 1, w + size, kill);
++	});
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h b/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h
+new file mode 100644
+index 00000000..4d4357f4
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h
+@@ -0,0 +1,57 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_HIDDENVERTEXPROGRAMS_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_HIDDENVERTEXPROGRAMS_H_
++
++#include <cstdint>
++#include <span>
++#include <vector>
++
++namespace Libs::Graphics {
++
++// KYTY_HIDDEN_VERTICES (hiddenVertices.h): 0 off, 1 on, verify: the second draws draw everything
++// and count what leaving triangles out would have lost.
++enum class HiddenVerticesMode : uint8_t { Off, On, Verify };
++[[nodiscard]] HiddenVerticesMode GetHiddenVerticesMode();
++[[nodiscard]] inline bool        HiddenVerticesEnabled() {
++	return GetHiddenVerticesMode() != HiddenVerticesMode::Off;
++}
++
++// Pixel program variants of the hidden-vertex cull (KYTY_HIDDEN_VERTICES, hiddenVertices.h), made
++// from a program's finished SPIR-V: the translator and its cached output know nothing of them.
++enum class HiddenVertexProgram : uint8_t {
++	// Also writes the number of its primitive, counted from first_id, to an extra colour target
++	// (32-bit unsigned). An output, not a memory write: the fragment tests stay where they were,
++	// and the target holds what won each pixel.
++	WritePrimitiveId,
++	// (Early fragment tests only.) Counts its invocations, and those the cull would lose, then runs
++	// unchanged: `ids` holds a copy of the id target, and no sample of the pixel shows this
++	// primitive or a later one of the draw (which passes the same EQUAL test after it).
++	CountLost,
++	Count,
++};
++inline constexpr uint32_t HiddenVertexSamples = 4; // of a pixel in the copy
++
++// Push constants the variants read, after the native block (ShaderIR.h PushData).
++struct HiddenVertexPush {
++	uint64_t ids        = 0; // address of the copy of the id target, HiddenVertexSamples dwords a pixel
++	uint64_t counters   = 0; // dwords: invocations, lost ones, a lost primitive + 1
++	uint32_t first_id   = 0; // the id of primitive 0
++	uint32_t primitives = 0;
++	uint32_t width      = 0; // of the copy, in pixels
++	uint32_t unused     = 0;
++};
++inline constexpr uint32_t HiddenVertexPushOffset = 128;
++static_assert(sizeof(HiddenVertexPush) == 32);
++
++// The variant's SPIR-V; empty when the program has a shape the rewrite does not handle.
++// id_location: the extra target's (WritePrimitiveId).
++[[nodiscard]] std::vector<uint32_t> MakeHiddenVertexProgram(std::span<const uint32_t> spirv,
++                                                            HiddenVertexProgram kind, uint32_t id_location);
++
++// Whether a pixel program writes every sample it is run for: it discards nothing and exports no
++// sample mask. A discard behind the translator's own flag for the guest's valid mask does not count
++// when every store to the flag sets it. False when in doubt.
++[[nodiscard]] bool PixelProgramKeepsSamples(std::span<const uint32_t> spirv);
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_HIDDENVERTEXPROGRAMS_H_
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index c9f5a54a..6ded6d55 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -1581,6 +1581,17 @@ struct PipelineCache::Permutation {
+ 	uint32_t                                     index = 0;
+ 	const ShaderRecompiler::IR::ResourcePlan*     batch_plan = nullptr;
+ 	const std::atomic<bool>*                      batch_skip = nullptr;
++	// KYTY_HIDDEN_VERTICES: the program's words and its plain variant's, to make variants from: the
++	// program disk cache's bytes (valid for its lifetime) or, for a program translated in this run,
++	// a copy. Then the variants, by plain and HiddenVertexProgram (render thread only).
++	std::array<std::span<const uint8_t>, 2>       stored_words {};
++	std::array<std::vector<uint32_t>, 2>          own_words {};
++	struct HiddenVertexVariant {
++		bool          made = false;
++		ShaderProgram program;
++	};
++	mutable std::array<std::array<HiddenVertexVariant, static_cast<size_t>(HiddenVertexProgram::Count)>, 2>
++	    hidden_vertex {};
+ };
+ 
+ bool DrawPrep::RefreshBatchStage(const PipelineCache::StagePrep& stage, const HW::ComputeShaderInfo& cs,
+@@ -2050,11 +2061,12 @@ struct PipelineCache::ProgramCache {
+ 
+ 	// Validation (here, or queued to the background validator), shader modules and ids of an
+ 	// emitted or reloaded permutation. With `words`, the SPIR-V is copied there first (for the
+-	// persistent program cache).
++	// persistent program cache). stored: the words came from there (the caller notes where).
+ 	Permutation FinishPermutation(const ShaderRecompiler::CompileOptions&      options,
+ 	                              EmittedProgram                               emitted,
+ 	                              ShaderRecompiler::IR::ResourceSpecialization specialization,
+-	                              ProgramCompileTimes& times, EmittedProgram* words = nullptr) {
++	                              ProgramCompileTimes& times, EmittedProgram* words = nullptr,
++	                              bool stored = false) {
+ 		const char* stage_name = ProgramStageName(options.stage);
+ 		HangWatchdog::Scope finish("program-finish", options.shader_hash,
+ 		                           static_cast<uint64_t>(options.stage));
+@@ -2062,6 +2074,10 @@ struct PipelineCache::ProgramCache {
+ 			words->spirv       = emitted.spirv;
+ 			words->spirv_plain = emitted.spirv_plain;
+ 		}
++		std::array<std::vector<uint32_t>, 2> own_words;
++		if (!stored && HiddenVerticesEnabled() && options.stage == ShaderType::Pixel) {
++			own_words = {emitted.spirv, emitted.spirv_plain};
++		}
+ 		// KYTY_SPIRV_OVERRIDE=<dir> (diagnostic): a program's SPIR-V from <dir>/<guest hash>.spv, to try
+ 		// an edit by hand (tools/spvtool.cpp) without a build. The program cache keeps the emitted one.
+ 		static const char* override_dir = std::getenv("KYTY_SPIRV_OVERRIDE");
+@@ -2141,6 +2157,7 @@ struct PipelineCache::ProgramCache {
+ 		    .program        = std::move(emitted.info),
+ 		    .handle         = {.id = id, .module = module},
+ 		    .plain          = plain,
++		    .own_words      = std::move(own_words),
+ 		};
+ 	}
+ 
+@@ -3289,7 +3306,8 @@ struct PipelineCache::ProgramCache {
+ 				from_disk         = true;
+ 				reloaded          = stored;
+ 				times.spirv_words = loaded.spirv.size();
+-				compiled = FinishPermutation(options, std::move(loaded), prep.specialization, times);
++				compiled = FinishPermutation(options, std::move(loaded), prep.specialization, times, nullptr, true);
++				compiled->stored_words = {stored->spirv, stored->spirv_plain};
+ 				g_compile_totals.disk_permutation_hits.fetch_add(1, std::memory_order_relaxed);
+ 				Profiler::CountFrameEvent(Profiler::FrameEvent::ProgramDiskHits);
+ 			}
+@@ -3972,6 +3990,11 @@ struct PipelineCache::ProgramCache {
+ 				if (permutation.plain.module != nullptr) {
+ 					g_shader_modules.Destroy(device, permutation.plain.module);
+ 				}
++				for (const auto& variants: permutation.hidden_vertex) {
++					for (const auto& variant: variants) {
++						if (variant.program) g_shader_modules.Destroy(device, variant.program.module);
++					}
++				}
+ 			});
+ 		}
+ 		for (const auto& [permutation, entry]: batched) {
+@@ -6438,6 +6461,7 @@ PipelineCache::~PipelineCache() {
+ 	if (m_rt != nullptr) m_rt->Shutdown();
+ 	m_program_cache->StopBackgroundChecks();
+ 	if (m_prefetch != nullptr) m_prefetch->Stop();
++	if (m_variants != nullptr) m_variants->Stop();
+ 	if (m_skip != nullptr) {
+ 		m_skip->Stop();
+ 		const auto skip = GetSkipTotals();
+@@ -6823,6 +6847,7 @@ void PipelineCache::Save() {
+ 	StopBackgroundPipelines();
+ 	StopShaderPrecompile();
+ 	if (m_prefetch != nullptr) m_prefetch->Stop();
++	if (m_variants != nullptr) m_variants->Stop();
+ 	if (m_skip != nullptr) m_skip->Stop();
+ 	if (m_program_disk != nullptr) {
+ 		// Pending background checks are dropped; a check never outlives the disk cache.
+@@ -7618,6 +7643,42 @@ ShaderProgram PipelineCache::PlainPixelProgram(const StagePrep& prep) {
+ 	return prep.permutation != nullptr ? prep.permutation->plain : ShaderProgram {};
+ }
+ 
++ShaderProgram PipelineCache::GetHiddenVertexProgram(const StagePrep& prep, bool plain, HiddenVertexProgram kind,
++                                                    uint32_t id_location) {
++	if (prep.permutation == nullptr) return {};
++	const auto& permutation = *prep.permutation;
++	const auto  id_target   = kind == HiddenVertexProgram::WritePrimitiveId ? id_location : 0u;
++	auto&       variant     = permutation.hidden_vertex[plain ? 1u : 0u][static_cast<size_t>(kind)];
++	if (variant.made) return variant.program.id_target == id_target ? variant.program : ShaderProgram {};
++	variant.made = true;
++	const auto            begin = CompileClockNs();
++	std::vector<uint32_t> copied;
++	const auto&           own   = permutation.own_words[plain ? 1u : 0u];
++	std::span<const uint32_t> words(own);
++	if (own.empty() && ProgramCache::CopyStoredWords(permutation.stored_words[plain ? 1u : 0u], copied)) {
++		words = copied;
++	}
++	const auto spirv = MakeHiddenVertexProgram(words, kind, id_location);
++	if (spirv.empty() || !ValidateShaderSpirv("hidden-vertex variant", permutation.program.shader_hash, spirv,
++	                                          m_graphics.maintenance8_enabled)) {
++		PipelineCacheLog("Hidden vertices: shader 0x{:016x} cannot have variant {}", permutation.program.shader_hash,
++		                 static_cast<uint32_t>(kind));
++		return {};
++	}
++	const auto module = CompileSPV(spirv, m_graphics.device);
++	EXIT_IF(module == nullptr);
++	g_shader_modules.Add(module, spirv);
++	const auto id = m_program_cache->next_shader_id.fetch_add(1, std::memory_order_relaxed) + 1u;
++	GpuOpProfiler::RegisterShader(id, ProgramCache::ProgramStageName(permutation.program.stage),
++	                              permutation.program.shader_hash);
++	variant.program = {
++	    .id = id, .module = module, .extra_push_bytes = sizeof(HiddenVertexPush), .id_target = id_target};
++	variant.program.keeps_samples = kind == HiddenVertexProgram::CountLost && PixelProgramKeepsSamples(words);
++	PipelineCacheLog("Hidden vertices: shader 0x{:016x} variant {} made ({} us)", permutation.program.shader_hash,
++	                 static_cast<uint32_t>(kind), (CompileClockNs() - begin) / 1000);
++	return variant.program;
++}
++
+ // Pipeline: temporary acceptance of EXEC_ON_NOOP with the depth test enabled (first 16 draws).
+ static void NoteExecOnNoop(const RenderDepthInfo& depth, const ShaderPixelInputInfo* ps_input_info) {
+ 	if (ps_input_info != nullptr && depth.depth_test_enable && ps_input_info->ps_execute_on_noop) {
+@@ -7771,6 +7832,20 @@ bool PipelineCache::BuildGraphicsPipelineKey(const PipelineTargets& targets, con
+ 			}
+ 		}
+ 	}
++	if (ps_active && pixel_program.id_target != 0) {
++		// Triangle ids behind the guest's targets (hiddenVertexPrograms.h).
++		const auto slot = pixel_program.id_target;
++		if (refuse(slot != rendering.color_count || slot >= RENDER_COLOR_ATTACHMENTS_MAX, "triangle id slot")) {
++			return false;
++		}
++		rendering.color_formats[slot]  = vk::Format::eR32Uint;
++		rendering.color_count          = slot + 1;
++		static_params.color_mask[slot] = 0x0fu;
++		for (uint32_t i = 0; pixel_program.ids_only && i < slot; i++) {
++			static_params.color_mask[i]   = 0;
++			static_params.blend_enable[i] = false;
++		}
++	}
+ 	const bool with_depth = targets.with_depth;
+ 	if (with_depth) {
+ 		const auto aspects       = ImageViewOps::DepthAspectMask(targets.depth_format);
+@@ -8030,6 +8105,18 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
+ 	                               primitive_restart_enable, programs, skippable && m_skip != nullptr);
+ }
+ 
++PipelineCache::Pipeline* PipelineCache::FindGraphicsPipelineVariant(
++    std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
++    std::span<const ShaderVertexInputInfo> vertex_info, CommandBuffer& command,
++    const ShaderPixelInputInfo* ps_input_info, vk::PrimitiveTopology topology,
++    bool primitive_restart_enable, const GraphicsPrograms& programs) {
++	if (m_variants == nullptr) {
++		m_variants = std::make_unique<PrefetchState>(*this, 2, 128, true, "Pipeline variants");
++	}
++	return GetGraphicsPipelineImpl(colors, depth, vertex_info, command, ps_input_info, topology,
++	                               primitive_restart_enable, programs, false, m_variants.get());
++}
++
+ PipelineCache::SkipTotals PipelineCache::GetSkipTotals() const {
+ 	if (m_skip == nullptr) return {};
+ 	return {.requested = m_skip->submitted.load(std::memory_order_relaxed),
+@@ -8044,7 +8131,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+     std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
+     std::span<const ShaderVertexInputInfo> vertex_info, CommandBuffer& command,
+     const ShaderPixelInputInfo* ps_input_info, vk::PrimitiveTopology topology,
+-    bool primitive_restart_enable, const GraphicsPrograms& programs, bool skippable) {
++    bool primitive_restart_enable, const GraphicsPrograms& programs, bool skippable,
++    PrefetchState* background) {
+ 	const auto& vs_input_info  = vertex_info.front();
+ 	const auto& vertex_program = programs.vertex[0];
+ 	const auto& pixel_program  = programs.pixel;
+@@ -8123,6 +8211,18 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	PrefetchState::Result ready;
+ 	PrefetchState*        ready_from = nullptr;
+ 	uint64_t wait_begin = 0;
++	if (background != nullptr) {
++		{
++			Common::LockGuard lock(m_mutex);
++			if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
++				return remember(*iter->second);
++			}
++			(void)background->Request(key, vs_input_info, ps_input_info, programs);
++		}
++		if (background->TryTake(key, 0, ready) != PrefetchState::Poll::Ready) return nullptr;
++		ready_from = background;
++		wait_begin = CompileClockNs();
++	}
+ 	// KYTY_PIPELINE_SKIP: a draw that only changes the picture does not wait for a pipeline the
+ 	// driver has not built: a background thread builds it (optimized, journaled when published)
+ 	// and the draw is skipped until it is there, after waiting KYTY_PIPELINE_SKIP_WAIT_US for it
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index f04f4211..c0d6a7fe 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -5,6 +5,7 @@
+ #include "common/assert.h"
+ #include "common/common.h"
+ #include "common/threads.h"
++#include "graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h"
+ #include "graphics/host_gpu/renderer/renderTarget.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+@@ -113,6 +114,16 @@ struct PipelineVertexInputState {
+ struct ShaderProgram {
+ 	uint64_t         id     = 0;
+ 	vk::ShaderModule module = nullptr;
++	// Push constants the program reads after the native block (hiddenVertexPrograms.h); a pipeline
++	// whose programs read some has a layout with room for them.
++	uint32_t         extra_push_bytes = 0;
++	// A pixel program that also writes triangle ids: their colour target, right behind the guest's
++	// (0: none).
++	uint32_t         id_target = 0;
++	// With id_target: the guest's targets are not written (a pipeline state, not the module's).
++	bool             ids_only = false;
++	// A CountLost variant: its program writes every sample it is run for (PixelProgramKeepsSamples).
++	bool             keeps_samples = false;
+ 
+ 	explicit operator bool() const { return id != 0 && module != nullptr; }
+ };
+@@ -139,6 +150,11 @@ public:
+ 		std::array<vk::DescriptorSetLayout, 4> image_tables {};
+ 		// Built by the start-up compute prewarm and not used by a dispatch yet (statistics only).
+ 		bool                    prewarmed             = false;
++		// A graphics pipeline without blending on any colour target; one that also writes every
++		// component of every one, of which it has at least one (hiddenVertices.h).
++		bool                    no_blending           = false;
++		bool                    writes_all_colors     = false;
++		bool                    alpha_to_coverage     = false;
+ 	};
+ 
+ 	struct GraphicsPrograms {
+@@ -195,6 +211,12 @@ public:
+ 	// KYTY_LOD_STATS_PLAIN_VARIANT: the prepared pixel program compiled without GET_LOD_STATS
+ 	// feedback (same bindings and pipeline layout), or an empty program when it has none.
+ 	[[nodiscard]] static ShaderProgram PlainPixelProgram(const StagePrep& prep);
++	// KYTY_HIDDEN_VERTICES: a variant of the prepared program (or of its plain variant), made from
++	// its SPIR-V on the first request and kept for the cache's lifetime; empty when it cannot have
++	// one. id_location: the triangle ids' target (WritePrimitiveId; one per program). Render thread
++	// only.
++	[[nodiscard]] ShaderProgram GetHiddenVertexProgram(const StagePrep& prep, bool plain,
++	                                                   HiddenVertexProgram kind, uint32_t id_location);
+ 
+ 	GraphicsPrograms
+ 	GetGraphicsPrograms(const HW::VertexShaderInfo& vertex_regs,
+@@ -267,6 +289,14 @@ public:
+ 	                                 CommandBuffer& command, const ShaderPixelInputInfo* ps_input_info,
+ 	                                 vk::PrimitiveTopology topology, bool primitive_restart_enable,
+ 	                                 const GraphicsPrograms& programs, bool skippable);
++	// KYTY_HIDDEN_VERTICES: the pipeline with these programs, or null while a background thread
++	// builds it (the draw then uses its own).
++	Pipeline* FindGraphicsPipelineVariant(std::span<const RenderColorInfo>       colors,
++	                                      const RenderDepthInfo&                 depth,
++	                                      std::span<const ShaderVertexInputInfo> vertex_info,
++	                                      CommandBuffer& command, const ShaderPixelInputInfo* ps_input_info,
++	                                      vk::PrimitiveTopology topology, bool primitive_restart_enable,
++	                                      const GraphicsPrograms& programs);
+ 	[[nodiscard]] bool PipelineSkipEnabled() const noexcept { return m_skip != nullptr; }
+ 	struct SkipTotals {
+ 		uint64_t requested = 0, published = 0, skipped_draws = 0, ready_in_wait = 0, not_queued = 0;
+@@ -532,11 +562,15 @@ private:
+ 	std::unique_ptr<PrefetchState> m_skip;
+ 	uint64_t                       m_skip_wait_ns = 0;
+ 	std::atomic<uint64_t>          m_skip_draws {0}, m_skip_ready_in_wait {0}, m_skip_not_queued {0};
++	// KYTY_HIDDEN_VERTICES: the background builder of its variants' pipelines (made when first needed).
++	std::unique_ptr<PrefetchState> m_variants;
++	// background: build a missing pipeline there and return null until it is done.
+ 	Pipeline* GetGraphicsPipelineImpl(std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
+ 	                                  std::span<const ShaderVertexInputInfo> vertex_info,
+ 	                                  CommandBuffer& command, const ShaderPixelInputInfo* ps_input_info,
+ 	                                  vk::PrimitiveTopology topology, bool primitive_restart_enable,
+-	                                  const GraphicsPrograms& programs, bool skippable);
++	                                  const GraphicsPrograms& programs, bool skippable,
++	                                  PrefetchState* background = nullptr);
+ 	// The 10 s "Pipelines" console line (KYTY_PIPELINE_STATS=1, pipelineStats.h); null when off.
+ 	struct StatsReporter;
+ 	std::unique_ptr<StatsReporter> m_stats_reporter;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+index 4fae1a84..e7ac3711 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+@@ -196,10 +196,10 @@ void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_b
+ // KYTY_LAYOUT_INTERN).
+ static void AssignPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                                  std::span<const vk::DescriptorSetLayoutBinding> bindings,
+-                                 vk::ShaderStageFlags push_stages, bool texture_heap) {
++                                 vk::ShaderStageFlags push_stages, uint32_t push_bytes,
++                                 bool texture_heap) {
+ 	EXIT_IF(pipeline.pipeline_layout != nullptr || pipeline.descriptor_set_layout != nullptr);
+-	const auto layouts = AcquirePipelineLayout(graphics, bindings, push_stages,
+-	                                           ShaderRecompiler::IR::NativePushConstantSize,
++	const auto layouts = AcquirePipelineLayout(graphics, bindings, push_stages, push_bytes,
+ 	                                           texture_heap);
+ 	pipeline.descriptor_set_layout = layouts.set_layout;
+ 	pipeline.pipeline_layout       = layouts.pipeline_layout;
+@@ -493,7 +493,18 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 		                  vk::ShaderStageFlagBits::eFragment);
+ 		texture_heap |= ps_input_info->stage.program->bindings.texture_heap;
+ 	}
+-	AssignPipelineLayout(graphics, pipeline, descriptor_bindings, graphics_stages, texture_heap);
++	const uint32_t push_bytes = ShaderRecompiler::IR::NativePushConstantSize +
++	                            std::max(vertex_program.extra_push_bytes,
++	                                     ps_active ? pixel_program.extra_push_bytes : 0u);
++	AssignPipelineLayout(graphics, pipeline, descriptor_bindings, graphics_stages, push_bytes, texture_heap);
++	pipeline.alpha_to_coverage = static_params.alpha_to_coverage_enable;
++	pipeline.no_blending       = true;
++	pipeline.writes_all_colors = rendering.color_count != 0;
++	for (uint32_t i = 0; i < rendering.color_count; i++) {
++		pipeline.no_blending       = pipeline.no_blending && !static_params.blend_enable[i];
++		pipeline.writes_all_colors = pipeline.writes_all_colors && !static_params.blend_enable[i] &&
++		                             static_params.color_mask[i] == 0x0fu;
++	}
+ 	if (graphics_debug_dump_enabled()) {
+ 		LOGF("PipelineTrace: pipeline layout VS=%" PRIu64 " PS=%" PRIu64 " layout=%p push=%d\n",
+ 		     vertex_program.id, ps_active ? pixel_program.id : 0,
+@@ -586,7 +597,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	const auto driver_begin = std::chrono::steady_clock::now();
+ 	if (create_hook != nullptr) {
+ 		const auto layout_signature = PipelineLayoutWords(
+-		    graphics, descriptor_bindings, graphics_stages, ShaderRecompiler::IR::NativePushConstantSize, texture_heap);
++		    graphics, descriptor_bindings, graphics_stages, push_bytes, texture_heap);
+ 		result =(*create_hook)(pipeline_info, layout_signature, &pipeline.pipeline);
+ 	} else {
+ 		result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info, nullptr,
+@@ -646,7 +657,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	AddLayoutBindings(descriptor_bindings, *input_info.stage.program,
+ 	                  vk::ShaderStageFlagBits::eCompute);
+ 	AssignPipelineLayout(graphics, pipeline, descriptor_bindings,
+-	                     vk::ShaderStageFlagBits::eCompute,
++	                     vk::ShaderStageFlagBits::eCompute, ShaderRecompiler::IR::NativePushConstantSize,
+ 	                     input_info.stage.program->bindings.texture_heap);
+ 	LOGF("PipelineTrace: pipeline layout CS layout=%p push=%d\n",
+ 	     static_cast<void*>(pipeline.pipeline_layout), pipeline.uses_push_descriptors ? 1 : 0);
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 19d8ab24..27331505 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -34,6 +34,7 @@ class Shader;
+ 
+ struct GraphicContext;
+ class Buffer;
++class HiddenVertexCull;
+ struct ShaderBufferResource;
+ struct ShaderComputeInputInfo;
+ struct RenderDepthInfo;
+@@ -248,6 +249,15 @@ enum class BarrierOrigin : uint32_t {
+ 	Count,
+ };
+ 
++// What held draws (CommandBuffer::BeginHeldDraw) need recorded right before them, outside
++// rendering: behind the barrier that orders the draws before it, and with a barrier of its own
++// requested last.
++class HeldDrawWork {
++public:
++	virtual ~HeldDrawWork()                    = default;
++	virtual void Record(CommandBuffer& buffer) = 0;
++};
++
+ class CommandBuffer {
+ public:
+ 	~CommandBuffer() = default;
+@@ -499,6 +509,36 @@ public:
+ 	// commands changed the native state, so nothing bound before may be assumed any longer.
+ 	void ForgetAfterFragments();
+ 
++	// Held draws (KYTY_HIDDEN_VERTICES, hiddenVertices.h): draws recorded into a stream of their own,
++	// to run after draws that follow them. Everything held is put back, in order, by
++	// FlushHeldDraws(): the rendering instance is ended, `work` is recorded behind a barrier, and an
++	// instance of the held draws' own targets (loaded) runs them. That happens when
++	//  - the instance ends for anything but another instance of the same targets (with or without the
++	//    id target) behind nothing or a plain memory barrier. Held draws read shader inputs and
++	//    write those targets only, so what orders earlier work against later draws does not concern
++	//    them, and nothing else is recorded in between that could replace their inputs;
++	//  - or a direct window opens.
++	// The caller flushes before a draw the held ones may not move behind.
++	// The held stream has its own bound state; its commands are state and draw commands only.
++	//  - BeginHeldDraw(): from here the draw's commands go to the held stream. False: not possible
++	//    (no active instance of its targets, a barrier it must stay behind, or no recorder); nothing
++	//    changed. One work object for everything held at a time.
++	//    A plain memory barrier pending before it does not matter, now or while it is held: it stays
++	//    pending for what follows, and HeldDrawBarrier() orders at least as much before the held draws.
++	//  - HoldingDraw(): in place of the draw's BeginRendering(). False: the draw's own preparation
++	//    requested an image or buffer barrier or a copy; BeginRendering() then puts everything back,
++	//    this draw last.
++	//  - EndHeldDraw(): the draw is complete. False: its own commands put everything back before it
++	//    was, so it was recorded in place after them.
++	[[nodiscard]] bool BeginHeldDraw(HeldDrawWork& work, const RenderState& state);
++	[[nodiscard]] bool HoldingDraw() const noexcept { return m_held_return != nullptr && m_pending.OnlyMemory(); }
++	[[nodiscard]] bool EndHeldDraw();
++	void               FlushHeldDraws() const;
++	[[nodiscard]] bool HasHeldDraws() const noexcept { return m_held_fragment != nullptr; }
++	// Orders every earlier draw and its shader writes, and every earlier held work, against every
++	// later draw and work, outside rendering (what FlushHeldDraws does before the work).
++	void               HeldDrawBarrier() const;
++
+ private:
+ 	CommandBuffer(RenderContext& context, GraphicContext& graphics) noexcept
+ 	    : m_context(context), m_graphics(graphics) {}
+@@ -531,7 +571,9 @@ private:
+ 		[[nodiscard]] bool Empty() const {
+ 			return !has_memory && images.empty() && buffers.empty() && uploads.empty();
+ 		}
+-		void Clear() {
++		// Nothing, or a plain memory barrier.
++		[[nodiscard]] bool OnlyMemory() const { return images.empty() && buffers.empty() && uploads.empty(); }
++		void               Clear() {
+ 			has_memory = false;
+ 			memory     = vk::MemoryBarrier2 {};
+ 			images.clear();
+@@ -636,6 +678,24 @@ private:
+ 	void OpenDirectWindow(const void* caller) const;
+ 	void CloseDirectWindow() const;
+ 
++	// Held draws: the stream's encoder (made on first use) and fragment (null: nothing held), the
++	// encoder to return to while a draw is being held, and the bound state of the other stream (the
++	// held one's, or this one's while a draw is being held).
++	struct HeldBoundState {
++		std::array<vk::Pipeline, 2>    pipelines {};
++		std::array<DescriptorState, 2> descriptors;
++		PushConstantShadow             push_constants;
++	};
++	void                                            SwapHeldState();
++	mutable std::shared_ptr<CommandStream::Encoder> m_held_encoder;
++	mutable CommandStream::Fragment*                m_held_fragment = nullptr;
++	mutable CommandStream::Encoder*                 m_held_return   = nullptr;
++	mutable HeldDrawWork*                           m_held_work     = nullptr;
++	mutable bool                                    m_held_stay     = false; // BeginRendering is changing instances
++	mutable bool                                    m_held_running  = false; // their instance is being begun
++	RenderState                                     m_held_targets;
++	HeldBoundState                                  m_held_state;
++
+ 	friend class CommandScheduler;
+ 	friend class CommandSink;
+ };
+@@ -1635,6 +1695,15 @@ private:
+ 	std::vector<vk::ImageView> m_claimed_run_views;
+ 	// KYTY_NATIVE_INDIRECT_MESH (meshIndirect.h): created by the first native indirect mesh draw.
+ 	std::unique_ptr<MeshIndirect::Converter> m_mesh_indirect;
++	// KYTY_HIDDEN_VERTICES (hiddenVertices.h): null when off or not supported. The dynamic state of
++	// the held draws' stream (CommandBuffer::BeginHeldDraw), swapped with m_dynamic_state there.
++	std::unique_ptr<HiddenVertexCull> m_hidden_vertices;
++	bool                              m_hidden_vertices_supported = true;
++	GraphicsDynamicStateShadow        m_held_dynamic_state {};
++	// Held draws that are not second draws of a pair; held draws cannot be draw runs, so no more than
++	// this many wait for the next pair.
++	static constexpr uint32_t         MaxHeldOthers = 32;
++	uint32_t                          m_held_others = 0;
+ 
+ 	// KYTY_DISPATCH_BATCH (dispatchBatch.h): the guest dispatches appended since the last flush.
+ 	// Per-job V# ranges (A, TBL, C, F: base and byte size), in the order of DispatchBatch's
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 854926dd..cc570f46 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -53,6 +53,7 @@
+ #include "kernel/pthread.h"
+ #include "libs/errno.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
++#include "graphics/host_gpu/renderer/hiddenVertices.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -4633,13 +4634,121 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		NoteSkipTargets(m_context, state);
+ 	}
+ 	const auto* ps_input       = state.ps_active ? &state.ps_input_info : nullptr;
++	// KYTY_HIDDEN_VERTICES: a draw of a known pair uses a variant of its programs; its pipeline then
++	// replaces the plan's.
++	using HiddenRole                               = HiddenVertexCull::Role;
++	auto                           hidden_role     = HiddenRole::None;
++	bool                           hidden_pair     = false; // the draw may not start or continue a draw run
++	bool                           hidden_only_ids = false; // Ids, and no guest target is written
++	bool                           hidden_keeps    = false; // Check: the program writes every sample
++	const PipelineCache::Pipeline* hidden_pipeline = nullptr;
++	if (HiddenVerticesEnabled() && m_hidden_vertices == nullptr && m_hidden_vertices_supported) {
++		// Made by the first draw: the executor is older than the device.
++		const auto& graphics        = m_context.GetGraphics();
++		m_hidden_vertices_supported = graphics.pixel_primitive_id_enabled && BarrierBatchEnabled() &&
++		                              graphics.multi_draw_indirect_enabled &&
++		                              graphics.draw_indirect_first_instance_enabled &&
++		                              graphics.GetPhysicalDeviceProperties().limits.maxPushConstantsSize >=
++		                                  HiddenVertexPushOffset + sizeof(HiddenVertexPush);
++		if (m_hidden_vertices_supported) {
++			m_hidden_vertices =
++			    std::make_unique<HiddenVertexCull>(m_context.GetGraphics(), m_context.GetCommandScheduler());
++		}
++		std::printf("Hidden vertices: %s\n", m_hidden_vertices_supported ? "on" : "not supported by this device");
++	}
++	if (m_hidden_vertices != nullptr && !CommitWorker::Active()) {
++		const auto& depth = state.depth_info;
++		if (!mesh_active && indirect == nullptr && !draw.IsIndexed() && vertex_stages.size() == 1 &&
++		    draw.instance_count == 1 && draw.index_count >= HiddenVertexCull::MinVertices &&
++		    draw.index_count <= HiddenVertexCull::MaxVertices &&
++		    (topology == vk::PrimitiveTopology::eTriangleStrip || topology == vk::PrimitiveTopology::eTriangleList) &&
++		    state.ps_active && bindings.pixel.has_value() && state.color_count != 0 &&
++		    depth.image_id && depth.depth_test_enable && !depth.stencil_test_enable &&
++		    !depth.depth_bounds_test_enable && state.vertex_info[0].user_clip_planes == 0 &&
++		    m_hidden_vertices->SupportsSamples(depth.desc.info.samples) && depth.desc.view_info.layer_count == 1 &&
++		    std::ranges::all_of(colors_span, [&](const RenderColorInfo& color) {
++			    return color.desc.info.samples == depth.desc.info.samples && color.desc.view_info.layer_count == 1;
++		    }) &&
++		    !m_context.GetOcclusionCounter().Active() &&
++		    !m_context.GetOcclusionCounter().WouldCount(buffer.GetRegisters().GetDepthCountControl())) {
++			HiddenVertexCull::Draw hidden;
++			hidden.vertex_program = programs->vertex[0].id;
++			hidden.pixel_program  = programs->pixel.id;
++			hidden.topology       = topology;
++			hidden.vertices       = draw.index_count;
++			hidden.first_vertex   = emit.first_vertex;
++			hidden.depth_compare  = depth.depth_compare_op;
++			hidden.depth_write    = depth.depth_write_enable;
++			hidden.depth_image    = depth.desc.info.data.address;
++			hidden.samples        = depth.desc.info.samples;
++			for (const auto& source: bindings.vertex[0].buffer_sources) {
++				// Less than a byte a vertex: a table of the draw's own, not its geometry.
++				if (source.address != 0 && source.size >= draw.index_count &&
++				    hidden.source_count < HiddenVertexCull::MaxSources) {
++					hidden.sources[hidden.source_count++] = source.address;
++				}
++			}
++			hidden_role = m_hidden_vertices->Next(hidden, buffer.GetRegisters().GetScreenViewport());
++			hidden_pair = hidden_role != HiddenRole::None;
++		} else {
++			m_hidden_vertices->Other();
++		}
++		if (hidden_role != HiddenRole::None && m_run_active) {
++			m_hidden_vertices->NotReady(); // runs stop from the next draw on (hidden_pair)
++			hidden_role = HiddenRole::None;
++		}
++		if (hidden_role != HiddenRole::None) {
++			// Skip: its own programs, drawing a list of triangles.
++			const bool skip              = hidden_role == HiddenRole::Skip;
++			auto       hidden_programs   = *programs;
++			if (!skip) {
++				uint32_t id_location = 0; // behind the guest's targets
++				for (const auto& color: colors_span) {
++					id_location = std::max(id_location, color.target_slot + 1u);
++				}
++				if (id_location < RENDER_COLOR_ATTACHMENTS_MAX) {
++					hidden_programs.pixel = pipeline_cache.GetHiddenVertexProgram(
++					    state.stage_preps.pixel, plain_pixel,
++					    hidden_role == HiddenRole::Ids ? HiddenVertexProgram::WritePrimitiveId
++					                                   : HiddenVertexProgram::CountLost,
++					    id_location);
++					hidden_only_ids = hidden_role == HiddenRole::Ids && m_hidden_vertices->OnlyIds();
++					hidden_keeps    = hidden_programs.pixel.keeps_samples;
++					hidden_programs.pixel.ids_only = hidden_only_ids;
++				} else {
++					hidden_programs.pixel = {};
++				}
++			}
++			if (!hidden_programs.pixel) {
++				m_hidden_vertices->NoProgram();
++			} else {
++				hidden_pipeline = pipeline_cache.FindGraphicsPipelineVariant(
++				    colors_span, depth, vertex_stages, buffer, ps_input,
++				    skip ? vk::PrimitiveTopology::eTriangleList : topology, !skip && primitive_restart_enable,
++				    hidden_programs);
++				if (hidden_pipeline == nullptr) {
++					m_hidden_vertices->NotReady();
++				} else if (hidden_role != HiddenRole::Ids) {
++					m_hidden_vertices->Covers((skip || hidden_keeps) && hidden_pipeline->no_blending &&
++					                          !hidden_pipeline->alpha_to_coverage && hidden_pipeline->writes_all_colors);
++				}
++			}
++			if (hidden_pipeline == nullptr) {
++				hidden_role = HiddenRole::None;
++			} else if (hidden_role == HiddenRole::Ids) {
++				m_hidden_vertices->PlaceIds(buffer);
++			}
++		}
++	}
+ 	const auto* planned_pipeline =
+-	    plan_stages && plan->pipeline != nullptr
++	    hidden_pipeline == nullptr && plan_stages && plan->pipeline != nullptr
+ 	        ? DrawPrep::PlannedPipeline(pipeline_cache, *plan, colors_span, state.depth_info,
+ 	                                    topology, primitive_restart_enable, plain_pixel)
+ 	        : nullptr;
+ 	const PipelineCache::Pipeline* pipeline_object = planned_pipeline;
+-	if (planned_pipeline != nullptr && !plan_verify) {
++	if (hidden_pipeline != nullptr) {
++		pipeline_object = hidden_pipeline;
++	} else if (planned_pipeline != nullptr && !plan_verify) {
+ 		pipeline_cache.NotePlannedPipeline(state.depth_info, ps_input);
+ 	} else {
+ 		CommitWorker::Stop(CommitWorker::Reason::PipelineCache);
+@@ -4758,6 +4867,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 			}
+ 		}
+ 	}
++	if (hidden_role == HiddenRole::Ids) {
++		m_hidden_vertices->AddTarget(buffer, rendering);
++	}
+ 	CommitStats::StepMark(CommitStats::Step::Acquire);
+ 	CommitStats::Mark(CommitStats::Phase::AcquireTargets);
+ 
+@@ -4788,6 +4900,57 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	const auto vk_buffer = buffer.EmissionSink();
+ 	// KYTY_CP_FRAGMENTS (stage 4a): the emission tail goes through a recorder fragment.
+ 	const CommandBuffer::FragmentScope fragment_scope(buffer);
++	// KYTY_HIDDEN_VERTICES: a draw of the triangles that show is held until the ids of many can be read
++	// at once; any other draw the held ones cannot move behind puts them back first.
++	// A check, which draws everything, stays in its place: behind a later draw it would also count, and
++	// draw, triangles at exactly the depth of that draw which its first draw never showed.
++	bool held_draw = false;
++	if (!buffer.HasHeldDraws()) {
++		m_held_others = 0;
++	}
++	if (hidden_role == HiddenRole::Skip || hidden_role == HiddenRole::Check) {
++		held_draw = hidden_role == HiddenRole::Skip && barrier_safe && pipeline.no_blending && !feedback_aspects &&
++		            buffer.BeginHeldDraw(*m_hidden_vertices, rendering);
++		if (held_draw) {
++			m_hidden_vertices->PlaceTriangles(emit.first_instance);
++			std::swap(m_dynamic_state, m_held_dynamic_state);
++		} else {
++			KYTY_GPU_OP_SITE("draw.hidden_vertices");
++			buffer.EndRendering();
++			if (hidden_role == HiddenRole::Skip) {
++				m_hidden_vertices->PlaceTriangles(emit.first_instance);
++			} else {
++				m_hidden_vertices->PlaceCheck();
++			}
++			buffer.HeldDrawBarrier();
++			m_hidden_vertices->Record(buffer);
++		}
++	} else if (buffer.HasHeldDraws() && !hidden_only_ids) {
++		const auto& depth   = state.depth_info;
++		const bool  counted = m_context.GetOcclusionCounter().WouldCount(buffer.GetRegisters().GetDepthCountControl());
++		// Of the draws that may stay in front of the held ones, or be held behind them (hiddenVertices.h).
++		const bool tested = barrier_safe && state.ps_active && !feedback_aspects && depth.image_id &&
++		                    depth.depth_test_enable && !depth.stencil_test_enable && !depth.depth_bounds_test_enable &&
++		                    !counted;
++		if (tested && depth.depth_write_enable && pipeline.writes_all_colors && m_held_others == 0) {
++			// It replaces what the held draws show.
++		} else {
++			held_draw = tested && hidden_role == HiddenRole::None && indirect == nullptr && !mesh_active && !m_run_active &&
++			            m_held_others < MaxHeldOthers &&
++			            (depth.depth_compare_op == vk::CompareOp::eLess ||
++			             depth.depth_compare_op == vk::CompareOp::eLessOrEqual ||
++			             depth.depth_compare_op == vk::CompareOp::eEqual) &&
++			            buffer.BeginHeldDraw(*m_hidden_vertices, rendering);
++			if (held_draw) {
++				m_held_others++;
++				hidden_pair = true;
++				std::swap(m_dynamic_state, m_held_dynamic_state);
++			} else {
++				buffer.FlushHeldDraws();
++				if (counted) buffer.EndRendering(); // the held draws' instance is not counted, this draw's is
++			}
++		}
++	}
+ 	SetDrawDebugPhase(buffer, submit_id, draw, emit, draw.IsIndexed() ? 0x100u : 0x200u);
+ 	CommitStats::StepMark(CommitStats::Step::DrawScope);
+ 	if (!mesh_active) {
+@@ -4907,7 +5070,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 			IndirectArgumentsBarrier(buffer, vk_buffer);
+ 		}
+ 	}
+-	{
++	if (!held_draw || !buffer.HoldingDraw()) {
+ 		const CommitStats::SubScope begin_scope(CommitStats::Sub::Begin);
+ 		m_context.GetCommandScheduler().BeginRendering(rendering);
+ 	}
+@@ -4941,6 +5104,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	if (!draw.IsIndexed()) {
+ 		SetDrawDebugPhase(buffer, submit_id, draw, emit, 0x500u);
+ 	}
++	if (hidden_role == HiddenRole::Ids || hidden_role == HiddenRole::Check) {
++		vk_buffer.pushConstants(pipeline.pipeline_layout,
++		                        vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eVertex,
++		                        HiddenVertexPushOffset, sizeof(HiddenVertexPush), &m_hidden_vertices->Push());
++	}
+ 	// Mesh programs with split_groups read a seventh draw dword (MeshFirstGroupDword).
+ 	const uint32_t mesh_draw_dwords =
+ 	    mesh_active ? ShaderRecompiler::IR::PushData::MeshDrawDwords(
+@@ -5011,6 +5179,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		}
+ 	} else if (indirect != nullptr) {
+ 		EmitIndirectDraw(vk_buffer, *indirect, indirect_buffers);
++	} else if (hidden_role == HiddenRole::Skip) {
++		m_hidden_vertices->DrawTriangles(vk_buffer);
+ 	} else {
+ 		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+ 	}
+@@ -5103,9 +5273,28 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		SetDrawDebugPhase(buffer, submit_id, draw, emit, 0x700u);
+ 	}
+ 	CommitStats::StepMark(CommitStats::Step::Occlusion);
++	if (held_draw) {
++		if (buffer.EndHeldDraw()) {
++			std::swap(m_dynamic_state, m_held_dynamic_state);
++		} else {
++			m_held_dynamic_state = {}; // recorded in place: m_dynamic_state is this draw's
++		}
++	}
++	if (hidden_role == HiddenRole::Skip || hidden_role == HiddenRole::Check) {
++		m_hidden_vertices->Recorded(hidden_role);
++	}
++	if (hidden_pair) {
++		// Its programs, bindings or place in the stream are not what a run would continue from.
++		m_run.valid        = false;
++		m_run_active       = false;
++		m_run_targets_kept = false;
++		for (auto& record: m_run_kept) {
++			record.valid = false;
++		}
++	}
+ 	// KYTY_DRAW_RUN: whether the next draw may continue this one (drawPrep/drawRun.h), and in verify
+ 	// mode what this draw's normal path computed against what a continuation would have reused.
+-	if (DrawRun::Enabled() && !CommitWorker::Active()) {
++	if (DrawRun::Enabled() && !CommitWorker::Active() && !hidden_pair) {
+ 		const CommitStats::SubScope record_scope(CommitStats::Sub::RunRecord);
+ 		if (m_run_verify) {
+ 			DrawRunVerify(state, rendering, feedback_aspects, stages);
+diff --git a/src/graphics/host_gpu/renderer/renderTarget.h b/src/graphics/host_gpu/renderer/renderTarget.h
+index 4fcd98cb..c7e77dcd 100644
+--- a/src/graphics/host_gpu/renderer/renderTarget.h
++++ b/src/graphics/host_gpu/renderer/renderTarget.h
+@@ -30,6 +30,8 @@ struct RenderState {
+ 	uint32_t                                                   height                = 0;
+ 	uint32_t                                                   num_layers            = 1;
+ 	uint32_t                                                   num_color_attachments = 0;
++	// The last colour attachment is not the guest's: triangle ids (hiddenVertices.h).
++	bool                                                       id_target             = false;
+ 
+ 	bool operator==(const RenderState&) const = default;
+ };
+diff --git a/src/graphics/host_gpu/shaders/gpu_marked_triangles.comp b/src/graphics/host_gpu/shaders/gpu_marked_triangles.comp
+new file mode 100644
+index 00000000..970ab454
+--- /dev/null
++++ b/src/graphics/host_gpu/shaders/gpu_marked_triangles.comp
+@@ -0,0 +1,101 @@
++#version 460
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference_uvec2 : require
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++// The marked triangles of a strip or list (KYTY_HIDDEN_VERTICES, renderer/hiddenVertices.h,
++// FastballX), as index lists for indirect draws. Every workgroup takes 16,384 triangles, writes the
++// indices of those whose bit is set, in order, to its own part of the index buffer, and one indexed
++// draw command for them (without indices when none is marked). The commands in order draw the marked
++// triangles in the order of the original draw, with its winding and first (flat) vertex.
++//
++// Indices are relative to the first vertex of the group's first triangle (the command's vertex
++// offset), so they fit 16 bits: 16,384 triangles use 16,386 vertices of a strip, 49,152 of a list.
++layout(local_size_x = 128) in;
++
++layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Bits { uvec4 words[]; };
++layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Commands { uint words[]; };
++layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Indices { uint16_t values[]; };
++
++layout(push_constant) uniform Push {
++	uvec2 bits;     // a bit per triangle, 16-byte aligned; read up to the next multiple of 128 bits
++	uvec2 commands; // a VkDrawIndexedIndirectCommand per group
++	uvec2 indices;  // GroupTriangles * 3 for each group
++	uint  triangles;
++	uint  strip;       // 0: a list
++	uint  first_index; // of `indices` in the bound index buffer
++	uint  first_vertex;
++	uint  first_instance;
++} push_data;
++
++const uint PerInvocation  = 128u;
++const uint GroupTriangles = 128u * PerInvocation;
++
++shared uint counts[128];
++shared uint rows[8];
++
++void main() {
++	const uint lane  = gl_LocalInvocationIndex;
++	const uint first = gl_WorkGroupID.x * GroupTriangles + lane * PerInvocation;
++
++	uvec4 marked = uvec4(0u);
++	if (first < push_data.triangles) {
++		marked          = Bits(push_data.bits).words[first / PerInvocation];
++		const uint left = push_data.triangles - first;
++		for (uint i = 0u; i < 4u; i++) {
++			if (left <= i * 32u) {
++				marked[i] = 0u;
++			} else if (left < (i + 1u) * 32u) {
++				marked[i] &= (1u << (left & 31u)) - 1u;
++			}
++		}
++	}
++	const uvec4 found = uvec4(bitCount(marked));
++	counts[lane]      = found.x + found.y + found.z + found.w;
++	barrier();
++	if (lane < 8u) {
++		uint sum = 0u;
++		for (uint i = 0u; i < 16u; i++) sum += counts[lane * 16u + i];
++		rows[lane] = sum;
++	}
++	barrier();
++
++	if (marked != uvec4(0u)) {
++		uint before = 0u;
++		for (uint i = 0u; i < (lane >> 4u); i++) before += rows[i];
++		for (uint i = lane & ~15u; i < lane; i++) before += counts[i];
++		Indices indices = Indices(push_data.indices);
++		uint    at      = gl_WorkGroupID.x * GroupTriangles * 3u + before * 3u;
++		for (uint i = 0u; i < 4u; i++) {
++			uint word = marked[i];
++			while (word != 0u) {
++				const uint triangle = lane * PerInvocation + i * 32u + uint(findLSB(word));
++				word &= word - 1u;
++				uvec3 vertex;
++				if (push_data.strip != 0u) {
++					// Every other triangle of a strip runs the other way round: its last two change places.
++					const uint odd = triangle & 1u;
++					vertex         = uvec3(triangle, triangle + 1u + odd, triangle + 2u - odd);
++				} else {
++					vertex = uvec3(triangle * 3u) + uvec3(0u, 1u, 2u);
++				}
++				indices.values[at]      = uint16_t(vertex.x);
++				indices.values[at + 1u] = uint16_t(vertex.y);
++				indices.values[at + 2u] = uint16_t(vertex.z);
++				at += 3u;
++			}
++		}
++	}
++	if (lane == 0u) {
++		uint total = 0u;
++		for (uint i = 0u; i < 8u; i++) total += rows[i];
++		Commands   commands = Commands(push_data.commands);
++		const uint word     = gl_WorkGroupID.x * 5u;
++		const uint group    = gl_WorkGroupID.x * GroupTriangles;
++		commands.words[word]      = total * 3u;
++		commands.words[word + 1u] = 1u;
++		commands.words[word + 2u] = push_data.first_index + group * 3u;
++		commands.words[word + 3u] = push_data.first_vertex + (push_data.strip != 0u ? group : group * 3u);
++		commands.words[word + 4u] = push_data.first_instance;
++	}
++}
+diff --git a/src/graphics/host_gpu/shaders/gpu_triangle_ids.comp b/src/graphics/host_gpu/shaders/gpu_triangle_ids.comp
+new file mode 100644
+index 00000000..453b34a5
+--- /dev/null
++++ b/src/graphics/host_gpu/shaders/gpu_triangle_ids.comp
+@@ -0,0 +1,51 @@
++#version 460
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference_uvec2 : require
++#extension GL_EXT_samplerless_texture_functions : require
++// Which triangles an id target shows (KYTY_HIDDEN_VERTICES, renderer/hiddenVertices.h, FastballX):
++// one bit per id of a range, set when some sample holds the id. The target is never cleared, so a
++// sample may hold an id of an earlier range: those are not in this one and set nothing.
++// ID_SAMPLES: built for a target with several samples a pixel (gpu_triangle_ids_ms).
++layout(local_size_x = 8, local_size_y = 8) in;
++
++#ifdef ID_SAMPLES
++layout(set = 0, binding = 0) uniform utexture2DMS ids;
++#else
++layout(set = 0, binding = 0) uniform utexture2D ids;
++#endif
++
++layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint words[]; };
++
++layout(push_constant) uniform Push {
++	uvec2 bits; // zero before this pass
++	uvec2 copy; // when not null: every pixel's ids, CopySamples dwords each, row by row
++	uint  first_id;
++	uint  id_count;
++	uint  width;
++	uint  height;
++	uint  samples;
++} push_data;
++
++const uint CopySamples = 4u; // HiddenVertexSamples; a target's last sample fills up the rest
++
++void main() {
++	const uvec2 pixel = gl_GlobalInvocationID.xy;
++	if (pixel.x >= push_data.width || pixel.y >= push_data.height) return;
++	const bool copy = (push_data.copy.x | push_data.copy.y) != 0u;
++	uint       last = push_data.first_id - 1u; // outside the range
++	for (uint s = 0u; s < (copy ? CopySamples : push_data.samples); s++) {
++#ifdef ID_SAMPLES
++		const uint id = texelFetch(ids, ivec2(pixel), int(min(s, push_data.samples - 1u))).x;
++#else
++		const uint id = texelFetch(ids, ivec2(pixel), 0).x;
++#endif
++		if (copy) {
++			Words(push_data.copy).words[(pixel.y * push_data.width + pixel.x) * CopySamples + s] = id;
++		}
++		const uint index = id - push_data.first_id;
++		if (id != last && index < push_data.id_count) {
++			atomicOr(Words(push_data.bits).words[index >> 5u], 1u << (index & 31u));
++		}
++		last = id;
++	}
++}
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index cac268c3..d508af0a 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1332,6 +1332,9 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 	    supported_features2.features.shaderStorageImageReadWithoutFormat;
+ 	graphics.storage_image_read_without_format_enabled =
+ 	    device_features.shaderStorageImageReadWithoutFormat == VK_TRUE;
++	// Optional: only for gl_PrimitiveID in pixel shaders (hiddenVertices.h); no geometry shader is made.
++	device_features.geometryShader = HiddenVerticesEnabled() ? supported_features2.features.geometryShader : VK_FALSE;
++	graphics.pixel_primitive_id_enabled = device_features.geometryShader == VK_TRUE;
+ 	device_features.shaderImageGatherExtended            = VK_TRUE;
+ 	device_features.shaderResourceMinLod = shader_resource_min_lod ? VK_TRUE : VK_FALSE;
+ 	device_features.independentBlend                     = VK_TRUE;
+diff --git a/tests/HiddenVertexProgramTests.cpp b/tests/HiddenVertexProgramTests.cpp
+new file mode 100644
+index 00000000..fc2d15f4
+--- /dev/null
++++ b/tests/HiddenVertexProgramTests.cpp
+@@ -0,0 +1,214 @@
++// KYTY_HIDDEN_VERTICES program variants (hiddenVertexPrograms.h): every variant of small pixel
++// programs is valid SPIR-V and keeps the program's fragment tests, and programs the rewrite must
++// refuse give nothing.
++//   hidden_vertex_program_tests [--out <dir>] [file.spv...]   also checks these programs
++
++#include "graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h"
++
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <spirv-tools/libspirv.hpp>
++#include <string>
++#include <vector>
++
++using Libs::Graphics::HiddenVertexProgram;
++using Libs::Graphics::MakeHiddenVertexProgram;
++using Libs::Graphics::PixelProgramKeepsSamples;
++
++namespace {
++
++int g_failures = 0;
++int g_checks   = 0;
++
++void Check(bool ok, const std::string& what) {
++	g_checks++;
++	if (!ok) {
++		g_failures++;
++		std::printf("FAILED: %s\n", what.c_str());
++	}
++}
++
++constexpr const char* KindNames[] = {"ids", "count"};
++
++spvtools::SpirvTools& Tools() {
++	static spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
++	static const bool           consumer = [] {
++		tools.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t& at, const char* message) {
++			std::printf("  %zu: %s\n", at.index, message);
++		});
++		return true;
++	}();
++	(void)consumer;
++	return tools;
++}
++
++bool Valid(const std::vector<uint32_t>& words) {
++	spvtools::ValidatorOptions options;
++	options.SetUniformBufferStandardLayout(true);
++	options.SetScalarBlockLayout(true);
++	return Tools().Validate(words.data(), words.size(), options);
++}
++
++// SPIR-V 1.3 (what the translator emits; an entry point lists its inputs and outputs only) or 1.6
++// (every global variable).
++std::vector<uint32_t> Assembled(const std::string& text, bool spirv16 = false) {
++	std::vector<uint32_t> words;
++	const spvtools::SpirvTools assembler(spirv16 ? SPV_ENV_UNIVERSAL_1_6 : SPV_ENV_UNIVERSAL_1_3);
++	Check(assembler.Assemble(text, &words) && Valid(words), "the test program itself is valid");
++	return words;
++}
++
++struct Pixel {
++	bool early        = false; // declares early tests
++	bool primitive_id = false; // reads the primitive id itself
++	bool coord        = false; // reads the pixel's position
++	bool push        = false; // reads push constants of its own
++	bool reads        = false; // reads a storage buffer
++	bool writes       = false; // writes it
++	bool discards     = false;
++	bool flag         = false; // a discard behind a flag that is always set
++	bool cleared      = false; // the same, and one store clears it
++	bool depth       = false; // exports a depth
++};
++
++std::string PixelProgram(const Pixel& has) {
++	const bool  buffer = has.reads || has.writes;
++	std::string text   = "OpCapability Shader\n";
++	text += has.primitive_id ? "OpCapability Geometry\n" : "";
++	text += "OpMemoryModel Logical GLSL450\nOpEntryPoint Fragment %main \"main\" %color";
++	text += has.primitive_id ? " %prim" : "";
++	text += has.depth ? " %depth" : "";
++	text += has.coord ? " %coord" : "";
++	text += "\nOpExecutionMode %main OriginUpperLeft\n";
++	text += has.early ? "OpExecutionMode %main EarlyFragmentTests\n" : "";
++	text += has.depth ? "OpExecutionMode %main DepthReplacing\n" : "";
++	text += "OpDecorate %color Location 0\n";
++	text += has.primitive_id ? "OpDecorate %prim BuiltIn PrimitiveId\nOpDecorate %prim Flat\n" : "";
++	text += has.depth ? "OpDecorate %depth BuiltIn FragDepth\n" : "";
++	text += has.coord ? "OpDecorate %coord BuiltIn FragCoord\n" : "";
++	text += has.push ? "OpMemberDecorate %push_block 0 Offset 0\nOpDecorate %push_block Block\n" : "";
++	text += buffer ? "OpDecorate %array ArrayStride 4\nOpMemberDecorate %buffer_block 0 Offset 0\n"
++	                 "OpDecorate %buffer_block Block\nOpDecorate %buffer DescriptorSet 0\nOpDecorate %buffer Binding 0\n"
++	               : "";
++	text += R"(
++%void = OpTypeVoid
++%fn = OpTypeFunction %void
++%uint = OpTypeInt 32 0
++%float = OpTypeFloat 32
++%bool = OpTypeBool
++%v4 = OpTypeVector %float 4
++%pout = OpTypePointer Output %v4
++%color = OpVariable %pout Output
++%f1 = OpConstant %float 1
++%u0 = OpConstant %uint 0
++%u1 = OpConstant %uint 1
++%true = OpConstantTrue %bool
++%white = OpConstantComposite %v4 %f1 %f1 %f1 %f1
++%plocal = OpTypePointer Function %uint
++)";
++	text += has.primitive_id ? "%pin = OpTypePointer Input %uint\n%prim = OpVariable %pin Input\n" : "";
++	text += has.depth ? "%pdepth = OpTypePointer Output %float\n%depth = OpVariable %pdepth Output\n" : "";
++	text += has.coord ? "%pcoord = OpTypePointer Input %v4\n%coord = OpVariable %pcoord Input\n" : "";
++	text += has.push ? "%push_block = OpTypeStruct %uint\n%ppush = OpTypePointer PushConstant %push_block\n"
++	                   "%ppushu = OpTypePointer PushConstant %uint\n%push = OpVariable %ppush PushConstant\n"
++	                 : "";
++	text += buffer ? "%array = OpTypeRuntimeArray %uint\n%buffer_block = OpTypeStruct %array\n"
++	                 "%pbuffer = OpTypePointer StorageBuffer %buffer_block\n%pbufferu = OpTypePointer StorageBuffer %uint\n"
++	                 "%buffer = OpVariable %pbuffer StorageBuffer\n"
++	               : "";
++	text += "%main = OpFunction %void None %fn\n%entry = OpLabel\n%local = OpVariable %plocal Function\n%flag = OpVariable %plocal Function\n"
++	        "OpStore %local %u0\nOpStore %flag %u1\n";
++	text += has.push ? "%pp = OpAccessChain %ppushu %push %u0\n%pv = OpLoad %uint %pp\nOpStore %local %pv\n" : "";
++	text += buffer ? "%bp = OpAccessChain %pbufferu %buffer %u0 %u0\n" : "";
++	text += has.reads ? "%bv = OpLoad %uint %bp\nOpStore %local %bv\n" : "";
++	text += has.writes ? "OpStore %bp %u0\n" : "";
++	text += has.depth ? "OpStore %depth %f1\n" : "";
++	text += has.discards ? "OpSelectionMerge %kept None\nOpBranchConditional %true %kill %kept\n%kill = OpLabel\nOpKill\n%kept = OpLabel\n" : "";
++	text += has.cleared ? "OpStore %flag %u0\n" : "";
++	text += has.flag || has.cleared
++	            ? "%set = OpSelect %uint %true %u1 %u0\nOpStore %flag %set\n%fv = OpLoad %uint %flag\n"
++	              "%valid = OpINotEqual %bool %fv %u0\nOpSelectionMerge %go None\nOpBranchConditional %valid %go %drop\n"
++	              "%drop = OpLabel\nOpKill\n%go = OpLabel\n"
++	            : "";
++	text += "OpStore %color %white\nOpReturn\nOpFunctionEnd\n";
++	return text;
++}
++
++// Which kinds give a program, as a mask; every one given must be valid.
++uint32_t Kinds(const std::vector<uint32_t>& words, const std::string& name, const std::string& out) {
++	uint32_t made = 0;
++	for (uint32_t kind = 0; kind < static_cast<uint32_t>(HiddenVertexProgram::Count); kind++) {
++		const auto variant = MakeHiddenVertexProgram(words, static_cast<HiddenVertexProgram>(kind), 1);
++		if (variant.empty()) continue;
++		made |= 1u << kind;
++		Check(Valid(variant), name + ": " + KindNames[kind] + " variant is valid");
++		if (!out.empty()) {
++			std::ofstream file(out + "/" + name + "." + KindNames[kind] + ".spv", std::ios::binary);
++			file.write(reinterpret_cast<const char*>(variant.data()),
++			           static_cast<std::streamsize>(variant.size() * sizeof(uint32_t)));
++		}
++	}
++	return made;
++}
++
++// How often the id-writing variant declares early tests.
++int EarlyTests(const std::vector<uint32_t>& words) {
++	constexpr uint32_t ExecutionMode = 16, EarlyFragmentTests = 9;
++	const auto         variant       = MakeHiddenVertexProgram(words, HiddenVertexProgram::WritePrimitiveId, 1);
++	int                count         = 0;
++	for (size_t i = 5; i < variant.size(); i += variant[i] >> 16u) {
++		if ((variant[i] & 0xffffu) == ExecutionMode && variant[i + 2] == EarlyFragmentTests) count++;
++	}
++	return count;
++}
++
++} // namespace
++
++int main(int argc, char** argv) {
++	std::string              out;
++	std::vector<std::string> files;
++	for (int i = 1; i < argc; i++) {
++		if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
++			out = argv[++i];
++		} else {
++			files.emplace_back(argv[i]);
++		}
++	}
++	const auto check = [&](const std::string& name, const Pixel& has, uint32_t kinds, bool spirv16 = false) {
++		const auto words = Assembled(PixelProgram(has), spirv16);
++		Check(Kinds(words, name, out) == kinds, name + ": which variants there are");
++		Check(kinds == 0 || EarlyTests(words) == (has.early ? 1 : 0), name + ": early tests stay as they were");
++		Check(PixelProgramKeepsSamples(words) == !(has.discards || has.cleared), name + ": whether it keeps every sample");
++	};
++	constexpr uint32_t Ids = 1, Both = 3;
++	check("early", {.early = true}, Both);
++	check("early-16", {.early = true}, Both, true);
++	check("early-push", {.early = true, .push = true}, Both);
++	check("early-coord", {.early = true, .coord = true}, Both);
++	check("plain", {}, Ids);
++	check("plain-16", {}, Ids, true);
++	check("plain-reads", {.push = true, .reads = true}, Ids);
++	check("writes", {.writes = true}, Ids);
++	check("discards", {.discards = true}, Ids);
++	check("flag", {.early = true, .flag = true}, Both);
++	check("flag-cleared", {.early = true, .cleared = true}, Both);
++	check("depth", {.depth = true}, Ids);
++	check("primitive-id", {.early = true, .primitive_id = true}, 0);
++	const auto taken = Assembled(PixelProgram({}));
++	Check(MakeHiddenVertexProgram(taken, HiddenVertexProgram::WritePrimitiveId, 0).empty(),
++	      "an id target the program already writes is refused");
++	Check(MakeHiddenVertexProgram({}, HiddenVertexProgram::WritePrimitiveId, 1).empty(), "no words, no program");
++	for (const auto& path: files) {
++		std::ifstream     file(path, std::ios::binary);
++		const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
++		std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
++		std::memcpy(words.data(), bytes.data(), words.size() * sizeof(uint32_t));
++		const auto name = path.substr(path.find_last_of("/\\") + 1);
++		std::printf("%s: kinds %x, early tests %d, keeps samples %d\n", name.c_str(), Kinds(words, name, out),
++		            EarlyTests(words), PixelProgramKeepsSamples(words));
++	}
++	std::printf("%d checks, %d failed\n", g_checks, g_failures);
++	return g_failures == 0 ? 0 : 1;
++}
