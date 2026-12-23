@@ -2,6 +2,44 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – Cloth reserves less shared memory: two-batter close-up 22.7 -> 22.2 ms (Kyty 0042)
+
+**The cause.** The cloth program (cs `17052baf522a6f1b`) indexes its registers at run time, so all 156 lived in
+workgroup shared memory (`KYTY_INDEXED_VGPRS`): 40 KB a group. A GPU core has a fixed amount of it, so few groups ran at
+once. What counts is the size reserved, not the number of accesses: registers in per-lane private memory free the space
+too, but each access is slower.
+
+**The change (`KYTY_INDEXED_VGPR_WINDOW`, on).** Its relative moves only name four arrays in registers 0-95; those stay
+in shared memory (25 KB), the other registers are ordinary values. The index comes from game data, so it cannot be proven
+to stay in the arrays: the first copy of the program notes a lane that leaves them and lets it write nothing; a second
+copy then runs those lanes from the start and reaches every register. Used only where that is exact: independent lanes,
+and no relative move after a memory write.
+
+| | off | on |
+|---|---:|---:|
+| cloth step, 18 groups, µs | 71 | 68 |
+| 144 / 162 groups | 153 | 89 |
+| 180 groups | 158 | 131 |
+| frame, two batters, ms (4 alternating rounds each) | 22.69-22.72 | 22.11-22.25 |
+| frame, one batter | 18.76-18.97 | 18.88-18.92 |
+| frame, wide shot | 15.34-15.54 | 15.38-15.50 |
+
+Evidence: `work/scratch/wab-121106`, `wab-121127`, `wab-025058`, `cl/slot2`, `cl/final`.
+
+**Versions that lost.** The second copy's registers in private memory: 75 / 98 / 103 µs, same frame gain. Register
+selects in the second copy written as the usual chains: the emitter made hundreds of switches of them, 22 s in the driver
+on every start. Now a select tree for reads and one compare per register for writes: ~7 s, once per PC.
+
+**Cost until a start-up compile step exists (FINDINGS):** the first cloth after this update freezes the game once for ~7 s,
+and the grouped version's translation at each start takes ~0.84 s instead of 0.43 s.
+
+**Checks.** `--movrel-only`: 24 random programs against select chains and against the old way; 16 got a second copy, 12
+ran it, all equal. `--buffer-records-only`, `--cases-only`, `lane_local_tests`, `shader_cfg_tests` pass;
+`resource_tracking_tests` has its three known failures. Menu run (`hybrid-42`): 60.0 fps, game frame p99 18.9 ms. No
+match played yet. Also in 0042: `Barriers::operator[]`, missing since 0040, so the shader tests build again.
+`scalar_provenance_tests` (last built December 3) no longer links: its own copies of four error functions clash with the
+common library; not fixed.
+
 ## 2026-12-23 – Morph jobs travel in runs: wide shot command thread 14.2 -> 13.3 ms, frame -0.9 ms (Kyty 0041)
 
 **The cause.** The wide shot has ~5,350 morph dispatches a frame. They were already drawn as a few batches

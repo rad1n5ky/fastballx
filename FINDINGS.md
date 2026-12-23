@@ -25,6 +25,33 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### No complete "compiling shaders" step at game start (the user asked for one, 2026-12-23)
+Status: Open (next after the cloth shader)
+Found: 2026-12-23, `run-hybrid/logs/stdout.log` and Kyty `pipelineCache.cpp`
+Issue: Kyty recompiles in the background what earlier runs on this PC used (1,082 shaders in 4.9 s), but it has gaps:
+1. Of 4,039 recorded graphics pipelines it built 338; 3,699 were skipped as "modules not published". The record names
+   shaders by their compiled result, so every change of our translator orphans the older records
+   (`KYTY_PIPELINE_JOURNAL_RETARGET=0` in the preset; `=1` matches them by shader inputs instead).
+2. Grouped compute variants (`CompileBatched`) are in no journal and no disk cache: translated and compiled by the
+   driver on the command thread at first use, on every start (cloth since Kyty 0042: ~840 ms of our translation on every start, plus ~7 s in the driver the first time only).
+3. A first-time player has no record at all. `KYTY_PIPELINE_LIST` (a list of hashes and states, no game code) exists
+   for this but we ship none.
+4. The game starts at once; nothing waits for the compile or shows its progress.
+Proposed fix: turn retargeting on with duplicates removed (many old records lead to the same new pipeline), journal the
+grouped variants and build them and their pipelines at start, hold the game until it is done with a progress display,
+then make a list from recorded runs for first-time players (check first that the list tool finds this game's shaders,
+which may live in asset files and not in the executable).
+Expected gain: no compile freezes in play after an update; frame rate unchanged.
+
+### Cloth: the largest steps still take 131 µs where 92 is possible
+Status: Open
+Found: 2026-12-23, `work/scratch/cl/slot2`, `cl/final` (two batters, KYTY_INDEXED_VGPR_WINDOW)
+Issue: a step of 180 groups takes 131 µs, one of 162 groups 89. Without the second, exact copy of the program it takes
+92, so the likely cause is the registers that copy needs (the ones above the arrays, live through all of it).
+Proposed fix: let the lanes that need the copy take turns in the shared memory: 64 lanes x 96 registers is also 32 lanes
+x 192, enough for all 156. No selects, fewer registers, less code to compile. Needs a barrier before each turn.
+Expected gain: ~0.25 ms a frame in the two-batter close-up (6.4 such steps a frame), nothing measured elsewhere.
+
 ### Small draws that switch the pipeline cost twice as much GPU time
 Status: Open
 Found: 2026-12-23, GPU-op capture of rec-20261222-121106

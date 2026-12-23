@@ -57,6 +57,7 @@ crowd draws 2.6 -> 2.1 ms.
 | 2 | **Commits on several threads behind the CP** (`parallel-commit.md`, step 3.3) | model 24.5 -> ~15 ms; ~1.5-2 ms realistic with what was built so far | wide shots | groundwork built; the synchronous versions were slower |
 | 3 | **Cost of switching pipelines on small draws:** ~400 draws a frame of ~75 triangles cost ~5 µs each, half that when the pipeline stays | ~1-2 ms | all | cause not known |
 | 4 | **Cloth's 24 dependent steps** | ~2.8-3.5 ms if hidden behind other work | close-ups | the compute-queue version lost the device; needs input tracking first |
+| 4b | **Shared memory each cloth group reserves** (40 KB: too few groups run at once) | -0.6 ms | two-batter close-up | **done** 2026-12-23: 25 KB, frame 22.71 -> 22.17 ms (Kyty 0042). Next: the same check on the hair programs |
 | 5 | **Hazard index of the dispatch groups** (FINDINGS) | ~1.3 ms CP | wide shots | **done** 2026-12-23: bucket index, flat GPU-write times and other hidden overheads, CP 15.5 -> 14.0 ms (Kyty 0040) |
 | 5b | **Morph jobs as runs** (~5,350 a frame, each its own command) | ~1.25 ms CP | wide shots | **done** 2026-12-23: one command per run, CP 14.2 -> 13.3 ms (Kyty 0041) |
 | 6 | **Hidden hair** (FINDINGS) | 0.6-1.0 ms | close-ups | open |
