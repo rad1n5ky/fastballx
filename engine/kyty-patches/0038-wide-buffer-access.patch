@@ -1,0 +1,676 @@
+diff --git a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+index 792b77e1..30f099c8 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+@@ -346,6 +346,14 @@ void NoteClusteredProgram(const IR::Program& program) {
+ 
+ } // namespace
+ 
++uint32_t Emitter::WideAccessMode() {
++	static const uint32_t mode = [] {
++		const char* value = std::getenv("KYTY_WIDE_ACCESS");
++		return value == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(value, nullptr, 0));
++	}();
++	return mode;
++}
++
+ Emitter::SpirvRequirements Emitter::AnalyzeProgramRequirements(const IR::Program& program) {
+ 	SpirvRequirements requirements {};
+ 	for (const auto* block: program.blocks) {
+@@ -404,6 +412,8 @@ Emitter::SpirvRequirements Emitter::AnalyzeProgramRequirements(const IR::Program
+ 					const auto bits = StorageBufferElementBits(program, memory);
+ 					requirements.buffer_u8 |= bits == 8u;
+ 					requirements.buffer_u16 |= bits == 16u;
++					requirements.buffer_wide |=
++					    WideAccessMode() != 0u && IR::BufferComponentCount(inst.GetOpcode()) >= 2u;
+ 					// ADD_TID adds the lane's id within its wave to the index. BufferLane takes it from
+ 					// EmitSubgroupLocalInvocationId, the lane id every cross-lane op of the stage uses
+ 					// (wave64 halves, wave32 clusters). A wave64 vertex or pixel shader on a 32-wide
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+index ecba0ca5..8f302c73 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+@@ -78,6 +78,8 @@ struct SpirvRequirements {
+ 	bool buffer_int64_atomics         = false;
+ 	bool buffer_u8                    = false;
+ 	bool buffer_u16                   = false;
++	// KYTY_WIDE_ACCESS: a load or store of several dwords (the 64- and 128-bit views of the buffers).
++	bool buffer_wide                  = false;
+ 	bool shared_int64_atomics         = false;
+ 	bool coherent_buffers             = false;
+ 	// A buffer store or atomic anywhere in the program; without one (and without coherent loads)
+@@ -90,6 +92,11 @@ struct SpirvRequirements {
+ 
+ SpirvRequirements AnalyzeProgramRequirements(const IR::Program& program);
+ 
++// KYTY_WIDE_ACCESS (bits: 1 loads, 2 stores, 4 also in 64-bit pieces, 8 also 8- and 16-bit formats;
++// 0 off): a guest load or store of several dwords takes as few host accesses as its alignment allows
++// (WideSpan) instead of one per dword.
++uint32_t WideAccessMode();
++
+ struct EmitterState {
+ 	EmitterState(const IR::Program& program_, ShaderStageInputInfo input_info_)
+ 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
+@@ -157,6 +164,7 @@ struct EmitterState {
+ 	uint32_t                                         storage_buffer_u8_variable = 0;
+ 	uint32_t                                         storage_buffer_u16_variable = 0;
+ 	uint32_t                                         storage_buffer_u64_variable = 0;
++	uint32_t                                         storage_buffer_vec4_variable = 0;
+ 	std::array<uint32_t, IR::ShaderInfo::MaxBuffers> memory_byte_offsets {};
+ 	uint32_t                                         bda_pagetable_variable  = 0;
+ 	uint32_t                                         fault_buffer_variable   = 0;
+@@ -817,6 +825,29 @@ uint32_t EmitValueOrDefaultIfCondition(EmitterState& state, uint32_t condition,
+ 	return value;
+ }
+ 
++// Both arms of a two-way selection produce the value.
++template <typename Then, typename Else>
++uint32_t EmitValueIfElse(EmitterState& state, uint32_t condition, uint32_t type, Then&& then_fn,
++                         Else&& else_fn) {
++	const auto then_label  = state.builder.AllocateId();
++	const auto else_label  = state.builder.AllocateId();
++	const auto merge_label = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
++	state.builder.AddFunction(spv::OpBranchConditional, condition, then_label, else_label);
++	EmitLabel(state, then_label);
++	const auto then_value = then_fn();
++	const auto then_exit  = state.current_label;
++	state.builder.AddFunction(spv::OpBranch, merge_label);
++	EmitLabel(state, else_label);
++	const auto else_value = else_fn();
++	const auto else_exit  = state.current_label;
++	state.builder.AddFunction(spv::OpBranch, merge_label);
++	EmitLabel(state, merge_label);
++	const auto value = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpPhi, type, value, then_value, then_exit, else_value, else_exit);
++	return value;
++}
++
+ template <typename Fn>
+ uint32_t EmitValueOrZeroIfCondition(EmitterState& state, uint32_t condition, Fn&& fn) {
+ 	return EmitValueOrDefaultIfCondition(state, condition, TypeU32(state), ConstantU32(state, 0),
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index 60fc2c14..2654bc4a 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <algorithm>
+ #include <bit>
++#include <cstdio>
++#include <optional>
+ #include <utility>
+ 
+ namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
+@@ -1472,6 +1474,239 @@ uint32_t LoadIndirectFormattedX(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 	});
+ }
+ 
++// KYTY_WIDE_ACCESS (WideAccessMode): one to four consecutive dwords of a guest buffer in as few host
++// accesses as their record allows, with one range check for all of them. The stride and the
++// instruction's offset say at translation which shape fits; `usable` checks at run time that the
++// address has the alignment the shape needs and that all of it is in bounds. Where it does not hold
++// the caller accesses the dwords one by one, each with its own check, as without the switch.
++struct WideSpan {
++	enum class Shape : uint8_t {
++		Dword,  // one dword
++		Qword,  // two dwords, 8-byte aligned
++		Qwords, // four dwords, 8-byte aligned
++		Split,  // three dwords at any dword address: the aligned pair and the one beside it
++		Block,  // three or four dwords inside one 16-byte block, `phase` dwords into it
++	};
++	Shape                shape = Shape::Dword;
++	uint32_t             count = 0;
++	uint32_t             phase = 0;
++	uint32_t             address = 0;
++	uint32_t             usable  = 0;
++	uint32_t             odd     = 0; // Split: the pair is the second and third dword
++	MemoryResourceAccess dwords;
++	MemoryResourceAccess wide;
++};
++
++MemoryResourceAccess PrepareBufferView(EmitterState& state, const IR::MemoryInfo& mem, uint32_t bits) {
++	auto access = PrepareStorageBufferResourceAccess(state, mem,
++	                                                 bits == 128u  ? state.storage_buffer_vec4_variable
++	                                                 : bits == 64u ? state.storage_buffer_u64_variable
++	                                                               : state.storage_buffer_variable,
++	                                                 bits);
++	access.element_bits = bits;
++	if (state.batched) {
++		const auto end = Binary(state, spv::OpShiftRightLogical, TypeU32(state),
++		                        state.memory_byte_ends[mem.resource],
++		                        ConstantU32(state, std::countr_zero(bits / 8u)));
++		access.length      = Select(state, TypeU32(state),
++		                            Binary(state, spv::OpULessThan, TypeBool(state), end, access.length),
++		                            end, access.length);
++		access.job_bounded = true;
++	}
++	return access;
++}
++
++uint32_t ShiftedAddress(EmitterState& state, uint32_t address, uint32_t add, uint32_t shift) {
++	if (add != 0u) {
++		address = Binary(state, spv::OpIAdd, TypeU32(state), address, ConstantU32(state, add));
++	}
++	return Binary(state, spv::OpShiftRightLogical, TypeU32(state), address, ConstantU32(state, shift));
++}
++
++std::optional<WideSpan> PrepareWideSpan(ValueEmitContext& ctx, const IR::Inst& inst,
++                                        const IR::MemoryInfo& mem, uint32_t count, bool store) {
++	auto&      state = ctx.state;
++	const auto mode  = WideAccessMode();
++	if ((mode & (store ? 2u : 1u)) == 0u || mem.kind != IR::ResourceKind::Buffer ||
++	    mem.data_bits == 16u || (mem.offset & 3u) != 0u ||
++	    (!state.program.bindings.UsesBufferTable() && state.storage_buffer_vec4_variable == 0)) {
++		return std::nullopt;
++	}
++	const auto packed = StorageBufferPackedStride(state, mem);
++	const auto stride = packed & 0x3fffu;
++	if (stride != 0u && (packed & (1u << 14u)) != 0u) {
++		return std::nullopt; // swizzled: consecutive dwords are not consecutive bytes
++	}
++	const bool pairs = (mode & 4u) != 0u;
++	const auto phase = (mem.offset & 15u) / 4u;
++	WideSpan   span;
++	span.count = count;
++	if (count == 1u) {
++		span.shape = WideSpan::Shape::Dword;
++	} else if (count == 2u && pairs && stride % 8u == 0u && phase % 2u == 0u) {
++		span.shape = WideSpan::Shape::Qword;
++	} else if (count >= (store ? 4u : 3u) && stride % 16u == 0u && phase + count <= 4u) {
++		span.shape = WideSpan::Shape::Block;
++		span.phase = phase;
++	} else if (count == 3u && pairs) {
++		span.shape = WideSpan::Shape::Split;
++	} else if (count == 4u && pairs && stride % 8u == 0u && phase % 2u == 0u) {
++		span.shape = WideSpan::Shape::Qwords;
++	} else {
++		return std::nullopt;
++	}
++	span.address      = ByteAddress(ctx, inst, mem);
++	const auto low_is = [&](uint32_t mask, uint32_t expected) {
++		return Binary(state, spv::OpIEqual, TypeBool(state),
++		              Binary(state, spv::OpBitwiseAnd, TypeU32(state), span.address,
++		                     ConstantU32(state, mask)),
++		              ConstantU32(state, expected));
++	};
++	if (span.shape == WideSpan::Shape::Block) {
++		span.wide   = PrepareBufferView(state, mem, 128u);
++		span.usable = AndCondition(
++		    state, low_is(15u, span.phase * 4u),
++		    EmitMemoryElementInBounds(state, span.wide, ShiftedAddress(state, span.address, 0u, 4u)));
++		return span;
++	}
++	span.dwords      = PrepareBufferView(state, mem, 32u);
++	const auto first = ShiftedAddress(state, span.address, 0u, 2u);
++	const auto last  = count == 1u ? first
++	                               : Binary(state, spv::OpIAdd, TypeU32(state), first,
++	                                        ConstantU32(state, count - 1u));
++	span.usable      = EmitMemoryElementInBounds(state, span.dwords, last);
++	if (count == 1u) {
++		return span;
++	}
++	span.wide = PrepareBufferView(state, mem, 64u);
++	if (span.shape == WideSpan::Shape::Split) {
++		span.odd = low_is(4u, 4u);
++	} else {
++		span.usable = AndCondition(state, low_is(7u, 0u), span.usable);
++	}
++	return span;
++}
++
++// The Split shape's two element indices: the pair's (qwords) and the single one's (dwords).
++std::pair<uint32_t, uint32_t> SplitIndices(EmitterState& state, const WideSpan& span) {
++	const auto first = ShiftedAddress(state, span.address, 0u, 2u);
++	return {ShiftedAddress(state, span.address, 4u, 3u),
++	        Select(state, TypeU32(state), span.odd, first,
++	               Binary(state, spv::OpIAdd, TypeU32(state), first, ConstantU32(state, 2)))};
++}
++
++std::array<uint32_t, 4> LoadWideSpan(EmitterState& state, const WideSpan& span) {
++	const auto extract = [&](uint32_t vector, uint32_t component) {
++		const auto value = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, vector, component);
++		return value;
++	};
++	const auto load_pair = [&](uint32_t index) {
++		return Unary(state, spv::OpBitcast, TypeU32Vector(state, 2),
++		             EmitAccessLoad(state, span.wide, TypeU64(state),
++		                            EmitMemoryElementPointer(state, span.wide, index)));
++	};
++	const auto load_dword = [&](uint32_t index) {
++		return EmitAccessLoad(state, span.dwords, TypeU32(state),
++		                      EmitMemoryElementPointer(state, span.dwords, index));
++	};
++	std::array<uint32_t, 4> words {};
++	switch (span.shape) {
++		case WideSpan::Shape::Dword:
++			words[0] = load_dword(ShiftedAddress(state, span.address, 0u, 2u));
++			break;
++		case WideSpan::Shape::Qword:
++		case WideSpan::Shape::Qwords:
++			for (uint32_t pair = 0; pair < span.count / 2u; pair++) {
++				const auto value     = load_pair(ShiftedAddress(state, span.address, pair * 8u, 3u));
++				words[pair * 2u]     = extract(value, 0u);
++				words[pair * 2u + 1u] = extract(value, 1u);
++			}
++			break;
++		case WideSpan::Shape::Split: {
++			const auto [pair_index, dword_index] = SplitIndices(state, span);
++			const auto pair   = load_pair(pair_index);
++			const auto single = load_dword(dword_index);
++			const auto low    = extract(pair, 0u);
++			const auto high   = extract(pair, 1u);
++			words[0]          = Select(state, TypeU32(state), span.odd, single, low);
++			words[1]          = Select(state, TypeU32(state), span.odd, low, high);
++			words[2]          = Select(state, TypeU32(state), span.odd, high, single);
++			break;
++		}
++		case WideSpan::Shape::Block: {
++			const auto vector = EmitAccessLoad(
++			    state, span.wide, TypeU32Vector(state, 4),
++			    EmitMemoryElementPointer(state, span.wide, ShiftedAddress(state, span.address, 0u, 4u)));
++			for (uint32_t word = 0; word < span.count; word++) {
++				words[word] = extract(vector, span.phase + word);
++			}
++			break;
++		}
++	}
++	return words;
++}
++
++void StoreWideSpan(EmitterState& state, const WideSpan& span, const std::array<uint32_t, 4>& words) {
++	const auto store_pair = [&](uint32_t index, uint32_t low, uint32_t high) {
++		EmitAccessStore(state, span.wide, EmitMemoryElementPointer(state, span.wide, index),
++		                PackU64(state, low, high));
++	};
++	switch (span.shape) {
++		case WideSpan::Shape::Qword:
++		case WideSpan::Shape::Qwords:
++			for (uint32_t pair = 0; pair < span.count / 2u; pair++) {
++				store_pair(ShiftedAddress(state, span.address, pair * 8u, 3u), words[pair * 2u],
++				           words[pair * 2u + 1u]);
++			}
++			break;
++		case WideSpan::Shape::Split: {
++			const auto [pair_index, dword_index] = SplitIndices(state, span);
++			store_pair(pair_index, Select(state, TypeU32(state), span.odd, words[1], words[0]),
++			           Select(state, TypeU32(state), span.odd, words[2], words[1]));
++			EmitAccessStore(state, span.dwords, EmitMemoryElementPointer(state, span.dwords, dword_index),
++			                Select(state, TypeU32(state), span.odd, words[0], words[2]));
++			break;
++		}
++		case WideSpan::Shape::Block:
++			EmitAccessStore(state, span.wide,
++			                EmitMemoryElementPointer(state, span.wide,
++			                                         ShiftedAddress(state, span.address, 0u, 4u)),
++			                ConstructU32Composite(state, 4u, words));
++			break;
++		case WideSpan::Shape::Dword: EXIT("a single dword store needs no span\n");
++	}
++}
++
++// The dwords a format's element fills when they can be read whole (0: not this way). Packed
++// bitfields are one dword read by every component already.
++uint32_t WideFormatDwords(const Format::BufferFormatInfo& info) {
++	if (info.packed_bitfield || info.component_count < 2u || info.byte_size % 4u != 0u) {
++		return 0u;
++	}
++	return info.component_bits[0] == 32u || (WideAccessMode() & 8u) != 0u ? info.byte_size / 4u : 0u;
++}
++
++// KYTY_WIDE_ACCESS_LOG: what each access became.
++void LogWideAccess(const EmitterState& state, const IR::MemoryInfo& mem, bool store,
++                   uint32_t components, uint32_t count, const std::optional<WideSpan>& span) {
++	static const bool log = std::getenv("KYTY_WIDE_ACCESS_LOG") != nullptr;
++	if (!log || mem.kind != IR::ResourceKind::Buffer) {
++		return;
++	}
++	const auto packed = StorageBufferPackedStride(state, mem);
++	printf("WideAccess 0x%016" PRIx64 " %s x%u dwords %u format %u stride %u offset %u%s: %s\n",
++	       state.program.shader_hash, store ? "store" : "load", components, count,
++	       mem.formatted ? static_cast<uint32_t>(StorageBufferFormat(state, mem)) : 0u, packed & 0x3fffu,
++	       mem.offset, (packed & (1u << 14u)) != 0u ? " swizzled" : "",
++	       !span                                          ? "narrow"
++	       : span->shape == WideSpan::Shape::Dword  ? "dword"
++	       : span->shape == WideSpan::Shape::Qword  ? "qword"
++	       : span->shape == WideSpan::Shape::Qwords ? "qwords"
++	       : span->shape == WideSpan::Shape::Split  ? "split"
++	                                                : "block");
++}
++
+ uint32_t LoadWideBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
+ 	auto& state = ctx.state;
+ 	// KYTY_BRANCHLESS_LOADS: raw dwords of a device-checked storage buffer, each selected by EXEC.
+@@ -1497,15 +1732,48 @@ uint32_t LoadWideBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t co
+ 		    const auto resource = PrepareMemoryResourceAccess(state, mem);
+ 		    const auto info = Format::GetFormatInfo(
+ 		        mem.formatted ? BufferFormat(ctx, mem) : Prospero::BufferFormat::kInvalid);
+-		    if (info.type != Format::ComponentType::Unknown) {
+-			    return LoadFormattedPrepared(ctx, inst, mem, resource, info, components);
+-		    }
+-		    std::array<uint32_t, 4> values {};
+-		    for (uint32_t component = 0; component < components; component++) {
+-			    values[component] =
+-			        LoadWordPrepared(ctx, inst, RebaseRawComponent(mem, component), resource);
++		    const bool formatted = info.type != Format::ComponentType::Unknown;
++		    const auto narrow    = [&]() {
++			    if (formatted) {
++				    return LoadFormattedPrepared(ctx, inst, mem, resource, info, components);
++			    }
++			    std::array<uint32_t, 4> values {};
++			    for (uint32_t component = 0; component < components; component++) {
++				    values[component] =
++				        LoadWordPrepared(ctx, inst, RebaseRawComponent(mem, component), resource);
++			    }
++			    return ConstructU32Composite(state, components, values);
++		    };
++		    const auto count = formatted ? WideFormatDwords(info) : components;
++		    const auto span  = count != 0u ? PrepareWideSpan(ctx, inst, mem, count, false) : std::nullopt;
++		    LogWideAccess(state, mem, false, components, count, span);
++		    if (!span) {
++			    return narrow();
+ 		    }
+-		    return ConstructU32Composite(state, components, values);
++		    return EmitValueIfElse(
++		        state, span->usable, TypeU32Composite(state, components),
++		        [&]() {
++			        const auto words = LoadWideSpan(state, *span);
++			        if (!formatted) {
++				        return ConstructU32Composite(state, components, words);
++			        }
++			        const auto word_of = [&](uint32_t component) {
++				        return words[Format::GetFormatComponentByteOffset(info, component) / 4u];
++			        };
++			        std::array<uint32_t, 4> values {};
++			        for (uint32_t component = 0; component < components; component++) {
++				        values[component] = LoadFormattedComponent(
++				            ctx, info, ResolveFormattedSource(ctx, mem, info, component), word_of,
++				            [&](uint32_t source, uint32_t bits) {
++					            return EmitBitFieldUExtract(
++					                state, word_of(source),
++					                ConstantU32(state, info.component_bit_offset[source] % 32u),
++					                ConstantU32(state, bits));
++				            });
++			        }
++			        return ConstructU32Composite(state, components, values);
++		        },
++		        narrow);
+ 	    });
+ }
+ 
+@@ -1517,16 +1785,45 @@ void StoreWideBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compo
+ 		const auto composite = ctx.Arg(inst, inst.NumArgs() - 2);
+ 		const auto info = Format::GetFormatInfo(
+ 		    mem.formatted ? BufferFormat(ctx, mem) : Prospero::BufferFormat::kInvalid);
+-		if (info.type != Format::ComponentType::Unknown) {
+-			StoreFormattedPrepared(ctx, inst, mem, resource, info, composite, components);
++		const bool formatted = info.type != Format::ComponentType::Unknown;
++		const auto narrow    = [&]() {
++			if (formatted) {
++				StoreFormattedPrepared(ctx, inst, mem, resource, info, composite, components);
++				return;
++			}
++			for (uint32_t component = 0; component < components; component++) {
++				const auto data = state.builder.AllocateId();
++				state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), data, composite,
++				                          component);
++				StoreWordPrepared(ctx, inst, RebaseRawComponent(mem, component), resource, data);
++			}
++		};
++		// Formatted: 32-bit components only, stored as they are; the whole element is written and
++		// missing components are zero.
++		const auto count = !formatted                       ? components
++		                   : info.component_bits[0] == 32u ? WideFormatDwords(info)
++		                                                   : 0u;
++		// A block store writes all 16 bytes, so three dwords go as a pair and a single one.
++		auto span = count >= 2u && !(count == 3u && (WideAccessMode() & 4u) == 0u)
++		                ? PrepareWideSpan(ctx, inst, mem, count, true)
++		                : std::nullopt;
++		LogWideAccess(state, mem, true, components, count, span);
++		if (!span) {
++			narrow();
+ 			return;
+ 		}
+-		for (uint32_t component = 0; component < components; component++) {
+-			const auto data = state.builder.AllocateId();
+-			state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), data, composite,
+-			                          component);
+-			StoreWordPrepared(ctx, inst, RebaseRawComponent(mem, component), resource, data);
++		std::array<uint32_t, 4> words {};
++		for (uint32_t component = 0; component < count; component++) {
++			if (component >= components) {
++				words[component] = ConstantU32(state, 0);
++				continue;
++			}
++			words[component] = state.builder.AllocateId();
++			state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), words[component],
++			                          composite, component);
+ 		}
++		EmitIfCondition(state, span->usable, [&]() { StoreWideSpan(state, *span, words); });
++		EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), span->usable), narrow);
+ 	});
+ }
+ 
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+index 8272896a..b1d4e28b 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+@@ -156,9 +156,10 @@ uint32_t TypeFunction(EmitterState& state) {
+ }
+ 
+ uint32_t TypeStorageBufferElement(EmitterState& state, uint32_t bits) {
+-	return bits == 32u   ? TypeU32(state)
+-	       : bits == 64u ? TypeU64(state)
+-	                     : state.builder.Type(spv::OpTypeInt, bits, 0);
++	return bits == 32u    ? TypeU32(state)
++	       : bits == 64u  ? TypeU64(state)
++	       : bits == 128u ? TypeU32Vector(state, 4)
++	                      : state.builder.Type(spv::OpTypeInt, bits, 0);
+ }
+ 
+ uint32_t StorageRuntimeArrayType(EmitterState& state, uint32_t bits) {
+@@ -300,10 +301,14 @@ void DefineDescriptors(EmitterState& state) {
+ 					state.storage_buffer_u16_variable =
+ 					    Define(ArrayType(StorageBufferType(state, 16)), "buffers_u16");
+ 				}
+-				if (state.requirements.buffer_int64_atomics) {
++				if (state.requirements.buffer_int64_atomics || state.requirements.buffer_wide) {
+ 					state.storage_buffer_u64_variable =
+ 					    Define(ArrayType(StorageBufferType(state, 64)), "buffers_u64");
+ 				}
++				if (state.requirements.buffer_wide) {
++					state.storage_buffer_vec4_variable =
++					    Define(ArrayType(StorageBufferType(state, 128)), "buffers_vec4");
++				}
+ 				// A program that only reads its buffers says so (serbru20066666/brunoKytyPs5
+ 				// def478029). The AMD driver then loads a uniform address once per wave into
+ 				// scalar registers, as the guest's S_BUFFER_LOAD does, instead of once per lane
+@@ -313,10 +318,11 @@ void DefineDescriptors(EmitterState& state) {
+ 				                       !state.requirements.buffer_writes &&
+ 				                       !state.requirements.coherent_buffers;
+ 				for (const auto variable: {state.storage_buffer_variable, state.storage_buffer_u8_variable,
+-				                           state.storage_buffer_u16_variable, state.storage_buffer_u64_variable}) {
++				                           state.storage_buffer_u16_variable, state.storage_buffer_u64_variable,
++				                           state.storage_buffer_vec4_variable}) {
+ 					if (variable == 0) continue;
+ 					if (state.storage_buffer_u8_variable != 0 || state.storage_buffer_u16_variable != 0 ||
+-					    state.storage_buffer_u64_variable != 0) {
++					    state.storage_buffer_u64_variable != 0 || state.storage_buffer_vec4_variable != 0) {
+ 						state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationAliased);
+ 					}
+ 					if (read_only) {
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 947f7f90..89e06077 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -44593,6 +44593,138 @@ TestCase BufferStoreDwordx4DropsOnlyOutOfBoundsTail() {
+   return test;
+ }
+ 
++// KYTY_WIDE_ACCESS: two to four dwords of four records, each lane one record, for every alignment the
++// stride, the instruction offset and the host offset can give, with the range ending after the last
++// record or in the middle of one. The dwords (raw) or the element (formatted) past the end read zero
++// and are not written, whatever shape the access takes.
++TestCase BufferRecordAccess(bool store, u32 components, Prospero::BufferFormat format, u32 stride,
++                            u32 offset, u32 host_offset, bool cut) {
++  using O = ShaderOpcode;
++  using F = Prospero::BufferFormat;
++  static std::deque<std::string> names;
++  constexpr u32 Records = 4, DataDwords = 64;
++  const bool formatted = format != F::kInvalid;
++  const u32  bits      = format == F::k16_16_16_16UInt ? 16u : format == F::k8_8_8_8UInt ? 8u : 32u;
++  const u32  bytes     = components * bits / 8u;
++  names.push_back(std::string(store ? "RecordStore" : "RecordLoad") + (formatted ? "Format" : "") +
++                  std::to_string(bits) + "x" + std::to_string(components) + "s" +
++                  std::to_string(stride) + "o" + std::to_string(offset) + "h" +
++                  std::to_string(host_offset) + (cut ? "cut" : ""));
++  // Guest bytes in range: all four records, or up to the last dword of the third one.
++  const u32 end = stride * (cut ? 2u : 3u) + offset + (bytes + 3u) / 4u * 4u - (cut ? 4u : 0u);
++
++  TestCase test;
++  test.name = names.back().c_str();
++  constexpr u32 raw_load[]     = {0, 0, 0x0du, 0x0fu, 0x0eu};
++  constexpr u32 raw_store[]    = {0, 0, 0x1du, 0x1fu, 0x1eu};
++  constexpr O   raw_load_op[]  = {O::S_ENDPGM, O::S_ENDPGM, O::BUFFER_LOAD_DWORDX2,
++                                  O::BUFFER_LOAD_DWORDX3, O::BUFFER_LOAD_DWORDX4};
++  constexpr O   raw_store_op[] = {O::S_ENDPGM, O::S_ENDPGM, O::BUFFER_STORE_DWORDX2,
++                                  O::BUFFER_STORE_DWORDX3, O::BUFFER_STORE_DWORDX4};
++  constexpr O   fmt_load_op[]  = {O::S_ENDPGM, O::S_ENDPGM, O::BUFFER_LOAD_FORMAT_XY,
++                                  O::BUFFER_LOAD_FORMAT_XYZ, O::BUFFER_LOAD_FORMAT_XYZW};
++  constexpr O   fmt_store_op[] = {O::S_ENDPGM, O::S_ENDPGM, O::BUFFER_STORE_FORMAT_XY,
++                                  O::BUFFER_STORE_FORMAT_XYZ, O::BUFFER_STORE_FORMAT_XYZW};
++  const u32 opcode = formatted ? (store ? 4u : 0u) + components - 1u
++                     : store   ? raw_store[components]
++                               : raw_load[components];
++  // s0: the first buffer the program uses, s48: the second. Loads: records, then results. Stores:
++  // values, then records.
++  if (store) {
++    for (u32 c = 0; c < components; c++) {
++      test.code.push_back(EncodeMubuf0(0x0cu, c * 4u, true, false));
++      test.code.push_back(EncodeMubuf1(4 + c, 0, 0));
++    }
++    test.code.push_back(EncodeMubuf0(opcode, offset, true, false));
++    test.code.push_back(EncodeMubuf1(4, 12, 0));
++  } else {
++    test.code.push_back(EncodeMubuf0(opcode, offset, true, false));
++    test.code.push_back(EncodeMubuf1(4, 0, 0));
++    for (u32 c = 0; c < components; c++) {
++      test.code.push_back(EncodeMubuf0(0x1cu, c * 4u, true, false));
++      test.code.push_back(EncodeMubuf1(4 + c, 12, 0));
++    }
++  }
++  AppendEnd(&test.code);
++
++  // Dwords 0-63: the records' buffer; 64-79: a 16-byte result (or value) per lane.
++  for (u32 i = 0; i < DataDwords + Records * 4u; i++) {
++    test.initial.push_back(0x01020304u * (i % 61u + 1u) ^ (i << 25u));
++  }
++  test.expected = test.initial;
++  for (u32 record = 0; record < Records; record++) {
++    const u32 first = record * stride + offset;
++    for (u32 c = 0; c < components; c++) {
++      const u32  at        = first + c * bits / 8u;
++      const bool in_bounds = formatted ? first + bytes <= end : at + 4u <= end;
++      const u32  dword     = (host_offset + at) / 4u;
++      const u32  lane      = DataDwords + record * 4u + c;
++      if (store) {
++        if (in_bounds) test.expected[dword] = test.initial[lane];
++      } else {
++        const u32 word = test.initial[dword] >> ((host_offset + at) % 4u * 8u);
++        test.expected[lane] = !in_bounds ? 0u : bits == 32u ? word : word & ((1u << bits) - 1u);
++      }
++    }
++  }
++  const auto records = MakeStructuredStorageBufferData(stride, Records, false, BufferFormat(format));
++  const auto lanes   = MakeStructuredStorageBufferData(16, Records);
++  std::copy_n(records.begin(), 4, test.user_data.begin() + (store ? 48 : 0));
++  std::copy_n(lanes.begin(), 4, test.user_data.begin() + (store ? 0 : 48));
++  test.user_data[store ? 48 : 0] = 0x1000u + host_offset;
++  test.user_data[store ? 0 : 48] = 0x2000u;
++  test.has_user_data = true;
++  const std::pair<u32, u32> record_range {0u, host_offset + end};
++  const std::pair<u32, u32> lane_range {DataDwords * 4u, Records * 16u};
++  test.storage_buffer_ranges  = store ? std::vector {lane_range, record_range}
++                                      : std::vector {record_range, lane_range};
++  test.storage_buffer_offsets = store ? std::vector<u32> {0u, host_offset}
++                                      : std::vector<u32> {host_offset, 0u};
++  test.compute_info.thread_ids_num = 1;
++  test.compute_info.threads_num[0] = Records;
++  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
++  test.has_compute_info = true;
++  test.opcodes = {formatted ? (store ? fmt_store_op : fmt_load_op)[components]
++                            : (store ? raw_store_op : raw_load_op)[components],
++                  store ? O::BUFFER_LOAD_DWORD : O::BUFFER_STORE_DWORD, O::S_ENDPGM};
++  return test;
++}
++
++void RunBufferRecordAccess(VulkanHarness *vulkan) {
++  using F = Prospero::BufferFormat;
++  struct Element {
++    u32 components;
++    F   format;
++    bool stores;
++  };
++  constexpr Element elements[] = {
++      {2, F::kInvalid, true},          {3, F::kInvalid, true},
++      {4, F::kInvalid, true},          {3, F::k32_32_32UInt, true},
++      {4, F::k32_32_32_32UInt, true},  {4, F::k16_16_16_16UInt, false},
++      {4, F::k8_8_8_8UInt, false}};
++  u32 count = 0;
++  for (const auto &element : elements) {
++    for (const u32 stride : {0u, 4u, 8u, 12u, 16u, 20u, 24u, 28u, 32u, 40u, 48u}) {
++      for (const u32 offset : {0u, 4u, 8u, 12u, 16u}) {
++        for (const u32 host_offset : {0u, 4u, 8u}) {
++          for (const bool cut : {false, true}) {
++            RunCase(vulkan, BufferRecordAccess(false, element.components, element.format, stride,
++                                               offset, host_offset, cut));
++            count++;
++            // Records that overlap would race.
++            if (element.stores && stride >= element.components * 4u) {
++              RunCase(vulkan, BufferRecordAccess(true, element.components, element.format, stride,
++                                                 offset, host_offset, cut));
++              count++;
++            }
++          }
++        }
++      }
++    }
++  }
++  std::printf("[compute] buffer record accesses: %u cases ok\n", count);
++}
++
+ TestCase BufferLoadFormatXyzwRejectsPartialRecord() {
+   using O = ShaderOpcode;
+ 
+@@ -59034,6 +59166,22 @@ int main(int argc, char **argv) {
+     RunCase(&vulkan, ScalarBitfieldPack());
+     return 0;
+   }
++  // The single-shader cases alone, without the checks that run before them.
++  if (argc == 2 && std::strcmp(argv[1], "--cases-only") == 0) {
++    VulkanHarness vulkan;
++    for (const auto &test : MakeCases()) {
++      RunCase(&vulkan, test);
++    }
++    for (const auto &test : MakeGraphicsCases()) {
++      RunGraphicsCase(&vulkan, test);
++    }
++    return 0;
++  }
++  if (argc == 2 && std::strcmp(argv[1], "--buffer-records-only") == 0) {
++    VulkanHarness vulkan;
++    RunBufferRecordAccess(&vulkan);
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--buffer-snorm-store-only") == 0) {
+     VulkanHarness vulkan;
+     RunCase(&vulkan, BufferStoreFormatXyzwSnorm16CapturedSkinningVectors());
+@@ -60553,6 +60701,7 @@ int main(int argc, char **argv) {
+   for (const auto &test : graphics_tests) {
+     RunGraphicsCase(&vulkan, test);
+   }
++  RunBufferRecordAccess(&vulkan);
+   vulkan.CheckCpSeqGuestGpu();
+   BvhTests::RunAll(&vulkan);
+   vulkan.CheckGpuCommandLane();

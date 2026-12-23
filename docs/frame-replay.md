@@ -44,6 +44,8 @@ other GPU programs.
   commands, and waits for the command thread and the GPU after each burst. After the last frame it puts the changed
   bytes back and starts again. A changed page the recorder found write-protected is written like any other, unless the
   GPU holds newer bytes there: a page the game wrote and a draw then used is protected again too.
+- **Like a live game that the GPU limits.** `KYTY_REPLAY_OVERLAP=1` lets the GPU run one frame behind (Kyty 0039).
+  Without it each frame waits for its GPU work, so the replay adds up what a live frame overlaps.
 - **Looking at it.** `KYTY_REPLAY_STEP_MS=900` keeps each frame on screen and prints which one it is.
   `RENDERDOC_PASS=<n>` (`replay.sh`) writes a RenderDoc capture of pass n to `run-hybrid/_RenderDoc`. Check the
   picture of every new recording before using its numbers.

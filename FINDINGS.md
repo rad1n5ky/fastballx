@@ -25,6 +25,23 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Graphics shaders read each constant through a pointer with its own check
+Status: Open
+Found: 2026-12-23, SPIR-V census of the hot programs (`docs/frame-analysis.md`)
+Issue: with `KYTY_TABLE_BUFFERS=1` every `S_BUFFER_LOAD` word is a 32-bit load through a 64-bit pointer behind its own
+range check: 1,299 in the skin pixel shader `3e3a3b17`, 1,608 in the hair one `a0fbcda2`. NVIDIA reads uniform
+buffers for almost nothing. `KYTY_TABLE_BUFFERS=0` (constants as uniform buffers) takes a further 1.0-1.2 ms off a
+close-up frame (24.3 -> 23.3, 20.95 -> 19.85 ms) at the same replay CP time (~10.1 ms).
+Proposed fix: keep the table for records, put constant-only buffers on the constant path. Table mode saved over 1 ms of
+command-thread time in the menu and helped the wide shot, so measure both before switching anything.
+
+### Small draws that switch the pipeline cost twice as much GPU time
+Status: Open
+Found: 2026-12-23, GPU-op capture of rec-20261222-121106
+Issue: ~400 draws a frame (median ~75 triangles, few pixels) take ~5 µs each when the pipeline changes, ~2.5 µs when it
+stays: 1-2 ms a frame. Cause not known.
+Proposed fix: find the cause first (instruction cache, draining between pipelines, descriptor sets).
+
 ### Hidden hair costs as much as visible hair
 Status: Open
 Found: 2026-12-22, close-up recordings `rec-20261222-121106` (two batters) and `-121127` (one batter), draw counters of
@@ -422,6 +439,14 @@ The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.3
 command-thread time a frame.
 
 ## Dropped
+
+### Hair (and cloth) on the GPU's asynchronous compute queue
+Status: Dropped (2026-12-23)
+Issue: compute and draws run one after another on one queue; the game submits nothing to the compute queues.
+Proposed fix: submit the hair prologue (dispatch ahead) to the compute-only queue family, with semaphores.
+Result: built as a probe and measured, overlapped replays: 26.44/26.64/26.93 ms without, 27.16/27.13/27.92 ms with it,
+results equal. Both sides wait on memory, and each frame's first piece waits ~18 ms for skinning on the graphics queue.
+Cloth on that queue lost the device both times (cause unknown). Reverted.
 
 ### Crowd draws: skip the texture loops, or draw their depth first
 Status: Dropped (2026-12-22)

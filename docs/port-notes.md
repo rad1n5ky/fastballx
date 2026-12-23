@@ -2,6 +2,36 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – Shaders read and write whole records: close-ups -8 % a frame (Kyty 0038, 0039)
+
+Analysis of the whole frame and the ranked plan: `docs/frame-analysis.md`.
+
+**The cause.** Every guest load or store of two to four words became one 4-byte access per word, each with its own
+address, range check and branch (`LoadWideBuffer`, `StoreWideBuffer`). In the Nsight trace the hair simulation spent
+73 % of its time limited by L2.
+
+**The change.** `KYTY_WIDE_ACCESS=15` (on in `hybrid-env.cmd`; bits: 1 loads, 2 stores, 4 also 8-byte pieces, 8 also
+8- and 16-bit formats). `PrepareWideSpan` picks a shape from the stride and the instruction's offset: a 16-byte block,
+one or two 8-byte pairs, or a pair plus one word for 12-byte records. One check covers all of it; a misaligned or
+partly out-of-range record takes the old path. The buffers get 64- and 128-bit views of the same descriptors (typed
+pointers in table mode).
+
+| ms a frame, alternating replays | off | on |
+|---|---:|---:|
+| two batters, release build | 27.5 / 26.6 | 24.5 / 24.5 |
+| one batter, release build | 22.7 / 22.6 | 20.7 / 20.9 |
+
+**Checks.** New GPU test `shader_recompiler_compute_tests --buffer-records-only`: 3,480 cases of size, stride,
+instruction and host offset and buffer end, same bytes with the switch off and on; `--cases-only` (new; the full run
+stops early at the old `TextureMinLodAfterSamplerClamp` failure): 692 of 692 both ways. Picture: 18 stills of the replay
+differ from the old path's by 0.22-0.38 of 255 on average, the old path from itself between passes by 0.26-0.46.
+
+The first start recompiles every shader; the first pass of a recording took ~50 s once, then 1.6 s. Shader caches of
+test runs: `ASTROHYBRID_CACHE_TITLE_ID=PPSA9xxxx`, so the player's cache stays valid.
+
+`KYTY_REPLAY_OVERLAP=1` (0039) lets a replay's GPU run one frame behind, as in a live game that the GPU limits; without
+it a replay adds the CP's and the GPU's time.
+
 ## 2026-12-22 – The crowd behind the batter: no big gain; draw counters (Kyty 0037); Nsight's clock lock
 
 **Crowd.** The crowd draws of the close-ups (2.6 / 3.2 ms a frame) stay as they are: removing the shader's two texture

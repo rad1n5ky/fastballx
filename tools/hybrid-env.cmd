@@ -212,6 +212,13 @@ rem view, 5 alternating pairs: frame 27.9 -> 22.8 ms (median), 30.5 -> 25.0 (p95
 rem unchanged. Verify mode on the match and menu recordings: 34,745 pieces (20.4 GB) compared, no mismatch. A
 rem program is checked first and only goes ahead when its results are the same. 0 turns it off, 2 checks everything.
 if not defined KYTY_DISPATCH_AHEAD set "KYTY_DISPATCH_AHEAD=1"
+rem Whole records (FastballX, Kyty patch 0038): a shader's load or store of two to four words goes to memory as
+rem one or two accesses, where the translator used to make one per word, each with its own range check. Replays
+rem of two recorded close-ups, alternating: 26.5 to 24.3 ms and 22.7 to 21.0 ms a frame. Same bytes: 3,480 cases
+rem of size, stride, alignment and buffer end on the GPU. Bits: 1 loads, 2 stores, 4 in 8-byte pieces too, 8 the
+rem 8- and 16-bit formats too. Changes the shader cache key: the first start after switching recompiles every
+rem shader. Set KYTY_WIDE_ACCESS=0 to turn it off.
+if not defined KYTY_WIDE_ACCESS set "KYTY_WIDE_ACCESS=15"
 rem Lane-local compute (chenxiao07's KYTY_LANE_LOCAL, in Kyty; FastballX added LDS slots private to each lane to
 rem its proof): a wave64 program proven not to read other lanes runs one guest lane per host thread, any
 rem workgroup size. 63 of 89 compute programs to the menu (hybrid-run255). The substitution screen's light

@@ -1,0 +1,69 @@
+# Where a heavy frame goes, and which rework is worth building
+
+2026-12-23. The whole port, CPU and GPU, measured on the player's December 22 captures and on the two recorded
+close-ups (`rec-20261222-121106`, two batters; `-121127`, one batter). GPU detail comes from Nsight GPU Traces,
+which run at the 1410 MHz base clock: their milliseconds are ~1.4 x the game's, the shares hold.
+
+## How a frame flows
+
+1. The game (its own code, native) builds ~54 command submissions and hands them over in one burst.
+2. The command thread (CP) translates them in order: registers, programs, resources, one Vulkan command per draw or
+   dispatch. Helpers prepare draws ahead (draw-prep workers), read packets ahead (sequencer) and record (recorder).
+3. The GPU runs the result on one queue. With `KYTY_EOP_AHEAD` the game starts its next frame while the GPU still
+   works, so a frame lasts as long as the slowest of the three: game, CP or GPU.
+
+## The two walls
+
+| Scene | Frame | CP | GPU | Limit |
+|---|---:|---:|---:|---|
+| Close-ups, batter between pitches (cap-20261222-121137) | 19.3 ms | 8.4 busy, 10.9 idle | 17.6 | GPU |
+| Wide shots, many players (cap-20261222-012753, before the PGO retrain) | 26+ | 26 | 15.4 | CP |
+
+No single fix covers both. The console draws the same scenes in 16.7 ms at up to 4K, so on the GPU side resolution
+is not the reason: going from 4K to 1080p in December only cut heavy frames from 29.2 to 17.1 ms, which leaves ~13 ms
+that do not depend on it (geometry, compute, memory, synchronization).
+
+## GPU: what holds it up
+
+Share of the GPU's busy time by what limits it (two batters):
+
+| Limit | Share | Main users |
+|---|---:|---|
+| Shader arithmetic | 42 % | crowd, skin, hair shading |
+| L2 cache | 19.5 % | hair simulation (73 % of its time), table updates |
+| Nothing above 20 %: waiting | 18 % | cloth (24 dependent steps), ends of small jobs |
+| Geometry | 11 % | hair (three passes of ~5 M triangles), crowd |
+| Video memory | 7 % | |
+
+22 % of the busy time the shader cores hold fewer than 4 of 64 possible warps each.
+
+## The root cause found: shaders reached memory word by word
+
+The PS5's compiler emits "read this 16-byte record" as one instruction. The translator turned each one into up to
+four separate 4-byte accesses, each with its own address calculation, range check and branch. NVIDIA's caches serve
+requests, not bytes, and writes go through to L2 one by one. That is why memory-heavy shaders sat on L2 although they
+move little data.
+
+`KYTY_WIDE_ACCESS` (Kyty 0038) keeps records whole: one check, then one 16-byte access, 8-byte pairs, or a pair and a
+single word for 12-byte records. 94 % of the recordings' record accesses take such a shape; the others keep the old
+path. Frame: **26.6 -> 24.5 ms and 22.6 -> 20.8 ms** (release build, alternating replays). Hair simulation 7.4 -> 6.3,
+crowd draws 2.6 -> 2.1 ms.
+
+## Ranked: what is left
+
+| # | Rework | Measured ceiling | Helps | State |
+|---|---|---|---|---|
+| 1 | **Constants through the GPU's constant path.** Table mode reads each shader constant through a 64-bit pointer with its own check: 1,299 loads in the skin shader, 1,608 in the hair shader. On the PS5 a constant is read once per wave. | -1.1 to -1.2 ms GPU on top of 0038 (`KYTY_TABLE_BUFFERS=0` stands in for it) | close-ups | measured; table mode saves command-thread time in draw-heavy scenes, so the fix must keep that |
+| 2 | **Commits on several threads behind the CP** (`parallel-commit.md`, step 3.3) | model 24.5 -> ~15 ms; ~1.5-2 ms realistic with what was built so far | wide shots | groundwork built; the synchronous versions were slower |
+| 3 | **Cost of switching pipelines on small draws:** ~400 draws a frame of ~75 triangles cost ~5 µs each, half that when the pipeline stays | ~1-2 ms | all | cause not known |
+| 4 | **Cloth's 24 dependent steps** | ~2.8-3.5 ms if hidden behind other work | close-ups | the compute-queue version lost the device; needs input tracking first |
+| 5 | **Hazard index of the dispatch groups** (FINDINGS) | ~1.3 ms CP | wide shots | open |
+| 6 | **Hidden hair** (FINDINGS) | 0.6-1.0 ms | close-ups | open |
+
+## Measured and not worth building
+
+- **Hair on the asynchronous compute queue:** correct results, 18 of 115 ms of true overlap, and 0.5-1.0 ms *slower*
+  (26.4-26.9 -> 27.1-27.9 ms). Hair waits on memory and so do the shadow draws it overlaps with; and each frame's
+  first piece waits for the skinning on the graphics queue.
+- Crowd depth pass, one hair build per frame, a GPU mirror for read bindings, plans for repeated draw groups, more
+  draw-prep workers or shorter spins: see FINDINGS "Dropped" and `command-processor-rework.md`.

@@ -1,0 +1,95 @@
+diff --git a/src/graphics/guest_gpu/frameReplay.cpp b/src/graphics/guest_gpu/frameReplay.cpp
+index 1731ed3c..01cf910b 100644
+--- a/src/graphics/guest_gpu/frameReplay.cpp
++++ b/src/graphics/guest_gpu/frameReplay.cpp
+@@ -1129,6 +1129,8 @@ int Play(GuestGpu& gpu, const char* directory) {
+ 	const auto renderdoc_pass = EnvNumber("KYTY_REPLAY_RENDERDOC_PASS", -1);
+ 	// KYTY_REPLAY_STEP_MS=<ms>: each frame stays on screen that long, with a line saying which it is.
+ 	const auto       step_ms         = static_cast<uint32_t>(EnvNumber("KYTY_REPLAY_STEP_MS", 0));
++	// KYTY_REPLAY_OVERLAP=1: the GPU may be one frame behind, as in a live game whose GPU is the limit.
++	const bool       overlapped      = EnvNumber("KYTY_REPLAY_OVERLAP", 0) != 0;
+ 	uint64_t         total_gpu_owned = 0, total_by_guest = 0;
+ 	std::vector<Run> runs;
+ 	for (;; loop++) {
+@@ -1142,9 +1144,12 @@ int Play(GuestGpu& gpu, const char* directory) {
+ 		uint64_t   cp_ns = 0, tail_ns = 0, write_ns = 0, burst_ns = 0;
+ 		ApplyStats stats;
+ 		// The command processor's time for a burst: from its first submission until nothing is left.
+-		const auto settle = [&](uint32_t timeout_us) {
+-			uint64_t idle_ns = 0;
+-			if (!gpu.ReplayWaitIdle(timeout_us, &idle_ns)) {
++		const auto settle = [&](uint32_t timeout_us, bool frame_end = false) {
++			uint64_t   idle_ns = 0;
++			const auto mode    = !overlapped ? GuestGpu::ReplayOverlap::None
++			                     : frame_end ? GuestGpu::ReplayOverlap::Frame
++			                                 : GuestGpu::ReplayOverlap::Burst;
++			if (!gpu.ReplayWaitIdle(timeout_us, &idle_ns, mode)) {
+ 				timeouts++;
+ 			}
+ 			if (burst_ns != 0) {
+@@ -1200,7 +1205,7 @@ int Play(GuestGpu& gpu, const char* directory) {
+ 					break;
+ 				}
+ 				case EventKind::FrameEnd:
+-					settle(2'000'000);
++					settle(2'000'000, true);
+ 					gpu.Done();
+ 					if (csv != nullptr) {
+ 						std::fprintf(csv, "%u,%u,%.3f,%.1f,%.1f,%.1f,%" PRIu64 ",%u,%u\n", loop, frame,
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 3dca4509..903d979f 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -1630,7 +1630,7 @@ void GuestGpu::WaitForIdle() {
+ 	}
+ }
+ 
+-bool GuestGpu::ReplayWaitIdle(uint32_t timeout_us, uint64_t* cp_idle_ns) {
++bool GuestGpu::ReplayWaitIdle(uint32_t timeout_us, uint64_t* cp_idle_ns, ReplayOverlap overlap) {
+ 	EXIT_IF(IsGpuThread());
+ 	bool       idle     = false;
+ 	const auto deadline = CpNowNs() + static_cast<uint64_t>(timeout_us) * 1000u;
+@@ -1647,8 +1647,17 @@ bool GuestGpu::ReplayWaitIdle(uint32_t timeout_us, uint64_t* cp_idle_ns) {
+ 	if (cp_idle_ns != nullptr) {
+ 		*cp_idle_ns = CpNowNs();
+ 	}
+-	SendCommandSync([this] {
++	SendCommandSync([this, overlap] {
+ 		if (auto& scheduler = m_renderer.GetCommandScheduler(); scheduler.Active()) { // else no work ran yet
++			if (overlap != ReplayOverlap::None) {
++				// What the CPU wrote so far is copied; the GPU is at most one frame behind.
++				const auto tick = scheduler.FlushObservable();
++				scheduler.WaitRecorded(tick, true);
++				if (overlap == ReplayOverlap::Frame) {
++					scheduler.Wait(std::exchange(m_replay_frame_tick, tick));
++				}
++				return;
++			}
+ 			scheduler.Finish();
+ 			scheduler.DrainPriorityOperations();
+ 		}
+diff --git a/src/graphics/guest_gpu/graphicsRun.h b/src/graphics/guest_gpu/graphicsRun.h
+index 22166cdf..24780488 100644
+--- a/src/graphics/guest_gpu/graphicsRun.h
++++ b/src/graphics/guest_gpu/graphicsRun.h
+@@ -50,7 +50,11 @@ public:
+ 	// timeout_us 0: no limit. False on timeout (a queue waits for something the guest still has to
+ 	// write); the GPU has then finished the work recorded so far. cp_idle_ns: when the command
+ 	// processor had nothing left (steady clock).
+-	bool ReplayWaitIdle(uint32_t timeout_us, uint64_t* cp_idle_ns = nullptr);
++	// overlap (KYTY_REPLAY_OVERLAP=1): not the GPU's end, only that everything is recorded; Frame, the
++	// end of a frame: also the GPU's end of the frame before, as with a live game one frame ahead.
++	enum class ReplayOverlap { None, Burst, Frame };
++	bool ReplayWaitIdle(uint32_t timeout_us, uint64_t* cp_idle_ns = nullptr,
++	                    ReplayOverlap overlap = ReplayOverlap::None);
+ 	// The images only the GPU holds, written back to guest memory (TextureCache::PublishGpuImages);
+ 	// one line on stdout.
+ 	void ReplayPublishImages();
+@@ -191,6 +195,7 @@ private:
+ 	Common::CondVar                                m_done_progress;
+ 	uint32_t                                       m_next_queue        = 0;
+ 	uint32_t                                       m_submission_count  = 0;
++	uint64_t                                       m_replay_frame_tick = 0; // ReplayWaitIdle
+ 	bool                                           m_processing        = false;
+ 	bool                                           m_graphics_done     = true;
+ 	bool                                           m_accepting         = true;
