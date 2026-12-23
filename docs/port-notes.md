@@ -2,6 +2,39 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – Hidden overheads out of the command thread: wide shot 15.5 -> 14.0 ms, frame -1.3 ms (Kyty 0040)
+
+**The cause.** A census of the command thread's samples in the wide shot (`rec-20261223-025058`, build with line info)
+by what the code does, not by function, found about a tenth of it in bookkeeping: the `std::map` of GPU-write times
+(4-5 %; ~2,800 written ranges a frame, most of them a new tree node), "is a commit worker running?" checks through
+thread-local storage (2.3 %), memory allocation (1.9 %), reading the clock for 10-second report lines (1.6 %).
+
+**The change.**
+- `KYTY_GPU_WRITE_LOG=1`: write times in flat arrays (`rangeMaxMap.h`; ticks only grow, so the last writer of a byte is
+  the highest tick over it).
+- `KYTY_DISPATCH_GROUP_INDEX=bucket`: the dispatch groups' memory index in 64 KiB buckets. It was built on December 15
+  (Kyty 0013, menu runs 656-660) and never documented nor switched on: the menu showed nothing, the wide shot does.
+- Always: one plain flag in front of the commit-worker checks, report clocks read every 256-1,024 calls, a dispatch
+  group's written ranges and an image's single barrier without allocations.
+
+| ms a frame, wide shot, 5 alternating rounds (`work/scratch/ov-w`) | command thread | frame |
+|---|---:|---:|
+| before | 15.17-15.85 | 19.35 |
+| always-on part | 14.92-15.29 | 18.95 |
+| + bucket index | 14.18-14.58 | 18.23 |
+| + flat write times | 14.00-14.41 | 18.06 |
+
+Two batters (GPU-limited, 3 rounds): command thread 11.96 / 11.62 / 12.12 -> 11.38 / 11.14 / 11.54 ms, frame 27.7 ->
+27.45 ms. Menu smoke run: 60.0 fps, game frame p99 18.5 ms, no errors.
+
+**Checks.** Verify mode of both, two replays: 28 million index queries and 1.2 million write-time reads, 0 mismatches.
+`memory_tracker_tests` (random model of the write times, narrow and wide), `dispatch_hold_tests`,
+`dispatch_ahead_tests`, `cp_recorder_tests` pass.
+
+Tried with it and left off, wide shot command thread against 14.6-14.9 ms: `KYTY_RENDER_LOCK_ASYMMETRIC=1` 13.8-14.7
+against 14.0-14.4 (noise), dispatch plans 14.5-14.9, a larger read memo and texel written memo 14.5-14.6 (noise), all worker
+probes 15.2-15.4 (slower).
+
 ## 2026-12-23 – Speed profile retrained with the wide shot: command thread 16.2 -> 15.5 ms there
 
 `tools/train_kyty_pgo.sh`, trained on the two close-ups, the wide shot (`rec-20261223-025058`) and one start to the

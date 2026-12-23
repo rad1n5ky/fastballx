@@ -288,30 +288,6 @@ the same: side copies wait only for the producing recording (`ReadMemory`, Astro
 the waited tick holds only the writer. Nothing to gain for us. The player also still saw big stutters between pitches
 in their build. What is left for us is the writer's own GPU time (above).
 
-### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP (menu)
-Status: Open
-Found: 2026-12-09, CP sampler on the census DLL, menu, tables on (hybrid-run527, `cp_profile.py --inline`)
-Issue: `AppendDispatchGroup` is 6.4 % of the CP, 45 % of it in `GroupMemoryIndex::Note`/`Last` (`RangeMaxMap`:
-insertion sorts, `partition_point`, merges per job) = 2.9 % of the CP. The GPU-write tick map (`WriteTickMap`, a
-`std::map` keyed by address) is searched by `ObtainWrittenEpoch` (`ApplyWrittenEpochHit` -> `Assign`, node
-extract/insert), `SynchronizeBuffer` and group flushes: ~1.5-2 % of the CP in tree walks alone. The wide shot has
-~3x the menu's dispatches (6,239 a frame), so likely 2-3 ms a frame there.
-Proposed fix: a page- or bucket-indexed hazard index for the open group (jobs note ranges into fixed buckets, a
-lookup reads one bucket) instead of sorted range maps rebuilt per job; a flat, page-indexed tick table (or a small
-sorted vector with a last-hit cursor) instead of the `std::map` in `WriteTickMap`.
-Expected gain: ~0.8-1 ms a frame of CP in the menu, more in the wide shot.
-Measured 2026-12-11 (wide shots, `tools/cp_frame_breakdown.py` on cp-frames.csv): `disp.other`, a dispatch op's
-time outside the named phases, is 6.5 ms a frame median in cap-20261210-130914 (754 frames) and 6.6 ms in
-cap-20261211-162911, two thirds of the dispatch time. With grouping and batching on it holds the whole op of every
-grouped or batched dispatch (~1 µs each, ~6,200 a frame), the group flushes and the CP's packet handling, so the
-hazard index is only part of it. Split with `KYTY_DISPATCH_GROUP_STATS=1` (player's wide shot, 2026-12-11 23:49,
-`work/scratch/wide-groupstats-20261211`), per CP frame: group append 2.00 ms (1.1 µs a call), of it memory index
-note 0.69 ms and query 0.36 ms, write proofs 0.24 ms; group flush 1.42 ms (341 groups, 4.2 µs each, 56 % with
-one job); hazard 0.13 ms; the rest (~1.8 ms) the morph batch path and dispatch-op handling. So the index this entry
-proposes to replace costs ~1.05 ms a frame in the wide shot. (`KYTY_CP_REPEAT_TRACE` turns off the sequencer and
-with it grouping: never combine it with this measurement.) See `docs/command-processor-rework.md`, "Execution
-plans for repeated draw groups".
-
 ### Compute chains with an image stay ungrouped (~1.5 ms of CP a frame in the wide shot)
 Status: Open
 Found: 2026-12-09, menu `KYTY_DISPATCH_PROGRAM_STATS` (hybrid-run451) and wide-shot GPU ops (cap-20261209-162021)
@@ -385,6 +361,16 @@ re-preparation on a worker could replace the CP's.
 Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-prep work).
 
 ## Fixed
+
+### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP
+Status: Fixed (2026-12-23, Kyty 0040 and `KYTY_DISPATCH_GROUP_INDEX=bucket`, `KYTY_GPU_WRITE_LOG=1`; port notes)
+Found: 2026-12-09, CP sampler, menu (hybrid-run527)
+Issue: every grouped dispatch searched and re-sorted range lists (`RangeMaxMap`, ~1.05 ms a frame in the wide shot,
+`KYTY_DISPATCH_GROUP_STATS=1`), and every buffer the GPU writes made or moved a `std::map` node (`WriteTickMap`, 4-5 %
+of the CP there).
+Result: the 64 KiB bucket index built on December 15 but never switched on, and flat arrays for the write times. With
+smaller overheads removed too, wide-shot replay: CP 15.5 -> 14.0 ms, frame 19.35 -> 18.06 ms.
+Note: `KYTY_CP_REPEAT_TRACE` turns off the sequencer and with it grouping: never combine it with these measurements.
 
 ### Graphics shaders read each constant through a pointer with its own check
 Status: Fixed (2026-12-23, `KYTY_TABLE_BUFFERS=0` in `tools/hybrid-env.cmd`; port notes)

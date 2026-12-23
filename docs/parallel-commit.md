@@ -649,6 +649,11 @@ Evidence:
   a frame, about 0.04 ms less with the log; CP wall 16.74-16.94 / 16.92-17.08 ms. A small gain, as expected from
   9 % repeats: the batching itself saves little, because the folded ranges still take one map update each.
 
+**Replaced 2026-12-23 (Kyty 0040), now on in `hybrid-env.cmd`:** the log no longer feeds the `std::map`. Ticks only
+grow, so a byte's last writer is the highest tick noted over it, whatever the order of the notes: the ranges go to a
+256-entry buffer that is merged into one sorted array (`RangeMaxMap`, `rangeMaxMap.h`, shared with the dispatch
+groups), and a read or a prune needs no batch to be assigned first. Port notes 2026-12-23.
+
 What this leaves for 5b's next slice: the log is the hand-off, but a worker that commits a written binding still
 needs the binding's buffer and a certificate that its synchronization would do nothing. The written-epoch memo
 holds exactly that (signature, structure epoch, removal stamp; `ObtainWrittenEpoch`), but only the CP reads it

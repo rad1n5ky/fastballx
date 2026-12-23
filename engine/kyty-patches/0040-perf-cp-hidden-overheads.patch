@@ -1,0 +1,1023 @@
+diff --git a/src/graphics/host_gpu/rangeMaxMap.h b/src/graphics/host_gpu/rangeMaxMap.h
+new file mode 100644
+index 00000000..5234ab73
+--- /dev/null
++++ b/src/graphics/host_gpu/rangeMaxMap.h
+@@ -0,0 +1,226 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RANGEMAXMAP_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RANGEMAXMAP_H_
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++namespace Libs::Graphics {
++
++// Guest ranges, each with the highest value noted over it (None: none). Notes go to a small unsorted
++// buffer that queries scan; a full buffer is merged into a sorted array of disjoint pieces in one
++// linear sweep. A note costs a store and a share of that sweep: a std::map took ~175 ns a note (most
++// notes are fresh ranges, so most made a tree node). The buffer holds MinRecent notes, more (up to
++// MaxRecent) with many pieces: a query scans it, a merge copies the pieces.
++// Users: the memory index of the pending dispatch groups (value: group level) and the GPU-write ticks
++// (writeTickMap.h; value: recording tick).
++template <typename T, T None, size_t MinRecent, size_t MaxRecent>
++class RangeMaxMap {
++public:
++	void Clear() {
++		m_pieces.clear();
++		m_recent = 0;
++		m_floor  = None;
++	}
++	// Pieces and notes held (a merge joins them: an upper bound of the pieces it leaves).
++	[[nodiscard]] size_t Ranges() const { return m_pieces.size() + m_recent; }
++	[[nodiscard]] size_t Pieces() const { return m_pieces.size(); }
++	[[nodiscard]] size_t Recent() const { return m_recent; }
++
++	// Values below `floor` no longer matter to the caller: the next merge drops them.
++	void SetFloor(T floor) { m_floor = std::max(m_floor, floor); }
++
++	// Drops everything noted with a value up to `value`, now.
++	void DropUpTo(T value) {
++		std::erase_if(m_pieces, [value](const Piece& piece) { return piece.value <= value; });
++		uint32_t kept = 0;
++		for (uint32_t i = 0; i < m_recent; i++) {
++			if (m_value[i] > value) {
++				m_low[kept]   = m_low[i];
++				m_high[kept]  = m_high[i];
++				m_value[kept] = m_value[i];
++				kept++;
++			}
++		}
++		m_recent = kept;
++	}
++
++	// Diagnostic counts: notes, repeats, merges, pieces after merges.
++	uint64_t notes = 0, repeats = 0, merges = 0, merged = 0;
++
++	// max(value) over [address, end).
++	void Note(uint64_t address, uint64_t end, T value) {
++		notes++;
++		// Repeats are common (a job's bindings of one buffer, the next job of a program reading the
++		// same table): an exact repeat of a recent note only raises its value.
++		for (uint32_t i = m_recent, seen = 0; i-- > 0 && seen < RepeatWindow; seen++) {
++			if (m_low[i] == address && m_high[i] == end) {
++				m_value[i] = std::max(m_value[i], value);
++				repeats++;
++				return;
++			}
++		}
++		if (m_recent == std::clamp<size_t>(m_pieces.size() / 8, MinRecent, MaxRecent)) {
++			Merge();
++		}
++		m_low[m_recent]   = address;
++		m_high[m_recent]  = end;
++		m_value[m_recent] = value;
++		m_recent++;
++	}
++
++	// The highest value noted over any part of [address, end); None if none.
++	[[nodiscard]] T Last(uint64_t address, uint64_t end) const {
++		T best = None;
++		for (uint32_t i = 0; i < m_recent; i++) {
++			const bool meets = m_low[i] < end && m_high[i] > address;
++			best             = std::max(best, meets ? m_value[i] : None);
++		}
++		// Disjoint and sorted: ends are sorted too.
++		auto it = std::partition_point(m_pieces.begin(), m_pieces.end(),
++		                               [address](const Piece& p) { return p.end <= address; });
++		for (; it != m_pieces.end() && it->begin < end; ++it) {
++			best = std::max(best, it->value);
++		}
++		return best;
++	}
++
++	// Every note into the sorted pieces (one piece per maximal run of an equal value).
++	void Merge() {
++		if (m_recent == 0) {
++			return;
++		}
++		merges++;
++		// The buffer as disjoint pieces: its boundaries in order, with a max-heap (by value) of the
++		// notes that cover each stretch; a note leaves the heap once it reaches the top past its end.
++		m_order.resize(m_recent);
++		m_points.clear();
++		for (uint32_t i = 0; i < m_recent; i++) {
++			m_order[i] = i;
++			m_points.push_back(m_low[i]);
++			m_points.push_back(m_high[i]);
++		}
++		std::ranges::sort(m_order, [this](uint32_t x, uint32_t y) { return m_low[x] < m_low[y]; });
++		std::ranges::sort(m_points);
++		m_points.erase(std::unique(m_points.begin(), m_points.end()), m_points.end());
++		m_heap.clear();
++		m_fresh.clear();
++		m_out.clear();
++		size_t next = 0;
++		for (size_t p = 0; p + 1 < m_points.size(); p++) {
++			const auto x = m_points[p];
++			while (next < m_recent && m_low[m_order[next]] <= x) {
++				const auto i = m_order[next++];
++				m_heap.emplace_back(m_value[i], m_high[i]);
++				std::ranges::push_heap(m_heap);
++			}
++			while (!m_heap.empty() && m_heap.front().second <= x) {
++				std::ranges::pop_heap(m_heap);
++				m_heap.pop_back();
++			}
++			if (!m_heap.empty()) {
++				Emit(x, m_points[p + 1], m_heap.front().first);
++			}
++		}
++		m_fresh.swap(m_out);
++		m_out.clear();
++		// The two disjoint sorted lists into one, max where they overlap.
++		size_t i = 0;
++		size_t j = 0;
++		Piece  a {};
++		Piece  b {};
++		bool   has_a = i < m_pieces.size();
++		bool   has_b = j < m_fresh.size();
++		if (has_a) {
++			a = m_pieces[i];
++		}
++		if (has_b) {
++			b = m_fresh[j];
++		}
++		const auto next_a = [&] {
++			has_a = ++i < m_pieces.size();
++			if (has_a) {
++				a = m_pieces[i];
++			}
++		};
++		const auto next_b = [&] {
++			has_b = ++j < m_fresh.size();
++			if (has_b) {
++				b = m_fresh[j];
++			}
++		};
++		while (has_a || has_b) {
++			if (!has_b || (has_a && a.end <= b.begin)) {
++				Emit(a.begin, a.end, a.value);
++				next_a();
++				continue;
++			}
++			if (!has_a || b.end <= a.begin) {
++				Emit(b.begin, b.end, b.value);
++				next_b();
++				continue;
++			}
++			// They overlap: the part before the later start, then the common part.
++			if (a.begin < b.begin) {
++				Emit(a.begin, b.begin, a.value);
++				a.begin = b.begin;
++			} else if (b.begin < a.begin) {
++				Emit(b.begin, a.begin, b.value);
++				b.begin = a.begin;
++			}
++			const auto stop = std::min(a.end, b.end);
++			Emit(a.begin, stop, std::max(a.value, b.value));
++			a.begin = stop;
++			b.begin = stop;
++			if (a.begin == a.end) {
++				next_a();
++			}
++			if (b.begin == b.end) {
++				next_b();
++			}
++		}
++		m_pieces.swap(m_out);
++		m_recent = 0;
++		merged += m_pieces.size();
++	}
++
++private:
++	static constexpr uint32_t RepeatWindow = 16;
++
++	struct Piece {
++		uint64_t begin = 0;
++		uint64_t end   = 0;
++		T        value = None;
++	};
++
++	void Emit(uint64_t begin, uint64_t end, T value) {
++		if (value < m_floor || begin >= end) {
++			return;
++		}
++		if (!m_out.empty() && m_out.back().end == begin && m_out.back().value == value) {
++			m_out.back().end = end;
++		} else {
++			m_out.push_back({begin, end, value});
++		}
++	}
++
++	std::array<uint64_t, MaxRecent> m_low {};
++	std::array<uint64_t, MaxRecent> m_high {};
++	std::array<T, MaxRecent>        m_value {};
++	uint32_t                        m_recent = 0;
++	T                               m_floor  = None;
++	std::vector<Piece>              m_pieces;
++	// Merge scratch.
++	std::vector<uint32_t>               m_order;
++	std::vector<uint64_t>               m_points;
++	std::vector<std::pair<T, uint64_t>> m_heap;
++	std::vector<Piece>                  m_fresh;
++	std::vector<Piece>                  m_out;
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RANGEMAXMAP_H_
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 9d16f207..68b3770c 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -3504,7 +3504,7 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
+ 		return;
+ 	}
+ 	m_write_ticks.Note(vaddr, size, m_scheduler.CurrentTick());
+-	if (m_write_ticks.Mode() != 0 && (m_write_ticks.GetTotals().notes & 0xfffu) == 0) {
++	if (m_write_ticks.Mode() != 0 && (m_write_ticks.Notes() & 0xfffu) == 0) {
+ 		PrintWriteLogSummary();
+ 	}
+ 	ReadFaultDiag::NoteGpuWrite(vaddr, size, m_scheduler.CurrentTick(),
+@@ -3526,13 +3526,13 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
+ 			            reinterpret_cast<uint64_t>(__builtin_return_address(0)), begin, bytes);
+ 		}
+ 	}
+-	// The map's size with the log's pending ranges counted as entries (without assigning them).
++	// The entries, with the log's ranges not merged yet counted one by one.
+ 	if (m_write_ticks.MapSize() + m_write_ticks.Pending() >= m_write_tick_prune_size) {
+ 		// Completed writers need no entry: their ranges read back as the prune floor.
+ 		const auto completed = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+ 		m_write_ticks.Prune(completed);
+ 		m_write_tick_floor      = std::max(m_write_tick_floor, completed);
+-		m_write_tick_prune_size = std::max<size_t>(1024, m_write_ticks.Size() * 2);
++		m_write_tick_prune_size = std::max<size_t>(1024, (m_write_ticks.MapSize() + m_write_ticks.Pending()) * 2);
+ 	}
+ 	if (m_eager_enabled && !m_eager.Empty() && m_eager.NoteWrite(vaddr, size) &&
+ 	    m_eager_flush_budget != 0) {
+@@ -5398,12 +5398,12 @@ void BufferCache::PrintWriteLogSummary() {
+ 	if (now - m_write_log_printed_ns < 10'000'000'000LL) {
+ 		return;
+ 	}
+-	const auto& t     = m_write_ticks.GetTotals();
++	const auto  t     = m_write_ticks.GetTotals();
+ 	const auto& p     = m_write_log_printed;
+ 	const auto  notes = t.notes - p.notes;
+ 	const auto  folds = t.folds - p.folds;
+ 	std::printf("GpuWriteLog 10s: %llu marks, %llu exact repeats in their recording (%.1f%%), %llu "
+-	            "assigned in %llu batches (%.1f a batch), map %zu entries | verify %llu checks, %llu "
++	            "entries after %llu merges (%.1f each), now %zu entries | verify %llu checks, %llu "
+ 	            "mismatches\n",
+ 	            static_cast<unsigned long long>(notes),
+ 	            static_cast<unsigned long long>(t.repeats - p.repeats),
+diff --git a/src/graphics/host_gpu/renderer/dispatchBatch.cpp b/src/graphics/host_gpu/renderer/dispatchBatch.cpp
+index 2eb09c01..993d5a9c 100644
+--- a/src/graphics/host_gpu/renderer/dispatchBatch.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchBatch.cpp
+@@ -131,6 +131,7 @@ struct Totals {
+ 	std::atomic<uint64_t> verify_checked {0};
+ 	std::atomic<uint64_t> verify_mismatches {0};
+ 	int64_t last_print_ns = 0;
++	uint32_t print_calls  = 0;
+ };
+ 
+ Totals g_totals; // GPU thread, except the verify counters (completion runner)
+@@ -142,7 +143,11 @@ int64_t NowNs() {
+ }
+ 
+ void PrintTotals() {
+-	auto&      t   = g_totals;
++	auto& t = g_totals;
++	// Called for every job: the clock is read once every 1,024.
++	if ((t.print_calls++ & 1023u) != 0) {
++		return;
++	}
+ 	const auto now = NowNs();
+ 	if (t.last_print_ns == 0) {
+ 		t.last_print_ns = now;
+@@ -576,7 +581,8 @@ void RenderExecutor::FlushDispatchBatchLocked(CommandBuffer& buffer) {
+ 		return bound[WindowBinding[w]].dword +
+ 		       static_cast<uint32_t>((job.address[w] - batch.low[w]) / 4u);
+ 	};
+-	std::vector<uint32_t> table;
++	static std::vector<uint32_t> table; // GPU thread; kept for its memory
++	table.clear();
+ 	table.reserve(batch.jobs.size() * 12u);
+ 	for (const auto& job: batch.jobs) {
+ 		table.insert(table.end(),
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.cpp b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+index 808d26ca..14d8b945 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+@@ -4,6 +4,7 @@
+ #include "common/assert.h"
+ #include "common/liveSwitch.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/rangeMaxMap.h"
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/host_gpu/coherenceLog.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+@@ -161,6 +162,7 @@ struct Totals {
+ 	std::mutex                                       verify_mutex;
+ 	std::map<uint64_t, std::array<uint64_t, 2>> verify_by_shader;
+ 	int64_t last_print_ns = 0;
++	uint32_t print_calls  = 0;
+ };
+ 
+ Totals g_totals; // GPU thread, except the verify counters (completion runner)
+@@ -360,7 +362,11 @@ void PrintImagePrograms() {
+ 
+ // Returns true when it printed the summary.
+ bool PrintTotals() {
+-	auto&      t   = g_totals;
++	auto& t = g_totals;
++	// Called for every job: the clock is read once every 256.
++	if ((t.print_calls++ & 255u) != 0) {
++		return false;
++	}
+ 	const auto now = NowNs();
+ 	if (t.last_print_ns == 0) {
+ 		t.last_print_ns = now;
+@@ -509,194 +515,9 @@ void MergeRanges(std::vector<GuestRange>& ranges) {
+ 	ranges.resize(out);
+ }
+ 
+-// Guest ranges, each with the highest group index noted over it (-1: none). Notes go to a small
+-// unsorted buffer that queries scan; a full buffer is merged into a sorted array of disjoint pieces
+-// in one linear sweep (pieces of groups below the floor, already recorded, are dropped there). A
+-// note costs a store and a share of that sweep: a std::map took ~175 ns a note (most notes are fresh
+-// ranges, so most made a tree node), ~1.4 us of every grouped job.
+-class RangeMaxMap {
+-public:
+-	void Clear() {
+-		m_pieces.clear();
+-		m_recent = 0;
+-		m_floor  = -1;
+-	}
+-	[[nodiscard]] size_t Ranges() const { return m_pieces.size() + m_recent; }
+-
+-	// Groups below `floor` are recorded: their pieces may be dropped (queries ignore them anyway).
+-	void SetFloor(int32_t floor) { m_floor = std::max(m_floor, floor); }
+-
+-	// Diagnostic counts (KYTY_DISPATCH_GROUP_STATS summary): notes, repeats, merges, pieces after merges.
+-	uint64_t notes = 0, repeats = 0, merges = 0, merged = 0;
+-
+-	// max(group) over [address, end).
+-	void Note(uint64_t address, uint64_t end, int32_t group) {
+-		notes++;
+-		// Repeats are common (a job's bindings of one buffer, the next job of a program reading the
+-		// same table): an exact repeat of a recent note only raises its group.
+-		for (uint32_t i = m_recent, seen = 0; i-- > 0 && seen < RepeatWindow; seen++) {
+-			if (m_low[i] == address && m_high[i] == end) {
+-				m_group[i] = std::max(m_group[i], group);
+-				repeats++;
+-				return;
+-			}
+-		}
+-		// The buffer grows with the pieces (a query scans it, a merge copies them all).
+-		if (m_recent == std::clamp<size_t>(m_pieces.size() / 8, MinRecent, MaxRecent)) {
+-			Merge();
+-		}
+-		m_low[m_recent]   = address;
+-		m_high[m_recent]  = end;
+-		m_group[m_recent] = group;
+-		m_recent++;
+-	}
+-
+-	// The highest group noted over any part of [address, end); -1 if none.
+-	[[nodiscard]] int32_t Last(uint64_t address, uint64_t end) const {
+-		int32_t best = -1;
+-		for (uint32_t i = 0; i < m_recent; i++) {
+-			const bool meets = m_low[i] < end && m_high[i] > address;
+-			best             = std::max(best, meets ? m_group[i] : -1);
+-		}
+-		// Disjoint and sorted: ends are sorted too.
+-		auto it = std::partition_point(m_pieces.begin(), m_pieces.end(),
+-		                               [address](const Piece& p) { return p.end <= address; });
+-		for (; it != m_pieces.end() && it->begin < end; ++it) {
+-			best = std::max(best, it->group);
+-		}
+-		return best;
+-	}
+-
+-private:
+-	static constexpr size_t   MinRecent    = 64;
+-	static constexpr size_t   MaxRecent    = 256;
+-	static constexpr uint32_t RepeatWindow = 16;
+-
+-	struct Piece {
+-		uint64_t begin = 0;
+-		uint64_t end   = 0;
+-		int32_t  group = -1;
+-	};
+-
+-	void Emit(uint64_t begin, uint64_t end, int32_t group) {
+-		if (group < m_floor || begin >= end) {
+-			return;
+-		}
+-		if (!m_out.empty() && m_out.back().end == begin && m_out.back().group == group) {
+-			m_out.back().end = end;
+-		} else {
+-			m_out.push_back({begin, end, group});
+-		}
+-	}
+-
+-	void Merge() {
+-		merges++;
+-		// The buffer as disjoint pieces: its boundaries in order, with a max-heap (by group) of the
+-		// notes that cover each stretch; a note leaves the heap once it reaches the top past its end.
+-		m_order.resize(m_recent);
+-		m_points.clear();
+-		for (uint32_t i = 0; i < m_recent; i++) {
+-			m_order[i] = i;
+-			m_points.push_back(m_low[i]);
+-			m_points.push_back(m_high[i]);
+-		}
+-		std::ranges::sort(m_order, [this](uint32_t x, uint32_t y) { return m_low[x] < m_low[y]; });
+-		std::ranges::sort(m_points);
+-		m_points.erase(std::unique(m_points.begin(), m_points.end()), m_points.end());
+-		m_heap.clear();
+-		m_fresh.clear();
+-		m_out.clear();
+-		size_t next = 0;
+-		for (size_t p = 0; p + 1 < m_points.size(); p++) {
+-			const auto x = m_points[p];
+-			while (next < m_recent && m_low[m_order[next]] <= x) {
+-				const auto i = m_order[next++];
+-				m_heap.emplace_back(m_group[i], m_high[i]);
+-				std::ranges::push_heap(m_heap);
+-			}
+-			while (!m_heap.empty() && m_heap.front().second <= x) {
+-				std::ranges::pop_heap(m_heap);
+-				m_heap.pop_back();
+-			}
+-			if (!m_heap.empty()) {
+-				Emit(x, m_points[p + 1], m_heap.front().first);
+-			}
+-		}
+-		m_fresh.swap(m_out);
+-		m_out.clear();
+-		// The two disjoint sorted lists into one, max where they overlap.
+-		size_t i = 0;
+-		size_t j = 0;
+-		Piece  a {};
+-		Piece  b {};
+-		bool   has_a = i < m_pieces.size();
+-		bool   has_b = j < m_fresh.size();
+-		if (has_a) {
+-			a = m_pieces[i];
+-		}
+-		if (has_b) {
+-			b = m_fresh[j];
+-		}
+-		const auto next_a = [&] {
+-			has_a = ++i < m_pieces.size();
+-			if (has_a) {
+-				a = m_pieces[i];
+-			}
+-		};
+-		const auto next_b = [&] {
+-			has_b = ++j < m_fresh.size();
+-			if (has_b) {
+-				b = m_fresh[j];
+-			}
+-		};
+-		while (has_a || has_b) {
+-			if (!has_b || (has_a && a.end <= b.begin)) {
+-				Emit(a.begin, a.end, a.group);
+-				next_a();
+-				continue;
+-			}
+-			if (!has_a || b.end <= a.begin) {
+-				Emit(b.begin, b.end, b.group);
+-				next_b();
+-				continue;
+-			}
+-			// They overlap: the part before the later start, then the common part.
+-			if (a.begin < b.begin) {
+-				Emit(a.begin, b.begin, a.group);
+-				a.begin = b.begin;
+-			} else if (b.begin < a.begin) {
+-				Emit(b.begin, a.begin, b.group);
+-				b.begin = a.begin;
+-			}
+-			const auto stop = std::min(a.end, b.end);
+-			Emit(a.begin, stop, std::max(a.group, b.group));
+-			a.begin = stop;
+-			b.begin = stop;
+-			if (a.begin == a.end) {
+-				next_a();
+-			}
+-			if (b.begin == b.end) {
+-				next_b();
+-			}
+-		}
+-		m_pieces.swap(m_out);
+-		m_recent = 0;
+-		merged += m_pieces.size();
+-	}
+-
+-	std::array<uint64_t, MaxRecent> m_low {};
+-	std::array<uint64_t, MaxRecent> m_high {};
+-	std::array<int32_t, MaxRecent>  m_group {};
+-	uint32_t                        m_recent = 0;
+-	int32_t                         m_floor  = -1;
+-	std::vector<Piece>              m_pieces;
+-	// Merge scratch.
+-	std::vector<uint32_t>                   m_order;
+-	std::vector<uint64_t>                   m_points;
+-	std::vector<std::pair<int32_t, uint64_t>> m_heap;
+-	std::vector<Piece>                      m_fresh;
+-	std::vector<Piece>                      m_out;
+-};
++// Guest ranges, each with the highest group level noted over it (-1: none). Groups below the floor are
++// recorded already: their pieces may be dropped (queries ignore them anyway).
++using GroupRangeMax = RangeMaxMap<int32_t, -1, 64, 256>;
+ 
+ // The same question answered through 64 KiB buckets (KYTY_DISPATCH_GROUP_INDEX=bucket). Each
+ // bucket a noted range touches gets a node in that bucket's list (newest first), found through an
+@@ -987,8 +808,8 @@ public:
+ private:
+ 	int            m_mode  = GroupIndexMode();
+ 	int32_t        m_floor = -1;
+-	RangeMaxMap    m_written;
+-	RangeMaxMap    m_read;
++	GroupRangeMax  m_written;
++	GroupRangeMax  m_read;
+ 	BucketRangeMax m_bucket_written;
+ 	BucketRangeMax m_bucket_read;
+ };
+@@ -2260,7 +2081,11 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 		g.free.clear();
+ 		g.low.resize(n);
+ 		g.high.resize(n);
+-		g.written.resize(n);
++		// Only grown: groups are reused by programs with other buffer counts, and shrinking would free the
++		// lists past `n` for the next program to allocate again (every use goes up to the program's count).
++		if (g.written.size() < n) {
++			g.written.resize(n);
++		}
+ 		for (uint32_t b = 0; b < n; b++) {
+ 			g.low[b]  = probe.buffer_sources[b].address;
+ 			g.high[b] = probe.buffer_sources[b].address + probe.buffer_sources[b].size;
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/commitWorker.cpp b/src/graphics/host_gpu/renderer/drawPrep/commitWorker.cpp
+index e01a37f8..33f02ca9 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/commitWorker.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/commitWorker.cpp
+@@ -41,10 +41,10 @@ Mode ParseMode() {
+ } // namespace
+ 
+ Mode                        g_mode   = ParseMode();
+-thread_local ThreadMode     t_mode    = ThreadMode::Normal;
+-thread_local uint64_t       t_watched = 0;
+-thread_local uint64_t       t_throw_ns = 0;
+-thread_local CommandBuffer* t_buffer = nullptr;
++constinit thread_local ThreadMode     t_mode     = ThreadMode::Normal;
++constinit thread_local uint64_t       t_watched  = 0;
++constinit thread_local uint64_t       t_throw_ns = 0;
++constinit thread_local CommandBuffer* t_buffer   = nullptr;
+ 
+ void NoteStopStack(Reason reason, const std::source_location& site);
+ 
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h b/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h
+index 63cb8629..8f2f16e9 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h
+@@ -1,6 +1,7 @@
+ #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_COMMITWORKER_H_
+ #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_COMMITWORKER_H_
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <source_location>
+ 
+@@ -71,11 +72,18 @@ namespace Detail {
+ // its reason in t_watched; Watch below).
+ enum class ThreadMode : uint8_t { Normal, Worker, Watch };
+ extern Mode                         g_mode;
+-extern thread_local ThreadMode      t_mode;
+-extern thread_local uint64_t        t_watched;
+-extern thread_local CommandBuffer*  t_buffer;
++// Some thread has entered worker or watch mode since the start (never cleared). Active, Watching and
++// Stop sit on every shared-state change of every draw and dispatch: with the feature off they cost
++// this one load, not a thread-local read (2.3 % of the command thread in a wide shot). A thread that
++// enters a mode sets it first, so its own later reads see it.
++inline std::atomic<bool>            g_used {false};
++// constinit: read directly, without the thread-local initialization guard an extern thread_local
++// otherwise needs.
++extern constinit thread_local ThreadMode     t_mode;
++extern constinit thread_local uint64_t       t_watched;
++extern constinit thread_local CommandBuffer* t_buffer;
+ // When this thread's last stop was thrown (steady clock, ns): shadow mode times the unwinding.
+-extern thread_local uint64_t        t_throw_ns;
++extern constinit thread_local uint64_t       t_throw_ns;
+ // Throws a StopSignal (returns only while another one unwinds). `site`: the Stop call's source
+ // line, for the stop stacks (KYTY_COMMIT_WORKERS_STACKS).
+ void                                Throw(Reason reason, const std::source_location& site);
+@@ -91,17 +99,18 @@ void                                NoteWatched(Reason reason, const std::source
+ }
+ // This thread commits in worker mode.
+ [[nodiscard]] inline bool Active() noexcept {
+-	return Detail::t_mode == Detail::ThreadMode::Worker;
++	return Detail::g_used.load(std::memory_order_relaxed) && Detail::t_mode == Detail::ThreadMode::Worker;
+ }
+ // This thread's normal-mode commit is watched (Watch): sites that check a stop's condition only in
+ // worker mode check it here too, so the change is noted.
+ [[nodiscard]] inline bool Watching() noexcept {
+-	return Detail::t_mode == Detail::ThreadMode::Watch;
++	return Detail::g_used.load(std::memory_order_relaxed) && Detail::t_mode == Detail::ThreadMode::Watch;
+ }
+ // A shared-state change about to happen: in worker mode the commit stops here; in a watched normal
+ // commit the change's kind is noted.
+ inline void Stop(Reason reason, const std::source_location site = std::source_location::current()) {
+-	if (Detail::t_mode != Detail::ThreadMode::Normal) [[unlikely]] {
++	if (Detail::g_used.load(std::memory_order_relaxed) && Detail::t_mode != Detail::ThreadMode::Normal)
++	    [[unlikely]] {
+ 		if (Detail::t_mode == Detail::ThreadMode::Worker) {
+ 			Detail::Throw(reason, site);
+ 		} else {
+@@ -115,6 +124,7 @@ inline void Stop(Reason reason, const std::source_location site = std::source_lo
+ class Watch {
+ public:
+ 	Watch() noexcept: m_previous(Detail::t_mode), m_previous_watched(Detail::t_watched) {
++		Detail::g_used.store(true, std::memory_order_relaxed);
+ 		Detail::t_mode    = Detail::ThreadMode::Watch;
+ 		Detail::t_watched = 0;
+ 	}
+@@ -133,7 +143,7 @@ private:
+ 
+ // The command buffer this thread records into in worker mode (CommandScheduler::Current() returns it).
+ [[nodiscard]] inline CommandBuffer* Buffer() noexcept {
+-	return Detail::t_buffer;
++	return Detail::g_used.load(std::memory_order_relaxed) ? Detail::t_buffer : nullptr;
+ }
+ 
+ // Worker mode on this thread while alive, recording into `buffer` (nests: the outer scope restores).
+@@ -141,6 +151,7 @@ class Scope {
+ public:
+ 	explicit Scope(CommandBuffer& buffer) noexcept
+ 	    : m_previous(Detail::t_mode), m_previous_buffer(Detail::t_buffer) {
++		Detail::g_used.store(true, std::memory_order_relaxed);
+ 		Detail::t_mode   = Detail::ThreadMode::Worker;
+ 		Detail::t_buffer = &buffer;
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/image/image.h b/src/graphics/host_gpu/renderer/image/image.h
+index 97dac9ea..ff85796e 100644
+--- a/src/graphics/host_gpu/renderer/image/image.h
++++ b/src/graphics/host_gpu/renderer/image/image.h
+@@ -201,7 +201,35 @@ public:
+ 	KYTY_CLASS_NO_COPY(Image);
+ 
+ 	[[nodiscard]] vk::ImageView FindView(const ImageViewInfo& view_info);
+-	using Barriers = std::vector<vk::ImageMemoryBarrier2>;
++	// A transition's barriers: nearly always one (the whole image), kept without an allocation; an
++	// image with per-subresource states may need more.
++	class Barriers {
++	public:
++		void push_back(const vk::ImageMemoryBarrier2& barrier) {
++			if (m_size == 0) {
++				m_one = barrier;
++			} else {
++				if (m_size == 1) {
++					m_many.push_back(m_one);
++				}
++				m_many.push_back(barrier);
++			}
++			m_size++;
++		}
++		[[nodiscard]] bool   empty() const noexcept { return m_size == 0; }
++		[[nodiscard]] size_t size() const noexcept { return m_size; }
++		[[nodiscard]] const vk::ImageMemoryBarrier2* data() const noexcept {
++			return m_size <= 1 ? &m_one : m_many.data();
++		}
++		[[nodiscard]] const vk::ImageMemoryBarrier2* begin() const noexcept { return data(); }
++		[[nodiscard]] const vk::ImageMemoryBarrier2* end() const noexcept { return data() + m_size; }
++		[[nodiscard]] const vk::ImageMemoryBarrier2& front() const noexcept { return *data(); }
++
++	private:
++		vk::ImageMemoryBarrier2              m_one {};
++		std::vector<vk::ImageMemoryBarrier2> m_many;
++		size_t                               m_size = 0;
++	};
+ 	// KYTY_GUEST_STORAGE_REPEAT=1 (default off; ported from chenxiao07/KytyPS5 397112a04): a shader
+ 	// write that guest draws and dispatches repeat in the same layout and access gets no barrier
+ 	// between them, as nothing but the guest's own barriers (EmitGlobalBarrier) orders them on the
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 4d57ff1b..68236b73 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -2089,6 +2089,10 @@ void RenderExecutor::FinishImageSet(PreparedBindings& prepared, uint32_t skipped
+ }
+ 
+ void RenderExecutor::ReportImageSets() {
++	// Called for every stage preparation: the clock is read once every 256.
++	if ((m_image_sets_report_calls++ & 255u) != 0) {
++		return;
++	}
+ 	const auto now_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+ 	                                              std::chrono::steady_clock::now().time_since_epoch())
+ 	                                              .count());
+@@ -4663,6 +4667,10 @@ vk::DescriptorSet RenderExecutor::CommitImageTable(const PipelineCache::Pipeline
+ }
+ 
+ void RenderExecutor::ReportImageTables() {
++	// Called for every stage commit: the clock is read once every 256.
++	if ((m_image_tables_report_calls++ & 255u) != 0) {
++		return;
++	}
+ 	const auto now_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+ 	                                              std::chrono::steady_clock::now().time_since_epoch())
+ 	                                              .count());
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index a1c8f02b..9eaa9a7a 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1421,6 +1421,7 @@ private:
+ 	void ReportImageSets();
+ 	std::shared_ptr<ImageSets::Table> m_image_sets; // shared with commit workers (ShareCaches)
+ 	uint64_t                          m_image_sets_report_ns = 0;
++	uint32_t                          m_image_sets_report_calls = 0;
+ 	// KYTY_TABLE_IMAGES (docs/table-mode.md, stage 3): CommitBindings' part for a stage whose images
+ 	// and samplers are its own descriptor set (BindingLayout::image_table), after its transitions
+ 	// and FinishImageSet: the set to bind (the image set entry's persistent one when it still holds,
+@@ -1446,6 +1447,7 @@ private:
+ 	};
+ 	ImageTableTotals                         m_image_table_totals;
+ 	uint64_t                                 m_image_tables_report_ns = 0;
++	uint32_t                                 m_image_tables_report_calls = 0;
+ 	std::vector<vk::WriteDescriptorSet>      m_table_writes;
+ 	std::vector<vk::DescriptorImageInfo>     m_table_images;
+ 	// Checks the set's member serials on the dense records (touches the members on a new frame or
+diff --git a/src/graphics/host_gpu/writeTickMap.h b/src/graphics/host_gpu/writeTickMap.h
+index 8e75d3d8..52bba93f 100644
+--- a/src/graphics/host_gpu/writeTickMap.h
++++ b/src/graphics/host_gpu/writeTickMap.h
+@@ -2,6 +2,7 @@
+ #define EMULATOR_SRC_GRAPHICS_HOST_GPU_WRITETICKMAP_H_
+ 
+ #include "common/assert.h"
++#include "graphics/host_gpu/rangeMaxMap.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -158,127 +159,117 @@ private:
+ 	std::vector<Map::node_type> m_spare;
+ };
+ 
+-// KYTY_GPU_WRITE_LOG (FastballX docs/parallel-commit.md, stage 5b: logged side effects): the
+-// GPU-write marks of one recording, batched. Every written binding notes its range with the
+-// recording's tick; the map is a std::map, and a lookup there for every binding was the largest
+-// leaf of a dispatch's buffer binding. Within one tick the order of the notes does not matter
+-// (every note assigns the same tick, and later ticks only ever overwrite earlier ones), so the
+-// log keeps the tick's distinct ranges in a vector (a small direct-mapped table drops exact
+-// repeats) and assigns them to the map once, at the first read (MaxTick, Prune) or when the tick
+-// changes. Every read sees exactly the map eager assignment would have made.
+-// The same log is what a commit worker hands the command processor for its chunk (5b): ranges
+-// noted off the command processor and applied in chunk order.
+-//   mode 0: off (Note assigns at once, as before).
++// KYTY_GPU_WRITE_LOG (FastballX docs/parallel-commit.md, stage 5b): the GPU-write marks without a
++// tree. Every written binding notes its range with the recording's tick (~2,800 a frame in a wide
++// shot, most of them complete and pruned a moment later), and a std::map node per range cost ~4 % of
++// the command thread. Ticks only grow, so "the last writer of a byte" is the highest tick noted over
++// it: a RangeMaxMap (rangeMaxMap.h) answers the same question from a small buffer of notes and a
++// sorted array, and a prune drops completed ticks in both without sorting them first. Every read
++// gives exactly what WriteTickMap would.
++//   mode 0: off (WriteTickMap).
+ //   mode 1: on.
+-//   mode 2: verify: a second map assigned at once beside the log; every MaxTick compares the two
+-//     (mismatches counted, must stay 0).
++//   mode 2: verify: a WriteTickMap assigned beside it; every MaxTick compares the two (mismatches
++//     counted, must stay 0).
+ class WriteTickLog final {
+ public:
+ 	struct Totals {
+ 		uint64_t notes      = 0; // Note calls
+ 		uint64_t repeats    = 0; // exact repeats within the tick, dropped
+-		uint64_t folds      = 0; // batches assigned to the map
+-		uint64_t folded     = 0; // ranges assigned to the map
++		uint64_t folds      = 0; // merges of the noted ranges into the sorted array
++		uint64_t folded     = 0; // entries after those merges
+ 		uint64_t checks     = 0; // verify: MaxTick comparisons
+-		uint64_t mismatches = 0; // verify: the log's map and the eager one disagreed
++		uint64_t mismatches = 0; // verify: the ranges and the map disagreed
+ 	};
+ 
+ 	explicit WriteTickLog(int mode = 0): m_mode(mode) {}
+ 
++	// Before the first note.
+ 	void SetMode(int mode) {
+-		Fold();
++		Clear();
+ 		m_mode = mode;
+ 	}
+ 	[[nodiscard]] int Mode() const noexcept { return m_mode; }
+ 
+ 	void Note(uint64_t address, uint64_t size, uint64_t tick) {
+-		m_totals.notes++;
+-		if (m_mode == 0) {
++		m_notes++;
++		if (m_mode != 1) {
+ 			m_map.Assign(address, size, tick);
+-			return;
+-		}
+-		if (m_mode == 2) {
+-			m_eager.Assign(address, size, tick);
+-		}
+-		if (tick != m_pending_tick) {
+-			Fold();
+-			m_pending_tick = tick;
++			if (m_mode == 0) {
++				return;
++			}
+ 		}
+ 		auto& seen = m_seen[Slot(address, size)];
+-		if (seen.tick == tick && seen.address == address && seen.size == size) {
+-			m_totals.repeats++;
++		// (A dropped range noted again with a pruned tick is a new note.)
++		if (seen.tick == tick && seen.address == address && seen.size == size && tick > m_pruned) {
++			m_repeats++;
+ 			return;
+ 		}
+ 		seen = {address, size, tick};
+-		m_pending.push_back({address, size});
+-		if (m_pending.size() >= MaxPending) {
+-			Fold();
++		if (size == 0 || size > UINT64_MAX - address) {
++			EXIT("invalid write-tick range\n");
+ 		}
++		m_ranges.Note(address, address + size, tick);
+ 	}
+ 
+ 	[[nodiscard]] uint64_t MaxTick(uint64_t address, uint64_t size) {
+-		Fold();
+-		const auto tick = m_map.MaxTick(address, size);
++		if (m_mode == 0) {
++			return m_map.MaxTick(address, size);
++		}
++		if (size == 0 || size > UINT64_MAX - address) {
++			EXIT("invalid write-tick range\n");
++		}
++		const auto tick = m_ranges.Last(address, address + size);
+ 		if (m_mode == 2) {
+-			m_totals.checks++;
+-			if (m_eager.MaxTick(address, size) != tick) {
+-				m_totals.mismatches++;
++			m_checks++;
++			if (m_map.MaxTick(address, size) != tick) {
++				m_mismatches++;
+ 			}
+ 		}
+ 		return tick;
+ 	}
+ 
+ 	void Prune(uint64_t completed_tick) {
+-		Fold();
+-		m_map.Prune(completed_tick);
+-		if (m_mode == 2) {
+-			m_eager.Prune(completed_tick);
++		if (m_mode != 1) {
++			m_map.Prune(completed_tick);
++		}
++		if (m_mode != 0) {
++			m_ranges.DropUpTo(completed_tick);
++			m_pruned = std::max(m_pruned, completed_tick);
+ 		}
+ 	}
+ 
+-	// Entries in the map, with the pending ranges assigned first.
++	// Entries, with the noted ranges merged first: one per maximal run of an equal tick.
+ 	[[nodiscard]] size_t Size() {
+-		Fold();
+-		return m_map.Size();
++		if (m_mode == 0) {
++			return m_map.Size();
++		}
++		m_ranges.Merge();
++		return m_ranges.Pieces();
+ 	}
+-	// Ranges not yet assigned (the size check of the caller's prune can wait for them).
+-	[[nodiscard]] size_t Pending() const noexcept { return m_pending.size(); }
+-	[[nodiscard]] size_t MapSize() const noexcept { return m_map.Size(); }
++	// Ranges noted since the last merge (the size check of the caller's prune counts them as entries).
++	[[nodiscard]] size_t Pending() const noexcept { return m_mode == 0 ? 0 : m_ranges.Recent(); }
++	[[nodiscard]] size_t MapSize() const noexcept { return m_mode == 0 ? m_map.Size() : m_ranges.Pieces(); }
+ 
+ 	void Clear() {
+-		m_pending.clear();
+ 		m_seen.fill({});
+ 		m_map.Clear();
+-		m_eager.Clear();
++		m_ranges.Clear();
++		m_pruned = 0;
+ 	}
+ 
+-	// Assigns the pending ranges (all of m_pending_tick) to the map.
+-	void Fold() {
+-		if (m_pending.empty()) {
+-			return;
+-		}
+-		m_totals.folds++;
+-		m_totals.folded += m_pending.size();
+-		for (const auto& range: m_pending) {
+-			m_map.Assign(range.address, range.size, m_pending_tick);
+-		}
+-		m_pending.clear();
++	// Note calls so far (the caller prints a summary every few thousand).
++	[[nodiscard]] uint64_t Notes() const noexcept { return m_notes; }
++	[[nodiscard]] Totals   GetTotals() const noexcept {
++		return {m_notes, m_repeats + m_ranges.repeats, m_ranges.merges, m_ranges.merged, m_checks, m_mismatches};
+ 	}
+ 
+-	[[nodiscard]] const Totals& GetTotals() const noexcept { return m_totals; }
+-
+ private:
+-	struct Range {
+-		uint64_t address = 0;
+-		uint64_t size    = 0;
+-	};
+ 	struct Seen {
+ 		uint64_t address = 0;
+ 		uint64_t size    = 0;
+ 		uint64_t tick    = 0;
+ 	};
+-	static constexpr size_t SeenSlots  = 1024;
+-	static constexpr size_t MaxPending = 4096;
++	static constexpr size_t SeenSlots = 1024;
+ 	static size_t           Slot(uint64_t address, uint64_t size) {
+ 		// Every address bit: write ranges 8 bytes apart must not share a slot.
+ 		return static_cast<size_t>((address * 0x9e3779b97f4a7c15ull ^
+@@ -287,13 +278,15 @@ private:
+ 		       (SeenSlots - 1);
+ 	}
+ 
+-	int                          m_mode         = 0;
+-	uint64_t                     m_pending_tick = 0;
+-	std::vector<Range>           m_pending;
+-	std::array<Seen, SeenSlots> m_seen {};
+-	WriteTickMap                 m_map;
+-	WriteTickMap                 m_eager; // verify only
+-	Totals                       m_totals;
++	int                                 m_mode       = 0;
++	uint64_t                            m_notes      = 0;
++	uint64_t                            m_repeats    = 0;
++	uint64_t                            m_checks     = 0;
++	uint64_t                            m_mismatches = 0;
++	uint64_t                            m_pruned     = 0; // the highest tick pruned
++	std::array<Seen, SeenSlots>        m_seen {};
++	RangeMaxMap<uint64_t, 0, 256, 256> m_ranges; // modes 1 and 2
++	WriteTickMap                        m_map;    // modes 0 and 2
+ };
+ 
+ } // namespace Libs::Graphics
+diff --git a/tests/MemoryTrackerTests.cpp b/tests/MemoryTrackerTests.cpp
+index 5310f786..afb7f513 100644
+--- a/tests/MemoryTrackerTests.cpp
++++ b/tests/MemoryTrackerTests.cpp
+@@ -692,10 +692,9 @@ void TestWriteTickMapModel() {
+   }
+ }
+ 
+-// KYTY_GPU_WRITE_LOG: the batched log against a map assigned at once, with reads (which fold the
+-// pending ranges) only now and then, so batches span many notes and several ticks.
+-void TestWriteTickLogModel() {
+-  constexpr uint64_t span = 512;
++// KYTY_GPU_WRITE_LOG: the ranges against a map assigned at once, over several ticks, prunes and
++// merges (the wide span keeps many ranges apart, the narrow one overlaps them all the time).
++void TestWriteTickLogModel(uint64_t span) {
+   constexpr uint64_t origin = 0x40000;
+   for (const int mode : {1, 2}) {
+     WriteTickLog log(mode);
+@@ -716,7 +715,9 @@ void TestWriteTickLogModel() {
+         const uint64_t size = 1 + NextRandom(state) % std::min<uint64_t>(96, span - query);
+         Check(log.MaxTick(origin + query, size) == eager.MaxTick(origin + query, size),
+               "write-tick log diverged from the eagerly assigned map");
+-        Check(log.Pending() == 0, "a write-tick log read left ranges pending");
++      } else if (op == 8 && NextRandom(state) % 8 == 0) {
++        Check(log.Size() == eager.Size() && log.Pending() == 0,
++              "write-tick log's merged entries differ from the eager map's");
+       } else {
+         uint64_t begin = NextRandom(state) % span;
+         uint64_t size = 1 + NextRandom(state) % std::min<uint64_t>(40, span - begin);
+@@ -738,7 +739,7 @@ void TestWriteTickLogModel() {
+             "write-tick log diverged from the eagerly assigned map at the end");
+     }
+     Check(log.Size() == eager.Size(), "write-tick log's map has other entries than the eager one");
+-    const auto &totals = log.GetTotals();
++    const auto totals = log.GetTotals();
+     Check(totals.repeats != 0 && totals.folds != 0, "write-tick log dropped or batched nothing");
+     Check(totals.mismatches == 0 && (mode != 2 || totals.checks != 0),
+           "write-tick log verify mode reported a mismatch or checked nothing");
+@@ -3082,7 +3083,8 @@ int main(int argc, char **argv) {
+   TestWriteTickMap();
+   TestRangeSetModel();
+   TestWriteTickMapModel();
+-  TestWriteTickLogModel();
++  TestWriteTickLogModel(512);
++  TestWriteTickLogModel(16384);
+   TestEagerReadbackPages();
+   TestReadbackPendingUnmark();
+   TestRangeGpuOwned();

@@ -163,6 +163,12 @@ rem Wide shot early-wide-18882-27409 averaged 43.54 FPS off, 44.08 with early de
 rem 45.53 with both. Set both switches to 0 to restore the original preparation path.
 if not defined KYTY_DISPATCH_EARLY set "KYTY_DISPATCH_EARLY=1"
 if not defined KYTY_DISPATCH_RUN_PREP set "KYTY_DISPATCH_RUN_PREP=1"
+rem The pending dispatch groups' memory index in 64 KiB buckets, and the buffer cache's GPU-write times in flat
+rem arrays (no tree node per written range; Kyty 0040). Wide-shot replay, five alternating rounds: command thread
+rem 15.0 to 14.3 ms a frame with the index, 14.0 with both. "verify" in either checks it against the old
+rem structure (0 mismatches in 28 million and 1.2 million queries). 0 in either: the old one.
+if not defined KYTY_DISPATCH_GROUP_INDEX set "KYTY_DISPATCH_GROUP_INDEX=bucket"
+if not defined KYTY_GPU_WRITE_LOG set "KYTY_GPU_WRITE_LOG=1"
 rem Split waves (EmK530's KYTY_WAVE64_WARPS, in Kyty): a wave64 compute workgroup of exactly one wave runs as
 rem 64 host threads, one guest lane each, instead of 32 threads doing two lanes. The heavy compute shader
 rem cs:0x17052baf (18 one-wave workgroups, bound by one wave's latency) went 0.489 -> 0.175 ms a dispatch;
