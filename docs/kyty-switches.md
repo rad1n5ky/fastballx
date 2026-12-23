@@ -35,6 +35,7 @@ When you add a switch, add its row here, not in AGENTS.md.
 | `KYTY_CP_GAP_STATS`, `KYTY_CP_COMMIT_STATS`, `KYTY_CP_PASS_STATS`, `KYTY_CP_OP_STATS`, `KYTY_GPU_OP_PROFILE` | Per-phase counters of the CP |
 | `KYTY_CP_SLOW_FRAME_MS=<ms>` | With `KYTY_CP_GAP_STATS`: a "CpSlow" line per slow frame (categories against the typical frame). With `KYTY_CP_SAMPLER`: also `cp-slow-*.txt`, stacks of slow frames only |
 | `KYTY_GPU_OP_DRAW_STATS=1` | With `KYTY_CAPTURE_GPU_OPS=1` or `KYTY_GPU_OP_PROFILE`: the GPU's counters of each draw in the `stat_*` columns of `gpuops-*.csv` (triangles in and after clipping, vertex and pixel shader runs, samples passed; Kyty 0037). Shows hidden or sub-pixel geometry |
+| `KYTY_LEAVE_OUT=<hash>,...` | Leaves out the direct dispatches of these compute programs and the draws with these vertex programs (64-bit hex hashes; Kyty 0048). The picture is wrong; the frame time shows the most that any rework of them can gain. Use it before building one: times stamped per operation (`gpuops`) count waiting that overlaps in a normal frame |
 | `KYTY_FAULT_COST_LOG=<s>`, `KYTY_FAULT_MAP=1` | Page-fault and memory-protection cost per frame (on every 60 s by default), and which ranges and threads fault |
 | `KYTY_PROTECT_SLOW_US=<µs>` | A "SlowProtect" line per page-protection call over the threshold: size, address, thread, lock wait versus the host call |
 

@@ -1,0 +1,120 @@
+diff --git a/src/graphics/host_gpu/renderer/dispatchProbe.cpp b/src/graphics/host_gpu/renderer/dispatchProbe.cpp
+index 9dab3852..e575b52b 100644
+--- a/src/graphics/host_gpu/renderer/dispatchProbe.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchProbe.cpp
+@@ -29,21 +29,28 @@ namespace {
+ 
+ namespace IR = ShaderRecompiler::IR;
+ 
+-const std::vector<uint64_t>& ProbedShaders() {
+-	static const std::vector<uint64_t> list = [] {
+-		std::vector<uint64_t> hashes;
+-		const char*           value = std::getenv("KYTY_DISPATCH_PROBE");
+-		while (value != nullptr && *value != '\0') {
+-			char*      end  = nullptr;
+-			const auto hash = std::strtoull(value, &end, 16);
+-			if (end == value) {
+-				break;
+-			}
+-			hashes.push_back(hash);
+-			value = *end == ',' ? end + 1 : end;
++std::vector<uint64_t> HashList(const char* variable) {
++	std::vector<uint64_t> hashes;
++	const char*           value = std::getenv(variable);
++	while (value != nullptr && *value != '\0') {
++		char*      end  = nullptr;
++		const auto hash = std::strtoull(value, &end, 16);
++		if (end == value) {
++			break;
+ 		}
+-		return hashes;
+-	}();
++		hashes.push_back(hash);
++		value = *end == ',' ? end + 1 : end;
++	}
++	return hashes;
++}
++
++const std::vector<uint64_t>& ProbedShaders() {
++	static const std::vector<uint64_t> list = HashList("KYTY_DISPATCH_PROBE");
++	return list;
++}
++
++const std::vector<uint64_t>& LeftOutShaders() {
++	static const std::vector<uint64_t> list = HashList("KYTY_LEAVE_OUT");
+ 	return list;
+ }
+ 
+@@ -100,6 +107,11 @@ uint64_t ProbeMicros() {
+ } // namespace
+ 
+ const bool g_dispatch_probe_on = !ProbedShaders().empty();
++const bool g_leave_out_on      = !LeftOutShaders().empty();
++
++bool LeaveOutSlow(uint64_t shader_hash) {
++	return std::ranges::find(LeftOutShaders(), shader_hash) != LeftOutShaders().end();
++}
+ 
+ void ProbeOpSlow(const char* name, bool run_pending, bool morph_pending, bool absorbed) {
+ 	if (!g_probe.window || g_probe.file == nullptr || PerfCapture::Active() != g_probe.epoch) {
+diff --git a/src/graphics/host_gpu/renderer/dispatchProbe.h b/src/graphics/host_gpu/renderer/dispatchProbe.h
+index 01ca0562..7b08ab52 100644
+--- a/src/graphics/host_gpu/renderer/dispatchProbe.h
++++ b/src/graphics/host_gpu/renderer/dispatchProbe.h
+@@ -32,6 +32,12 @@ extern const bool g_dispatch_probe_on;
+ // Callers test g_dispatch_probe_on first, so the op name is not even looked up when off.
+ void ProbeOpSlow(const char* name, bool run_pending, bool morph_pending, bool absorbed);
+ 
++// KYTY_LEAVE_OUT=<hex hash>,... (FastballX, measuring only, the picture is wrong): the direct
++// dispatches of those compute programs and the draws with those (first stage) vertex programs are
++// left out. What the frame gains is the most any rework of them can. Callers test the flag first.
++extern const bool g_leave_out_on;
++[[nodiscard]] bool LeaveOutSlow(uint64_t shader_hash);
++
+ } // namespace Libs::Graphics
+ 
+ #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHPROBE_H_
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 090328af..956d4e4a 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -1022,6 +1022,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	program_stats.Set(program, resources);
+ 	// KYTY_DISPATCH_PROBE (diagnostic): ranges of chosen programs while an F12 capture runs.
+ 	ProbeDispatch(program, resources, thread_group_x, thread_group_y, thread_group_z);
++	if (g_leave_out_on && LeaveOutSlow(program.shader_hash)) [[unlikely]] {
++		ResetBindings();
++		return;
++	}
+ 	if (OpMemTrace::Active()) [[unlikely]] {
+ 		OpMemTrace::Dispatch(program.shader_hash, thread_group_x, thread_group_y, thread_group_z);
+ 		TraceBufferMemory(m_context.GetGraphics(), input_info.stage);
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index cc570f46..0edfb323 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -37,6 +37,7 @@
+ #include "graphics/host_gpu/renderer/meshIndirect.h"
+ #include "graphics/host_gpu/renderer/opMemTrace.h"
+ #include "graphics/host_gpu/renderer/dispatchBatch.h"
++#include "graphics/host_gpu/renderer/dispatchProbe.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+ #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+@@ -4598,6 +4599,16 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		}
+ 	}
+ 
++	if (g_leave_out_on && LeaveOutSlow(state.vertex_info[0].stage.program->shader_hash)) [[unlikely]] {
++		m_run.valid        = false;
++		m_run_active       = false;
++		m_run_targets_kept = false;
++		for (auto& record: m_run_kept) {
++			record.valid = false;
++		}
++		return;
++	}
++
+ 	// KYTY_LOD_STATS_PLAIN_VARIANT: without a mip-statistics counter on any image the pixel
+ 	// program's feedback records nothing; its feedback-free variant then gives the same results
+ 	// without forcing the depth/stencil tests after a shader that can discard.

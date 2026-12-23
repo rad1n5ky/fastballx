@@ -63,7 +63,32 @@ crowd draws 2.6 -> 2.1 ms.
 | 5 | **Hazard index of the dispatch groups** (FINDINGS) | ~1.3 ms CP | wide shots | **done** 2026-12-23: bucket index, flat GPU-write times and other hidden overheads, CP 15.5 -> 14.0 ms (Kyty 0040) |
 | 5b | **Morph jobs as runs** (~5,350 a frame, each its own command) | ~1.25 ms CP | wide shots | **done** 2026-12-23: one command per run, CP 14.2 -> 13.3 ms (Kyty 0041) |
 
+### What each part of a close-up can give at most (2026-12-23, after Kyty 0047)
+
+One replay each with the part's programs left out (`KYTY_LEAVE_OUT`), against 21.45 ms (two batters) and 19.0 ms (one
+batter). These are ceilings: the part is missing from the picture. 60 fps needs -4.8 and -2.3 ms.
+
+| Part | Programs | Two batters | One batter |
+|---|---|---|---|
+| Hair, depth and colour | | 2.0 ms | 1.5 ms |
+| Skin and field shading | `vs:0d15e3c8`, `vs:91478a4c` with `ps:3e3a3b17` | 1.8 ms | 1.9 ms |
+| Crowd | `vs:7cb55c88`, `vs:0072a562` | 1.2 ms | 1.6 ms |
+| Hair in the shadow map | `vs:fb5e5d39` | 1.2 ms | 0.9 ms |
+| Character parts | `f36bde84`, `57450dfb`, `09908148` | 0.9 ms | 0.5 ms |
+| Morphs | | 0.75 ms | 0 |
+| ~100 small cull + 256x512 depth draw cycles | `05d38a22`, `e8ccd810`, `b48c8d3d` | 0.5 ms | 0.5 ms |
+| Crowd in the shadow map | | 0.4 ms | 0.75 ms |
+| Full-screen pass | `e80c8536` | 0.4 ms | 0.5 ms |
+| Decals | | 0.35 ms | 0.5 ms |
+
+- The small cycles looked like 2 ms in the per-operation times. Those count waiting that overlaps in a normal frame, so
+  take a ceiling this way before building anything. In the wide shot they are up to 0.7 ms.
+- Cloth, skinning and the hair simulation cannot be left out: what reads their results breaks or gets slower.
+- The skin shader runs about once per pixel, so its cost is its arithmetic, not hidden shading.
+
 ## Measured and not worth building
+
+- **Relaxing the shaders' float rules:** at most 0.2 ms, and it breaks eyes, sleeves and hair (FINDINGS "Dropped").
 
 - **Hair on the asynchronous compute queue:** correct results, 18 of 115 ms of true overlap, and 0.5-1.0 ms *slower*
   (26.4-26.9 -> 27.1-27.9 ms). Hair waits on memory and so do the shadow draws it overlaps with; and each frame's

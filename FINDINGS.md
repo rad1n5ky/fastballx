@@ -458,6 +458,18 @@ command-thread time a frame.
 
 ## Dropped
 
+### Relax the float rules every translated shader declares
+Status: Dropped (2026-12-23)
+Found: 2026-12-23, SPIR-V of the skin shader `ps:3e3a3b17`
+Issue: every module declares `SignedZeroInfNanPreserve 32` and `DenormPreserve 16`, which forbid the driver some
+simplifications.
+Result: left out of every module on the way to the driver (a test switch, since removed), 3 alternating rounds, medians.
+Two batters 21.46 ms; 21.46 without the first; 21.24 without both. One batter 18.98; 18.96; 18.79. Wide shot 17.15;
+17.12; 16.97 (inside its spread).
+Why dropped: at most 0.2 ms, and the picture needs the rules. Without the first an eye turned black (seen by the player
+in two runs) and a sleeve changed; without both, hair strands stretch across the screen in every frame. With the rules
+on, 158 pictures over a minute showed no stretched strand.
+
 ### Hair (and cloth) on the GPU's asynchronous compute queue
 Status: Dropped (2026-12-23)
 Issue: compute and draws run one after another on one queue; the game submits nothing to the compute queues.
