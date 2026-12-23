@@ -1,5 +1,6 @@
 // spvtool: offline SPIR-V helper for translated programs (tools/progcache.py extract output).
 //   spvtool dis <in.spv> <out.txt>          disassemble (friendly names, one instruction a line)
+//   spvtool as  <in.txt> <out.spv>          assemble what `dis` wrote (after an edit by hand)
 //   spvtool opt <in.spv> <out.spv> [perf|size]   run SPIRV-Tools' performance (default) or size passes
 //   spvtool val <in.spv>                    validate (Vulkan 1.3)
 // Built by tools/build_spvtool.cmd against the SPIRV-Tools libraries of Kyty's build tree.
@@ -44,10 +45,22 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 	std::vector<uint32_t> words;
+	const std::string mode = argv[1];
+	if (mode == "as" && argc > 3) {
+		std::ifstream in(argv[2], std::ios::binary);
+		const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		spvtools::SpirvTools tools(SPV_ENV_UNIVERSAL_1_3); // the version the recompiler writes
+		tools.SetMessageConsumer(Consumer);
+		if (!tools.Assemble(text, &words)) {
+			return 1;
+		}
+		std::ofstream out(argv[3], std::ios::binary);
+		out.write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(words.size() * 4));
+		return 0;
+	}
 	if (!ReadWords(argv[2], &words)) {
 		return 1;
 	}
-	const std::string mode = argv[1];
 	if (mode == "dis") {
 		spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
 		tools.SetMessageConsumer(Consumer);
@@ -67,7 +80,9 @@ int main(int argc, char** argv) {
 	if (mode == "val") {
 		spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
 		tools.SetMessageConsumer(Consumer);
-		const bool ok = tools.Validate(words);
+		spvtools::ValidatorOptions options;
+		options.SetUniformBufferStandardLayout(true);
+		const bool ok = tools.Validate(words.data(), words.size(), options);
 		std::printf("%s\n", ok ? "valid" : "INVALID");
 		return ok ? 0 : 1;
 	}

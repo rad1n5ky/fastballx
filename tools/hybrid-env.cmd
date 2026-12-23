@@ -102,6 +102,10 @@ rem alternating: close-ups 24.3 to 23.3 and 21.0 to 19.9 ms a frame, wide shot 2
 rem 16.8 to 16.0 ms; the picture is the same pixel for pixel. Image tables stay on, draw runs stay off (still slower).
 if not defined KYTY_TABLE_BUFFERS set "KYTY_TABLE_BUFFERS=0"
 if not defined KYTY_TABLE_IMAGES set "KYTY_TABLE_IMAGES=1"
+rem Constants from the start of their uniform buffer (Kyty 0045): without the run-time offset the driver reads them
+rem inside the instructions instead of keeping each in a register. Close-ups 23.67 to 23.25 and 20.24 to 20.06 ms a
+rem frame, wide shot unchanged, same picture pixel for pixel. Changes what the driver compiles, not the shader cache.
+if not defined KYTY_CONSTANT_BASE set "KYTY_CONSTANT_BASE=1"
 if not defined KYTY_DRAW_RUN set "KYTY_DRAW_RUN=0"
 rem Plain read-only buffer tables use one loop per graphics stage. Wide shot 47.24 to
 rem 48.92 FPS, faster in 7/8 pairs. Set 0 for the original path, verify to compare decisions.

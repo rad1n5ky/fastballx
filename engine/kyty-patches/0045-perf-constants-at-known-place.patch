@@ -1,0 +1,517 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 04f9185d..1023c560 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -811,6 +811,14 @@ add_executable(spirv_local_arrays_tests EXCLUDE_FROM_ALL
+ target_link_libraries(spirv_local_arrays_tests spirv-tools)
+ target_include_directories(spirv_local_arrays_tests PRIVATE ${inc_headers})
+ 
++# KYTY_CONSTANT_BASE: constants read from the start of their uniform buffer (graphics/host_gpu/spirvConstantBase.h).
++add_executable(spirv_constant_base_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/SpirvConstantBaseTests.cpp"
++	"${KYTY_SOURCE_DIR}/graphics/host_gpu/spirvConstantBase.cpp"
++)
++target_link_libraries(spirv_constant_base_tests spirv-tools)
++target_include_directories(spirv_constant_base_tests PRIVATE ${inc_headers})
++
+ add_executable(spirv_cache_salt_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SpirvCacheSaltTests.cpp")
+ target_link_libraries(spirv_cache_salt_tests spirv-tools)
+ target_include_directories(spirv_cache_salt_tests PRIVATE ${inc_headers})
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 68b3770c..0ee75cfd 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -7514,6 +7514,49 @@ bool BufferCache::CopyStreamRead(uint64_t vaddr, uint64_t size, uint64_t& offset
+ 	return false;
+ }
+ 
++std::pair<Buffer*, uint64_t> BufferCache::AlignConstants(uint64_t vaddr, uint64_t size, bool host_only,
++                                                         Buffer& source, uint64_t offset) {
++	auto& totals = m_align_constants;
++	if ((++totals.copies & 0xffffu) == 0) {
++		std::printf("Kyty constant base: %" PRIu64 " unaligned constant buffers copied, %" PRIu64
++		            " of them on the GPU\n", totals.copies, totals.gpu);
++		std::fflush(stdout);
++	}
++	// Guest memory has the bytes unless the GPU wrote them (or may still: a shared buffer).
++	uint64_t at = 0;
++	if (!host_only && !HasGpuDirtyBytes(vaddr, size) && !HasPendingBackingPublication(vaddr, size) &&
++	    !(m_shared_count.load(std::memory_order_relaxed) != 0 && IsShared(vaddr, size)) &&
++	    CopyStreamRead(vaddr, size, at)) {
++		return {&m_stream_buffer, at};
++	}
++	totals.gpu++;
++	KYTY_GPU_OP_SITE("buffercache.align_constants");
++	const auto alignment = std::max<uint64_t>(
++	    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
++	const auto bytes  = std::min(size, source.Size() - offset);
++	const auto [mapped, start] = m_stream_buffer.Map(size, alignment, true);
++	if (mapped == nullptr) {
++		EXIT("BufferCache: no room to align a constant buffer of 0x%" PRIx64 " bytes\n", size);
++	}
++	m_stream_buffer.Commit();
++	auto& command = m_scheduler.Current();
++	command.EndRendering();
++	const auto        native = command.Handle();
++	vk::MemoryBarrier barrier {};
++	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
++	barrier.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
++	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1,
++	                       &barrier, 0, nullptr, 0, nullptr);
++	const vk::BufferCopy copy {offset, start, bytes};
++	native.copyBuffer(source.Handle(), m_stream_buffer.Handle(), 1, &copy);
++	barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
++	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead;
++	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands, {}, 1,
++	                       &barrier, 0, nullptr, 0, nullptr);
++	m_align_constants_tick = m_scheduler.CurrentTick();
++	return {&m_stream_buffer, start};
++}
++
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64_t size,
+                                                           bool is_written, bool is_texel_buffer,
+                                                           BufferId id, BufferId* obtained) {
+@@ -8014,7 +8057,8 @@ void BufferCache::NoteUpload(uint64_t vaddr, uint64_t size) {
+ bool BufferCache::SettledBeforeRecording(vk::Buffer buffer, uint64_t vaddr, uint64_t size, uint64_t& last_write) {
+ 	if (buffer == m_stream_buffer.Handle() ||
+ 	    (m_worker_stream_buffer != nullptr && buffer == m_worker_stream_buffer->Handle())) {
+-		return true;
++		// (AlignConstants: the recording itself may fill it.)
++		return m_align_constants_tick != m_scheduler.CurrentTick() || !HasGpuDirtyBytes(vaddr, size);
+ 	}
+ 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+ 	if (m_side == nullptr || m_private_settle == nullptr || !ShaderWriteRetickEnabled() || owner == nullptr ||
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 6d423c03..99bd55b3 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -460,6 +460,11 @@ public:
+ 	[[nodiscard]] std::optional<uint64_t> PendingBackingPublicationTick(uint64_t vaddr,
+ 	                                                                  uint64_t size) const;
+ 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
++	// KYTY_CONSTANT_BASE (spirvConstantBase.h): the bytes of a constant buffer bound at `offset` of
++	// `source`, copied to where a uniform buffer may start: from guest memory, or on the GPU when it
++	// wrote them. host_only: guest memory does not have them (a dispatch's private output).
++	[[nodiscard]] std::pair<Buffer*, uint64_t> AlignConstants(uint64_t vaddr, uint64_t size, bool host_only,
++	                                                          Buffer& source, uint64_t offset);
+ 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+ 	// Lock-free hint (MemoryTracker::IsRegionGpuModifiedRelaxed), any thread; and its verify check.
+ 	[[nodiscard]] bool IsRegionGpuModifiedRelaxed(uint64_t vaddr, uint64_t size) const;
+@@ -1550,6 +1555,11 @@ private:
+ 	// After the staging ring: destroyed first, waiting for its copies that read the ring.
+ 	std::unique_ptr<UploadDma>                        m_upload_dma;
+ 	StreamBuffer                                      m_stream_buffer;
++	// AlignConstants: what it copied, and the last recording it copied in on the GPU.
++	struct AlignConstantsTotals {
++		uint64_t copies = 0, gpu = 0;
++	}                                                 m_align_constants;
++	uint64_t                                          m_align_constants_tick = UINT64_MAX;
+ 	// CP only, confined to one read-only stage. No cache slow path may run with a Map open.
+ 	std::array<CommandStream::HostCopyPacket, 16> m_draw_copies;
+ 	uint32_t m_draw_copy_count = 0;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 68236b73..98db62ac 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -47,6 +47,7 @@
+ #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/host_gpu/spirvConstantBase.h"
+ #include "graphics/host_gpu/syncEpoch.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ #include "graphics/shader/recompiler/ir/ShaderIR.h"
+@@ -248,6 +249,19 @@ static vk::DescriptorBufferInfo StorageView(Buffer* buffer, uint64_t offset, uin
+ 	return result;
+ }
+ 
++// KYTY_CONSTANT_BASE: the program reads a uniform buffer from its start, so data that does not
++// start at an aligned address is bound from an aligned copy.
++static void AlignConstantView(RenderContext& context, const PreparedBindings::BufferSource& source, Buffer& buffer,
++                              uint64_t offset, bool host_only, vk::DescriptorBufferInfo& view, uint32_t& adjustment) {
++	if (adjustment == 0 || !SpirvConstantBase::Enabled()) [[likely]] {
++		return;
++	}
++	const auto size = std::min<uint64_t>(source.size, ShaderRecompiler::IR::UniformBufferBytes);
++	const auto [copy, at] = context.GetBufferCache().AlignConstants(source.address, size, host_only, buffer, offset);
++	view       = {copy->Handle(), at, size >= 4u ? Common::AlignDown(size, uint64_t {4}) : size};
++	adjustment = 0;
++}
++
+ static vk::DescriptorBufferInfo
+ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
+                     const ShaderRecompiler::IR::BufferResource& resource, ShaderType stage,
+@@ -302,9 +316,12 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 		                              BufferLookupStats::Now() - lookup_start);
+ 	}
+ 	BufferLookupStats::PartScope descriptor_scope(BufferLookupStats::Part::Descriptor);
+-	const auto result = StorageView(buffer, offset, address, size, alignment,
+-	                                graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange,
+-	                                StorageRangeCap(graphics), buffer_offset, device_address);
++	auto result = StorageView(buffer, offset, address, size, alignment,
++	                          graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange,
++	                          StorageRangeCap(graphics), buffer_offset, device_address);
++	if (uniform_view) {
++		AlignConstantView(context, source, *buffer, offset, false, result, buffer_offset);
++	}
+ 	descriptor_scope.Stop();
+ 	if (resource.written && BufferLookupStats::Enabled() && BufferLookupStats::KeysEnabled()) {
+ 		const auto tick = context.GetCommandScheduler().CurrentTick();
+@@ -3282,6 +3299,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 				            : graphics.StorageMinAlignment(),
+ 				    limits.maxStorageBufferRange, StorageRangeCap(graphics), adjustment,
+ 				    buffer_table ? &address : nullptr));
++				if (uniform) {
++					AlignConstantView(m_context, source, *buffer, offset, true, prepared.buffers.back(), adjustment);
++				}
+ 				if (buffer_table) {
+ 					store_table(i, address);
+ 				}
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 5c69a17e..c9f5a54a 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -44,6 +44,7 @@
+ #include "graphics/host_gpu/renderer/pipeline/shaderCodeSnapshot.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/host_gpu/spirvConstantBase.h"
+ #include "graphics/shader/recompiler/CodegenFingerprint.h"
+ #include "graphics/shader/recompiler/CodegenOptions.h"
+ #include "graphics/shader/recompiler/ShaderRecompiler.h"
+@@ -2061,6 +2062,21 @@ struct PipelineCache::ProgramCache {
+ 			words->spirv       = emitted.spirv;
+ 			words->spirv_plain = emitted.spirv_plain;
+ 		}
++		// KYTY_SPIRV_OVERRIDE=<dir> (diagnostic): a program's SPIR-V from <dir>/<guest hash>.spv, to try
++		// an edit by hand (tools/spvtool.cpp) without a build. The program cache keeps the emitted one.
++		static const char* override_dir = std::getenv("KYTY_SPIRV_OVERRIDE");
++		if (override_dir != nullptr) [[unlikely]] {
++			const auto path = fmt::format("{}/{:016x}.spv", override_dir, options.shader_hash);
++			if (std::ifstream file(path, std::ios::binary | std::ios::ate); file) {
++				std::vector<uint32_t> words_from_file(static_cast<size_t>(file.tellg()) / sizeof(uint32_t));
++				file.seekg(0);
++				file.read(reinterpret_cast<char*>(words_from_file.data()),
++				          static_cast<std::streamsize>(words_from_file.size() * sizeof(uint32_t)));
++				std::printf("Kyty SPIR-V override: %s (%zu words, emitted %zu)\n", path.c_str(), words_from_file.size(),
++				            emitted.spirv.size());
++				emitted.spirv = std::move(words_from_file);
++			}
++		}
+ 		if (validator == nullptr) {
+ 			const auto validate_begin = CompileClockNs();
+ 			bool       valid          = false;
+@@ -5967,7 +5983,8 @@ void PipelineCache::InitializeKnownPipelines() {
+ 			settings.path.replace_extension(".pipelines.known");
+ 		}
+ 		const auto identity = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()) +
+-		                      fmt::format("known pipelines 1; cold salt {}", EnvU64("KYTY_PIPELINE_COLD_SALT", 0));
++		                      fmt::format("known pipelines 1; cold salt {}{}", EnvU64("KYTY_PIPELINE_COLD_SALT", 0),
++		                                  SpirvConstantBase::Enabled() ? "; constant base" : "");
+ 		settings.identity.assign(identity.begin(), identity.end());
+ 	}
+ 	m_known = std::make_unique<PipelineJournal>(std::move(settings));
+diff --git a/src/graphics/host_gpu/spirvConstantBase.cpp b/src/graphics/host_gpu/spirvConstantBase.cpp
+new file mode 100644
+index 00000000..5c5ed91a
+--- /dev/null
++++ b/src/graphics/host_gpu/spirvConstantBase.cpp
+@@ -0,0 +1,68 @@
++#include "graphics/host_gpu/spirvConstantBase.h"
++
++#include <spirv/unified1/spirv.hpp>
++
++#include <cstdlib>
++
++namespace Libs::Graphics::SpirvConstantBase {
++
++bool Enabled() noexcept {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_CONSTANT_BASE");
++		return value != nullptr && value[0] == '1';
++	}();
++	return enabled;
++}
++
++uint32_t Drop(std::span<uint32_t> module) {
++	constexpr uint32_t Header = 5;
++	if (module.size() < Header || module[0] != spv::MagicNumber) {
++		return 0;
++	}
++	const auto            head = [](spv::Op op, uint32_t count) { return count << 16u | static_cast<uint32_t>(op); };
++	std::vector<uint32_t> defs(module[3], 0); // of the instructions the pattern needs
++	const auto            find = [&](uint32_t id, uint32_t instruction) -> uint32_t {
++        const auto at = id < defs.size() ? defs[id] : 0u;
++        return at != 0 && module[at] == instruction ? at : 0u;
++	};
++	uint32_t dropped = 0;
++	for (size_t at = Header; at < module.size();) {
++		const auto count = module[at] >> 16u;
++		if (count == 0 || at + count > module.size()) {
++			return dropped;
++		}
++		switch (static_cast<spv::Op>(module[at] & 0xffffu)) {
++			case spv::OpTypePointer:
++				if (module[at + 1] < defs.size()) {
++					defs[module[at + 1]] = static_cast<uint32_t>(at);
++				}
++				break;
++			case spv::OpIAdd:
++			case spv::OpShiftRightLogical:
++			case spv::OpBitFieldUExtract:
++				if (module[at + 2] < defs.size()) {
++					defs[module[at + 2]] = static_cast<uint32_t>(at);
++				}
++				break;
++			case spv::OpAccessChain: { // type, result, buffers, buffer, member, element
++				const auto type = count == 7 ? find(module[at + 1], head(spv::OpTypePointer, 4)) : 0u;
++				if (type == 0 || module[type + 2] != spv::StorageClassUniform) {
++					break;
++				}
++				const auto add   = find(module[at + 6], head(spv::OpIAdd, 5));
++				const auto shift = add != 0 ? find(module[add + 4], head(spv::OpShiftRightLogical, 5)) : 0u;
++				if (shift != 0 && find(module[shift + 3], head(spv::OpBitFieldUExtract, 6)) != 0) {
++					module[add]     = head(spv::OpCopyObject, 4);
++					module[add + 4] = head(spv::OpNop, 1);
++					dropped++;
++				}
++				break;
++			}
++			default: break;
++		}
++		at += count;
++	}
++	return dropped;
++}
++
++} // namespace Libs::Graphics::SpirvConstantBase
+diff --git a/src/graphics/host_gpu/spirvConstantBase.h b/src/graphics/host_gpu/spirvConstantBase.h
+new file mode 100644
+index 00000000..c76c079d
+--- /dev/null
++++ b/src/graphics/host_gpu/spirvConstantBase.h
+@@ -0,0 +1,30 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_SPIRVCONSTANTBASE_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_SPIRVCONSTANTBASE_H_
++
++#include <cstdint>
++#include <span>
++#include <vector>
++
++// Constant buffers at a known place (KYTY_CONSTANT_BASE).
++//
++// A guest constant buffer may start at any dword, a Vulkan uniform buffer only at a multiple of
++// minUniformBufferOffsetAlignment. The recompiler therefore binds the address rounded down and adds
++// the rest, which it reads from the shader data, to every constant's index. With an index that is
++// only known at run time the driver cannot use a constant as an instruction operand: it loads each
++// into a register and holds it there (NVIDIA: 128 registers and a spill for the hair simulation, 96
++// with the offset gone).
++//
++// With the switch on, the bindings start at aligned addresses (BufferCache::AlignConstants copies
++// the few that do not) and DropConstantBase() takes the offset out of the module given to the
++// driver. The program cache keeps the emitted words, whose offset is then always zero.
++namespace Libs::Graphics::SpirvConstantBase {
++
++[[nodiscard]] bool Enabled() noexcept;
++
++// Rewrites `index + (offset field >> 2)` to `index` in the accesses to uniform buffers, in place.
++// Returns how many were rewritten; accesses of any other form keep their offset (which is zero).
++uint32_t Drop(std::span<uint32_t> module);
++
++} // namespace Libs::Graphics::SpirvConstantBase
++
++#endif /* EMULATOR_SRC_GRAPHICS_HOST_GPU_SPIRVCONSTANTBASE_H_ */
+diff --git a/src/graphics/host_gpu/vulkanCommon.cpp b/src/graphics/host_gpu/vulkanCommon.cpp
+index 3bc6766d..9b62db1a 100644
+--- a/src/graphics/host_gpu/vulkanCommon.cpp
++++ b/src/graphics/host_gpu/vulkanCommon.cpp
+@@ -7,6 +7,7 @@
+ #include "graphics/host_gpu/aftermath.h"
+ #include "graphics/host_gpu/gpuBreadcrumbs.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/spirvConstantBase.h"
+ #include "graphics/host_gpu/spirvLocalArrays.h"
+ #include "graphics/host_gpu/vramStats.h"
+ #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+@@ -283,6 +284,13 @@ vk::ShaderModule CompileSPV(std::span<const uint32_t> code, vk::Device device) {
+ 		EXIT_IF(!SaltSpirvIds(code, salt, salted));
+ 		code = salted;
+ 	}
++	std::vector<uint32_t> based;
++	if (SpirvConstantBase::Enabled()) {
++		based.assign(code.begin(), code.end());
++		if (SpirvConstantBase::Drop(based) != 0) {
++			code = based;
++		}
++	}
+ 	vk::ShaderModuleCreateInfo create_info {};
+ 	create_info.codeSize    = code.size_bytes();
+ 	create_info.pCode       = code.data();
+diff --git a/tests/SpirvConstantBaseTests.cpp b/tests/SpirvConstantBaseTests.cpp
+new file mode 100644
+index 00000000..943e9fb7
+--- /dev/null
++++ b/tests/SpirvConstantBaseTests.cpp
+@@ -0,0 +1,162 @@
++// KYTY_CONSTANT_BASE (graphics/host_gpu/spirvConstantBase.h): the offset goes out of uniform buffer reads
++// only, the result validates, and every other access keeps it.
++// Optional arguments: .spv files to rewrite and validate (prints how many reads changed).
++#include "graphics/host_gpu/spirvConstantBase.h"
++
++#include <spirv-tools/libspirv.hpp>
++
++#include <cstdio>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <vector>
++
++namespace {
++
++using Libs::Graphics::SpirvConstantBase::Drop;
++
++int g_failures = 0;
++
++void Expect(bool condition, const char* what) {
++	if (!condition) {
++		std::printf("SpirvConstantBaseTests: failed: %s\n", what);
++		g_failures++;
++	}
++}
++
++bool Validate(const std::vector<uint32_t>& binary) {
++	spvtools::SpirvTools       tools(SPV_ENV_VULKAN_1_3);
++	spvtools::ValidatorOptions options;
++	options.SetUniformBufferStandardLayout(true);
++	tools.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
++		std::printf("validator: %s\n", message);
++	});
++	return tools.Validate(binary.data(), binary.size(), options);
++}
++
++std::string Disassemble(const std::vector<uint32_t>& binary) {
++	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
++	std::string          text;
++	tools.Disassemble(binary, &text, SPV_BINARY_TO_TEXT_OPTION_NO_HEADER | SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES);
++	return text;
++}
++
++// The recompiler's form: element 5 of constant buffer 1 and of storage buffer 1, each plus its base offset in
++// dwords, which is byte 1 of a push constant. `loose` adds a run-time value where the offset would be.
++std::vector<uint32_t> Module(bool loose) {
++	std::string text = R"(
++               OpCapability Shader
++               OpMemoryModel Logical GLSL450
++               OpEntryPoint GLCompute %main "main"
++               OpExecutionMode %main LocalSize 1 1 1
++               OpDecorate %fixed ArrayStride 4
++               OpDecorate %open ArrayStride 4
++               OpDecorate %constants Block
++               OpMemberDecorate %constants 0 Offset 0
++               OpDecorate %words Block
++               OpMemberDecorate %words 0 Offset 0
++               OpDecorate %pushed Block
++               OpMemberDecorate %pushed 0 Offset 0
++               OpDecorate %uniforms DescriptorSet 0
++               OpDecorate %uniforms Binding 0
++               OpDecorate %buffers DescriptorSet 0
++               OpDecorate %buffers Binding 8
++       %void = OpTypeVoid
++         %fn = OpTypeFunction %void
++       %uint = OpTypeInt 32 0
++     %uint_0 = OpConstant %uint 0
++     %uint_1 = OpConstant %uint 1
++     %uint_2 = OpConstant %uint 2
++     %uint_5 = OpConstant %uint 5
++     %uint_8 = OpConstant %uint 8
++ %uint_16384 = OpConstant %uint 16384
++      %fixed = OpTypeArray %uint %uint_16384
++  %constants = OpTypeStruct %fixed
++   %uniform2 = OpTypeArray %constants %uint_2
++  %ptr_uniform2 = OpTypePointer Uniform %uniform2
++   %ptr_uniform = OpTypePointer Uniform %uint
++       %open = OpTypeRuntimeArray %uint
++      %words = OpTypeStruct %open
++   %storage2 = OpTypeArray %words %uint_2
++  %ptr_storage2 = OpTypePointer StorageBuffer %storage2
++   %ptr_storage = OpTypePointer StorageBuffer %uint
++     %pushed = OpTypeStruct %uint
++  %ptr_pushed = OpTypePointer PushConstant %pushed
++  %ptr_push = OpTypePointer PushConstant %uint
++   %uniforms = OpVariable %ptr_uniform2 Uniform
++    %buffers = OpVariable %ptr_storage2 StorageBuffer
++       %push = OpVariable %ptr_pushed PushConstant
++       %main = OpFunction %void None %fn
++      %entry = OpLabel
++         %pp = OpAccessChain %ptr_push %push %uint_0
++       %word = OpLoad %uint %pp
++      %field = OpBitFieldUExtract %uint %word %uint_8 %uint_8
++      %shift = OpShiftRightLogical %uint )";
++	text += loose ? "%word" : "%field";
++	text += R"( %uint_2
++    %element = OpIAdd %uint %uint_5 %shift
++         %cp = OpAccessChain %ptr_uniform %uniforms %uint_1 %uint_0 %element
++          %c = OpLoad %uint %cp
++     %shift2 = OpShiftRightLogical %uint %field %uint_2
++   %element2 = OpIAdd %uint %uint_5 %shift2
++         %sp = OpAccessChain %ptr_storage %buffers %uint_1 %uint_0 %element2
++               OpStore %sp %c
++               OpReturn
++               OpFunctionEnd
++)";
++	spvtools::SpirvTools  tools(SPV_ENV_UNIVERSAL_1_3);
++	std::vector<uint32_t> binary;
++	tools.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t& position, const char* message) {
++		std::printf("assembler: line %zu: %s\n", position.line, message);
++	});
++	Expect(tools.Assemble(text, &binary), "assembly");
++	return binary;
++}
++
++int DropInFile(const char* path) {
++	std::ifstream     file(path, std::ios::binary);
++	const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
++	std::vector<uint32_t> words(bytes.size() / 4);
++	std::copy_n(bytes.data(), words.size() * 4, reinterpret_cast<char*>(words.data()));
++	const auto dropped = Drop(words);
++	const bool valid   = Validate(words);
++	std::printf("%s: %u reads, %s\n", path, dropped, valid ? "valid" : "INVALID");
++	return valid ? 0 : 1;
++}
++
++} // namespace
++
++int main(int argc, char** argv) {
++	if (argc > 1) {
++		int failures = 0;
++		for (int index = 1; index < argc; index++) {
++			failures += DropInFile(argv[index]);
++		}
++		return failures == 0 ? 0 : 1;
++	}
++	auto       module = Module(false);
++	const auto size   = module.size();
++	Expect(Validate(module), "the test module is valid");
++	Expect(Drop(module) == 1, "one uniform read rewritten");
++	Expect(module.size() == size && Validate(module), "the rewritten module is valid");
++	const auto text = Disassemble(module);
++	Expect(text.find("OpCopyObject %uint %uint_5") != std::string::npos, "the index is the constant alone");
++	Expect(text.find("OpIAdd %uint %uint_5") != std::string::npos, "the storage buffer keeps its offset");
++	Expect(Drop(module) == 0, "nothing left to rewrite");
++
++	auto       loose  = Module(true);
++	const auto before = loose;
++	Expect(Drop(loose) == 0 && loose == before, "an index that is not the base offset is left alone");
++
++	std::vector<uint32_t> none {1, 2, 3, 4, 5, 6};
++	Expect(Drop(none) == 0, "not SPIR-V");
++	std::vector<uint32_t> cut(before.begin(), before.end() - 3);
++	cut.back() = 9u << 16u;
++	(void)Drop(cut); // a module cut short must not be read past its end
++	if (g_failures != 0) {
++		std::printf("%d failure(s)\n", g_failures);
++		return 1;
++	}
++	std::printf("spirv_constant_base: all tests passed\n");
++	return 0;
++}

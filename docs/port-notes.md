@@ -2,6 +2,29 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – Every shader's constants were loads into registers (Kyty 0045)
+
+**Found while asking the driver about the hair simulation** (`VK_KHR_pipeline_executable_properties`): 128 registers a
+thread, and 5.4 KB of shared memory a group although the program asks for none. The driver spills registers there.
+About 185 values are alive at once, 63 of them plain constants.
+
+**Why.** A PS5 constant buffer starts at any dword, a Vulkan uniform buffer at a multiple of 64 bytes. The translator
+binds the address rounded down and adds the rest, a number read at run time, to every constant's index. NVIDIA can use a
+constant inside an instruction only at a known place; with a run-time index it loads each one and holds it.
+
+**Fix.** The rest is always zero now. Bindings that are not aligned get an aligned copy: 0.05-3 % of them, around 100
+bytes each, from guest memory (on the GPU if it wrote them: not once in the three recordings). The offset is taken out of
+the SPIR-V on its way to the driver, so the shader cache stays valid. Hair simulation: 128 -> 96 registers.
+
+| replays, 3 alternating rounds | before | after |
+|---|---|---|
+| two batters | 23.67 ms | 23.25 ms |
+| one batter | 20.24 ms | 20.06 ms |
+| wide shot (waits for the command thread) | 17.02 ms | 17.08 ms |
+
+The gain is in the other shaders: the hair simulation took as long as before (2.9 ms), so registers were not its limit.
+Pictures of the three recordings: 0 of 921,600 pixels differ.
+
 ## 2026-12-23 – Skipping hidden hair: right, but not faster (dropped)
 
 The idea, the numbers and why it was dropped are in FINDINGS ("Hidden hair costs as much as visible hair"). What is worth
