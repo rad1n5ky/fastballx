@@ -2,6 +2,20 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – Speed profile retrained with the wide shot: command thread 16.2 -> 15.5 ms there
+
+`tools/train_kyty_pgo.sh`, trained on the two close-ups, the wide shot (`rec-20261223-025058`) and one start to the
+menu, with today's settings. Alternating replays, old / new profile (`work/scratch/pgoab`): wide shot command thread
+15.96, 16.25, 16.82, 15.67 / 15.15, 15.54, 15.75, 15.72 ms, frame 19.78, 20.06, 20.82, 19.53 / 19.02, 19.34, 19.66,
+19.63 ms; two batters (GPU-limited) 28.4 / 28.1 ms, within the noise. The script's game step refused to run a second time
+because it reused its evidence folder; it now makes a dated one. Menu smoke run with the new build: 59.8 fps, no errors.
+
+**Live and replayed wide shot agree; compare them only in the same mode** (`work/scratch/gap`, `rec-20261223-025058`
+against cap-20261223-025034). Command thread, mean a frame: replayed frame by frame 15.5 ms; with frames overlapping
+as in the game (`KYTY_REPLAY_OVERLAP=1`) 18.0 ms; an F12 capture adds 0.9-2.6 ms to either. Overlapped and captured, the
+replay's categories match the live ones: draw commits 9.0 against 8.8 ms, dispatches 9.2 against 9.4 ms (medians). So
+an F12 capture overstates the command thread: 23.6 ms captured is about 21-22 ms without it.
+
 ## 2026-12-23 – Shader constants back on the GPU's constant path: about -1 ms a frame in every scene
 
 `KYTY_TABLE_BUFFERS=0` in `hybrid-env.cmd`. Table mode made each word a graphics shader reads from a constant buffer a

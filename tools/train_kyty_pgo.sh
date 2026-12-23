@@ -43,11 +43,13 @@ if want game; then
 	rm -f "$pgo/r-game.profraw" "$pgo/r-game.profraw.tmp"
 	cp run-hybrid/kyty_gpu.dll "$pgo/kyty_gpu.dll.keep" || exit 1
 	cp "$dll" run-hybrid/kyty_gpu.dll || exit 1
-	AFTER_MENU=${AFTER_MENU:-90} bash tools/hybrid_smoke.sh work/scratch/pgo-train 480 \
-		KYTY_PGO_FILE="C:/fbx/$pgo/r-game.profraw" KYTY_PGO_DUMP_SECONDS=20 > work/scratch/pgo-train.out 2>&1
+	# A new folder each time: hybrid_smoke.sh refuses one that already holds a run.
+	train=work/scratch/pgo-train-$(date +%Y%m%d-%H%M%S)
+	AFTER_MENU=${AFTER_MENU:-90} bash tools/hybrid_smoke.sh "$train" 480 \
+		KYTY_PGO_FILE="C:/fbx/$pgo/r-game.profraw" KYTY_PGO_DUMP_SECONDS=20 > "$train.out" 2>&1
 	cp "$pgo/kyty_gpu.dll.keep" run-hybrid/kyty_gpu.dll && rm -f "$pgo/kyty_gpu.dll.keep"
-	grep -a "PGO:" work/scratch/pgo-train/stderr.log | tail -1
-	[ -s "$pgo/r-game.profraw" ] || { echo "no profile from the game run"; exit 1; }
+	grep -a "PGO:" "$train/stderr.log" | tail -1
+	[ -s "$pgo/r-game.profraw" ] || { echo "no profile from the game run ($train.out)"; exit 1; }
 fi
 if want merge; then
 	ls "$pgo"/r-*.profraw > /dev/null 2>&1 || { echo "nothing to merge in $pgo"; exit 1; }
