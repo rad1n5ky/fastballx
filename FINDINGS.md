@@ -25,23 +25,15 @@ Expected gain: <estimate, scene>
 
 ## Open
 
-### No complete "compiling shaders" step at game start (the user asked for one, 2026-12-23)
-Status: Open (next after the cloth shader)
-Found: 2026-12-23, `run-hybrid/logs/stdout.log` and Kyty `pipelineCache.cpp`
-Issue: Kyty recompiles in the background what earlier runs on this PC used (1,082 shaders in 4.9 s), but it has gaps:
-1. Of 4,039 recorded graphics pipelines it built 338; 3,699 were skipped as "modules not published". The record names
-   shaders by their compiled result, so every change of our translator orphans the older records
-   (`KYTY_PIPELINE_JOURNAL_RETARGET=0` in the preset; `=1` matches them by shader inputs instead).
-2. Grouped compute variants (`CompileBatched`) are in no journal and no disk cache: translated and compiled by the
-   driver on the command thread at first use, on every start (cloth since Kyty 0042: ~840 ms of our translation on every start, plus ~7 s in the driver the first time only).
-3. A first-time player has no record at all. `KYTY_PIPELINE_LIST` (a list of hashes and states, no game code) exists
-   for this but we ship none.
-4. The game starts at once; nothing waits for the compile or shows its progress.
-Proposed fix: turn retargeting on with duplicates removed (many old records lead to the same new pipeline), journal the
-grouped variants and build them and their pipelines at start, hold the game until it is done with a progress display,
-then make a list from recorded runs for first-time players (check first that the list tool finds this game's shaders,
-which may live in asset files and not in the executable).
-Expected gain: no compile freezes in play after an update; frame rate unchanged.
+### First-time players have nothing to compile at start
+Status: Open (what is left of the "compiling shaders" step, Kyty 0043, `docs/shader-startup.md`)
+Found: 2026-12-23
+Issue: the step prepares what earlier runs on this PC recorded. A new player has no records, so their first match
+compiles as it goes.
+Proposed fix: ship a list made from recorded runs (`KYTY_PIPELINE_LIST`: hashes and states, no game code). Check first
+that the list tool finds this game's shaders, which may live in asset files and not in the executable, and add the
+grouped variants to the list.
+Expected gain: no compile freezes in a new player's first match; frame rate unchanged.
 
 ### Cloth: the largest steps still take 131 µs where 92 is possible
 Status: Open
@@ -388,6 +380,15 @@ re-preparation on a worker could replace the CP's.
 Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-prep work).
 
 ## Fixed
+
+### No complete "compiling shaders" step at game start
+Status: Fixed (2026-12-23, Kyty 0043, `KYTY_SHADER_STEP`, `KYTY_PIPELINE_JOURNAL_RETARGET`, `KYTY_DISPATCH_GROUP_ASYNC`;
+port notes)
+Found: 2026-12-23, `run-hybrid/logs/stdout.log`
+Issue: of 4,121 recorded pipelines only 475 were rebuilt at start, grouped compute variants were recorded nowhere (cloth:
+~0.84 s on every start, ~7 s the first time, on the command thread), and nothing waited for any of it.
+Result: the game waits behind a progress screen, ~3 s on a normal start and ~40 s after an update; nothing recorded is
+compiled in play. This entry first blamed changed shader code for the lost records; it was their older binding layouts.
 
 ### Dispatch grouping's hazard index and the GPU-write tick map cost ~5 % of the CP
 Status: Fixed (2026-12-23, Kyty 0040 and `KYTY_DISPATCH_GROUP_INDEX=bucket`, `KYTY_GPU_WRITE_LOG=1`; port notes)

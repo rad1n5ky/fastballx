@@ -1,0 +1,124 @@
+diff --git a/src/common/cpuPlacement.cpp b/src/common/cpuPlacement.cpp
+index 88c5e59d..32e24a10 100644
+--- a/src/common/cpuPlacement.cpp
++++ b/src/common/cpuPlacement.cpp
+@@ -55,6 +55,10 @@ std::string MaskText(uint64_t mask) {
+ 
+ } // namespace
+ 
++int ReservedIdealProcessor(uint64_t mask) {
++	return mask != 0 ? std::countr_zero(mask) : -1;
++}
++
+ CpuLayout ComputeCpuLayout(const std::vector<CpuSetInfo>& sets, CpuReserveMode mode,
+                            int forced_cp_logical, uint32_t min_general, uint64_t preferred_mask,
+                            bool scale_small_cpu) {
+@@ -748,6 +752,22 @@ void ApplyThreadSets(HANDLE thread, const std::vector<uint32_t>& ids) {
+ 	(void)SetThreadSelectedCpuSets(thread, list.empty() ? nullptr : list.data(),
+ 	                               static_cast<ULONG>(list.size()));
+ }
++
++// KYTY_CPU_RESERVE_IDEAL (cpuPlacement.h): the thread prefers its reserved core's first logical
++// processor. After ApplyThreadSets: a processor outside the thread's CPU sets is refused.
++void ApplyReservedIdeal(HANDLE thread, uint64_t mask) {
++	static const bool enabled = [] {
++		const auto* value = EnvValue("KYTY_CPU_RESERVE_IDEAL");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	const auto logical = ReservedIdealProcessor(mask);
++	if (thread == nullptr || !enabled || logical < 0) {
++		return;
++	}
++	PROCESSOR_NUMBER number {};
++	number.Number = static_cast<BYTE>(logical);
++	(void)SetThreadIdealProcessorEx(thread, &number, nullptr);
++}
+ #endif
+ 
+ #if defined(_WIN32)
+@@ -949,6 +969,11 @@ void ApplyLayoutLocked(State& state, const char* why, bool log = true, bool keep
+ 	                reserved ? state.layout.cp_ids : std::vector<uint32_t> {});
+ 	ApplyThreadSets(state.threads[static_cast<size_t>(ThreadRole::Recorder)],
+ 	                reserved ? state.layout.recorder_ids : std::vector<uint32_t> {});
++	if (reserved) {
++		ApplyReservedIdeal(state.threads[static_cast<size_t>(ThreadRole::Cp)], state.layout.cp_mask);
++		ApplyReservedIdeal(state.threads[static_cast<size_t>(ThreadRole::Recorder)],
++		                   state.layout.recorder_mask);
++	}
+ 	for (size_t role = 0; role < state.threads.size(); role++) {
+ 		if (role != static_cast<size_t>(ThreadRole::Cp) &&
+ 		    role != static_cast<size_t>(ThreadRole::Recorder)) {
+@@ -1143,6 +1168,8 @@ void PlaceCurrentThread(ThreadRole role) {
+ 	if (state.layout.reserved) {
+ 		ApplyThreadSets(GetCurrentThread(),
+ 		                role == ThreadRole::Cp ? state.layout.cp_ids : state.layout.recorder_ids);
++		ApplyReservedIdeal(GetCurrentThread(), role == ThreadRole::Cp ? state.layout.cp_mask
++		                                                             : state.layout.recorder_mask);
+ 	}
+ #else
+ 	(void)role;
+diff --git a/src/common/cpuPlacement.h b/src/common/cpuPlacement.h
+index 446239aa..e1a65051 100644
+--- a/src/common/cpuPlacement.h
++++ b/src/common/cpuPlacement.h
+@@ -19,6 +19,13 @@
+ // CP recorder, and driver threads alike.
+ // cp+recorder: the CP recorder thread (KYTY_CP_RECORDER=1) gets a second core the same way.
+ //
++// KYTY_CPU_RESERVE_IDEAL=0 (default 1): the reserved thread no longer prefers its core's first logical
++// processor (its ideal processor). Without a preference Windows takes the thread's creation-time ideal
++// processor, which goes round with the number of threads created before it, so every build and every
++// setting that starts a thread put the CP on one or the other half. On a Ryzen 5 5600X (Windows 11) the
++// second half cost the CP 0.9 to 1.6 ms a frame on each of the four cores tried (14.3 ms on the first), and
++// moving the running thread back undid it. Why is not known: both halves run a lone thread equally fast.
++//
+ // Details:
+ // - The allowed processors are read at runtime: the process affinity mask (Process Lasso pins
+ //   Astro Bot to 0-15, the V-cache CCD) and any process default CPU sets.
+@@ -151,6 +158,9 @@ inline constexpr uint32_t kMinGeneralProcessors = 6;
+                                          uint32_t min_general    = kMinGeneralProcessors,
+                                          uint64_t preferred_mask = 0,
+                                          bool scale_small_cpu = false);
++// Pure (tested): the logical processor a thread with the reserved processors `mask` prefers
++// (KYTY_CPU_RESERVE_IDEAL): the first; -1 for none.
++[[nodiscard]] int ReservedIdealProcessor(uint64_t mask);
+ // Pure (tested): the L3 groups as a V-cache topology (KYTY_VCACHE_PLACEMENT).
+ [[nodiscard]] VCacheTopology DetectVCache(const std::vector<L3Cache>& caches);
+ // Pure (tested): whether the V-cache placement applies. `external_rule`: an affinity or CPU-set
+diff --git a/tests/CpuPlacementTests.cpp b/tests/CpuPlacementTests.cpp
+index 6ddcea34..d6f09861 100644
+--- a/tests/CpuPlacementTests.cpp
++++ b/tests/CpuPlacementTests.cpp
+@@ -108,6 +108,9 @@ void TestLayouts() {
+ 		      "Lasso mask: the other 14 processors are general");
+ 		Check(layout.cp_ids == std::vector<uint32_t> {258, 259} && layout.general_ids.size() == 14,
+ 		      "Lasso mask: CPU set ids");
++		Check(Common::ReservedIdealProcessor(layout.cp_mask) == 2 &&
++		          Common::ReservedIdealProcessor(0x8) == 3 && Common::ReservedIdealProcessor(0) == -1,
++		      "a reserved thread prefers its core's first logical processor");
+ 	}
+ 	{
+ 		const auto layout = ComputeCpuLayout(lasso, CpuReserveMode::CpRecorder, -1);
+@@ -505,6 +508,22 @@ void TestLive(CpuReserveMode mode) {
+ 	      "cp+recorder reserved a recorder core");
+ 	const uint64_t reserved = layout.cp_mask | layout.recorder_mask;
+ 
++	// Whatever processor Windows gave them, reserved threads prefer their core's first (a creation-time
++	// ideal processor goes round with the thread count: more threads than processors).
++	for (uint32_t i = 0; i < 70; i++) {
++		std::thread([&] {
++			const auto role = mode == CpuReserveMode::CpRecorder && (i & 1u) != 0
++			                      ? Common::ThreadRole::Recorder
++			                      : Common::ThreadRole::Cp;
++			Common::PlaceCurrentThread(role);
++			PROCESSOR_NUMBER number {};
++			const auto mask = role == Common::ThreadRole::Cp ? layout.cp_mask : layout.recorder_mask;
++			Check(GetThreadIdealProcessorEx(GetCurrentThread(), &number) != 0 && number.Group == 0 &&
++			          number.Number == std::countr_zero(mask),
++			      "a reserved thread does not prefer its core's first logical processor");
++		}).join();
++	}
++
+ 	// Phase 1: the CP, the recorder, the early thread and a full load, all busy at once.
+ 	uint64_t cp_seen       = 0;
+ 	uint64_t recorder_seen = 0;

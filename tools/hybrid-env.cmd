@@ -248,6 +248,15 @@ rem each, one took ~200 ms: the 233 ms hitch at 149 s of run-20261215-204107). M
 rem driver probes 303 (125 ms) -> 27 (3.8 ms, the compute ones), private memory unchanged. Set
 rem KYTY_PIPELINE_HOLD=0 to turn it off.
 if not defined KYTY_PIPELINE_HOLD set "KYTY_PIPELINE_HOLD=1"
+rem Compiling shaders at start (FastballX, Kyty patch 0043, docs/shader-startup.md): the game waits behind a progress
+rem screen until every shader and pipeline recorded by earlier runs is ready. ~3 s on a normal start (the menu comes
+rem up as fast as before), ~40 s after an update that changes the shaders or the driver. RETARGET rebuilds the
+rem pipelines older builds recorded with today's shaders (1,844 instead of 475). GROUP_ASYNC builds a grouped
+rem compute shader nobody recorded yet in the background instead of stopping the command thread (cloth: ~7 s once).
+rem Set any of them to 0 to turn it off.
+if not defined KYTY_SHADER_STEP set "KYTY_SHADER_STEP=1"
+if not defined KYTY_PIPELINE_JOURNAL_RETARGET set "KYTY_PIPELINE_JOURNAL_RETARGET=1"
+if not defined KYTY_DISPATCH_GROUP_ASYNC set "KYTY_DISPATCH_GROUP_ASYNC=1"
 rem Shared exit copies (Kyty's KYTY_CFG_CLONE_EXITS): a small end block (export, s_endpgm) entered from inside
 rem nested selections gets one copy per entering branch, so the shader structures instead of falling back to the
 rem dispatcher loop (one loop around a switch over every guest block, where the driver cannot schedule loads

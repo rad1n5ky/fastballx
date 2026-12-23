@@ -2,6 +2,83 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – The command thread always runs on the fast half of its core (Kyty 0044)
+
+**The symptom.** With the new start-up step (0043, below) the wide shot's replay was slower: 16 ms of command thread a
+frame instead of 14.3, with the same work in both. Every function was a little slower and none stood out.
+
+**The cause has nothing to do with shaders.** `KYTY_CPU_RESERVE=cp` reserves a core for the command thread, but not which of
+its two logical processors to use. Windows took the thread's ideal processor from its creation, which goes round with the
+number of threads started before. The step and the background builder together start more threads, and the command thread
+landed on the second half.
+
+| test (wide shot, command thread, median ms) | |
+|---|---|
+| old start, 0 / 1 / 2 / 4 / 7 empty threads started first | 14.5 / 14.7 / 14.3 / **16.1** / **15.8** |
+| new start, 0 / 1 / 2 / 4 / 7 / 10 | **16.0** / **15.8** / **15.8** / **15.9** / 14.4 / **15.7** |
+| one replay, the thread moved: second, first, second, first, second, first half | 15.9, 14.4, 16.0, 14.3, 16.0, 14.2 |
+| other cores, first / second half: 4-5, 8-9, 10-11 | 14.1 / 15.6, 14.1 / 15.7, 14.9 / 15.8 |
+
+**The fix.** A reserved thread prefers its core's first logical processor (`KYTY_CPU_RESERVE_IDEAL`, on).
+
+| command thread, median ms, two rounds | off | on |
+|---|---:|---:|
+| wide shot, start-up step | 16.5 / 16.3 | 14.6 / 14.8 |
+| wide shot, old start (was on the first half already) | 14.7 / 14.3 | 14.8 / 14.6 |
+| two-batter close-up (limited by the GPU: same frame time) | 13.2 / 13.2 | 12.0 / 12.0 |
+
+In the game's menu, moving the thread in one run (`work/scratch/menu44`): 11.4-11.5 ms from a frame's start to its end on
+the first half, 12.5-12.6 on the second; 60.0 fps, p99 18.0 ms, no errors. No match played yet.
+
+**Not known:** why the second half is slower. Both run a lone thread equally fast, and the slow state had less load on the
+other half (10 % against 24 %), not more. The sequencer, the recorder and the preparation threads do not care.
+
+**For older measurements.** Until now any build or setting that changed the number of threads could move the command thread, so an
+earlier comparison of two builds or two settings may be off by up to ~1.5 ms either way. Within one setting it was
+repeatable, so repeated rounds did not show it. Means that include the first 8 s of a replay hid it as well: compare
+settled medians.
+
+**Ruled out on the way,** each by a run: a separate heap for our C++ code (14.6 / 14.3 against 14.8 / 14.1 ms), the number of
+pipelines built, the extra pipeline layouts, the placement of the other threads.
+
+## 2026-12-23 – "Compiling shaders" at game start (Kyty 0043)
+
+The user asked for the step most PS5 ports have. Design, what was missing before and what vodka does:
+[shader-startup.md](shader-startup.md).
+
+**What it does.** The game waits behind a progress screen until every shader and pipeline that earlier runs recorded is
+ready (`KYTY_SHADER_STEP`, `RunShaderStep` in `window.cpp`). It runs on the window's thread before the game is told that
+the graphics are up, so nothing competes for the CPU.
+
+| start (test copy of the player's cache, 12 threads) | step | menu after |
+|---|---:|---:|
+| normal | 3.1-3.3 s | 35-37 s (before: 36 s) |
+| empty or stale driver cache (after an update) | 37-39 s | 69-72 s |
+
+1,945 items: 1,844 graphics pipelines and 101 compute ones, on top of 1,110 shader programs. No pipeline and no grouped
+variant was built in the menu afterwards (before: 21 variants on the command thread).
+
+**Why most recorded pipelines were not rebuilt before.** Not the shader's code, as FINDINGS said: 975 of 1,288 shader sets
+were recorded with an older binding layout. `JournalReplay` now takes the layout from today's shaders
+(`PipelineLayoutWords`, `ShaderModuleRegistry::LayoutOf`), and finds the pipeline every record leads to before it builds
+any, so repeats are dropped and the number on screen is exact.
+
+**The driver cache was about to be lost.** It only grows, and a file over 512 MiB is discarded. With this build's
+pipelines in it, the player's 438 MB file reached 507.5 MB; the build uses 106 MB of that. When more than a third of the
+known pipelines are leftovers and the file is over 256 MiB, the step leaves `<title>.refresh`, and the next start fills a
+new file.
+
+**Grouped variants in play.** One that nobody recorded is built in the background with its pipeline, and its dispatches
+run one by one until then (`KYTY_DISPATCH_GROUP_ASYNC`), so cloth's ~7 s first compile no longer stops the game. No lock is
+held during a compile any more.
+
+**Checks** (`work/scratch/step-*`, `step_tests.sh`, `step_tests2.sh`). `KYTY_DISPATCH_GROUP=verify` with variants from the
+step: 152,000 written spans in 20 s, 0 mismatches. A shader hung for 25 s on purpose: the step gave up at its limit, the
+game reached the menu and the rest was built meanwhile. Window closed during the step: clean exit. No errors in any run.
+
+**Measured and not built.** vodka compiles a throwaway pipeline at start because NVIDIA's driver loads its own cache at
+the first unknown pipeline (4-12 s there). Here the first pipeline takes 1 ms on an empty cache.
+
 ## 2026-12-23 – Cloth reserves less shared memory: two-batter close-up 22.7 -> 22.2 ms (Kyty 0042)
 
 **The cause.** The cloth program (cs `17052baf522a6f1b`) indexes its registers at run time, so all 156 lived in

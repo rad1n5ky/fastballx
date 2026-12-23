@@ -1,0 +1,1580 @@
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.cpp b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+index 14d8b945..9cbf42e3 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+@@ -1819,9 +1819,14 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 			t.counting++;
+ 			return false;
+ 		}
+-		entry.status       = Status::No;
+ 		const auto variant = m_context.GetPipelineCache().GetBatchedComputeProgram(regs, sh, input,
+ 		                                                                           m_compute_prep);
++		if (variant.pending) {
++			// Being built in the background (KYTY_DISPATCH_GROUP_ASYNC): on its own until then.
++			t.counting++;
++			return false;
++		}
++		entry.status = Status::No;
+ 		if (variant.program != nullptr && variant.handle && SameLayout(program, *variant.program)) {
+ 			entry.status      = Status::Ready;
+ 			entry.batched     = variant.program;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 91ba5ef1..5c69a17e 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -39,6 +39,7 @@
+ #include "graphics/host_gpu/renderer/pipeline/programDiskCache.h"
+ #include "graphics/host_gpu/renderer/pipeline/rtSession.h"
+ #include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
++#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+ #include "graphics/host_gpu/renderer/pipeline/stagePrepWorker.h"
+ #include "graphics/host_gpu/renderer/pipeline/shaderCodeSnapshot.h"
+ #include "graphics/host_gpu/renderer/render.h"
+@@ -70,6 +71,7 @@
+ #include <fstream>
+ #include <future>
+ #include <fmt/format.h>
++#include <latch>
+ #include <limits>
+ #include <list>
+ #include <memory>
+@@ -391,9 +393,15 @@ void FlushCompileStall() {
+ // processes (KYTY_PIPELINE_KNOWN) and let journaled pipelines find their modules again
+ // (KYTY_PIPELINE_JOURNAL). Published modules also carry their permutation's identity (the
+ // translator-independent inputs: guest code hash, static state, push-data cursor, specialization)
+-// and a hash of their descriptor bindings, so a journaled pipeline can find the module another
+-// translator revision made from the same inputs. A module handed to a background build is
+-// pinned; destroying a pinned module waits for its last unpin, which then destroys it.
++// and their part of the pipeline layout, so a journaled pipeline can find the module another
++// translator revision, or other settings, made from the same inputs. A module handed to a background
++// build is pinned; destroying a pinned module waits for its last unpin, which then destroys it.
++struct StageLayout {
++	std::vector<vk::DescriptorSetLayoutBinding> bindings; // AddLayoutBindings
++	vk::ShaderStageFlagBits                     stage        = vk::ShaderStageFlagBits::eVertex;
++	bool                                        texture_heap = false;
++};
++
+ class ShaderModuleRegistry {
+ public:
+ 	void Add(vk::ShaderModule module, std::span<const uint32_t> spirv) {
+@@ -403,14 +411,22 @@ public:
+ 		m_by_hash.try_emplace(hash, static_cast<VkShaderModule>(module));
+ 	}
+ 	// The module was published for the permutation `identity` with these descriptor bindings.
+-	void SetIdentity(vk::ShaderModule module, uint64_t identity, uint64_t bindings) {
++	void SetIdentity(vk::ShaderModule module, uint64_t identity, uint64_t bindings,
++	                 std::shared_ptr<const StageLayout> layout) {
+ 		std::scoped_lock lock(m_mutex);
+ 		const auto       found = m_modules.find(static_cast<VkShaderModule>(module));
+ 		if (found == m_modules.end() || found->second.doomed) return;
+ 		found->second.identity = identity;
+ 		found->second.bindings = bindings;
++		found->second.layout   = std::move(layout);
+ 		m_by_identity.try_emplace(identity, found->first);
+ 	}
++	// A published module's part of its pipelines' layout (null if unknown).
++	[[nodiscard]] std::shared_ptr<const StageLayout> LayoutOf(vk::ShaderModule module) const {
++		std::scoped_lock lock(m_mutex);
++		const auto       found = m_modules.find(static_cast<VkShaderModule>(module));
++		return found != m_modules.end() ? found->second.layout : nullptr;
++	}
+ 	// {identity, bindings hash} of a published module ({0, 0} if unknown).
+ 	[[nodiscard]] std::pair<uint64_t, uint64_t> IdentityOf(vk::ShaderModule module) const {
+ 		std::scoped_lock lock(m_mutex);
+@@ -418,14 +434,13 @@ public:
+ 		if (found == m_modules.end() || found->second.doomed) return {0, 0};
+ 		return {found->second.identity, found->second.bindings};
+ 	}
+-	// A live module published for this permutation identity with these bindings, pinned; null if none.
+-	[[nodiscard]] vk::ShaderModule PinIdentity(uint64_t identity, uint64_t bindings) {
++	// A live module published for this permutation identity, pinned; null if none. Its bindings may
++	// differ from those a journal record names (the pipeline then needs LayoutOf its modules).
++	[[nodiscard]] vk::ShaderModule PinIdentity(uint64_t identity) {
+ 		std::scoped_lock lock(m_mutex);
+ 		const auto       found = m_by_identity.find(identity);
+ 		if (found == m_by_identity.end()) return nullptr;
+-		auto& info = m_modules[found->second];
+-		if (info.bindings != bindings) return nullptr;
+-		info.pins++;
++		m_modules[found->second].pins++;
+ 		return found->second;
+ 	}
+ 	[[nodiscard]] uint64_t HashOf(vk::ShaderModule module) const {
+@@ -487,6 +502,7 @@ private:
+ 		uint64_t bindings = 0;
+ 		uint32_t pins     = 0;
+ 		bool     doomed   = false;
++		std::shared_ptr<const StageLayout> layout;
+ 	};
+ 	mutable std::mutex                           m_mutex;
+ 	std::unordered_map<VkShaderModule, Info>     m_modules;
+@@ -3404,19 +3420,20 @@ struct PipelineCache::ProgramCache {
+ 		    PermutationIdentity(static_cast<uint32_t>(key.stage), key.hash, key.user_data_count, key.code_size,
+ 		                        options.wave_size, options.user_data_base, options.plain_mip_stats_variant,
+ 		                        push_data_cursor, key.static_state, specialization_bytes);
+-		std::vector<uint32_t> layout;
+-		const auto&           program = permutation.program;
+-		for (const auto& binding: program.bindings.descriptors) {
+-			layout.push_back(
+-			    EncodeLayoutBinding(program.bindings.DescriptorSet(program.stage, binding.kind),
+-			                        ShaderRecompiler::IR::NativeBinding(program.stage, binding.kind)));
+-			layout.push_back(static_cast<uint32_t>(NativeDescriptorType(binding.kind)));
+-			layout.push_back(NativeDescriptorCount(binding));
+-		}
+-		const auto bindings = XXH3_64bits(layout.data(), layout.size() * sizeof(uint32_t)) | 1u;
+-		g_shader_modules.SetIdentity(permutation.handle.module, identity, bindings);
++		const auto& program = permutation.program;
++		auto        layout  = std::make_shared<StageLayout>();
++		layout->stage        = NativeShaderStage(program.stage);
++		layout->texture_heap = program.bindings.texture_heap;
++		AddLayoutBindings(layout->bindings, program, layout->stage);
++		std::vector<uint32_t> words;
++		for (const auto& binding: layout->bindings) {
++			words.insert(words.end(),
++			             {binding.binding, static_cast<uint32_t>(binding.descriptorType), binding.descriptorCount});
++		}
++		const auto bindings = XXH3_64bits(words.data(), words.size() * sizeof(uint32_t)) | 1u;
++		g_shader_modules.SetIdentity(permutation.handle.module, identity, bindings, layout);
+ 		if (permutation.plain.module != nullptr) {
+-			g_shader_modules.SetIdentity(permutation.plain.module, identity ^ PlainModuleIdentitySalt, bindings);
++			g_shader_modules.SetIdentity(permutation.plain.module, identity ^ PlainModuleIdentitySalt, bindings, layout);
+ 		}
+ 	}
+ 	// Called by the precompile replay for each software RT compute program it publishes: starts the
+@@ -3449,7 +3466,7 @@ struct PipelineCache::ProgramCache {
+ 	                        const InputInfo& input_info, uint32_t push_data_cursor,
+ 	                        const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+ 	                        std::vector<uint8_t>& specialization_bytes,
+-	                        const std::vector<uint32_t>& code_words) {
++	                        const std::vector<uint32_t>& code_words, bool grouped = false) {
+ 		static_assert(std::is_trivially_copyable_v<InputInfo>);
+ 		if (code.empty() || key.code_size != code.size()) return;
+ 		ShaderJournal::Source source;
+@@ -3491,7 +3508,7 @@ struct PipelineCache::ProgramCache {
+ 		if (specialization_bytes.empty()) {
+ 			ShaderRecompiler::IR::EncodeSpecialization(specialization, specialization_bytes);
+ 		}
+-		journal->Record(std::move(source), push_data_cursor, specialization_bytes);
++		journal->Record(std::move(source), push_data_cursor, specialization_bytes, grouped);
+ 	}
+ 
+ 	template <typename InputInfo>
+@@ -3516,10 +3533,20 @@ struct PipelineCache::ProgramCache {
+ 		    key.code_size != source.code_size) {
+ 			return Outcome::Skipped;
+ 		}
++		// The permutation's batched variant, once the permutation itself is there.
++		const auto replay_grouped = [&](const Permutation* permutation) {
++			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
++				if (permutation != nullptr && replay_batched) {
++					return replay_batched(MakeBatchedRequest(params, input_info, *permutation)) ? Outcome::Compiled
++					                                                                           : Outcome::Present;
++				}
++			}
++			return Outcome::Skipped;
++		};
+ 		if (const auto* existing = FindSource(key)) {
+ 			if (existing->skip_dispatch.load(std::memory_order_relaxed)) return Outcome::Skipped;
+-			if (FindPermutation(*existing, specialization, entry.push_data_cursor)) {
+-				return Outcome::Present;
++			if (const auto* present = FindPermutation(*existing, specialization, entry.push_data_cursor)) {
++				return entry.grouped ? replay_grouped(present) : Outcome::Present;
+ 			}
+ 		}
+ 		StagePrep prep;
+@@ -3534,7 +3561,7 @@ struct PipelineCache::ProgramCache {
+ 		    CompileAndPublish(params, input_info, entry.push_data_cursor, key, runtime,
+ 		                      ShaderRecompiler::IR::ThreadEvaluationScratch(), scratch, prep,
+ 		                      attempt, true, false, true);
+-		if (!scratch.published_new) return Outcome::Skipped;
++		if (!scratch.published_new) return entry.grouped ? replay_grouped(published) : Outcome::Skipped;
+ 		g_compile_totals.replayed.fetch_add(1, std::memory_order_relaxed);
+ 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+ 			if (rt_prewarm && published != nullptr && (published->program.info.uses_bvh || prewarm_all_compute)) {
+@@ -3543,7 +3570,7 @@ struct PipelineCache::ProgramCache {
+ 				rt_prewarm(input_info, program);
+ 			}
+ 		}
+-		return Outcome::Compiled;
++		return entry.grouped ? replay_grouped(published) : Outcome::Compiled;
+ 	}
+ 
+ 	// One journal entry compiled and published as the draw that first needed it would have: the
+@@ -3931,34 +3958,109 @@ struct PipelineCache::ProgramCache {
+ 				}
+ 			});
+ 		}
+-		for (const auto& [permutation, variant]: batched) {
++		for (const auto& [permutation, entry]: batched) {
+ 			(void)permutation;
+-			if (variant != nullptr) {
+-				g_shader_modules.Destroy(device, variant->handle.module);
++			if (entry.variant != nullptr) {
++				g_shader_modules.Destroy(device, entry.variant->handle.module);
+ 			}
+ 		}
+ 	}
+ 
+-	// KYTY_DISPATCH_GROUP (PipelineCache::GetBatchedComputeProgram): whether the batched variant of
+-	// `permutation` was asked for before, and then the variant (null: the program has none).
+-	bool FindBatched(const Permutation* permutation, const Permutation*& variant) {
++	// KYTY_DISPATCH_GROUP (PipelineCache::GetBatchedComputeProgram): the batched variant of a
++	// permutation is built once, by whoever claims it: the asking thread, the background builder or
++	// the start-up replay. No lock is held while it is built.
++	struct BatchedEntry {
++		std::unique_ptr<Permutation> variant; // null once ready: the program cannot have one
++		bool                         ready = false;
++	};
++	enum class BatchedState : uint8_t { Unknown, Building, Ready };
++
++	// Everything a build needs, with its own copy of the code: it may run on another thread, after
++	// the dispatch that asked.
++	struct BatchedRequest {
++		const Permutation*                           permutation = nullptr;
++		ShaderParams                                 params; // code and back_code: the copies below
++		std::vector<uint32_t>                        code, back_code;
++		ShaderComputeInputInfo                       input_info; // without its runtime pointers
++		ShaderRecompiler::IR::ResourceSpecialization specialization;
++	};
++
++	static std::shared_ptr<BatchedRequest> MakeBatchedRequest(const ShaderParams&           params,
++	                                                          const ShaderComputeInputInfo& input_info,
++	                                                          const Permutation&            permutation) {
++		auto       request = std::make_shared<BatchedRequest>();
++		const auto copy    = [](std::span<const uint32_t> from, std::vector<uint32_t>& to) {
++            to.resize(from.size());
++            if (!from.empty() && !LibKernel::Memory::TryReadGpuCleanBacking(reinterpret_cast<uint64_t>(from.data()),
++			                                                                       to.data(), from.size_bytes())) {
++                std::memcpy(to.data(), from.data(), from.size_bytes());
++            }
++		};
++		copy(params.code, request->code);
++		copy(params.back_code, request->back_code);
++		request->permutation      = &permutation;
++		request->params           = params;
++		request->params.code      = request->code;
++		request->params.back_code = request->back_code;
++		request->input_info       = input_info;
++		request->input_info.stage = {};
++		request->specialization   = permutation.specialization;
++		return request;
++	}
++
++	BatchedState FindBatched(const Permutation* permutation, const Permutation*& variant) {
+ 		const std::lock_guard lock(batched_mutex);
+ 		const auto            found = batched.find(permutation);
+-		if (found == batched.end()) {
+-			return false;
+-		}
+-		variant = found->second.get();
+-		return true;
++		if (found == batched.end()) return BatchedState::Unknown;
++		if (!found->second.ready) return BatchedState::Building;
++		variant = found->second.variant.get();
++		return BatchedState::Ready;
+ 	}
+ 
+-	// Translates the permutation's source again and emits its batched variant with the
+-	// permutation's specialization. Runs on the asking thread; once per permutation.
+-	const Permutation* CompileBatched(const ShaderParams& params, const ShaderComputeInputInfo& input_info,
+-	                                  const StagePrep& prep) {
++	// True for the caller that has to build it (and then PublishBatched).
++	bool ClaimBatched(const Permutation* permutation) {
+ 		const std::lock_guard lock(batched_mutex);
+-		if (const auto found = batched.find(prep.permutation); found != batched.end()) {
+-			return found->second.get();
++		return batched.try_emplace(permutation).second;
++	}
++
++	void PublishBatched(const Permutation* permutation, std::unique_ptr<Permutation> variant) {
++		{
++			const std::lock_guard lock(batched_mutex);
++			auto&                 entry = batched[permutation];
++			entry.variant               = std::move(variant);
++			entry.ready                 = true;
+ 		}
++		batched_ready.notify_all();
++	}
++
++	// The variant another thread is building.
++	const Permutation* WaitBatched(const Permutation* permutation) {
++		std::unique_lock lock(batched_mutex);
++		const auto&      entry = batched[permutation];
++		batched_ready.wait(lock, [&] { return entry.ready; });
++		return entry.variant.get();
++	}
++
++	// Journals that the permutation is used batched, for the next start (ReplayWith).
++	void JournalBatched(const BatchedRequest& request) {
++		if (journal == nullptr) return;
++		ProgramKey key;
++		BuildKey(request.params, request.input_info, key);
++		ShaderRecompiler::CompileOptions options;
++		options.wave_size = request.input_info.wave_size;
++		std::vector<uint8_t> specialization_bytes;
++		JournalPermutation(request.params, request.params.code, key, options, request.input_info, 0,
++		                   request.specialization, specialization_bytes, request.code, true);
++	}
++	// Builds and publishes a journaled batched variant (PipelineCache); false when it was there or
++	// under way. Empty when dispatches are not grouped.
++	std::function<bool(const std::shared_ptr<BatchedRequest>&)> replay_batched;
++
++	// Translates the permutation's source again and emits its batched variant with the
++	// permutation's specialization. Null when the program cannot have one.
++	std::unique_ptr<Permutation> CompileBatched(const BatchedRequest& request) {
++		const auto&                      params     = request.params;
++		const auto&                      input_info = request.input_info;
+ 		ShaderRecompiler::CompileOptions options;
+ 		options.stage                = ShaderType::Compute;
+ 		options.maintenance8_enabled = maintenance8_enabled;
+@@ -3975,23 +4077,21 @@ struct PipelineCache::ProgramCache {
+ 		const auto                   begin      = CompileClockNs();
+ 		auto                         translated = ShaderRecompiler::TranslateProgram(params.code, options);
+ 		if (!translated.skip_dispatch) {
+-			auto compiled = ShaderRecompiler::CompileProgram(std::move(translated), options, prep.specialization,
++			auto compiled = ShaderRecompiler::CompileProgram(std::move(translated), options, request.specialization,
+ 			                                                 ShaderRecompiler::IR::PushData::NoStart);
+ 			if (!compiled.spirv.empty()) {
+ 				EmittedProgram emitted {.spirv = std::move(compiled.spirv),
+ 				                        .info  = std::move(compiled.program).TakeCompiledInfo()};
+ 				ProgramCompileTimes times;
+ 				variant = std::make_unique<Permutation>(
+-				    FinishPermutation(options, std::move(emitted), prep.specialization, times));
++				    FinishPermutation(options, std::move(emitted), request.specialization, times));
+ 			}
+ 		}
+ 		std::printf("Kyty dispatch group: shader 0x%016" PRIx64 " batched variant %s (%.1f ms)\n", params.hash,
+ 		            variant != nullptr ? "compiled" : "not possible",
+ 		            static_cast<double>(CompileClockNs() - begin) / 1e6);
+ 		std::fflush(stdout);
+-		const auto* result = variant.get();
+-		batched.emplace(prep.permutation, std::move(variant));
+-		return result;
++		return variant;
+ 	}
+ 
+ 	void ReportRamStats() {
+@@ -4030,9 +4130,10 @@ struct PipelineCache::ProgramCache {
+ 	size_t                  kept_bytes = 0;
+ 	// Background spirv-val; null when validation is off or synchronous.
+ 	std::unique_ptr<SpirvValidator> validator;
+-	// KYTY_DISPATCH_GROUP: batched variants by permutation (null: the program cannot have one).
+-	std::mutex                                                           batched_mutex;
+-	std::unordered_map<const Permutation*, std::unique_ptr<Permutation>> batched;
++	// KYTY_DISPATCH_GROUP: batched variants by permutation.
++	std::mutex                                           batched_mutex;
++	std::condition_variable                              batched_ready;
++	std::unordered_map<const Permutation*, BatchedEntry> batched;
+ };
+ 
+ void PipelineCache::ReportRamStats() {
+@@ -5134,50 +5235,77 @@ struct PipelineCache::ComputePrewarm {
+ 			LowerCurrentThreadPriority();
+ 			Profiler::SetThreadName("ComputePrewarm");
+ 		}
+-		{
+-			Common::LockGuard lock(cache.m_mutex);
+-			if (cache.m_compute_pipelines.contains(id)) {
+-				dropped.fetch_add(1, std::memory_order_relaxed);
+-				return;
+-			}
+-		}
+-		auto                      pipeline = std::make_unique<Pipeline>();
+-		uint64_t                  key      = 0;
+-		ComputePipelineCreateHook hook     = [&](const vk::ComputePipelineCreateInfo& create, vk::Pipeline* out) {
+-            key = cache.m_known != nullptr ? ComputePipelineKey(create) : 0;
+-            return cache.m_graphics.device.createComputePipelines(cache.m_driver_cache, 1, &create, nullptr, out);
+-		};
+-		vk::Result          result = vk::Result::eSuccess;
+-		const auto          begin  = CompileClockNs();
+-		HangWatchdog::Scope compile("compute-pipeline-prewarm", info.stage.program->shader_hash, id);
+-		CreatePipelineInternal(cache.m_graphics, *pipeline, info, module, cache.m_driver_cache, &hook, &result);
+-		const auto ns = CompileClockNs() - begin;
+-		if (result != vk::Result::eSuccess || pipeline->pipeline == nullptr) {
+-			failed.fetch_add(1, std::memory_order_relaxed);
+-			return;
++		switch (cache.BuildComputePipelineAhead(id, info, module)) {
++			case AheadResult::Built: break;
++			case AheadResult::Present: dropped.fetch_add(1, std::memory_order_relaxed); break;
++			case AheadResult::Failed: failed.fetch_add(1, std::memory_order_relaxed); break;
+ 		}
+-		cache.NoteKnownPipeline(key);
+-		cache.NotePipelineCreated(ns);
+-		g_compile_totals.prewarm_ns.fetch_add(ns, std::memory_order_relaxed);
+-		Common::LockGuard lock(cache.m_mutex);
+-		if (cache.m_compute_pipelines.contains(id)) {
+-			cache.m_graphics.device.destroyPipeline(pipeline->pipeline, nullptr);
+-			ReleasePipelineLayout(cache.m_graphics, pipeline->pipeline_layout, pipeline->descriptor_set_layout);
+-			dropped.fetch_add(1, std::memory_order_relaxed);
+-			return;
+-		}
+-		pipeline->prewarmed = true;
+-		GpuOpProfiler::RegisterComputePipeline(pipeline->pipeline, id);
+-		cache.m_compute_pipelines.emplace(id, std::move(pipeline));
+-		g_compile_totals.prewarm_built.fetch_add(1, std::memory_order_relaxed);
++		finished.fetch_add(1, std::memory_order_relaxed);
+ 	}
+ 
+ 	PipelineCache&        cache;
+ 	std::atomic<bool>     stopped {false};
+-	std::atomic<uint64_t> requested {0}, dropped {0}, failed {0};
++	std::atomic<uint64_t> requested {0}, finished {0}, dropped {0}, failed {0};
+ 	PipelineCompileQueue  queue; // last: joined before the rest goes
+ };
+ 
++PipelineCache::AheadResult PipelineCache::BuildComputePipelineAhead(uint64_t id, const ShaderComputeInputInfo& info,
++                                                                    vk::ShaderModule module) {
++	{
++		Common::LockGuard lock(m_mutex);
++		if (m_compute_pipelines.contains(id)) return AheadResult::Present;
++	}
++	auto                      pipeline = std::make_unique<Pipeline>();
++	uint64_t                  key      = 0;
++	ComputePipelineCreateHook hook     = [&](const vk::ComputePipelineCreateInfo& create, vk::Pipeline* out) {
++        key = m_known != nullptr ? ComputePipelineKey(create) : 0;
++        return m_graphics.device.createComputePipelines(m_driver_cache, 1, &create, nullptr, out);
++	};
++	vk::Result          result = vk::Result::eSuccess;
++	const auto          begin  = CompileClockNs();
++	HangWatchdog::Scope compile("compute-pipeline-prewarm", info.stage.program->shader_hash, id);
++	CreatePipelineInternal(m_graphics, *pipeline, info, module, m_driver_cache, &hook, &result);
++	const auto ns = CompileClockNs() - begin;
++	if (result != vk::Result::eSuccess || pipeline->pipeline == nullptr) return AheadResult::Failed;
++	NoteKnownPipeline(key);
++	NotePipelineCreated(ns);
++	g_compile_totals.prewarm_ns.fetch_add(ns, std::memory_order_relaxed);
++	Common::LockGuard lock(m_mutex);
++	if (m_compute_pipelines.contains(id)) {
++		m_graphics.device.destroyPipeline(pipeline->pipeline, nullptr);
++		ReleasePipelineLayout(m_graphics, pipeline->pipeline_layout, pipeline->descriptor_set_layout);
++		return AheadResult::Present;
++	}
++	pipeline->prewarmed = true;
++	GpuOpProfiler::RegisterComputePipeline(pipeline->pipeline, id);
++	m_compute_pipelines.emplace(id, std::move(pipeline));
++	g_compile_totals.prewarm_built.fetch_add(1, std::memory_order_relaxed);
++	return AheadResult::Built;
++}
++
++// KYTY_DISPATCH_GROUP_ASYNC=1 (default off: the asking thread builds): a batched variant asked for by
++// a dispatch, and its pipeline, are built here, and the program's dispatches run one by one until both
++// are there. Grouping only makes dispatches cheaper, so nothing has to wait for it; a large program
++// (MLB's cloth) otherwise stops the command thread for seconds.
++struct PipelineCache::BatchedBuilder {
++	explicit BatchedBuilder(size_t threads)
++	    : queue(threads, SIZE_MAX, [] {
++		      LowerCurrentThreadPriority();
++		      Profiler::SetThreadName("BatchedBuild");
++		      Common::PlaceCurrentThreadCold();
++	      }) {}
++	~BatchedBuilder() { Stop(); }
++	BatchedBuilder(const BatchedBuilder&)            = delete;
++	BatchedBuilder& operator=(const BatchedBuilder&) = delete;
++
++	void Stop() {
++		queue.DropPending();
++		queue.Stop();
++	}
++
++	PipelineCompileQueue queue;
++};
++
+ // KYTY_PIPELINE_HOLD (pipelineCache.h, m_held): the journal replay's pipelines by content key until a
+ // creation takes them.
+ struct PipelineCache::HeldPipelines {
+@@ -5320,8 +5448,10 @@ struct PipelineCache::JournalReplay {
+ 	void Start(uint32_t thread_count, bool force_known) {
+ 		force    = force_known;
+ 		begin_ns = CompileClockNs();
+-		running  = std::max<uint32_t>(1, thread_count);
+-		for (uint32_t i = 0; i < running; i++) threads.emplace_back([this] { Worker(); });
++		const auto count = std::max<uint32_t>(1, thread_count);
++		running          = count;
++		resolved.emplace(count);
++		for (uint32_t i = 0; i < count; i++) threads.emplace_back([this] { Worker(); });
+ 	}
+ 
+ 	// The boot level's records first, then the rest by rank (stable: first-needed order within one).
+@@ -5342,7 +5472,7 @@ struct PipelineCache::JournalReplay {
+ 		first_level = static_cast<uint32_t>(order.size());
+ 		std::stable_sort(rest.begin(), rest.end(), [&](uint32_t a, uint32_t b) { return items[a].rank > items[b].rank; });
+ 		order.insert(order.end(), rest.begin(), rest.end());
+-		total.store(order.size(), std::memory_order_release);
++		wanted.assign(order.size(), 0);
+ 	}
+ 
+ 	// Once, before the shader precompile replay goes (its Wait is what the workers block in).
+@@ -5362,7 +5492,7 @@ struct PipelineCache::JournalReplay {
+ 		                 cache.m_journal != nullptr ? cache.m_journal->GetStats().recorded : 0, built.load(),
+ 		                 built_list.load(), static_cast<double>(g_compile_totals.journal_ns.load()) / 1e6,
+ 		                 skipped_known.load(), missing.load(), failed.load(), skipped_full.load(),
+-		                 order.size() - std::min<uint64_t>(order.size(), next.load()), unpredicted.load(),
++		                 builds.size() - std::min<uint64_t>(builds.size(), next.load()), unpredicted.load(),
+ 		                 created.load());
+ 		if (track) {
+ 			// Coverage: the pipelines the game created that the replay rebuilt or found known (or that
+@@ -5404,10 +5534,27 @@ struct PipelineCache::JournalReplay {
+ 			BuildOrder();
+ 			last_report_ns = CompileClockNs();
+ 		});
++		// First the pipeline every record leads to with today's shaders, so that each is built once and
++		// the number to build is known; then the builds.
+ 		while (!stop.load(std::memory_order_acquire)) {
+-			const auto index = next.fetch_add(1, std::memory_order_relaxed);
++			const auto index = next_resolve.fetch_add(1, std::memory_order_relaxed);
+ 			if (index >= order.size()) break;
+-			Replay(items[order[index]]);
++			wanted[index] = Replay(items[order[index]], true) ? 1 : 0;
++		}
++		resolved->arrive_and_wait();
++		std::call_once(wanted_once, [this] {
++			for (size_t i = 0; i < order.size(); i++) {
++				if (wanted[i] != 0) builds.push_back(order[i]);
++			}
++			PipelineCacheLog("Pipeline journal: {} pipelines to build from {} records, {:.1f} s after the start",
++			                 builds.size(), order.size(), static_cast<double>(CompileClockNs() - begin_ns) / 1e9);
++			total.store(builds.size(), std::memory_order_release);
++			counted.store(true, std::memory_order_release);
++		});
++		while (!stop.load(std::memory_order_acquire)) {
++			const auto index = next.fetch_add(1, std::memory_order_relaxed);
++			if (index >= builds.size()) break;
++			(void)Replay(items[builds[index]], false);
+ 			done.fetch_add(1, std::memory_order_relaxed);
+ 			MaybeReport();
+ 		}
+@@ -5416,15 +5563,18 @@ struct PipelineCache::JournalReplay {
+ 			if (cache.m_driver_cache != nullptr) {
+ 				(void)cache.m_graphics.device.getPipelineCacheData(cache.m_driver_cache, &cache_bytes, nullptr);
+ 			}
+-			PipelineCacheLog("Pipeline journal: replay {} after {:.1f} s: {} built ({:.1f} ms; {} with another "
+-			                 "translator's modules, {} from the pipeline list), {} skipped as known, {} with modules "
+-			                 "not published, {} failed, {} beyond the driver cache limit ({} of the boot level '{}' "
+-			                 "first); driver cache {} bytes",
++			PipelineCacheLog("Pipeline journal: replay {} after {:.1f} s: {} built ({:.1f} ms; first {:.1f}, slowest "
++			                 "{:.1f}; {} with new code or "
++			                 "layout, {} from the pipeline list), {} skipped as known, {} repeats of older builds, {} "
++			                 "with modules not published, {} failed, {} rebuilt with another key, {} beyond the driver "
++			                 "cache limit ({} of the boot level '{}' first); driver cache {} bytes",
+ 			                 stop.load() ? "stopped" : "done",
+ 			                 static_cast<double>(CompileClockNs() - begin_ns) / 1e9, built.load(),
+-			                 static_cast<double>(g_compile_totals.journal_ns.load()) / 1e6, retargets.load(),
+-			                 built_list.load(), skipped_known.load(), missing.load(), failed.load(),
+-			                 skipped_full.load(), first_level, Level(), cache_bytes);
++			                 static_cast<double>(g_compile_totals.journal_ns.load()) / 1e6,
++			                 static_cast<double>(first_ns.load()) / 1e6,
++			                 static_cast<double>(slowest_ns.load()) / 1e6, retargets.load(),
++			                 built_list.load(), skipped_known.load(), skipped_repeat.load(), missing.load(),
++			                 failed.load(), mismatched.load(), skipped_full.load(), first_level, Level(), cache_bytes);
+ 			if (const auto* hold = cache.m_held.get(); hold != nullptr) {
+ 				PipelineCacheLog("Pipeline hold: {} pipelines held after the replay ({:.1f} ms building them), {} "
+ 				                 "already taken, {} skipped as a creation made them first, {} refused (hold full)",
+@@ -5432,6 +5582,7 @@ struct PipelineCache::JournalReplay {
+ 				                 hold->taken.load(), skipped_created.load(), hold->full.load());
+ 			}
+ 			items = {}; // the last worker: nothing reads the records any more
++			finished.store(true, std::memory_order_release);
+ 		}
+ 	}
+ 
+@@ -5462,35 +5613,36 @@ struct PipelineCache::JournalReplay {
+ 		return cache_full.load(std::memory_order_relaxed);
+ 	}
+ 
+-	void Replay(const Item& item) {
++	// `resolve`: only finds the pipeline the record leads to; true when it is to be built.
++	bool Replay(const Item& item, bool resolve) {
+ 		const auto&    record = item.record;
+ 		JournalPayload payload;
+ 		if (!DecodeJournalPayload(record.payload, payload)) {
+ 			failed.fetch_add(1, std::memory_order_relaxed);
+-			return;
++			return false;
+ 		}
+ 		// KYTY_PIPELINE_HOLD: known keys are built too (from the driver cache) to be held, except
+ 		// those a creation already made.
+ 		auto* const hold = cache.m_held.get();
+ 		if (hold != nullptr && hold->Created(record.key)) {
+ 			skipped_created.fetch_add(1, std::memory_order_relaxed);
+-			return;
++			return false;
+ 		}
+ 		if (!force && hold == nullptr && !item.from_list && cache.IsKnownPipeline(record.key)) {
+ 			skipped_known.fetch_add(1, std::memory_order_relaxed);
+ 			g_compile_totals.journal_skipped.fetch_add(1, std::memory_order_relaxed);
+ 			NoteReplayKey(record.key);
+-			return;
++			return false;
+ 		}
+ 		const std::span<const uint32_t> words(payload.words);
+ 		const auto                      snapshot_words = words.first(payload.snapshot_words);
+-		const auto                      signature      = words.subspan(payload.snapshot_words + 1);
++		std::span<const uint32_t>       signature      = words.subspan(payload.snapshot_words + 1);
+ 		auto&                           device         = cache.m_graphics.device;
+ 		// Pin the modules (a program cache teardown waits for the build).
+ 		// A module of the recorded code, or else (KYTY_PIPELINE_JOURNAL_RETARGET, default on; always for
+-		// list records, which carry no module hashes) the module another translator revision made from
+-		// the same permutation inputs with the same bindings: the pipeline is then rebuilt with the new
+-		// code under its new key.
++		// list records, which carry no module hashes) the module this translator, with this run's
++		// settings, made from the same permutation inputs: the pipeline is then rebuilt with the new
++		// code and the layout that code needs, under its new key.
+ 		std::vector<std::pair<uint64_t, vk::ShaderModule>> modules;
+ 		bool                                               found      = true;
+ 		bool                                               retargeted = false;
+@@ -5499,7 +5651,7 @@ struct PipelineCache::JournalReplay {
+ 			auto module = hashes[i] != 0 ? g_shader_modules.Pin(hashes[i]) : vk::ShaderModule {};
+ 			if (module == nullptr && (retarget || hashes[i] == 0) && i < payload.identities.size() &&
+ 			    payload.identities[i].first != 0) {
+-				module     = g_shader_modules.PinIdentity(payload.identities[i].first, payload.identities[i].second);
++				module     = g_shader_modules.PinIdentity(payload.identities[i].first);
+ 				retargeted = retargeted || module != nullptr;
+ 			}
+ 			if (module == nullptr) {
+@@ -5511,12 +5663,32 @@ struct PipelineCache::JournalReplay {
+ 		const auto unpin = [&] {
+ 			for (const auto& [hash, module]: modules) g_shader_modules.Unpin(device, module);
+ 		};
+-		// The layout from its signature (pipeline/shaders.cpp: interned flag, push descriptors, push
+-		// stages, push size, then binding, type, count and stages per binding).
++		// The layout as CreatePipelineInternal makes it from the programs, when one of them is not the
++		// recorded code.
++		std::vector<uint32_t> current_layout;
++		if (found && retargeted) {
++			std::vector<vk::DescriptorSetLayoutBinding> stage_bindings;
++			vk::ShaderStageFlags                        stages = vk::ShaderStageFlagBits::eFragment;
++			bool                                        heap   = false;
++			for (const auto& [hash, module]: modules) {
++				const auto layout = g_shader_modules.LayoutOf(module);
++				if (layout == nullptr) {
++					found = false;
++					break;
++				}
++				stage_bindings.insert(stage_bindings.end(), layout->bindings.begin(), layout->bindings.end());
++				stages |= layout->stage;
++				heap |= layout->texture_heap;
++			}
++			current_layout = PipelineLayoutWords(cache.m_graphics, stage_bindings, stages,
++			                                     ShaderRecompiler::IR::NativePushConstantSize, heap);
++			signature      = current_layout;
++		}
++		// The layout from its signature (PipelineLayoutWords).
+ 		if (!found || modules.empty() || signature.size() < 4 || (signature.size() - 4) % 4 != 0) {
+ 			unpin();
+ 			missing.fetch_add(1, std::memory_order_relaxed);
+-			return;
++			return false;
+ 		}
+ 		std::vector<vk::DescriptorSetLayoutBinding> bindings;
+ 		for (size_t i = 4; i < signature.size(); i += 4) {
+@@ -5541,6 +5713,7 @@ struct PipelineCache::JournalReplay {
+ 		    layouts.pipeline_layout);
+ 		vk::Pipeline pipeline = nullptr;
+ 		bool         ok       = false;
++		bool         build    = false;
+ 		if (snapshot != nullptr) {
+ 			// The rebuilt create info must describe the journaled pipeline exactly.
+ 			const auto check = DescribeGraphicsPipeline(snapshot->Info(), signature.subspan(0));
+@@ -5549,6 +5722,16 @@ struct PipelineCache::JournalReplay {
+ 				skipped_known.fetch_add(1, std::memory_order_relaxed);
+ 				g_compile_totals.journal_skipped.fetch_add(1, std::memory_order_relaxed);
+ 				ok = true;
++			} else if (resolve && check.key != 0 && !ClaimKey(check.key)) {
++				// Records of older builds that differ only in what this build makes anew: one pipeline.
++				skipped_repeat.fetch_add(1, std::memory_order_relaxed);
++				ok = true;
++			} else if (retargeted && hold != nullptr && hold->Created(check.key)) {
++				skipped_created.fetch_add(1, std::memory_order_relaxed);
++				ok = true;
++			} else if (resolve && (check.key == record.key || (retargeted && check.key != 0))) {
++				build = true;
++				ok    = true;
+ 			} else if (CacheFull()) {
+ 				skipped_full.fetch_add(1, std::memory_order_relaxed);
+ 				ok = true;
+@@ -5563,6 +5746,9 @@ struct PipelineCache::JournalReplay {
+ 				const auto   ns    = CompileClockNs() - begin;
+ 				ok                 = fault == 0 && context.result == vk::Result::eSuccess && pipeline != nullptr;
+ 				if (ok) {
++					uint64_t none = 0;
++					first_ns.compare_exchange_strong(none, ns, std::memory_order_relaxed);
++					AtomicMax(slowest_ns, ns);
+ 					g_compile_totals.journal_ns.fetch_add(ns, std::memory_order_relaxed);
+ 					g_compile_totals.journal_built.fetch_add(1, std::memory_order_relaxed);
+ 					built.fetch_add(1, std::memory_order_relaxed);
+@@ -5583,6 +5769,13 @@ struct PipelineCache::JournalReplay {
+ 		ReleasePipelineLayout(cache.m_graphics, layouts.pipeline_layout, layouts.set_layout);
+ 		unpin();
+ 		if (!ok) failed.fetch_add(1, std::memory_order_relaxed);
++		return build;
++	}
++
++	// False when another record already led to this pipeline.
++	bool ClaimKey(uint64_t key) {
++		std::scoped_lock lock(keys_mutex);
++		return claimed_keys.insert(key).second;
+ 	}
+ 
+ 	struct BuildContext {
+@@ -5637,21 +5830,94 @@ struct PipelineCache::JournalReplay {
+ 	std::unordered_set<uint64_t> loaded_keys; // filled before Start; read-only afterwards
+ 	std::vector<Item>            items;       // filled before Start
+ 	std::vector<std::string>     list_level_names;
+-	std::vector<uint32_t>        order;
++	std::vector<uint32_t>        order;  // items to resolve
++	std::vector<uint8_t>         wanted; // per `order` entry: to be built (each written by one worker)
++	std::vector<uint32_t>        builds; // items to build
++	std::optional<std::latch>    resolved;
++	std::once_flag               wanted_once;
++	std::atomic<uint64_t>        next_resolve {0};
+ 	std::atomic<uint64_t>        next {0}, done {0}, total {0}, last_report_ns {0}, full_checks {0};
++	std::atomic<bool>            counted {false}, finished {false}; // `total` is known; every worker ended
+ 	std::atomic<uint32_t>        running {0};
+ 	std::atomic<bool>            stop {false}, logged_exit {false}, stopped_once {false}, cache_full {false};
+ 	std::atomic<uint64_t> built {0}, built_list {0}, skipped_known {0}, missing {0}, failed {0}, mismatched {0},
+-	    retargets {0}, skipped_full {0}, skipped_created {0};
++	    retargets {0}, skipped_full {0}, skipped_created {0}, skipped_repeat {0};
+ 	const bool            retarget = EnvU64("KYTY_PIPELINE_JOURNAL_RETARGET", 1) != 0;
+ 	std::atomic<uint64_t> created {0}, unpredicted {0}, logged_misses {0};
++	std::atomic<uint64_t> first_ns {0}, slowest_ns {0}; // the first pipeline built, the slowest one
+ 	std::mutex                   keys_mutex;
+ 	std::unordered_set<uint64_t> replay_keys;
+ 	std::vector<uint64_t>        created_keys;
++	std::unordered_set<uint64_t> claimed_keys;
+ 	uint64_t                     begin_ns = 0;
+ 	std::vector<std::thread>     threads;
+ };
+ 
++bool PipelineCache::ShaderStepEnabled() {
++	static const bool enabled =
++	    EnvU64("KYTY_SHADER_STEP", 0) != 0 && EnvU64("KYTY_PIPELINE_LIST_PREPARE", 0) == 0;
++	return enabled;
++}
++
++// The replay threads' default count: during the step the game waits, so all cores but the display's.
++static uint64_t ReplayThreads(uint64_t in_background) {
++	if (!PipelineCache::ShaderStepEnabled()) return in_background;
++	return std::max(2u, std::thread::hardware_concurrency()) - 1u;
++}
++
++PipelineCache::ShaderStepProgress PipelineCache::GetShaderStepProgress() const {
++	ShaderStepProgress progress;
++	ShaderPrecompiler::Progress programs;
++	programs.finished = true;
++	if (m_shader_precompiler != nullptr) programs = m_shader_precompiler->GetProgress();
++	const auto* replay = m_journal_replay != nullptr && !m_journal_replay->threads.empty() ? m_journal_replay.get()
++	                                                                                      : nullptr;
++	progress.compiling = programs.finished && (replay == nullptr || replay->counted.load(std::memory_order_acquire));
++	if (!progress.compiling) {
++		progress.done  = programs.done;
++		progress.total = programs.total;
++		return progress;
++	}
++	progress.finished = replay == nullptr || replay->finished.load(std::memory_order_acquire);
++	if (replay != nullptr) {
++		progress.done  = replay->done.load(std::memory_order_relaxed);
++		progress.total = replay->total.load(std::memory_order_relaxed);
++	}
++	if (m_compute_prewarm != nullptr) {
++		const auto requested = m_compute_prewarm->requested.load(std::memory_order_relaxed);
++		const auto built     = std::min(requested, m_compute_prewarm->finished.load(std::memory_order_relaxed));
++		progress.done += built;
++		progress.total += requested;
++		progress.finished = progress.finished && built == requested;
++	}
++	return progress;
++}
++
++namespace {
++
++// Next to the driver cache: the next start with a shader step begins with an empty one.
++std::filesystem::path DriverCacheRefreshNote(std::filesystem::path cache_path) {
++	return cache_path.replace_extension(".refresh");
++}
++
++} // namespace
++
++void PipelineCache::FinishShaderStep() {
++	// The driver cache only grows: every build that translates differently leaves its pipelines there,
++	// and a file over MaxDriverCacheFileSize is discarded. The step has just built what this build
++	// uses, so the other known pipelines are leftovers.
++	constexpr size_t WorthRefreshing = 256ull * 1024 * 1024;
++	if (m_driver_cache == nullptr || m_known == nullptr || m_journal == nullptr || m_driver_cache_path.empty()) return;
++	const uint64_t used = g_compile_totals.journal_built.load() + g_compile_totals.prewarm_built.load();
++	const uint64_t held = m_known->KnownCount();
++	size_t         size = 0;
++	(void)m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr);
++	const bool refresh = size > WorthRefreshing && held * 2 > used * 3;
++	PipelineCacheLog("Shader step: the driver cache holds {} pipelines in {} bytes, this build uses {}{}", held, size,
++	                 used, refresh ? "; the next start fills a new one" : "");
++	if (refresh) std::ofstream(DriverCacheRefreshNote(m_driver_cache_path)) << "refresh\n";
++}
++
+ bool PipelineCache::IsKnownPipeline(uint64_t key) const {
+ 	return key != 0 && m_known != nullptr && m_known->Contains(key);
+ }
+@@ -5796,7 +6062,8 @@ void PipelineCache::InitializePipelineJournal() {
+ 	replay.report_ns    = prepare ? 5'000'000'000ull : 10'000'000'000ull;
+ 	// With a pipeline list (a first start builds hundreds at once) 8: a cold spring_punch_sky_aztec
+ 	// stalled 5.5 s on 8 threads, 10.3 s on 4 (the level needs ~290 pipelines in its first 20 s).
+-	const auto threads  = std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_JOURNAL_THREADS", prepare || list ? 8 : 4), 1, 16);
++	const auto threads  = std::clamp<uint64_t>(
++	    EnvU64("KYTY_PIPELINE_JOURNAL_THREADS", ReplayThreads(prepare || list ? 8 : 4)), 1, 16);
+ 	// KYTY_PIPELINE_HOLD: a held pipeline's layout must be the one its creation acquires, which only
+ 	// interning guarantees (the replay releases its own layout).
+ 	if (EnvU64("KYTY_PIPELINE_HOLD", 0) != 0 && !prepare) {
+@@ -5815,6 +6082,7 @@ void PipelineCache::InitializePipelineJournal() {
+ void PipelineCache::StopBackgroundPipelines() {
+ 	if (m_journal_replay != nullptr) m_journal_replay->Stop();
+ 	if (m_compute_prewarm != nullptr) m_compute_prewarm->Stop();
++	if (m_batched_builder != nullptr) m_batched_builder->Stop();
+ }
+ 
+ namespace {
+@@ -6096,6 +6364,7 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 		m_saver = std::make_unique<DriverCacheSaver>(*this);
+ 	}
+ 	InitializeProgramDiskCache();
++	if (EnvU64("KYTY_DISPATCH_GROUP_ASYNC", 0) != 0) m_batched_builder = std::make_unique<BatchedBuilder>(2);
+ 	InitializeShaderPrecompile();
+ 	InitializePipelineJournal();
+ 	if (GraphicsPipelineLibrary::Enabled(m_graphics)) {
+@@ -6240,10 +6509,16 @@ void PipelineCache::InitializeDriverCache() {
+ 	}
+ 	const auto           signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
+ 	std::vector<uint8_t> initial_data;
+-	if (cache_exists) {
++	std::error_code      note_error;
++	const bool           refresh =
++	    ShaderStepEnabled() && std::filesystem::remove(DriverCacheRefreshNote(m_driver_cache_path), note_error);
++	if (refresh) {
++		// FinishShaderStep left the note. The old file stays until the new cache is saved over it.
++		PipelineCacheLog("Vulkan pipeline cache: filling a new one, most of the old one belongs to older builds");
++	} else if (cache_exists) {
+ 		ReadDriverCacheFile(m_driver_cache_path, signature, initial_data, true);
+ 	}
+-	if (initial_data.empty()) {
++	if (initial_data.empty() && !refresh) {
+ 		// A save writes "<file>.tmp" and then renames it over the file. Earlier builds deleted the
+ 		// file before that rename, so a run killed in between left only the complete temporary
+ 		// file. Its payload hash rejects a partially written one.
+@@ -6643,7 +6918,7 @@ void PipelineCache::InitializeShaderPrecompile() {
+ 	const bool prepare = m_list != nullptr && m_list->prepare;
+ 	ShaderPrecompiler::Settings replay;
+ 	replay.threads     = static_cast<uint32_t>(
+-	    std::clamp<uint64_t>(EnvU64("KYTY_SHADER_PRECOMPILE_THREADS", prepare ? 8 : 2), 1, 16));
++	    std::clamp<uint64_t>(EnvU64("KYTY_SHADER_PRECOMPILE_THREADS", ReplayThreads(prepare ? 8 : 2)), 1, 16));
+ 	replay.low_priority = !prepare;
+ 	replay.max_entries = EnvU64("KYTY_SHADER_PRECOMPILE_MAX", 30000);
+ 	replay.thread_init = [](uint32_t) {
+@@ -6657,7 +6932,7 @@ void PipelineCache::InitializeShaderPrecompile() {
+ 	};
+ 	if (EnvU64("KYTY_PIPELINE_PREWARM_COMPUTE", m_list != nullptr ? 1 : 0) != 0) {
+ 		const auto threads = static_cast<size_t>(
+-		    std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREWARM_THREADS", prepare ? 4 : 1), 1, 8));
++		    std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREWARM_THREADS", prepare || ShaderStepEnabled() ? 4 : 1), 1, 8));
+ 		m_compute_prewarm  = std::make_unique<ComputePrewarm>(*this, threads);
+ 		m_program_cache->prewarm_all_compute = true;
+ 		PipelineCacheLog("Compute prewarm: the pipelines of replayed compute programs are built on {} background "
+@@ -6666,6 +6941,14 @@ void PipelineCache::InitializeShaderPrecompile() {
+ 	m_program_cache->rt_prewarm = [this](const ShaderComputeInputInfo& info, const ShaderProgram& program) {
+ 		PrewarmComputePipeline(info, program);
+ 	};
++	if (const auto* group = std::getenv("KYTY_DISPATCH_GROUP");
++	    group != nullptr && *group != '\0' && std::strcmp(group, "0") != 0) {
++		m_program_cache->replay_batched = [this](const std::shared_ptr<ProgramCache::BatchedRequest>& request) {
++			if (!m_program_cache->ClaimBatched(request->permutation)) return false;
++			BuildBatched(*m_program_cache, request.get(), true);
++			return true;
++		};
++	}
+ 	replay.log         = [](const std::string& message) { PipelineCacheLog("{}", message); };
+ 	replay.on_finished = [this] { m_shader_journal->ReleaseLoaded(); };
+ 	m_shader_precompiler = std::make_unique<ShaderPrecompiler>(
+@@ -7262,18 +7545,43 @@ PipelineCache::BatchedProgram PipelineCache::GetBatchedComputeProgram(
+ 	if (prep.permutation == nullptr) {
+ 		return {};
+ 	}
+-	const Permutation* found = nullptr;
+-	if (m_program_cache->FindBatched(prep.permutation, found)) {
+-		return found != nullptr ? BatchedProgram {&found->program, found->handle} : BatchedProgram {};
++	auto&              programs = *m_program_cache;
++	const Permutation* found    = nullptr;
++	auto               state    = programs.FindBatched(prep.permutation, found);
++	if (state == ProgramCache::BatchedState::Unknown && programs.ClaimBatched(prep.permutation)) {
++		// Only the code, hash and user data of the parameters are used; the static input info
++		// is the dispatch's (GetComputeProgram's LDS placement included).
++		auto       scratch_info = input_info;
++		const auto params       = PrepareProgram(regs, sh, scratch_info);
++		const auto request      = ProgramCache::MakeBatchedRequest(params, input_info, *prep.permutation);
++		programs.JournalBatched(*request);
++		const bool queued = m_batched_builder != nullptr && m_batched_builder->queue.Submit([this, request] {
++			BuildBatched(*m_program_cache, request.get(), true);
++		});
++		if (!queued) BuildBatched(programs, request.get(), false);
++	}
++	if (state != ProgramCache::BatchedState::Ready) {
++		state = programs.FindBatched(prep.permutation, found);
++	}
++	if (state != ProgramCache::BatchedState::Ready) {
++		if (m_batched_builder != nullptr) return {.pending = true};
++		found = programs.WaitBatched(prep.permutation);
+ 	}
+-	// Only the code, hash and user-data count of the parameters are used; the static input info
+-	// is the dispatch's (GetComputeProgram's LDS placement included).
+-	auto       scratch_info = input_info;
+-	const auto params       = PrepareProgram(regs, sh, scratch_info);
+-	found                   = m_program_cache->CompileBatched(params, input_info, prep);
+ 	return found != nullptr ? BatchedProgram {&found->program, found->handle} : BatchedProgram {};
+ }
+ 
++void PipelineCache::BuildBatched(ProgramCache& programs, const void* raw_request, bool with_pipeline) {
++	const auto& request = *static_cast<const ProgramCache::BatchedRequest*>(raw_request);
++	auto        variant = programs.CompileBatched(request);
++	if (with_pipeline && variant != nullptr) {
++		auto info            = request.input_info;
++		info.stage.program   = &variant->program;
++		info.stage.resources = &NoPrewarmResources();
++		(void)BuildComputePipelineAhead(variant->handle.id, info, variant->handle.module);
++	}
++	programs.PublishBatched(request.permutation, std::move(variant));
++}
++
+ bool PipelineStaticParameters::operator==(const PipelineStaticParameters& other) const noexcept {
+ 	return std::memcmp(this, &other, sizeof(*this)) == 0;
+ }
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 369491f8..f04f4211 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -238,10 +238,13 @@ public:
+ 	// permutation `prep` holds (IR::BatchedDispatch): its own bindings (shader data in storage, the
+ 	// job table) and module. Compiled on its first request from the dispatch's registers and
+ 	// `input_info` (as GetComputeProgram left it), kept in memory for the cache's lifetime, never
+-	// stored on disk. `program` is null when the program cannot have one.
++	// stored on disk; the shader journal notes it, and the start-up replay builds it. `program` is
++	// null when the program cannot have one, or, with `pending` (KYTY_DISPATCH_GROUP_ASYNC), while it
++	// is still being built: ask again.
+ 	struct BatchedProgram {
+ 		const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr;
+ 		ShaderProgram                                   handle;
++		bool                                            pending = false;
+ 	};
+ 	[[nodiscard]] BatchedProgram GetBatchedComputeProgram(const HW::ComputeShaderInfo&  regs,
+ 	                                                      const HW::ShaderRegisters&    sh,
+@@ -383,6 +386,20 @@ public:
+ 	// Returns once the shader precompile replay (KYTY_SHADER_PRECOMPILE, shaderPrecompile.h) has
+ 	// replayed every journal entry (tests); at once when it is off. The journal is also written.
+ 	void WaitShaderPrecompile();
++	// KYTY_SHADER_STEP=1 (default off; docs: FastballX shader-startup.md): the window holds the game at
++	// start-up behind a progress display until the shader and pipeline journals are replayed
++	// (window.cpp, RunShaderStep); the replays then use every core.
++	[[nodiscard]] static bool ShaderStepEnabled();
++	struct ShaderStepProgress {
++		bool     compiling = false; // building pipelines (else preparing shader programs)
++		bool     finished  = false; // also when there is nothing to do
++		uint64_t done      = 0;
++		uint64_t total     = 0;
++	};
++	[[nodiscard]] ShaderStepProgress GetShaderStepProgress() const;
++	// After a finished step: when most of the driver cache belongs to older builds, has the next start
++	// fill a new one.
++	void FinishShaderStep();
+ 	// Diagnostic only; skips busy cache locks instead of waiting for compiles/preparation.
+ 	void ReportRamStats();
+ 
+@@ -484,6 +501,16 @@ private:
+ 	// Background builds of every replayed compute program's pipeline (KYTY_PIPELINE_PREWARM_COMPUTE).
+ 	struct ComputePrewarm;
+ 	std::unique_ptr<ComputePrewarm> m_compute_prewarm;
++	// Builds a compute program's pipeline into the driver cache and publishes it, unless it is there.
++	// `info.stage` names the program; nothing is read from its resources.
++	enum class AheadResult : uint8_t { Built, Present, Failed };
++	AheadResult BuildComputePipelineAhead(uint64_t id, const ShaderComputeInputInfo& info, vk::ShaderModule module);
++	// Background builds of batched variants (KYTY_DISPATCH_GROUP_ASYNC); null when off.
++	struct BatchedBuilder;
++	std::unique_ptr<BatchedBuilder> m_batched_builder;
++	// Compiles a claimed batched variant (ProgramCache::BatchedRequest), with its pipeline when asked,
++	// and publishes it.
++	void BuildBatched(ProgramCache& programs, const void* raw_request, bool with_pipeline);
+ 	std::unordered_map<GraphicsPipelineKey, std::unique_ptr<Pipeline>, GraphicsPipelineKeyHash>
+ 	                                                        m_graphics_pipelines;
+ 	std::unordered_map<uint64_t, std::unique_ptr<Pipeline>> m_compute_pipelines;
+@@ -586,6 +613,9 @@ void LogPipelineTrace(const char* phase, uint64_t vertex_program_id, uint64_t pi
+ // Stops the emulator at a mesh (NGG) draw on a device without mesh shaders, naming the missing
+ // extension and the device: such draws have no fallback.
+ [[noreturn]] void ExitWithoutMeshShaders(const GraphicContext& graphics);
++// A program's part of its pipeline's layout (binding numbers encoded as pipelineLayoutCache.h wants).
++void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
++                       const ShaderRecompiler::IR::CompiledShaderInfo& program, vk::ShaderStageFlagBits stage);
+ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                             const PipelineRenderingState&          rendering,
+                             const PipelineVertexInputState&        vertex_input,
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineLayoutCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineLayoutCache.cpp
+index 34955c67..8566b7a7 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineLayoutCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineLayoutCache.cpp
+@@ -191,6 +191,38 @@ uint64_t HashPipelineLayoutSignature(const PipelineLayoutSignature& signature) {
+ 	                            signature.bindings.size() * sizeof(signature.bindings[0]), seed);
+ }
+ 
++std::vector<uint32_t> PipelineLayoutWords(const GraphicContext& graphics,
++                                          std::span<const vk::DescriptorSetLayoutBinding> bindings,
++                                          vk::ShaderStageFlags push_stages, uint32_t push_size,
++                                          bool texture_heap) {
++	// The pipeline-library path shares libraries only between identically defined layouts.
++	// Interned: pipelines with equal canonical signatures get the same layout handles, so that
++	// signature identifies the definition. Not interned: each pipeline creates its layout from these
++	// bindings in this order, so the key keeps the order.
++	const auto canonical =
++	    MakePipelineLayoutSignature(bindings, push_stages, push_size, graphics.max_push_descriptors, texture_heap);
++	const bool interned = PipelineLayoutInterningEnabled();
++	std::vector<uint32_t> words;
++	words.reserve(bindings.size() * 4u + 4u);
++	words.push_back((interned ? 1u : 0u) | (texture_heap ? 2u : 0u));
++	words.push_back(canonical.push_descriptors ? 1u : 0u);
++	words.push_back(canonical.push_stages);
++	words.push_back(canonical.push_size);
++	if (interned) {
++		for (const auto& binding: canonical.bindings) {
++			words.insert(words.end(), binding.begin(), binding.end());
++		}
++	} else {
++		for (const auto& binding: bindings) {
++			words.push_back(binding.binding);
++			words.push_back(static_cast<uint32_t>(binding.descriptorType));
++			words.push_back(binding.descriptorCount);
++			words.push_back(static_cast<vk::ShaderStageFlags::MaskType>(binding.stageFlags));
++		}
++	}
++	return words;
++}
++
+ PipelineLayoutHandles AcquirePipelineLayout(GraphicContext& graphics,
+                                             std::span<const vk::DescriptorSetLayoutBinding> bindings,
+                                             vk::ShaderStageFlags push_stages, uint32_t push_size,
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineLayoutCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineLayoutCache.h
+index 118e2cbb..c4bf810a 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineLayoutCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineLayoutCache.h
+@@ -72,6 +72,12 @@ MakePipelineLayoutSignature(std::span<const vk::DescriptorSetLayoutBinding> bind
+                             vk::ShaderStageFlags push_stages, uint32_t push_size,
+                             uint32_t max_push_descriptors, bool texture_heap = false);
+ [[nodiscard]] uint64_t HashPipelineLayoutSignature(const PipelineLayoutSignature& signature);
++// The layout as a pipeline's content key and journal record hold it (KYTY_PIPELINE_JOURNAL): flags
++// (bit 0 interned, bit 1 set 1 is the texture heap), push descriptors, push stages, push size, then
++// binding, type, count and stages of each binding.
++[[nodiscard]] std::vector<uint32_t>
++PipelineLayoutWords(const GraphicContext& graphics, std::span<const vk::DescriptorSetLayoutBinding> bindings,
++                    vk::ShaderStageFlags push_stages, uint32_t push_size, bool texture_heap);
+ 
+ // The layouts for these bindings: interned (owned by the cache, destroyed by
+ // DestroyInternedPipelineLayouts) or, with interning disabled, newly created for the caller.
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineList.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineList.cpp
+index 4d003617..740aa95e 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineList.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineList.cpp
+@@ -762,6 +762,7 @@ void Builder::AddJournals(const std::vector<ShaderJournal::Source>& sources,
+ 	// variants) -> list permutations.
+ 	std::unordered_map<uint64_t, std::pair<uint32_t, bool>> by_identity;
+ 	for (const auto& entry: entries) {
++		if (entry.grouped) continue; // the list has no batched variants; the permutation has its own entry
+ 		stats.entries++;
+ 		if (entry.source >= sources.size() || shader_of[entry.source] == UINT32_MAX) {
+ 			stats.entries_dropped++;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaderPrecompile.cpp b/src/graphics/host_gpu/renderer/pipeline/shaderPrecompile.cpp
+index adca3d16..0631885d 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaderPrecompile.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/shaderPrecompile.cpp
+@@ -135,10 +135,11 @@ std::vector<uint8_t> EncodeEntry(uint32_t source, uint32_t cursor,
+ 	return payload;
+ }
+ 
+-uint64_t EntryDigest(uint32_t source, uint32_t cursor, std::span<const uint8_t> specialization) {
++uint64_t EntryDigest(uint32_t source, uint32_t cursor, std::span<const uint8_t> specialization, bool grouped) {
+ 	std::vector<uint8_t> bytes;
+ 	Put<uint32_t>(bytes, source);
+ 	Put<uint32_t>(bytes, cursor);
++	Put<uint8_t>(bytes, grouped ? 1u : 0u);
+ 	bytes.insert(bytes.end(), specialization.begin(), specialization.end());
+ 	return XXH3_64bits(bytes.data(), bytes.size());
+ }
+@@ -256,8 +257,9 @@ void ShaderJournal::Load() {
+ 					if (!cursor.Ok() || source_kind > static_cast<uint8_t>(Kind::Compute)) break;
+ 					source.kind = static_cast<Kind>(source_kind);
+ 					m_sources.push_back(std::move(source));
+-				} else if (kind == RecordEntry) {
++				} else if (kind == RecordEntry || kind == RecordGroupedEntry) {
+ 					Entry entry;
++					entry.grouped          = kind == RecordGroupedEntry;
+ 					entry.source           = cursor.Get<uint32_t>();
+ 					entry.push_data_cursor = cursor.Get<uint32_t>();
+ 					entry.specialization   = cursor.Bytes();
+@@ -280,7 +282,8 @@ void ShaderJournal::Load() {
+ 		m_by_digest.emplace(SourceDigest(m_sources[i]), i);
+ 	}
+ 	for (const auto& entry: m_entries) {
+-		m_known_entries.insert(EntryDigest(entry.source, entry.push_data_cursor, entry.specialization));
++		m_known_entries.insert(
++		    EntryDigest(entry.source, entry.push_data_cursor, entry.specialization, entry.grouped));
+ 	}
+ 	m_next_source = static_cast<uint32_t>(m_sources.size());
+ 	m_file_bytes  = m_file_valid_bytes;
+@@ -304,7 +307,8 @@ ShaderJournal::Appended ShaderJournal::AppendReplayOnly(std::vector<Source> sour
+ 	for (uint32_t i = 0; i < m_sources.size(); i++) loaded.emplace(SourceDigest(m_sources[i]), i);
+ 	std::unordered_set<uint64_t> loaded_entries;
+ 	for (const auto& entry: m_entries) {
+-		loaded_entries.insert(EntryDigest(entry.source, entry.push_data_cursor, entry.specialization));
++		loaded_entries.insert(
++		    EntryDigest(entry.source, entry.push_data_cursor, entry.specialization, entry.grouped));
+ 	}
+ 	std::vector<uint32_t> index_of(sources.size(), UINT32_MAX);
+ 	for (size_t i = 0; i < sources.size(); i++) {
+@@ -330,8 +334,10 @@ ShaderJournal::Appended ShaderJournal::AppendReplayOnly(std::vector<Source> sour
+ 			m_sources.push_back(std::move(sources[entry.source]));
+ 			appended.sources++;
+ 		}
+-		if (!loaded_entries.insert(EntryDigest(index, entry.push_data_cursor, entry.specialization)).second) continue;
+-		m_entries.push_back({index, entry.push_data_cursor, entry.specialization});
++		if (!loaded_entries.insert(EntryDigest(index, entry.push_data_cursor, entry.specialization, entry.grouped)).second) {
++			continue;
++		}
++		m_entries.push_back({index, entry.push_data_cursor, entry.specialization, entry.grouped});
+ 		appended.entries++;
+ 	}
+ 	return appended;
+@@ -370,7 +376,7 @@ bool ShaderJournal::HasSource(const Source& identity) {
+ }
+ 
+ void ShaderJournal::Record(Source source, uint32_t push_data_cursor,
+-                           std::span<const uint8_t> specialization) {
++                           std::span<const uint8_t> specialization, bool grouped) {
+ 	std::scoped_lock lock(m_mutex);
+ 	const auto       digest = SourceDigest(source);
+ 	uint32_t         id     = UINT32_MAX;
+@@ -398,7 +404,7 @@ void ShaderJournal::Record(Source source, uint32_t push_data_cursor,
+ 		AppendRecord(records, source.back_code.empty() ? RecordSource : RecordMergedSource, encoded);
+ 		m_stats.recorded_sources++;
+ 	}
+-	const auto entry_digest = EntryDigest(id, push_data_cursor, specialization);
++	const auto entry_digest = EntryDigest(id, push_data_cursor, specialization, grouped);
+ 	if (!m_known_entries.insert(entry_digest).second) {
+ 		if (records.empty()) return;
+ 	} else {
+@@ -409,7 +415,7 @@ void ShaderJournal::Record(Source source, uint32_t push_data_cursor,
+ 			m_known_entries.erase(entry_digest);
+ 			return;
+ 		}
+-		AppendRecord(records, RecordEntry, encoded);
++		AppendRecord(records, grouped ? RecordGroupedEntry : RecordEntry, encoded);
+ 		m_stats.recorded_entries++;
+ 	}
+ 	m_pending_bytes += records.size();
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaderPrecompile.h b/src/graphics/host_gpu/renderer/pipeline/shaderPrecompile.h
+index 976a8936..cd495cc9 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaderPrecompile.h
++++ b/src/graphics/host_gpu/renderer/pipeline/shaderPrecompile.h
+@@ -75,6 +75,8 @@ public:
+ 		uint32_t             source = 0; // index into Sources()
+ 		uint32_t             push_data_cursor = 0;
+ 		std::vector<uint8_t> specialization;
++		// The permutation's batched variant (KYTY_DISPATCH_GROUP), not the permutation itself.
++		bool                 grouped = false;
+ 	};
+ 
+ 	struct Stats {
+@@ -98,6 +100,8 @@ public:
+ 	// A source with a back half (Source::back_code). Builds without it stop reading the file there
+ 	// (and drop the rest on their next write).
+ 	static constexpr uint32_t RecordMergedSource = 3;
++	// An entry with Entry::grouped, laid out as RecordEntry. Builds without it stop reading there too.
++	static constexpr uint32_t RecordGroupedEntry = 4;
+ 
+ 	explicit ShaderJournal(Settings settings);
+ 	// Writes pending records.
+@@ -128,8 +132,9 @@ public:
+ 	// caller then needs not fill code and input_info.
+ 	[[nodiscard]] bool HasSource(const Source& identity);
+ 	// Journals one compiled permutation. A known permutation is ignored; a new source needs code
+-	// and input_info.
+-	void Record(Source source, uint32_t push_data_cursor, std::span<const uint8_t> specialization);
++	// and input_info. `grouped`: its batched variant.
++	void Record(Source source, uint32_t push_data_cursor, std::span<const uint8_t> specialization,
++	            bool grouped = false);
+ 
+ 	// Writes the pending records now. False when a write failed.
+ 	bool Flush();
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+index 81d09f46..4fae1a84 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+@@ -180,9 +180,8 @@ static vk::BlendOp GetBlendOp(uint32_t op) {
+ 	return vk::BlendOp::eAdd;
+ }
+ 
+-static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
+-                              const ShaderRecompiler::IR::CompiledShaderInfo& program,
+-                              vk::ShaderStageFlagBits              stage) {
++void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
++                       const ShaderRecompiler::IR::CompiledShaderInfo& program, vk::ShaderStageFlagBits stage) {
+ 	for (const auto& binding: program.bindings.descriptors) {
+ 		// KYTY_TABLE_IMAGES: the binding's set rides in the binding number (pipelineLayoutCache.h).
+ 		descriptor_bindings.push_back(
+@@ -586,39 +585,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	}
+ 	const auto driver_begin = std::chrono::steady_clock::now();
+ 	if (create_hook != nullptr) {
+-		// The pipeline-library path shares libraries only between identically defined layouts.
+-		// Interned (pipelineLayoutCache.h): pipelines with equal canonical signatures get the same
+-		// layout handles, so that signature identifies the definition. Not interned: each pipeline
+-		// creates its layout from these bindings in this order, so the key keeps the order.
+-		std::vector<uint32_t> layout_signature;
+-		layout_signature.reserve(descriptor_bindings.size() * 4u + 4u);
+-		if (PipelineLayoutInterningEnabled()) {
+-			const auto canonical = MakePipelineLayoutSignature(
+-			    descriptor_bindings, graphics_stages, ShaderRecompiler::IR::NativePushConstantSize,
+-			    graphics.max_push_descriptors, texture_heap);
+-			// Bit 1: set 1 is the texture heap (read back by the journal replay).
+-			layout_signature.push_back(texture_heap ? 3u : 1u);
+-			layout_signature.push_back(canonical.push_descriptors ? 1u : 0u);
+-			layout_signature.push_back(canonical.push_stages);
+-			layout_signature.push_back(canonical.push_size);
+-			for (const auto& binding: canonical.bindings) {
+-				layout_signature.insert(layout_signature.end(), binding.begin(), binding.end());
+-			}
+-		} else {
+-			layout_signature.push_back(texture_heap ? 2u : 0u);
+-			layout_signature.push_back(pipeline.uses_push_descriptors ? 1u : 0u);
+-			layout_signature.push_back(
+-			    static_cast<vk::ShaderStageFlags::MaskType>(graphics_stages));
+-			layout_signature.push_back(ShaderRecompiler::IR::NativePushConstantSize);
+-			for (const auto& binding: descriptor_bindings) {
+-				layout_signature.push_back(binding.binding);
+-				layout_signature.push_back(static_cast<uint32_t>(binding.descriptorType));
+-				layout_signature.push_back(binding.descriptorCount);
+-				layout_signature.push_back(
+-				    static_cast<vk::ShaderStageFlags::MaskType>(binding.stageFlags));
+-			}
+-		}
+-		result = (*create_hook)(pipeline_info, layout_signature, &pipeline.pipeline);
++		const auto layout_signature = PipelineLayoutWords(
++		    graphics, descriptor_bindings, graphics_stages, ShaderRecompiler::IR::NativePushConstantSize, texture_heap);
++		result =(*create_hook)(pipeline_info, layout_signature, &pipeline.pipeline);
+ 	} else {
+ 		result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info, nullptr,
+ 		                                                 &pipeline.pipeline);
+diff --git a/src/graphics/presentation/systemOverlay.cpp b/src/graphics/presentation/systemOverlay.cpp
+index 4f167529..c136e9ca 100644
+--- a/src/graphics/presentation/systemOverlay.cpp
++++ b/src/graphics/presentation/systemOverlay.cpp
+@@ -250,6 +250,9 @@ std::array<std::filesystem::path, 2> g_splash_paths;
+ std::atomic<bool>                    g_splash_active {false};
+ std::atomic<Clock::duration::rep>    g_splash_hidden_at {0};
+ bool                                 g_splash_fast = false;
++std::atomic<bool>                    g_shader_step_active {false};
++std::atomic<bool>                    g_shader_step_compiling {false};
++std::atomic<uint64_t>                g_shader_step_done {0}, g_shader_step_total {0};
+ 
+ std::vector<std::string_view> WrapTrophyTitle(std::string_view text, float font_size, float width) {
+ 	std::vector<std::string_view> lines;
+@@ -664,6 +667,17 @@ void HideSplashScreen() {
+ 	g_splash_hidden_at.compare_exchange_strong(expected, Clock::now().time_since_epoch().count());
+ }
+ 
++void ShowShaderStep(bool compiling, uint64_t done, uint64_t total) {
++	g_shader_step_compiling.store(compiling, std::memory_order_relaxed);
++	g_shader_step_done.store(done, std::memory_order_relaxed);
++	g_shader_step_total.store(total, std::memory_order_relaxed);
++	g_shader_step_active.store(true, std::memory_order_release);
++}
++
++void HideShaderStep() {
++	g_shader_step_active.store(false, std::memory_order_release);
++}
++
+ void InitializeSystemOverlayInput(SDL_Window* window) {
+ 	EXIT_IF(window == nullptr);
+ 	const Uint32 type = SDL_RegisterEvents(1);
+@@ -717,11 +731,12 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
+ 	const auto system = SystemDialog::GetVisualState();
+ 	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire);
+ 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
++	const bool shader_step   = g_shader_step_active.load(std::memory_order_acquire);
+ 	const auto cursor        = GetHostInputTouchPadVisualState();
+-	return {core.active || dialog.active || system.active || trophy_active || splash ||
++	return {core.active || dialog.active || system.active || trophy_active || splash || shader_step ||
+ 	            (cursor.enabled && cursor.cursor_visible),
+ 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
+-	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
++	            (splash ? 2u : 0u) + (shader_step ? 4u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
+ 	            PerformanceOverlayRevision()};
+ }
+ 
+@@ -919,6 +934,11 @@ struct SystemOverlay::Impl {
+ 		io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+ 		io.BackendPlatformName = "Kyty system overlay input";
+ 		AddSystemFontFallbacks(io);
++		if (g_shader_step_active.load(std::memory_order_acquire)) {
++			ImFontConfig config;
++			config.Flags = ImFontFlags_NoLoadError;
++			step_font    = io.Fonts->AddFontFromFileTTF("C:/Windows/Fonts/segoeui.ttf", 0.0f, &config);
++		}
+ 		ImGui::StyleColorsDark();
+ 		auto& style          = ImGui::GetStyle();
+ 		style.WindowRounding = 10.0f;
+@@ -1105,6 +1125,40 @@ struct SystemOverlay::Impl {
+ 		}
+ 	}
+ 
++	void DrawShaderStep(vk::Extent2D frame_extent) {
++		if (!g_shader_step_active.load(std::memory_order_acquire)) {
++			return;
++		}
++		const bool     compiling = g_shader_step_compiling.load(std::memory_order_relaxed);
++		const uint64_t total     = g_shader_step_total.load(std::memory_order_relaxed);
++		const uint64_t done      = std::min(total, g_shader_step_done.load(std::memory_order_relaxed));
++		const ImVec2   screen {static_cast<float>(frame_extent.width), static_cast<float>(frame_extent.height)};
++		const float    scale  = std::min(screen.x / 1920.0f, screen.y / 1080.0f);
++		auto*          draw   = ImGui::GetForegroundDrawList();
++		auto*          font   = step_font != nullptr ? step_font : ImGui::GetFont();
++		const auto     center = [&](const std::string& text, float size, float y, ImU32 color) {
++            const float width =
++                font->CalcTextSizeA(size * scale, std::numeric_limits<float>::max(), 0.0f, text.c_str()).x;
++            draw->AddText(font, size * scale, {(screen.x - width) * 0.5f, y}, color, text.c_str());
++		};
++		const float middle = screen.y * 0.5f;
++		const float width  = 640.0f * scale;
++		const float height = 8.0f * scale;
++		const float left   = (screen.x - width) * 0.5f;
++		const float fill   = total != 0 ? static_cast<float>(done) / static_cast<float>(total) : 0.0f;
++		draw->AddRectFilled({0, 0}, screen, IM_COL32(8, 10, 14, 255));
++		center(compiling ? "Compiling shaders" : "Preparing shaders", 48.0f, middle - 92.0f * scale,
++		       IM_COL32(245, 247, 250, 255));
++		draw->AddRectFilled({left, middle}, {left + width, middle + height}, IM_COL32(48, 53, 62, 255), height * 0.5f);
++		if (fill > 0.0f) {
++			draw->AddRectFilled({left, middle}, {left + std::max(height, width * fill), middle + height},
++			                    IM_COL32(74, 144, 226, 255), height * 0.5f);
++		}
++		center(fmt::format("{} / {}", done, total), 30.0f, middle + 28.0f * scale, IM_COL32(190, 196, 206, 255));
++		center("This takes longer the first time and after an update.", 26.0f, middle + 84.0f * scale,
++		       IM_COL32(140, 147, 158, 255));
++	}
++
+ 	void EnsureVulkan(vk::Format format, uint32_t image_count) {
+ 		EnsureContext();
+ 		if (vulkan_initialized) {
+@@ -1808,6 +1862,7 @@ struct SystemOverlay::Impl {
+ 		const auto now = Clock::now();
+ 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
+ 		    !g_splash_active.load(std::memory_order_acquire) &&
++		    !g_shader_step_active.load(std::memory_order_acquire) &&
+ 		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled()) {
+ 			return false;
+ 		}
+@@ -1839,6 +1894,7 @@ struct SystemOverlay::Impl {
+ 		ImGui_ImplVulkan_NewFrame();
+ 		ImGui::NewFrame();
+ 		DrawSplash(frame_extent);
++		DrawShaderStep(frame_extent);
+ 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
+ 		GetOverlaySnapshot(&snapshot);
+ 		if (has_overlay && snapshot.session == prepared_session) {
+@@ -1923,6 +1979,7 @@ struct SystemOverlay::Impl {
+ 	std::vector<std::unique_ptr<ImTextureData>> retired_trophy_images;
+ 	std::array<std::unique_ptr<DdsImage>, 2>      splash_dds;
+ 	Clock::time_point                             splash_born;
++	ImFont*                                       step_font = nullptr; // the shader step's screen
+ 	SDL_AudioStream*                            trophy_sound_stream      = nullptr;
+ 	uint8_t*                                    trophy_sound_data        = nullptr;
+ 	uint32_t                                    trophy_sound_size        = 0;
+diff --git a/src/graphics/presentation/systemOverlay.h b/src/graphics/presentation/systemOverlay.h
+index 7a3c1e94..f3125eba 100644
+--- a/src/graphics/presentation/systemOverlay.h
++++ b/src/graphics/presentation/systemOverlay.h
+@@ -30,6 +30,10 @@ bool                     ProcessSystemOverlayInput(const SDL_Event& event);
+ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept;
+ void                     NotifyTrophyUnlocked(std::string_view name, int32_t grade,
+                                               std::span<const std::byte> icon_png);
++// The start-up shader step's screen (KYTY_SHADER_STEP): covers the picture while active. `compiling`:
++// building pipelines, else preparing shader programs.
++void                     ShowShaderStep(bool compiling, uint64_t done, uint64_t total);
++void                     HideShaderStep();
+ 
+ class SystemOverlay final {
+ public:
+diff --git a/src/graphics/presentation/window.h b/src/graphics/presentation/window.h
+index f70995aa..1e67c4c1 100644
+--- a/src/graphics/presentation/window.h
++++ b/src/graphics/presentation/window.h
+@@ -11,6 +11,8 @@ class Presenter;
+ [[nodiscard]] Presenter& WindowInit(uint32_t width, uint32_t height);
+ void                     WindowRun();
+ void                     WindowShutdown();
++// WindowInit is holding the game while its shaders are compiled (KYTY_SHADER_STEP). Any thread.
++[[nodiscard]] bool       ShaderStepRunning();
+ 
+ } // namespace Libs::Graphics
+ 
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index 531ccf04..08dd48bd 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -13,10 +13,12 @@
+ #include "common/timer.h"
+ #include "graphics/guest_gpu/frameReplay.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ #include "graphics/presentation/performanceOverlay.h"
++#include "graphics/presentation/presenter.h"
+ #include "graphics/presentation/renderDoc.h"
+ #include "graphics/presentation/systemOverlay.h"
+ #include "graphics/presentation/videoOut.h"
+@@ -27,6 +29,10 @@
+ #include "loader/systemContent.h"
+ 
+ #include <SDL3/SDL.h>
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+@@ -34,6 +40,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <string>
++#include <thread>
+ #include <vector>
+ #include <vulkan/vk_platform.h>
+ 
+@@ -938,6 +945,68 @@ uint32_t WindowContext::InitialWindowFlags(bool fullscreen) noexcept {
+ 	return flags;
+ }
+ 
++static std::atomic<bool> g_shader_step_running {false};
++
++bool ShaderStepRunning() {
++	return g_shader_step_running.load(std::memory_order_acquire);
++}
++
++// KYTY_SHADER_STEP=1: the caller (and so the game, which waits for the graphics to come up) stays here
++// until the shaders and pipelines of earlier runs are ready, with their progress on screen. The step
++// gives up after KYTY_SHADER_STEP_STALL_S (default 60) without progress: the rest is then built while
++// the game runs. Closing the window ends it too; the events stay queued for WindowContext::Run.
++static void RunShaderStep(WindowContext& window) {
++	auto& cache = window.render_context->GetPipelineCache();
++	if (!PipelineCache::ShaderStepEnabled()) {
++		return;
++	}
++	using Clock             = std::chrono::steady_clock;
++	const auto* stall_env   = std::getenv("KYTY_SHADER_STEP_STALL_S");
++	const auto  stall_limit = std::chrono::seconds(
++        stall_env != nullptr && *stall_env != '\0' ? std::max(1, std::atoi(stall_env)) : 60);
++	const auto  begin      = Clock::now();
++	auto        moved      = begin;
++	uint64_t    last_done  = 0;
++	bool        last_phase = false;
++	const char* outcome    = "done";
++	g_shader_step_running.store(true, std::memory_order_release);
++	for (;;) {
++		const auto progress = cache.GetShaderStepProgress();
++		if (progress.finished) {
++			break;
++		}
++		const auto now = Clock::now();
++		if (progress.done != last_done || progress.compiling != last_phase) {
++			last_done  = progress.done;
++			last_phase = progress.compiling;
++			moved      = now;
++		} else if (now - moved > stall_limit) {
++			outcome = "given up: no progress";
++			break;
++		}
++		SDL_PumpEvents();
++		if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED)) {
++			outcome = "window closed";
++			break;
++		}
++		ShowShaderStep(progress.compiling, progress.done, progress.total);
++		auto& frame = window.presenter->PrepareBlankFrame(window.graphic_ctx.screen_width,
++		                                                  window.graphic_ctx.screen_height, true);
++		window.presenter->Present(frame);
++		std::this_thread::sleep_for(std::chrono::milliseconds(30));
++	}
++	HideShaderStep();
++	g_shader_step_running.store(false, std::memory_order_release);
++	const auto progress = cache.GetShaderStepProgress();
++	if (progress.finished) {
++		cache.FinishShaderStep();
++	}
++	std::printf("Shader step: %s after %.1f s (%llu of %llu)\n", outcome,
++	            std::chrono::duration<double>(Clock::now() - begin).count(),
++	            static_cast<unsigned long long>(progress.done), static_cast<unsigned long long>(progress.total));
++	std::fflush(stdout);
++}
++
+ Presenter& WindowInit(uint32_t width, uint32_t height) {
+ 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+ 	EXIT_IF(g_window != nullptr);
+@@ -951,6 +1020,7 @@ Presenter& WindowInit(uint32_t width, uint32_t height) {
+ 	window->CreateVulkan();
+ 	auto& presenter = *window->presenter;
+ 	g_window        = std::move(window);
++	RunShaderStep(*g_window);
+ 	return presenter;
+ }
+ 
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 353fb60c..9e38df7f 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -796,9 +796,16 @@ int ApiStartGraphics() {
+ 	g_renderer_thread = std::thread(RendererThread);
+ 	std::unique_lock lock(g_renderer_mutex);
+ 	const auto started = std::chrono::steady_clock::now();
+-	if (!g_renderer_ready.wait_for(lock, std::chrono::seconds(120), [] { return g_renderer_result == 0; })) {
+-		Log(2, "start_graphics: Kyty's renderer did not come up within 120 s");
+-		return KYTY_GPU_E_STATE;
++	// The time KYTY_SHADER_STEP holds the game does not count (it has its own stall limit).
++	auto waited_from = started;
++	while (!g_renderer_ready.wait_for(lock, std::chrono::seconds(1), [] { return g_renderer_result == 0; })) {
++		const auto now = std::chrono::steady_clock::now();
++		if (Libs::Graphics::ShaderStepRunning()) {
++			waited_from = now;
++		} else if (now - waited_from > std::chrono::seconds(120)) {
++			Log(2, "start_graphics: Kyty's renderer did not come up within 120 s");
++			return KYTY_GPU_E_STATE;
++		}
+ 	}
+ 	if (g_host.deliver_event != nullptr && !StartProxy()) {
+ 		return KYTY_GPU_E_STATE;
+diff --git a/tests/ShaderPrecompileTests.cpp b/tests/ShaderPrecompileTests.cpp
+index 2bfbda99..130ebd32 100644
+--- a/tests/ShaderPrecompileTests.cpp
++++ b/tests/ShaderPrecompileTests.cpp
+@@ -142,6 +142,21 @@ void TestRoundTripAndDedup() {
+ 		ShaderJournal journal(MakeSettings(path));
+ 		Expect(journal.Entries().size() == 6 && journal.Entries()[5].specialization == Spec(7),
+ 		       "a later run appends");
++		// The batched variant of a known permutation is an entry of its own, once.
++		const auto known = MakeSource(0x11, 8);
++		journal.Record(known, 0, Spec(1), true);
++		journal.Record(known, 0, Spec(1), true);
++		journal.Flush();
++		Expect(journal.GetStats().recorded_entries == 1 && journal.GetStats().recorded_sources == 0,
++		       "a batched variant is recorded once");
++	}
++	{
++		ShaderJournal journal(MakeSettings(path));
++		const auto&   e = journal.Entries();
++		Expect(e.size() == 7 && e[6].grouped && e[6].source == 0 && e[6].specialization == Spec(1) && !e[0].grouped,
++		       "a batched variant round-trips");
++		journal.Record(MakeSource(0x11, 8), 0, Spec(1), true);
++		Expect(journal.GetStats().recorded_entries == 0, "a loaded batched variant is known");
+ 	}
+ 	Remove(path);
+ }
