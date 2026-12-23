@@ -51,23 +51,6 @@ Issue: ~400 draws a frame (median ~75 triangles, few pixels) take ~5 µs each wh
 stays: 1-2 ms a frame. Cause not known.
 Proposed fix: find the cause first (instruction cache, draining between pipelines, descriptor sets).
 
-### Hidden hair costs as much as visible hair
-Status: Open
-Found: 2026-12-22, close-up recordings `rec-20261222-121106` (two batters) and `-121127` (one batter), draw counters of
-`KYTY_GPU_OP_DRAW_STATS=1` (`work/scratch/cw-*-s`, `hairpairs.py`, `hairpairs2.py`)
-Issue: every hair piece (40-53 a frame) is drawn twice in a row with the same vertices: `vs:3e6732f6|ps:b67213ab`
-(depth, alpha to coverage) and `vs:017a9ce4|ps:a0fbcda2` (shaded). The shaded draws take 2.3 / 1.6 ms a frame for
-6.1 / 4.6 M triangles and ~10,000 shaded pixels; most hair is behind something. Of the 1.6-2.3 ms, 0.97 / 0.58 ms is
-pieces whose first draw left no sample, 0.33 / 0.11 ms is pieces whose first draw reached no pixel at all.
-Proposed fix: skip the shaded draw of a hidden piece on the GPU (`VK_EXT_conditional_rendering` on the first draw's
-query). Rule "first draw shaded no pixel": right in all 2,463 pairs. Rule "first draw left no sample": wrong in 10 of
-2,463, one sample each (a strand at exactly the depth of something else). The query result has to be copied outside
-the render pass and the pairs alternate inside it, so the pass must be split and the first draws moved ahead of the
-shaded ones; check blend and depth state first (that move changes the picture if the shaded draws blend). Also open:
-the shaded draw's vertex shader costs ~2.5 times the first one's for the same vertices, visible or not.
-Expected gain: at most 1.0 / 0.6 ms of GPU time a frame in these scenes with the second rule (0.3 / 0.1 with the
-first), less the cost of splitting the passes; more only if the vertex work of visible pieces shrinks too.
-
 ### Dispatch holds that end at once still pay for their private copies
 Status: Open
 Found: 2026-12-22, `work/scratch/hold3-play/stdout.log` ("Kyty dispatch hold 10s", "met by")
@@ -453,6 +436,23 @@ The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.3
 command-thread time a frame.
 
 ## Dropped
+
+### Hidden hair costs as much as visible hair
+Status: Dropped (2026-12-23)
+Found: 2026-12-22, close-up recordings `rec-20261222-121106` (two batters) and `-121127` (one batter), draw counters of
+`KYTY_GPU_OP_DRAW_STATS=1` (`work/scratch/cw-*-s`)
+Issue: every hair piece (40-53 a frame) is drawn twice in a row with the same vertices: `vs:3e6732f6|ps:b67213ab`
+(depth, alpha to coverage), then `vs:017a9ce4|ps:a0fbcda2` (shaded, EQUAL): 2.3 / 1.6 ms a frame for ~10,000 pixels.
+Tried: the depth draw's pixel shader marks each triangle it runs for, the shaded draw's vertex shader leaves early when
+none of its triangles has a mark, and the shaded draws wait for the marks (~17 pass splits a frame).
+Result: the picture is right (one two-batter frame identical in every pixel, no visible pixel lost in the three
+recordings) but the frame is slower: 23.6 -> 23.8 and 20.2 -> 20.5 ms, wide shot the same within its noise. Marking alone
+costs 0.3 ms and the splits alone 0.35, and leaving early gives back ~0.45 where the ceiling was 1.4 / 0.8 (every vertex
+leaving at once). Likely reason, not measured: the marks are made before the depth test, so covered hair is marked too.
+Exact marks at no cost would still leave at most ~0.7 / 0.15 ms.
+Not tried: skipping whole hidden pieces with a query (`VK_EXT_conditional_rendering`). It frees at most 1.0 / 0.6 ms and
+pays for the same kind of splits.
+Code: `work/scratch/hidden-vertices.patch`, on top of Kyty 0044 (not tracked). What it taught: `docs/port-notes.md`.
 
 ### Hair (and cloth) on the GPU's asynchronous compute queue
 Status: Dropped (2026-12-23)

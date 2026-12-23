@@ -60,9 +60,11 @@ crowd draws 2.6 -> 2.1 ms.
 | 4b | **Shared memory each cloth group reserves** (40 KB: too few groups run at once) | -0.6 ms | two-batter close-up | **done** 2026-12-23: 25 KB, frame 22.71 -> 22.17 ms (Kyty 0042). Next: the same check on the hair programs |
 | 5 | **Hazard index of the dispatch groups** (FINDINGS) | ~1.3 ms CP | wide shots | **done** 2026-12-23: bucket index, flat GPU-write times and other hidden overheads, CP 15.5 -> 14.0 ms (Kyty 0040) |
 | 5b | **Morph jobs as runs** (~5,350 a frame, each its own command) | ~1.25 ms CP | wide shots | **done** 2026-12-23: one command per run, CP 14.2 -> 13.3 ms (Kyty 0041) |
-| 6 | **Hidden hair** (FINDINGS) | 0.6-1.0 ms | close-ups | open |
 
 ## Measured and not worth building
+
+- **Skipping the vertices of hidden hair** (FINDINGS "Dropped"): right picture, 0.2-0.3 ms *slower*. Marking what shows and
+  splitting the pass cost ~0.65 ms, the skipped vertices give back ~0.45.
 
 - **Hair on the asynchronous compute queue:** correct results, 18 of 115 ms of true overlap, and 0.5-1.0 ms *slower*
   (26.4-26.9 -> 27.1-27.9 ms). Hair waits on memory and so do the shadow draws it overlaps with; and each frame's

@@ -2,6 +2,26 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – Skipping hidden hair: right, but not faster (dropped)
+
+The idea, the numbers and why it was dropped are in FINDINGS ("Hidden hair costs as much as visible hair"). What is worth
+keeping:
+
+- **A guest vertex shader counts its wave.** It starts with a ballot of all invocations and takes those whose number is
+  below the count as its vertices (the PS5's merged wave info). Code put in front that lets some vertices leave makes the
+  count too small: visible vertices are then computed from zeros. It looked like white, speckled hair and huge triangles
+  over the crowd. Any such exit must come after the count, and a program that counts later or sums over its wave cannot
+  have one.
+- **How it was found.** Hiding a fixed pattern of vertices, with no marks involved, still lost 22 % of the pixels of
+  triangles that were whole. After the fix the pattern lost none beyond the difference between two runs.
+- **A check must draw in the original order.** Held behind later draws, the check counted a few pixels of triangles that
+  another surface's draw had left at exactly their depth.
+- **Compare pictures of a replay with RenderDoc:** `RENDERDOC_PASS=<n>` of `tools/replay.sh`, once per setting, and the last
+  draw's target of both exported. The same pass of the same recording was identical in all 2,073,600 pixels, so any
+  difference is the change's.
+- **A ceiling must include what makes the change possible.** The 1.4 ms ceiling let every vertex leave at once, without
+  reading anything, and left out the marks and the splits. Both could have been timed alone before the rest was built.
+
 ## 2026-12-23 – The command thread always runs on the fast half of its core (Kyty 0044)
 
 **The symptom.** With the new start-up step (0043, below) the wide shot's replay was slower: 16 ms of command thread a
