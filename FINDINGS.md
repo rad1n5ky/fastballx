@@ -31,7 +31,9 @@ Found: 2026-12-23, SPIR-V census of the hot programs (`docs/frame-analysis.md`)
 Issue: with `KYTY_TABLE_BUFFERS=1` every `S_BUFFER_LOAD` word is a 32-bit load through a 64-bit pointer behind its own
 range check: 1,299 in the skin pixel shader `3e3a3b17`, 1,608 in the hair one `a0fbcda2`. NVIDIA reads uniform
 buffers for almost nothing. `KYTY_TABLE_BUFFERS=0` (constants as uniform buffers) takes a further 1.0-1.2 ms off a
-close-up frame (24.3 -> 23.3, 20.95 -> 19.85 ms) at the same replay CP time (~10.1 ms).
+close-up frame (24.3 -> 23.3, 20.95 -> 19.85 ms) at the same replay CP time (~10.1 ms). Menu, two warm runs each
+(`mn-table2/3`, `mn-const2/3`): GPU busy 8.4/8.2 -> 7.7/7.6 ms, frame p99 19.4 -> 18.3/18.6 ms, no measurable CP cost
+(CP to flip 14.8/16.3 against 16.2/16.0 ms). Not measured: a wide shot, where the CP is the limit.
 Proposed fix: keep the table for records, put constant-only buffers on the constant path. Table mode saved over 1 ms of
 command-thread time in the menu and helped the wide shot, so measure both before switching anything.
 
