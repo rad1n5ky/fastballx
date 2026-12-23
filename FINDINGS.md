@@ -375,7 +375,8 @@ Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-p
 ## Fixed
 
 ### Hidden hair costs as much as visible hair
-Status: Fixed (2026-12-23, Kyty 0047, `KYTY_HIDDEN_VERTICES=1`; port notes). Not yet seen in a match by the player
+Status: Fixed (2026-12-23, Kyty 0047, `KYTY_HIDDEN_VERTICES=1`; port notes). The player confirmed picture and speed in
+several matches the same day
 Found: 2026-12-22, close-up recordings `rec-20261222-121106` (two batters) and `-121127` (one batter), draw counters of
 `KYTY_GPU_OP_DRAW_STATS=1`
 Issue: every hair piece (~70 a frame) is drawn twice in a row with the same vertices: `vs:3e6732f6|ps:b67213ab` (depth,
@@ -457,6 +458,18 @@ The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.3
 command-thread time a frame.
 
 ## Dropped
+
+### Device-wide image flags and the driver's bounds checks
+Status: Dropped (2026-12-23)
+Found: 2026-12-23, `image.cpp` (`ImageCreateFlags`, `ImageUsageFlags`), `vulkanWindow.cpp`
+Issue: every colour image is created mutable without a format list and with storage usage, depth with feedback-loop
+usage, and `robustBufferAccess2`/`robustImageAccess2` are on for every shader. General advice says such flags can turn
+off compression or add work at barriers; the main target is 1920x1080 RGBA16F with 4 samples.
+Result: each left out in turn (a test switch, since removed), 2 alternating rounds, medians. Two batters 21.45 ms: not
+mutable 21.43, no storage usage 22.55 (slower), no feedback usage 21.39, no robustness 21.42. Wide shot 16.8 ms:
+17.1, 17.3, 17.0, 17.0.
+Why dropped: nothing to gain on the RTX 3060 Ti. It agrees with the limits measured before: colour, depth and video
+memory are not what the GPU waits for, so the depth format (D32S8, which NVIDIA calls not optimal) was not tried.
 
 ### Relax the float rules every translated shader declares
 Status: Dropped (2026-12-23)

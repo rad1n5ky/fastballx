@@ -88,6 +88,7 @@ batter). These are ceilings: the part is missing from the picture. 60 fps needs 
 
 ## Measured and not worth building
 
+- **Image creation flags and the driver's bounds checks:** no effect on the RTX 3060 Ti (FINDINGS "Dropped").
 - **Relaxing the shaders' float rules:** at most 0.2 ms, and it breaks eyes, sleeves and hair (FINDINGS "Dropped").
 
 - **Hair on the asynchronous compute queue:** correct results, 18 of 115 ms of true overlap, and 0.5-1.0 ms *slower*

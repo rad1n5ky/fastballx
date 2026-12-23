@@ -106,6 +106,11 @@ rem Constants from the start of their uniform buffer (Kyty 0045): without the ru
 rem inside the instructions instead of keeping each in a register. Close-ups 23.67 to 23.25 and 20.24 to 20.06 ms a
 rem frame, wide shot unchanged, same picture pixel for pixel. Changes what the driver compiles, not the shader cache.
 if not defined KYTY_CONSTANT_BASE set "KYTY_CONSTANT_BASE=1"
+rem A second, uniform view for tables with constant reads and others (FastballX, Kyty patch 0049): one looked-up read
+rem used to put a whole table on the slow path (skin shader: 255 single-word loads, now 114). Alternating replays: one
+rem batter 18.97 to 18.66 ms a frame, two batters and the wide shot -0.06 ms (noise), same picture. Changes the shader
+rem cache key: the first start after switching recompiles every shader. Set KYTY_UNIFORM_VIEWS=0 to turn it off.
+if not defined KYTY_UNIFORM_VIEWS set "KYTY_UNIFORM_VIEWS=1"
 if not defined KYTY_DRAW_RUN set "KYTY_DRAW_RUN=0"
 rem Plain read-only buffer tables use one loop per graphics stage. Wide shot 47.24 to
 rem 48.92 FPS, faster in 7/8 pairs. Set 0 for the original path, verify to compare decisions.

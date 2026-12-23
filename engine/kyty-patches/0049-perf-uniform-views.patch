@@ -1,0 +1,343 @@
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 98db62ac..708605f9 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -267,7 +267,10 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+                     const ShaderRecompiler::IR::BufferResource& resource, ShaderType stage,
+                     uint32_t slot, uint32_t& buffer_offset,
+                     const std::vector<GuestRange>* written_ranges, bool uniform_view,
+-                    vk::DeviceAddress* device_address = nullptr) {
++                    vk::DeviceAddress* device_address = nullptr,
++                    vk::DescriptorBufferInfo* constant_view = nullptr) {
++	// constant_view (KYTY_UNIFORM_VIEWS): the buffer has both views, so the storage view stays and
++	// an aligned copy for the constant reads goes there (untouched when none is needed).
+ 	buffer_offset = 0;
+ 
+ 	const auto& [address, size, id] = source;
+@@ -319,7 +322,10 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	auto result = StorageView(buffer, offset, address, size, alignment,
+ 	                          graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange,
+ 	                          StorageRangeCap(graphics), buffer_offset, device_address);
+-	if (uniform_view) {
++	if (constant_view != nullptr) {
++		auto adjustment = buffer_offset;
++		AlignConstantView(context, source, *buffer, offset, false, *constant_view, adjustment);
++	} else if (uniform_view) {
+ 		AlignConstantView(context, source, *buffer, offset, false, result, buffer_offset);
+ 	}
+ 	descriptor_scope.Stop();
+@@ -3151,6 +3157,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	EXIT_IF(prepared.buffer_sources.size() != program.info.buffers.size());
+ 
+ 	prepared.buffers.clear();
++	prepared.constant_views.clear();
+ 	prepared.buffers.reserve(program.info.buffers.size());
+ 	EXIT_IF(prepared.shader_data.size() != layout.ShaderDataDwords());
+ 	// A plan's shader data (PrepareBindings) holds zero offsets and the fields until the offsets
+@@ -3190,6 +3197,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	CommitStats::StepMark(CommitStats::Step::RbHead);
+ 	const auto* uniform_binding = ShaderRecompiler::IR::FindBinding(
+ 	    program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
++	// KYTY_UNIFORM_VIEWS: a buffer of both groups has two views.
++	const auto* storage_binding = uniform_binding == nullptr || program.stage == ShaderType::Compute
++	                                  ? nullptr
++	                                  : ShaderRecompiler::IR::FindBinding(
++	                                        program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::Buffers);
+ 	// KYTY_DISPATCH_RUN (renderCompute.cpp): the previous dispatch's descriptor and offset.
+ 	const auto* reuse = m_dispatch_reuse;
+ 	EXIT_IF(reuse != nullptr && reuse->size() != program.info.buffers.size());
+@@ -3299,7 +3311,15 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 				            : graphics.StorageMinAlignment(),
+ 				    limits.maxStorageBufferRange, StorageRangeCap(graphics), adjustment,
+ 				    buffer_table ? &address : nullptr));
+-				if (uniform) {
++				if (uniform && storage_binding != nullptr &&
++				    std::ranges::binary_search(storage_binding->resources, i)) {
++					vk::DescriptorBufferInfo constant_view {};
++					auto                     rest = adjustment;
++					AlignConstantView(m_context, source, *buffer, offset, true, constant_view, rest);
++					if (constant_view.buffer != nullptr) {
++						prepared.constant_views.emplace_back(i, constant_view);
++					}
++				} else if (uniform) {
+ 					AlignConstantView(m_context, source, *buffer, offset, true, prepared.buffers.back(), adjustment);
+ 				}
+ 				if (buffer_table) {
+@@ -3340,10 +3360,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 			cache.ResetLastLookupHit(); // WorkerMiss: did the CP's own lookup hit
+ 		}
+ 		vk::DeviceAddress device_address = 0;
++		vk::DescriptorBufferInfo constant_view {};
++		const bool               both_views = uniform_view && storage_binding != nullptr &&
++		                        std::ranges::binary_search(storage_binding->resources, i);
+ 		prepared.buffers.push_back(NativeStorageBuffer(m_context, prepared.buffer_sources[i],
+ 		                                               program.info.buffers[i], program.stage, i,
+ 		                                               buffer_offset, written, uniform_view,
+-		                                               buffer_table ? &device_address : nullptr));
++		                                               buffer_table ? &device_address : nullptr,
++		                                               both_views ? &constant_view : nullptr));
++		if (constant_view.buffer != nullptr) {
++			prepared.constant_views.emplace_back(i, constant_view);
++		}
+ 		if (buffer_table) {
+ 			// Entry: address (low, high) and bytes; an unbound buffer gets 0 bytes (all accesses
+ 			// out of bounds, as the 16-byte null descriptor's are for the guest's ranges).
+@@ -4344,6 +4371,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 						        .limits.maxUniformBufferRange);
+ 						for (const auto resource: binding.resources) {
+ 							auto view = descriptors.buffers.at(resource);
++							for (const auto& [index, constant_view]: descriptors.constant_views) {
++								if (index == resource) {
++									view = constant_view;
++								}
++							}
+ 							EXIT_IF(view.buffer == nullptr);
+ 							view.range = std::min(view.range, max_range);
+ 							m_descriptor_buffers.push_back(view);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+index 7ae2bcf9..dadbe9f2 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -50,6 +50,9 @@ struct PreparedBindings {
+ 	// become stale and need resolving again when bindings are rebound.
+ 	std::vector<BufferSource>             buffer_sources;
+ 	std::vector<vk::DescriptorBufferInfo> buffers;
++	// KYTY_UNIFORM_VIEWS: the uniform view of a buffer that also has a storage view, where it is not
++	// the storage view itself (an aligned copy, KYTY_CONSTANT_BASE). Resource and view.
++	std::vector<std::pair<uint32_t, vk::DescriptorBufferInfo>> constant_views;
+ 	std::vector<TextureBinding>           images;
+ 	std::vector<vk::Sampler>              samplers;
+ 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
+diff --git a/src/graphics/shader/recompiler/CodegenFingerprint.cpp b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+index f6c40701..2cfcd59f 100644
+--- a/src/graphics/shader/recompiler/CodegenFingerprint.cpp
++++ b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+@@ -155,6 +155,9 @@ std::vector<uint8_t> CodegenFingerprint() {
+ 	}
+ 	if (options.uniform_buffers && GetHostUniformBufferRobust()) {
+ 		b.Text("uniform_buffers");
++		if (options.uniform_views) {
++			b.Text("uniform_views");
++		}
+ 	}
+ 	if (options.table_buffers) {
+ 		b.Text("table_buffers");
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.cpp b/src/graphics/shader/recompiler/CodegenOptions.cpp
+index a59167a0..c0a23bc4 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.cpp
++++ b/src/graphics/shader/recompiler/CodegenOptions.cpp
+@@ -39,6 +39,7 @@ CodegenOptions FromEnvironment() {
+ 	options.readfirstlane_exec_zero =
+ 	    EnvFlag("KYTY_READFIRSTLANE_EXEC0", options.readfirstlane_exec_zero);
+ 	options.uniform_buffers      = EnvFlag("KYTY_UNIFORM_BUFFERS", options.uniform_buffers);
++	options.uniform_views        = EnvFlag("KYTY_UNIFORM_VIEWS", options.uniform_views);
+ 	options.table_buffers        = EnvFlag("KYTY_TABLE_BUFFERS", options.table_buffers);
+ 	options.table_images         = EnvFlag("KYTY_TABLE_IMAGES", options.table_images);
+ 	options.wave64_warps         = EnvFlag("KYTY_WAVE64_WARPS", options.wave64_warps);
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.h b/src/graphics/shader/recompiler/CodegenOptions.h
+index d5f2fbf9..5e8390f1 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.h
++++ b/src/graphics/shader/recompiler/CodegenOptions.h
+@@ -151,6 +151,10 @@ struct CodegenOptions {
+ 	// Miles Morales on an RTX 3090 (GPU busy within noise), and on NVIDIA's 16-byte uniform
+ 	// robustness granularity a read just past a V#'s end may return data instead of 0.
+ 	bool uniform_buffers = false;
++	// KYTY_UNIFORM_VIEWS=1 (default off): with uniform_buffers, a read-only buffer that has constant
++	// reads and others is bound twice: its constant reads take the uniform view, the others the
++	// storage view (IR::UniformViewResources).
++	bool uniform_views = false;
+ 	// KYTY_TABLE_BUFFERS=1 (FastballX table mode stage 1, docs/table-mode.md; default off): the
+ 	// buffers of graphics programs are read and written through physical pointers that the shader
+ 	// takes from a table in its shader data (per buffer: device address low, high, bytes;
+diff --git a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+index 40fb15da..d8bca56b 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+@@ -92,15 +92,15 @@ void ValidateNativeProgram(const IR::Program& program, bool lds_storage) {
+ 		auto uniform = IR::UniformBufferResources(program);
+ 		std::vector<uint32_t> storage;
+ 		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+-			if (!std::ranges::binary_search(uniform, i)) {
++			if (uniform.Storage(i)) {
+ 				storage.push_back(i);
+ 			}
+ 		}
+ 		if (!storage.empty()) {
+ 			Expect(Kind::Buffers, std::move(storage));
+ 		}
+-		if (!uniform.empty()) {
+-			Expect(Kind::UniformBuffers, std::move(uniform));
++		if (!uniform.bound.empty()) {
++			Expect(Kind::UniformBuffers, std::move(uniform.bound));
+ 		}
+ 	}
+ 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index 19b157dd..204a3c20 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -2313,7 +2313,9 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 	    Binary(state, spv::OpShiftRightLogical, TypeU32(state), address, ConstantU32(state, 2));
+ 	if (const auto* uniform =
+ 	        IR::FindBinding(state.program.bindings, IR::DescriptorBindingKind::UniformBuffers);
+-	    uniform != nullptr && std::ranges::binary_search(uniform->resources, mem.resource)) {
++	    uniform != nullptr && std::ranges::binary_search(uniform->resources, mem.resource) &&
++	    IR::IsUniformBufferRead(inst, mem.offset)) {
++		// (KYTY_UNIFORM_VIEWS: the buffer's other reads go on to its storage view.)
+ 		// KYTY_UNIFORM_BUFFERS: the uniform view shares the storage view's base adjustment, and
+ 		// the device reads zero past its dword-aligned range (robustBufferAccess2).
+ 		const auto array_index =
+diff --git a/src/graphics/shader/recompiler/ir/ShaderIR.h b/src/graphics/shader/recompiler/ir/ShaderIR.h
+index 20dda4b4..124601dd 100644
+--- a/src/graphics/shader/recompiler/ir/ShaderIR.h
++++ b/src/graphics/shader/recompiler/ir/ShaderIR.h
+@@ -390,6 +390,7 @@ enum class DescriptorBindingKind : uint32_t {
+ 	SharedMemory,
+ 	// Buffers only ever read by ReadConstBuffer at immediate offsets (UniformBufferResources):
+ 	// bound as uniform buffers instead of in Buffers, so the reads go through the constant cache.
++	// With KYTY_UNIFORM_VIEWS also the constant reads of buffers that stay in Buffers.
+ 	UniformBuffers,
+ 	Count,
+ };
+diff --git a/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp b/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp
+index 28fa207b..cb3e2783 100644
+--- a/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp
+@@ -82,8 +82,23 @@ SharedMemoryResources CollectSharedMemory(const Program& program) {
+ 	return shared;
+ }
+ 
+-std::vector<uint32_t> UniformBufferResources(const Program& program) {
+-	std::vector<uint32_t> result;
++bool UniformBufferUse::Storage(uint32_t resource) const {
++	return !std::ranges::binary_search(bound, resource) || std::ranges::binary_search(views, resource);
++}
++
++bool IsUniformBufferRead(const Inst& inst, uint32_t memory_offset) {
++	if (inst.GetOpcode() != ValueOpcode::ReadConstBuffer || inst.NumArgs() < 2u) {
++		return false;
++	}
++	const auto offset = inst.Arg(1).Resolve();
++	// EmitReadConstBuffer: dword (offset + mem.offset) / 4, plus the base adjustment.
++	return offset.IsImmediate() && offset.GetType() == Type::U32 &&
++	       static_cast<uint64_t>(offset.U32()) + memory_offset + sizeof(uint32_t) <=
++	           UniformBufferBytes - UniformBufferBaseSlack;
++}
++
++UniformBufferUse UniformBufferResources(const Program& program) {
++	UniformBufferUse result;
+ 	if (!GetCodegenOptions().uniform_buffers ||
+ 	    !GetHostUniformBufferRobust() ||
+ 	    program.info.buffers.empty() || program.storage_buffers_only) {
+@@ -91,7 +106,9 @@ std::vector<uint32_t> UniformBufferResources(const Program& program) {
+ 	}
+ 	const auto& buffers = program.info.buffers;
+ 	// 0: unused, 1: only in-range immediate constant reads, 2: anything else.
+-	std::vector<uint8_t> use(buffers.size(), 0);
++	std::vector<uint8_t>  use(buffers.size(), 0);
++	std::vector<uint32_t> constant_reads(buffers.size(), 0);
++	std::vector<uint8_t>  indirect(buffers.size(), 0);
+ 	for (const auto* block: program.blocks) {
+ 		for (const auto& inst: *block) {
+ 			const auto op = inst.GetOpcode();
+@@ -108,31 +125,31 @@ std::vector<uint32_t> UniformBufferResources(const Program& program) {
+ 			}
+ 			if (memory.kind != ResourceKind::Buffer && memory.kind != ResourceKind::ScalarBuffer) {
+ 				if (memory.kind == ResourceKind::IndirectBuffer && memory.resource < use.size()) {
+-					use[memory.resource] = 2;
++					use[memory.resource]      = 2;
++					indirect[memory.resource] = 1;
+ 				}
+ 				continue;
+ 			}
+ 			if (memory.resource >= use.size()) {
+ 				return {};
+ 			}
+-			bool constant = false;
+-			if (op == ValueOpcode::ReadConstBuffer && inst.NumArgs() >= 2u) {
+-				const auto offset = inst.Arg(1).Resolve();
+-				// EmitReadConstBuffer: dword (offset + mem.offset) / 4, plus the base adjustment.
+-				constant = offset.IsImmediate() && offset.GetType() == Type::U32 &&
+-				           static_cast<uint64_t>(offset.U32()) + memory.offset + sizeof(uint32_t) <=
+-				               UniformBufferBytes - UniformBufferBaseSlack;
+-			}
++			const bool constant = IsUniformBufferRead(inst, memory.offset);
+ 			use[memory.resource] = std::max<uint8_t>(use[memory.resource], constant ? 1u : 2u);
++			constant_reads[memory.resource] += constant && inst.HasUses() ? 1u : 0u;
+ 		}
+ 	}
++	const bool views = GetCodegenOptions().uniform_views && program.stage != ShaderType::Compute;
+ 	for (uint32_t i = 0; i < buffers.size(); i++) {
+ 		const auto& buffer = buffers[i];
+-		if (use[i] == 1u && !buffer.written && !buffer.atomic && !buffer.formatted &&
+-		    buffer.image_alias == BufferResource::NoImageAlias &&
+-		    buffer.indirect_root == BufferResource::NoIndirectBuffer &&
+-		    buffer.indirect_resources.empty()) {
+-			result.push_back(i);
++		if (buffer.written || buffer.atomic || buffer.image_alias != BufferResource::NoImageAlias ||
++		    buffer.indirect_root != BufferResource::NoIndirectBuffer || !buffer.indirect_resources.empty()) {
++			continue;
++		}
++		if (use[i] == 1u && !buffer.formatted) {
++			result.bound.push_back(i);
++		} else if (views && indirect[i] == 0u && constant_reads[i] >= MinUniformViewReads) {
++			result.bound.push_back(i);
++			result.views.push_back(i);
+ 		}
+ 	}
+ 	return result;
+@@ -230,11 +247,11 @@ void AllocateBindings(Program& program, uint32_t push_data_start_dword, bool lds
+ 		    PushData::StartFor(push_data_start_dword, next.ShaderDataDwords());
+ 	}
+ 
+-	auto uniform_buffers = buffer_table ? std::vector<uint32_t> {} : UniformBufferResources(program);
++	auto uniform_buffers = buffer_table ? UniformBufferUse {} : UniformBufferResources(program);
+ 	if (!buffer_table && !program.info.buffers.empty()) {
+ 		std::vector<uint32_t> resources;
+ 		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+-			if (!std::ranges::binary_search(uniform_buffers, i)) {
++			if (uniform_buffers.Storage(i)) {
+ 				resources.push_back(i);
+ 			}
+ 		}
+@@ -242,8 +259,8 @@ void AllocateBindings(Program& program, uint32_t push_data_start_dword, bool lds
+ 			AddBinding(next, DescriptorBindingKind::Buffers, std::move(resources));
+ 		}
+ 	}
+-	if (!uniform_buffers.empty()) {
+-		AddBinding(next, DescriptorBindingKind::UniformBuffers, std::move(uniform_buffers));
++	if (!uniform_buffers.bound.empty()) {
++		AddBinding(next, DescriptorBindingKind::UniformBuffers, std::move(uniform_buffers.bound));
+ 	}
+ 
+ 	std::array<std::vector<uint32_t>, ImageBindingCount> image_groups;
+diff --git a/src/graphics/shader/recompiler/ir/passes/BindingLayout.h b/src/graphics/shader/recompiler/ir/passes/BindingLayout.h
+index 4d6e4221..d74a8464 100644
+--- a/src/graphics/shader/recompiler/ir/passes/BindingLayout.h
++++ b/src/graphics/shader/recompiler/ir/passes/BindingLayout.h
+@@ -23,7 +23,24 @@ SharedMemoryResources CollectSharedMemory(const Program& program);
+ // UniformBufferBytes minus the base slack, and it is never written, formatted, aliased by an
+ // image or part of an indirect table. Needs a device that returns zero for out-of-range uniform
+ // dwords (HostBufferRobustness::uniform_dword_loads_return_zero). Ascending resource order.
+-[[nodiscard]] std::vector<uint32_t> UniformBufferResources(const Program& program);
++//
++// KYTY_UNIFORM_VIEWS (CodegenOptions::uniform_views), graphics programs: a buffer the program only
++// reads, with at least MinUniformViewReads such constant reads next to other reads, is bound both
++// ways (in `bound` and in `views`, and in the Buffers group too). Its constant reads take the
++// uniform view, the others the storage view.
++struct UniformBufferUse {
++	std::vector<uint32_t> bound;
++	std::vector<uint32_t> views;
++
++	// Whether the Buffers group binds the resource.
++	[[nodiscard]] bool Storage(uint32_t resource) const;
++};
++inline constexpr uint32_t MinUniformViewReads = 4u;
++[[nodiscard]] UniformBufferUse UniformBufferResources(const Program& program);
++
++// Whether the access is a ReadConstBuffer that a uniform view can serve: at an immediate offset
++// inside UniformBufferBytes minus the base slack (memory_offset: its MemoryInfo's offset).
++[[nodiscard]] bool IsUniformBufferRead(const Inst& inst, uint32_t memory_offset);
+ 
+ const DescriptorBinding* FindBinding(const BindingLayout& layout, DescriptorBindingKind kind);
+ 

@@ -2,6 +2,32 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – Constant reads of mixed tables take the constant path too (Kyty 0049)
+
+A search for costs that every shader pays. Tested and without effect: image creation flags, the driver's bounds checks,
+the shaders' float rules (FINDINGS "Dropped"). The texture counters in the shaders are not it either: the game never
+turns them on, so every draw already uses the version without them.
+
+**What was left on the slow path.** A table became a uniform buffer only when every read of it had a fixed offset. The
+light and shadow tables of the skin, field and player shaders are also indexed (by light or cascade) and read per pixel as
+records, so their fixed reads were single-word storage loads too: 141 of 255 in `ps:3e3a3b17`.
+
+**The change** (`KYTY_UNIFORM_VIEWS=1`). Such a table is bound twice. Fixed reads use the uniform view, the rest the
+storage view as before. No size limit is assumed: only offsets below 64 KB qualify, as before, and tables the shader
+writes never do. 173 tables qualify in the two-batter recording. Binding *indexed* reads as uniform too is not
+possible as it is: tables of up to 698 KB are indexed, and the picture broke.
+
+| ms a frame, median of 3 alternating rounds | off | on |
+|---|---:|---:|
+| one batter | 18.97 | 18.66 |
+| two batters | 21.42 | 21.36 |
+| wide shot | 17.28 | 17.22 |
+
+One batter was faster in every round; the other two are within their spread. Aligned copies of constants
+(`KYTY_CONSTANT_BASE`) stay as many as before. Pictures at pass 3: the three recordings differ from the reference by
+exactly what the installed build does (at most 5 of 255). Trap: `tools/progcache.py` reads the installed game's shader
+cache unless `--cache` names another.
+
 ## 2026-12-23 – Only the hair triangles that show are shaded (Kyty 0047)
 
 **The cost.** The game draws every hair piece twice in a row: depth first, then the same vertices with the real shader and
