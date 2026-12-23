@@ -58,6 +58,7 @@ crowd draws 2.6 -> 2.1 ms.
 | 3 | **Cost of switching pipelines on small draws:** ~400 draws a frame of ~75 triangles cost ~5 µs each, half that when the pipeline stays | ~1-2 ms | all | cause not known |
 | 4 | **Cloth's 24 dependent steps** | ~2.8-3.5 ms if hidden behind other work | close-ups | the compute-queue version lost the device; needs input tracking first |
 | 5 | **Hazard index of the dispatch groups** (FINDINGS) | ~1.3 ms CP | wide shots | **done** 2026-12-23: bucket index, flat GPU-write times and other hidden overheads, CP 15.5 -> 14.0 ms (Kyty 0040) |
+| 5b | **Morph jobs as runs** (~5,350 a frame, each its own command) | ~1.25 ms CP | wide shots | **done** 2026-12-23: one command per run, CP 14.2 -> 13.3 ms (Kyty 0041) |
 | 6 | **Hidden hair** (FINDINGS) | 0.6-1.0 ms | close-ups | open |
 
 ## Measured and not worth building

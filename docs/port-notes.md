@@ -2,6 +2,39 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – Morph jobs travel in runs: wide shot command thread 14.2 -> 13.3 ms, frame -0.9 ms (Kyty 0041)
+
+**The cause.** The wide shot has ~5,350 morph dispatches a frame. They were already drawn as a few batches
+(`KYTY_DISPATCH_BATCH`), but each was still one command from the parsing thread to the command thread: taken from the
+ring, its registers bound, its descriptor table looked up and read, its program checked. ~0.25 µs each, ~1.25 ms a frame,
+while the parsing thread was idle ~80 % of the time.
+
+**The change (`KYTY_DISPATCH_RUN_OPS=1`).** The parsing thread collects consecutive jobs of a program with nothing but
+register writes between them into one command (up to 64; ~14 on average) and reads their tables itself. The command
+thread checks the run once (same registers, the program's certificate) and appends all jobs. A table is read early only
+if no GPU write marked its pages and no command-processor write is pending there, and is used only if the first still
+holds when the command thread gets to it; the check is repeated whenever any GPU-side transition happened. Any other job
+takes the old path. Every other packet ends the run first, so the order of the work is unchanged.
+
+| ms a frame | rounds | off | on |
+|---|---:|---:|---:|
+| wide shot, command thread (`work/scratch/run41w`) | 5 | 14.06-14.43 | 13.16-13.38 |
+| wide shot, frame | 5 | 18.12 | 17.25 |
+| wide shot, frame, threads overlapping as in the game (`run41o`) | 4 | 17.26 | 16.36 |
+| two batters, frame (`run41b`) | 4 | 27.26 | 26.75 |
+
+The previous build measured 18.32 in the first row's rounds. 99.7 % of the jobs are appended in runs.
+
+**Checks.** Verify mode, two replays: 6.5 million tables, 0 differ from a read at the old moment.
+`memory_tracker_tests`, `dispatch_hold_tests`, `dispatch_ahead_tests`, `cp_recorder_tests` pass. Game run to the menu
+(`run41-smoke`): 60.0 fps, game frame p99 18.3 ms, none over 33 ms, 98 % of its ~1,100 jobs a frame in runs. A match with
+it has not been played yet.
+
+Also in 0041 (diagnostics, off): `KYTY_CP_SAMPLER_THREADS` samples the draw-prep workers, and `KYTY_DRAW_PREP_PHASES`
+also names the programs whose preparation takes over ~20 µs ("PrepLong"). Result, wide shot: 81 such preparations a frame, 26 µs
+each, spread over many programs, running 92 % of that time; no single one to fix. Window depth 64/128, 4 workers and the
+helper scheduling switches changed nothing (17.0-17.5 against 17.1-17.5 ms).
+
 ## 2026-12-23 – Hidden overheads out of the command thread: wide shot 15.5 -> 14.0 ms, frame -1.3 ms (Kyty 0040)
 
 **The cause.** A census of the command thread's samples in the wide shot (`rec-20261223-025058`, build with line info)

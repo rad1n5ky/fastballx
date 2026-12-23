@@ -163,6 +163,11 @@ rem Wide shot early-wide-18882-27409 averaged 43.54 FPS off, 44.08 with early de
 rem 45.53 with both. Set both switches to 0 to restore the original preparation path.
 if not defined KYTY_DISPATCH_EARLY set "KYTY_DISPATCH_EARLY=1"
 if not defined KYTY_DISPATCH_RUN_PREP set "KYTY_DISPATCH_RUN_PREP=1"
+rem The parsing thread hands consecutive morph jobs to the command thread as one command (up to 64) and reads their
+rem tables itself (Kyty 0041; needs the two above and KYTY_DISPATCH_BATCH=1). Wide-shot replay, five alternating
+rem rounds: command thread 14.2 to 13.3 ms a frame, frame 18.1 to 17.25; two batters 27.3 to 26.75. "verify"
+rem compares every table with a read at today's moment (0 mismatches in 6.5 million). 0: one command a job.
+if not defined KYTY_DISPATCH_RUN_OPS set "KYTY_DISPATCH_RUN_OPS=1"
 rem The pending dispatch groups' memory index in 64 KiB buckets, and the buffer cache's GPU-write times in flat
 rem arrays (no tree node per written range; Kyty 0040). Wide-shot replay, five alternating rounds: command thread
 rem 15.0 to 14.3 ms a frame with the index, 14.0 with both. "verify" in either checks it against the old
