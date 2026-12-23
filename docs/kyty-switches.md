@@ -1,0 +1,139 @@
+# Kyty switches: measuring, checking and tuning the GPU stack
+
+Environment variables of `kyty_gpu.dll`. The rules for using them are in [AGENTS.md](../AGENTS.md).
+
+**Where they are set.** `tools/hybrid-env.cmd` (copied to `run-hybrid/`) holds the environment of both launchers and of
+the smoke script: the required `KYTY_LABEL_MODE=split` and `KYTY_HANG_WATCHDOG=0`, Astro Bot's measured tuning (submit
+batching, thread priorities, persistent shader cache under `ASTROHYBRID_CACHE_TITLE_ID=PPSA30630` in
+`run-hybrid/_PipelineCache`, never tracked), our own switches, then `kyty-preset.cmd`, which `make_run_hybrid.py`
+generates from Kyty's release preset `refs/kyty-int21/tools/u59-preset.json`. Kyty's built-in defaults are its slow
+settings. Each line keeps a value already set, so a variable set before the launcher wins.
+`FASTBALLX_KYTY_TUNING=0` runs on the built-in defaults. Kyty's own docs list its other switches:
+`refs/kyty-int21/docs/` (`EXPERIMENTAL.md`, `CHANGE-CATALOG.md`, `PIPELINE-STUTTER.md`).
+
+**Conventions.** Unless a row says otherwise:
+
+- A switch is off by default and costs nothing while unset. **On** means `hybrid-env.cmd` sets it for normal play.
+- `verify` does the work both ways and compares; its MISMATCH (or DIFFER) count must stay 0. It is slow.
+- `exit` is `verify` that ends the game at the first mismatch. *Live* switches can be changed while the game runs.
+- A named line ("ImageSets" and so on) is printed to stdout every 10 s while the switch is on.
+- CP: the command thread. Kyty 00NN: the patch in `engine/kyty-patches/`.
+
+When you add a switch, add its row here, not in AGENTS.md.
+
+## Measuring frame time
+
+| Switch | What it gives |
+|---|---|
+| `KYTY_PACE_LOG=<file.csv>` | One row per flip: present, reserve, ready, flip/frame submit, CP start, done and done-wait times (µs), GPU busy/idle/starved; plus `<file>.waits.csv`. Separates game time, CP translation and GPU time |
+| `KYTY_GPU_TIMING=1` | GPU timestamps per submission (feeds the pace log's GPU columns) |
+| `KYTY_FPS_LIMIT_HOTKEY=1` | **On.** Ctrl+F2 turns a frame cap on mid-run; each change is logged as `marker:fps-limit` in the pace log's waits.csv |
+| `KYTY_CAPTURE_KEY=1` | **On. F12 performance capture** (below) |
+| `KYTY_FRAME_RECORD=1` (`play-record.cmd`) | **Frame recording** (F10) for replays with the game closed (below) |
+| `KYTY_RUN_PROFILE=1` (`profile-run.cmd`) | **Whole-run hitch profile** (below) |
+| `KYTY_CP_SAMPLER=<µs>` | Samples the CP (copies its stack, unwinds later); writes `cp-sample-*.txt` (`KYTY_CP_SAMPLER_DIR`). `py -3 -I tools/cp_profile.py <the kyty_gpu.dll of that run> <files> [--focus NAME]` gives inclusive/self samples per function. `KYTY_CP_SAMPLER_THREADS=prep1,prep2,prep3` samples the draw-prep workers too (Kyty 0041) |
+| `KYTY_CP_GAP_STATS`, `KYTY_CP_COMMIT_STATS`, `KYTY_CP_PASS_STATS`, `KYTY_CP_OP_STATS`, `KYTY_GPU_OP_PROFILE` | Per-phase counters of the CP |
+| `KYTY_CP_SLOW_FRAME_MS=<ms>` | With `KYTY_CP_GAP_STATS`: a "CpSlow" line per slow frame (categories against the typical frame). With `KYTY_CP_SAMPLER`: also `cp-slow-*.txt`, stacks of slow frames only |
+| `KYTY_GPU_OP_DRAW_STATS=1` | With `KYTY_CAPTURE_GPU_OPS=1` or `KYTY_GPU_OP_PROFILE`: the GPU's counters of each draw in the `stat_*` columns of `gpuops-*.csv` (triangles in and after clipping, vertex and pixel shader runs, samples passed; Kyty 0037). Shows hidden or sub-pixel geometry |
+| `KYTY_FAULT_COST_LOG=<s>`, `KYTY_FAULT_MAP=1` | Page-fault and memory-protection cost per frame (on every 60 s by default), and which ranges and threads fault |
+| `KYTY_PROTECT_SLOW_US=<µs>` | A "SlowProtect" line per page-protection call over the threshold: size, address, thread, lock wait versus the host call |
+
+`tools/thread_sampler.cpp` (built: `work/tools/thread_sampler.exe`) samples from outside every thread using 5 % of a core
+or more: `thread_sampler mlb26.exe|pid:N <s> <ms> <out> [<samples.csv> <origin ns> [<stop event>]]` (the optional part:
+timestamped samples, used by the F12 capture). `tools/symbolize_cdb.py` names AnyPS5 frames.
+
+### F12 performance capture
+
+Captures the scene on screen for 20 s (`KYTY_CAPTURE_SECONDS`): a beep at the start, two at the end, F12 again ends it
+early. While capturing a frame costs ~1 ms more. The folder `run-hybrid/captures/cap-<date>-<time>/` gets:
+
+- pace.csv, cp-frames.csv (CP categories and faults per frame), counters.csv (profiler events and waits per frame);
+- timestamped CP stacks and samples of the busy threads (`run-hybrid/tools/thread_sampler.exe`);
+- with `KYTY_CAPTURE_GPU_OPS=1` (**on**), GPU time of 6 consecutive frames every 2 s (`KYTY_CAPTURE_GPU_OPS_FRAMES`),
+  alternating per pass and per draw/dispatch (so per shader);
+- lockstep-reads.csv: sequencer stops on GPU-touched memory, with what first marked the page.
+
+`py -3 -I tools/capture_report.py <folder or latest>` explains the slow frames (stages, cadence, what grows).
+`KYTY_CAPTURE_AT=<s>` starts one capture unattended (agents' smoke runs). Spec: Kyty `src/common/perfCapture.h`.
+
+### F10 frame recording (Kyty 0034, [frame-replay.md](frame-replay.md))
+
+F10 (or `KYTY_FRAME_RECORD_AT=<s>` for smoke runs) writes the next `KYTY_FRAME_RECORD_FRAMES` (8) frames to
+`KYTY_FRAME_RECORD_DIR`. The player (`tools/replay.sh`) takes `KYTY_REPLAY_SECONDS`, `KYTY_REPLAY_LOOPS` and
+`KYTY_REPLAY_CSV`; `KYTY_REPLAY_OVERLAP=1` lets frames overlap as in the game (Kyty 0039).
+
+### Whole-run hitch profile
+
+One capture from launch to exit (`KYTY_RUN_PROFILE_DIR`, else `<capture dir>/run-<date>-<time>/`).
+
+- **A hitch** is a game frame time (framesub to framesub, not the vblank-stepped presents) of at least 1.4 x the pace and
+  the pace + 8 ms. The pace is the mean of the last 61 frames, clipped at 2.5 x their median;
+  `KYTY_RUN_PROFILE_HITCH_MS` fixes a threshold.
+- **Files:** windows.csv lists the hitches, one baseline frame a second and the F12 marks (F12 marks the last 3 s instead
+  of ending the capture). The thread sampler runs the whole run (5 ms) with an 8 s ring and writes only those windows'
+  samples; counters.csv has only those frames, counters-10s.csv 10 s sums.
+- **Report:** `py -3 -I tools/run_report.py <folder or latest>`: hitches by cause and time lost, each hitch's stages, CP
+  categories, counters, guest waits, busy threads and CP functions, the timeline, the steady cost.
+
+## Work and memory censuses
+
+| Switch | What it gives |
+|---|---|
+| `KYTY_RUN_STATS=1` | Every 10 s: runs of draws/dispatches between ordering points (count, share of time by length), the ordering points a frame, and which shared-state side effects (memo misses, stream copies, buffer syncs, image lookups/uploads, layout changes) each draw and dispatch had. For [parallel-commit.md](parallel-commit.md) |
+| `KYTY_RUN_TRACE=1` | While an F12 capture (or `KYTY_CAPTURE_AT`) runs: one 16-byte record per CP op (start, duration, class, name, shared-state events) in `<capture>/run-trace.bin`; ops are timed only then. `py -3 -I tools/run_trace_schedule.py <capture>` replays the frames on 1-6 simulated recorders ([command-processor-rework.md](command-processor-rework.md), gate 1; `--stops strict,nomirror,worker,none` picks which shared-state events stop a chunk, `worker~written epoch` removes one) |
+| `KYTY_RUN_STOP_STACKS=<prefix>` | With `KYTY_RUN_STATS=1`: the stacks of the stop events in draws and dispatches, to `<prefix>-<event>.txt` for `tools/cp_profile.py` (`parallel-commit.md`, "Stage 5 census") |
+| `KYTY_STREAM_COPY_STATS=1` | Every 600 frames: the read bindings' stream copies (CPU-written data the GPU reads) by size, page and 1 GiB block of guest address |
+| `KYTY_SUBMIT_STATS=1` | Every 10 s: guest graphics/compute submissions a second and their size. Each `MapDirectMemory` also prints a "DirectMap" line (address, size, physical, CPU/GPU protection) |
+| `KYTY_STREAM_RECHECK_STATS=1` | Stream copies ended by an epoch advance (same tick and signature), timed against a byte recheck of the guest bytes, and whether those bytes changed ("StreamRecheck"). Hashes every stream copy while on (~1 ms a frame). Menu: recheck ~145 ns vs copy ~110 ns, so no recheck certificate |
+| `KYTY_TEXTURE_HEAP_STATS=1` | Texture heap counters every 2,000 binds (crowd/seat bindless heap) |
+| `KYTY_BUFFER_LOOKUP_STATS=1` (or `keys`) | Only in a diagnostics build (`KYTY_CP_DIAGNOSTICS=ON`, e.g. `tools/build_kyty_variant.cmd diag`): cost per V# binding by outcome and the other binding parts ("BufferLookup"); `keys` also counts distinct keys per frame and written ranges per recording (repeats) |
+| `KYTY_OP_MEM_TRACE=1` (`play-memtrace.cmd`) | An F12 capture also writes `op-memory.txt`, the guest memory every op of 3 frames in 120 touches (traced frames are slow). `tools/hold_sim.py` replays it through the dispatch hold's rules (what ends holds, dependent layers), `tools/op_reorder_sim.py` asks how far chosen programs' dispatches could be deferred |
+
+## Finding wrong pictures and wrong data
+
+| Switch | What it gives |
+|---|---|
+| `KYTY_BUFFER_WATCH=<hex address>` | Which programs read or write a guest buffer (Kyty 0032) |
+| `KYTY_MEMORY_PEEK=<hex address>,<bytes>[,<s>]` | The bytes at an address, read as the game would read them, every 10 s (Kyty 0032) |
+| `KYTY_ZERO_STRIDE_LOG=1` or `<program hash>` | Which buffers of a program were folded to zero (zero stride, nulled, zeroed by the activity proof), with where each descriptor comes from; a hash also prints the user data and all-zero descriptors. `KYTY_ZERO_STRIDE_DUMP=1` adds that program's small constant buffers (Kyty 0032). A/B checks: `KYTY_ACTIVE_SOURCES=0` turns the activity proof off, `KYTY_ACTIVE_USER_DATA=0` and `KYTY_ACTIVE_BUFFER_CONDITIONS=1` undo Kyty 0024 and 0025 |
+| `KYTY_STREAM_DEFER_CHECK=1` | With `KYTY_STREAM_COPY_DEFER` (preset): the CP also copies each deferred stream copy at its draw, and the recorder compares it with the bytes it copies later. A "StreamDeferCheck" line per changed copy (address, size, first changed dword; first 64). A change means the game rewrote memory a draw reads after the CP prepared it (port notes 2026-12-21, Kyty 0025) |
+| `ASTROHYBRID_GUEST_PATCH=<program hash>@<pc>=<word>[,...]` | Replaces words of one shader's guest code before translation, to switch one step of it off and look at the screen. That program bypasses the shader cache (Kyty 0032) |
+| `KYTY_CFG_FALLBACK_LOG=1` | With `KYTY_PROGRAM_CACHE=0`: each program whose control flow did not structure (dispatcher fallback), and why |
+| `ASTROHYBRID_SHADER_DUMP=<hash,...>`, `ASTROHYBRID_SHADER_DUMP_DIR=<dir>` | With `KYTY_PROGRAM_CACHE=0`: dumps those programs' guest code |
+| `KYTY_READBACK_SIZES` | **On** (`256x512` is the skin tone palette). Images of the listed sizes are written back to guest memory after each GPU write, for tables the game's CPU copies from GPU-made images (they read zeros otherwise) |
+| `KYTY_AUTO_IMAGE_READBACK=1` (`play-rtts-diagnostic.cmd`) | Experimental (Kyty 0027): watches GPU-written colour images and copies one back when the game's CPU first reads it; "Image CPU read:" lines |
+
+## On in normal play
+
+| Switch | What it does |
+|---|---|
+| `KYTY_DISPATCH_HOLD=1` (or `verify`; live) | Grouped dispatches of a serial chain stay pending across the work between two characters (draws without a pixel shader, labels, image dispatches), so every character's cloth runs in the same GPU steps; shared scratch buffers get private copies (`renderer/dispatchHold.h`, `tests/DispatchHoldTests.cpp`). "Kyty dispatch hold" (holds, jobs, groups, private copies, what ended them) and "met by" (which program met which held one). `KYTY_DISPATCH_HOLD_LEVELS=0` (live; default 1, Kyty 0036): the older placement, which could run the characters' chains one after another. Player A/B: `tools/play-hold-ab.cmd` |
+| `KYTY_DISPATCH_AHEAD=1` (or `2`/`verify`; live) | Hair is built before the draws, every piece in private memory, in a command buffer submitted right before the current one (`renderer/dispatchAhead.h`, `tests/DispatchAheadTests.cpp`). A program goes ahead only after 32 of its pieces, recorded both ways, compared equal. "Kyty dispatch ahead" (ahead, in place and why, written back, compared). `2` with `KYTY_DISPATCH_AHEAD_KEEP=1` compares every piece (the whole check runs on a frame recording). `KYTY_DISPATCH_AHEAD_MB` (256): the private memory. Player A/B: `tools/play-ahead-ab.cmd` |
+| `KYTY_DISPATCH_RUN_OPS=1` (or `verify`; live) | Kyty 0041: the sequencer sends consecutive morph jobs as one op (up to 64, `CpSeq::DispatchRunOp`) and reads their descriptor tables while it parses; the CP checks the run once and appends the jobs (`RenderExecutor::AppendDispatchRun`; wide shot: CP -0.9 ms a frame). A job it refuses takes the normal path. Needs `KYTY_DISPATCH_RUN_PREP=1`, `KYTY_DISPATCH_BATCH=1`. "DispatchRunOps" |
+| `KYTY_DISPATCH_GROUP_INDEX=bucket` (or `verify`) | The pending dispatch groups' memory index in 64 KiB buckets instead of sorted ranges (wide shot: CP -0.7 ms a frame). `verify` needs `KYTY_DISPATCH_GROUP_STATS=1` to print its line |
+| `KYTY_GPU_WRITE_LOG=1` (or `verify`) | Kyty 0040: the buffer cache's GPU-write times (write ticks) in flat arrays (`WriteTickLog` in `writeTickMap.h`, `rangeMaxMap.h`) instead of a `std::map`; exact repeats dropped. "GpuWriteLog" (marks, repeats, merges, entries) |
+| `KYTY_WIDE_ACCESS=15` (0 off; bits 1 loads, 2 stores, 4 8-byte pieces, 8 small formats) | Kyty 0038: shaders read and write records of two to four words in one or two accesses instead of one per word (close-ups -8 % a frame). Changes the shader cache key. `KYTY_WIDE_ACCESS_LOG=1` prints the shape of each access as programs are translated. After touching it: `shader_recompiler_compute_tests --buffer-records-only` and `--cases-only` |
+| `KYTY_INDEXED_VGPR_WINDOW` (built-in default 1; `=0` off) | Kyty 0042: a compute shader with relative register moves keeps only its arrays in workgroup memory (cloth: 40 -> 25 KB a group, so more groups run at once); a lane whose index leaves the arrays runs a second, exact copy of the program. Changes the shader cache key. After touching it: `shader_recompiler_compute_tests --movrel-only` (random programs, with and without the window) |
+| `KYTY_IMAGE_SETS=1` (or `verify`) | Image sets (`pipeline/imageSet.h`, [table-mode.md](table-mode.md)): a stage's textures are resolved once per (program, T# words) and reused while every member's change counters hold. The counters, binding marks and LRU/last-use stamps live in dense per-slot records (`ImageHot`), so a reused set touches no `Image` object; only changed members are transitioned; draw-run records copy the set's marks and recalls take sets from the table. Menu draw commit -10 %. "ImageSets". `KYTY_IMAGE_SET_MARKS_VERIFY=1` compares copied run marks |
+| `KYTY_TEXEL_READ_MEMO=1` (or `verify`, `exit`) | A formatted (texel) read of pages with no registered image is a plain read, served by the binding memo and probed by the draw-prep workers (~0.13 ms a frame less dispatch rebinding in the menu). `verify` checks the "no image" claim under the texture-cache lock and takes the full path. "TexelReadMemo" |
+| `KYTY_DEPTH_CLEAR_DISCARD=1` (or `verify`) | A depth target whose draw clears it whole (load-op clear over every texel of a single-level image) is not uploaded from memory first (~575 MB/s less in the menu, GPU -0.2 ms a frame median). "DepthClearDiscard": targets, uploads skipped (`verify`: skippable, uploads as before), draws checked to begin a new rendering instance |
+
+## Built, off: no gain by themselves
+
+Stages of [parallel-commit.md](parallel-commit.md) and related memo work. Results are unchanged by any of them.
+
+| Switch | What it does |
+|---|---|
+| `KYTY_BINDING_PROBE=verify` (or `exit`) | Stage 1 check: the draw-prep workers probe each read binding of the draws they prepare (binding memo and tracker read without locks, `cache/bindingProbe.h`), and the CP compares each probe with its own lookup. "BindingProbe": how many CP memo hits and stream copies a still-valid probe answered |
+| `KYTY_WORKER_STREAM=1` (or `verify`) | Stage 2: the draw-prep workers make the draws' stream copies into their own segments of a second ring (`cache/workerStream.h`), and the CP binds a copy whose certificate holds instead of copying. `verify` compares each certified copy with the guest bytes. "WorkerStream" (copies, bound, refused by reason). `KYTY_WORKER_STREAM_MB` (64) sizes the ring |
+| `KYTY_WORKER_HITS=1` (or `verify`) | Stage 3, first part: a worker's memo-hit probe (cache buffer or this tick's stream copy) is bound by the CP when its certificate holds, without the CP's memo lookup. "WorkerHits" (seen, bound, refused by reason) |
+| `KYTY_CP_FRAGMENTS=1` | Stage 4a: each draw's and dispatch's emission tail is encoded into a fragment (`CommandStream::Fragment`) and spliced into the recorder ring with one packet; the recorder replays it in place. Check with `KYTY_CP_RECORDER_VERIFY=1` (fragment packets carry their own sequence and digest). "CpFragments" (spliced, packets and bytes each, interrupted by a submit or drain, refused, chunk edges, pool) |
+| `KYTY_CP_FRAGMENT_OPS=<N>` | Stage 4b, with `KYTY_CP_FRAGMENTS=1`: the CP cuts its ops into chunks of N draws and dispatches, one fragment each, closed early at hard ops (waits, writes, flips), starvation and the end of a submission resolve. Each edge ends rendering, forgets bound state and ends draw/dispatch runs; pending barriers and the dispatch-overlap chain are carried over (flushing them cost the GPU ~1 ms a frame). `KYTY_CP_FRAGMENT_EDGE=<mask>` picks the edge parts (diagnostic) |
+| `KYTY_CP_IMAGE_LOG=1` (or `verify`) | Stage 4c, diagnostic, with chunks on: a per-chunk log of the image states each chunk relied on and changed (`image/imageLog.h`). "ImageLog": chunks, share that change image state, images and changes a chunk, share of work before the chunk's first change; `verify` checks that no image-state change escaped the log |
+| `KYTY_DRAW_PREP_DISPATCH_PLAN=1` | Stage 5a, first slice: the workers also plan a dispatch's bindings (V# ranges and probes, user data, samplers), so the binding-plan verify (`KYTY_DRAW_PREP_BINDINGS_VERIFY=1`) and stages 1-3 cover dispatches. "DispatchPlan" (window dispatches, with a plan, used, plan verify checks and mismatches). ~0.1 ms a frame less dispatch preparation in the menu |
+| `KYTY_WRITTEN_PROBE=1` (or `verify`, `exit`) | Stage 5b: the workers probe each whole writable binding in the written-epoch memo (through its per-slot sequence word, `ProbeWrittenBinding`), and the CP binds a probe whose certificate holds without its own lookup. "WrittenProbe" (probes seen, bound, abstained, narrowed at commit, probe misses and hits, refused by reason, held, agree). Needs the written-epoch memo (`ASTROHYBRID_COMMIT_EPOCH_FASTPATH`, on in `hybrid-env.cmd`); dispatches only with `KYTY_DRAW_PREP_DISPATCH_PLAN=1` |
+| "WorkerRebind" line | With any worker probe on: per draw and dispatch stage, how many buffer bindings the workers answered and how many stages needed no CP lookup at all, with the CP's remaining lookups by kind |
+| "WorkerMiss" line, `KYTY_WORKER_MISS_LOG=<n>` | With any worker probe on: per kind of binding the CP still looked up itself, why no worker answer was bound (probe kind, refused certificate, miss with the CP's own miss reason), stages without probes, and the read memo's records. `KYTY_WORKER_MISS_LOG` prints n sampled dispatch misses (shader, slot, range) |
+| `KYTY_BINDING_MEMO_BITS=<11-20>` | Read memo size (default 15 with `KYTY_CP_COMMIT` bindslots; 18 took dispatch stages without CP lookups from 53 % to 75 %) |
+| `KYTY_WRITTEN_EPOCH_TEXEL=1`, `KYTY_WRITTEN_EPOCH_BITS=<10-18>` | Off / 12 by default: formatted (texel) writable bindings use the written-epoch memo and the written probes too (written, the texel flag changes nothing in their synchronization); the memo table's size (2^bits slots; 15 measured better with texel on) |
+| `KYTY_STREAM_CROSS_DISPATCH=1` (or `verify`) | The binding memo reuses a stream copy across dispatch packets' epoch advances (no ordering point since the copy), and worker stream hits are bound across them. "StreamCross": reuses, and copies ended by a real ordering point; `verify` copies again and compares bytes, and turns `KYTY_STREAM_COPY_DEFER` off |
