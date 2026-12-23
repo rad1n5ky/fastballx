@@ -30,6 +30,10 @@ The previous build measured 18.32 in the first row's rounds. 99.7 % of the jobs 
 (`run41-smoke`): 60.0 fps, game frame p99 18.3 ms, none over 33 ms, 98 % of its ~1,100 jobs a frame in runs. A match with
 it has not been played yet.
 
+Speed profile retrained right after it (same scenes): no measurable gain, not installed. Four alternating rounds, frame:
+wide shot 16.72-17.02 -> 16.46-17.24 ms, two batters 26.60 -> 26.58 (`work/scratch/pgo41w`, `pgo41b`). The new profile
+stays in `work/pgo` for the next build.
+
 Also in 0041 (diagnostics, off): `KYTY_CP_SAMPLER_THREADS` samples the draw-prep workers, and `KYTY_DRAW_PREP_PHASES`
 also names the programs whose preparation takes over ~20 µs ("PrepLong"). Result, wide shot: 81 such preparations a frame, 26 µs
 each, spread over many programs, running 92 % of that time; no single one to fix. Window depth 64/128, 4 workers and the

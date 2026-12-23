@@ -139,9 +139,11 @@ Build (Kyty needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program F
    into `work/kyty-gpu`). The build is x86-64-v3 + LTO, plus PGO with `work/pgo/kyty.profdata` when it exists
    (command-thread work per gameplay frame 14.0 -> 9.6 ms). `bash tools/train_kyty_pgo.sh` makes that profile
    (instrumented build, replays of the recordings in `work/recordings/`, one game run to the menu, merge; needs no
-   player, but a heavy match scene and the menu must have been recorded once); retrain after larger Kyty changes,
-   then `configure` again. A stale profile costs speed: a new one took 9 % off the command thread's work in a match
-   (port notes 2026-12-22). `tools/build_kyty_variant.cmd` builds variants in their own trees for A/B runs.
+   player, but a heavy match scene and the menu must have been recorded once), then `configure` again. Retrain only
+   after a batch of larger command-thread changes, when a new kind of heavy scene was recorded, or before a release, not
+   after each gain: retraining an old profile took 9 % off the command thread's work in a match (port notes 2026-12-22),
+   adding the wide shot 0.7 ms there, and a retrain on the same scenes after one change gave nothing measurable
+   (2026-12-23). A stale profile is safe. `tools/build_kyty_variant.cmd` builds variants in their own trees for A/B runs.
 3. `py -3 -I tools/make_run_hybrid.py` copies the DLL into `run-hybrid/` and rebuilds the shims. After an AnyPS5
    library change: `tools/build_engine.sh libs`, then `py -3 -I tools/make_run_hybrid.py`. After a relinker or
    game-patch change: `tools/relink_hybrid.sh` (checks `tasklist`, hashes, lays out `run-hybrid/`, relinks).
