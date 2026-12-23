@@ -68,7 +68,8 @@ They publish no frame rates for MLB. Their known limits say 6 GB cards "can stil
 
 Release v0.1.14 (`show26-pc-0.1.14.zip`, SHA-256 `3184cbbd…6f56`, as published) is extracted to
 `C:\Users\Ariel Osvaldo\show26-0.1.14`, outside this repo. Its `source/AnyKyty-26.tar.gz` (the runtime source of that
-build) is unpacked to `work/scratch/show26-src/`, without `third-party-sources`. Their setup pins one console dump. Ours
+build) was unpacked to `work/scratch/show26-src/`, without `third-party-sources` (deleted 2026-12-23 for disk space; it is in
+the release asset named above). Their setup pins one console dump. Ours
 differs in four places:
 
 - `eboot.bin`: `9ca9427f…` against `ccdda27a…`; unwrapped with their own tool, `5a14845c…` against `9a5adad3…`.
