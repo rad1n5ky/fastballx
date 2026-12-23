@@ -96,7 +96,11 @@ rem over one vblank 132-162 -> 31-67. Not yet measured in the wide shot, where d
 rem draws (37 %). Changes the shader cache key: the first start after switching recompiles every shader.
 rem FASTBALLX_TABLE_MODE=0 restores the earlier settings (no tables, draw runs on).
 if "%FASTBALLX_TABLE_MODE%"=="0" goto table_mode_done
-if not defined KYTY_TABLE_BUFFERS set "KYTY_TABLE_BUFFERS=1"
+rem Buffer tables off again since 2026-12-23: with them every shader constant is a load through a pointer with its
+rem own check, without them constants are uniform buffers, which NVIDIA reads for almost nothing. Replays,
+rem alternating: close-ups 24.3 to 23.3 and 21.0 to 19.9 ms a frame, wide shot 21.0 to 19.9 ms, command thread there
+rem 16.8 to 16.0 ms; the picture is the same pixel for pixel. Image tables stay on, draw runs stay off (still slower).
+if not defined KYTY_TABLE_BUFFERS set "KYTY_TABLE_BUFFERS=0"
 if not defined KYTY_TABLE_IMAGES set "KYTY_TABLE_IMAGES=1"
 if not defined KYTY_DRAW_RUN set "KYTY_DRAW_RUN=0"
 rem Plain read-only buffer tables use one loop per graphics stage. Wide shot 47.24 to

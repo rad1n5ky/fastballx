@@ -53,7 +53,7 @@ crowd draws 2.6 -> 2.1 ms.
 
 | # | Rework | Measured ceiling | Helps | State |
 |---|---|---|---|---|
-| 1 | **Constants through the GPU's constant path.** Table mode reads each shader constant through a 64-bit pointer with its own check: 1,299 loads in the skin shader, 1,608 in the hair shader. On the PS5 a constant is read once per wave. | -1.1 to -1.2 ms GPU on top of 0038 (`KYTY_TABLE_BUFFERS=0` stands in for it) | close-ups | measured; table mode saves command-thread time in draw-heavy scenes, so the fix must keep that |
+| 1 | **Constants through the GPU's constant path.** Table mode reads each shader constant through a 64-bit pointer with its own check: 1,299 loads in the skin shader, 1,608 in the hair shader. On the PS5 a constant is read once per wave. | -1.0 to -1.2 ms on top of 0038, wide shot -1.1 ms | all | **done** 2026-12-23: `KYTY_TABLE_BUFFERS=0`; the tables no longer save command-thread time |
 | 2 | **Commits on several threads behind the CP** (`parallel-commit.md`, step 3.3) | model 24.5 -> ~15 ms; ~1.5-2 ms realistic with what was built so far | wide shots | groundwork built; the synchronous versions were slower |
 | 3 | **Cost of switching pipelines on small draws:** ~400 draws a frame of ~75 triangles cost ~5 µs each, half that when the pipeline stays | ~1-2 ms | all | cause not known |
 | 4 | **Cloth's 24 dependent steps** | ~2.8-3.5 ms if hidden behind other work | close-ups | the compute-queue version lost the device; needs input tracking first |

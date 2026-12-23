@@ -2,6 +2,26 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-23 – Shader constants back on the GPU's constant path: about -1 ms a frame in every scene
+
+`KYTY_TABLE_BUFFERS=0` in `hybrid-env.cmd`. Table mode made each word a graphics shader reads from a constant buffer a
+load through a pointer with its own range check (1,299 of them in the skin shader). Without it constant-only buffers
+are uniform buffers (`KYTY_UNIFORM_BUFFERS`, preset). Image tables stay on.
+
+New recording `rec-20261223-025058`: replay camera, whole field and stands, 2,039 draws a frame, 40 fps live
+(cap-20261223-025034: CP 23.6 ms median, GPU 9.5 ms in typical frames). Alternating replays, wide accesses on:
+
+| | tables | no buffer tables |
+|---|---:|---:|
+| wide shot, frame | 20.6 / 20.9 / 21.5 ms | 19.6 / 20.2 / 19.9 ms |
+| wide shot, command thread | 16.4 / 16.8 / 17.3 ms | 15.8 / 16.3 / 16.0 ms |
+| two batters, frame (GPU-limited) | 24.3 ms | 23.3 ms |
+| one batter, frame (GPU-limited) | 21.0 / 20.9 ms | 20.1 / 19.7 ms |
+| menu, GPU busy | 8.4 / 8.2 ms | 7.7 / 7.6 ms |
+
+Picture: stills of the wide shot are equal pixel for pixel outside RivaTuner's overlay. The 692 shader cases pass on
+the uniform path. Draw runs with it (`KYTY_DRAW_RUN=1`): 20.6-23.1 against 19.8 ms, so they stay off.
+
 ## 2026-12-23 – Shaders read and write whole records: close-ups -8 % a frame (Kyty 0038, 0039)
 
 Analysis of the whole frame and the ranked plan: `docs/frame-analysis.md`.

@@ -1,5 +1,8 @@
 # Table mode: one resource block per draw instead of per-binding preparation
 
+Status 2026-12-23: buffer tables (stage 1) are off again: constants read through pointers cost the GPU ~1 ms a frame and
+the tables no longer save command-thread time (port notes). Image tables and image sets stay on.
+
 Status 2026-12-09: design, stage 0 (census) under way. Replaces the end state of `docs/parallel-commit.md`
 (commit workers); see "Why not parallel commit".
 
