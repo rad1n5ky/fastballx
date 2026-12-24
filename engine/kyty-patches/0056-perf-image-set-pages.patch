@@ -1,0 +1,179 @@
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index bd1e6580..3a69182b 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -1752,6 +1752,10 @@ bool RenderExecutor::PrepareImageSet(const ShaderRecompiler::IR::CompiledShaderI
+ 	const auto& words         = snapshot.images;
+ 	const auto  frame         = texture_cache.Frame();
+ 	totals.prepares++;
++	if (ImageSets::TestRegistryBump() && m_image_sets_bump_frame != frame) [[unlikely]] {
++		m_image_sets_bump_frame = frame;
++		g_image_registry_epoch.fetch_add(1, std::memory_order_acq_rel);
++	}
+ 	int32_t index = prepared.image_set;
+ 	if (index >= 0) {
+ 		const auto& entry = table.At(static_cast<uint32_t>(index));
+@@ -1807,7 +1811,13 @@ bool RenderExecutor::PrepareImageSet(const ShaderRecompiler::IR::CompiledShaderI
+ 		return slow(inserted ? totals.slow_new : totals.slow_unresolved);
+ 	}
+ 	if (entry.registry_epoch != registry_epoch) {
+-		return slow(totals.slow_registry);
++		// Images were registered since. Their pages' versions moved with them: a member's lookup can
++		// answer differently only when its own first page's did.
++		if (!ImageSets::PageChecks() || !ImageSetPagesHold(entry)) {
++			return slow(totals.slow_registry);
++		}
++		entry.registry_epoch = registry_epoch; // read before the check: a later one is seen next time
++		totals.registry_held++;
+ 	}
+ 	prepared.image_set_struct_mark = g_image_struct_changes.load(std::memory_order_acquire);
+ 	if (!ImageSetMembersHold(entry, true)) {
+@@ -1906,6 +1916,16 @@ bool RenderExecutor::PrepareImageSetWorker(const ShaderRecompiler::IR::CompiledS
+ 	return true;
+ }
+ 
++// Whether no member's first page changed its owner list since the set was proven
++// (TextureCache::PageVersion, the condition TextureBindingMemo puts on its entries).
++bool RenderExecutor::ImageSetPagesHold(const ImageSets::Entry& entry) {
++	auto&            texture_cache = m_context.GetTextureCache();
++	std::scoped_lock lock {texture_cache.m_lock};
++	return std::ranges::all_of(entry.members, [&](const ImageSets::Member& member) {
++		return member.null || texture_cache.PageVersion(member.page) == member.page_version;
++	});
++}
++
+ bool RenderExecutor::ImageSetMembersHold(ImageSets::Entry& entry, bool touch) {
+ 	auto&      texture_cache = m_context.GetTextureCache();
+ 	auto&      hot_table     = texture_cache.m_image_hot;
+@@ -1999,6 +2019,16 @@ void RenderExecutor::FinishImageSet(PreparedBindings& prepared, uint32_t skipped
+ 				}
+ 				member.null          = image->info.data.Empty();
+ 				member.struct_serial = image->hot.struct_serial.load(std::memory_order_acquire);
++				if (!member.null) {
++					// The proof holds the texture-cache lock.
++					TextureCache::ImagePageTable::PageRange pages {};
++					if (!TextureCache::ImagePageTable::TryGetPageRange(image->info.data.address,
++					                                                   image->info.data.size, pages)) {
++						return false;
++					}
++					member.page         = pages.first;
++					member.page_version = texture_cache.PageVersion(pages.first);
++				}
+ 			}
+ 			const auto& hot     = hot_table[id.index];
+ 			member.state_serial = hot.state_serial.load(std::memory_order_acquire);
+@@ -2131,14 +2161,14 @@ void RenderExecutor::ReportImageSets() {
+ 	std::printf("ImageSets 10s: %" PRIu64 " stage preparations (%" PRIu64 " held, %" PRIu64
+ 	            " taken), %" PRIu64 " current (transitions skipped %" PRIu64 ", ran %" PRIu64
+ 	            "); slow: new %" PRIu64 " unresolved %" PRIu64 " changed %" PRIu64 " registry %" PRIu64
+-	            " held-elsewhere %" PRIu64 " no-slot %" PRIu64 "; touches %" PRIu64 ", rechecks %" PRIu64
++	            " (held %" PRIu64 ") held-elsewhere %" PRIu64 " no-slot %" PRIu64 "; touches %" PRIu64 ", rechecks %" PRIu64
+ 	            " (changed %" PRIu64 "); proofs %" PRIu64 ", refused: storage %" PRIu64
+ 	            " memo %" PRIu64 " dcc %" PRIu64 " state %" PRIu64 " registry %" PRIu64 " empty %" PRIu64
+ 	            "; %u entries, %" PRIu64 " evictions; verify %" PRIu64 " checks, %" PRIu64
+ 	            " MISMATCH; run marks copied %" PRIu64 " taken %" PRIu64 " (verify %" PRIu64
+ 	            " checks, %" PRIu64 " MISMATCH)\n",
+ 	            t.prepares, t.current, t.taken, t.fast, t.skipped_transits, t.transits, t.slow_new,
+-	            t.slow_unresolved, t.slow_changed, t.slow_registry, t.slow_held, t.slow_full, t.touches,
++	            t.slow_unresolved, t.slow_changed, t.slow_registry, t.registry_held, t.slow_held, t.slow_full, t.touches,
+ 	            t.rechecks, t.late_changed, t.proofs, t.refused[0], t.refused[1], t.refused[2],
+ 	            t.refused[3], t.refused[4], t.refused[5], m_image_sets->Used(), t.evictions,
+ 	            t.verify_checks, t.verify_mismatches, t.run_copies, t.run_takes, t.run_checks,
+diff --git a/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp b/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp
+index fa7437e6..37a9103c 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp
+@@ -26,6 +26,22 @@ bool MarksVerify() {
+ 	return enabled;
+ }
+ 
++bool PageChecks() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_IMAGE_SET_PAGES");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	return enabled;
++}
++
++bool TestRegistryBump() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_TEST_IMAGE_REGISTRY_BUMP");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	return enabled;
++}
++
+ Table::Table(): m_entries(std::make_unique<Entry[]>(kCapacity)) {}
+ 
+ Table::~Table() = default;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/imageSet.h b/src/graphics/host_gpu/renderer/pipeline/imageSet.h
+index 7d794458..e3a18f74 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/imageSet.h
++++ b/src/graphics/host_gpu/renderer/pipeline/imageSet.h
+@@ -41,7 +41,11 @@
+ // first version pushed notifications to the sets and lost 2 ms a frame to depth and render-target
+ // changes of images held by thousands of sets).
+ //  - A new image registration anywhere (g_image_registry_epoch) can change what a member's
+-//    first-page lookup finds: the set is resolved and proven again after one.
++//    first-page lookup finds. The registration advances the version of every page it covers
++//    (TextureCache::PageVersion), so after one the set compares its members' first pages and is
++//    resolved again only when one of them changed (KYTY_IMAGE_SET_PAGES=0: after every one, which
++//    at a camera cut or after a pitch, where images come and go in every frame, resolved ~10,000
++//    textures a frame again).
+ //  - FindImage's LRU/frame touches and last-use tick: done by the same loop, once per texture-cache
+ //    frame / GC tick and submission tick, as every memo hit does them per draw.
+ //  - Buffer discovery runs between the preparation and the views (FindBuffers): when any image
+@@ -69,6 +73,12 @@ enum class Mode : uint8_t { Off, On, Verify };
+ 	return GetMode() != Mode::Off;
+ }
+ 
++// KYTY_IMAGE_SET_PAGES (startup; default on, 0 off): see "A new image registration" above.
++[[nodiscard]] bool PageChecks();
++// KYTY_TEST_IMAGE_REGISTRY_BUMP=1 (startup; test only): every frame counts as one that registered an
++// image, so a replay costs what a frame with new images does.
++[[nodiscard]] bool TestRegistryBump();
++
+ inline constexpr uint32_t kCapacity = 8192; // entries (power of two)
+ inline constexpr uint32_t kProbe    = 8;    // linear probe window
+ 
+@@ -96,6 +106,9 @@ struct Member {
+ 	uint32_t state_serial  = 0;
+ 	bool     null          = false;
+ 	bool     transit       = false;
++	// The page of the image's first byte and its structure version at the proof.
++	uint64_t page          = 0;
++	uint64_t page_version  = 0;
+ };
+ 
+ struct Entry {
+@@ -153,7 +166,8 @@ struct Totals {
+ 	uint64_t slow_new = 0;      // not in the table
+ 	uint64_t slow_unresolved = 0;
+ 	uint64_t slow_changed = 0;  // a member changed structurally
+-	uint64_t slow_registry = 0;
++	uint64_t slow_registry = 0; // images were registered (on a member's page, with PageChecks)
++	uint64_t registry_held = 0; // ... on none of its members' pages
+ 	uint64_t slow_held = 0;     // held by another stage
+ 	uint64_t slow_full = 0;     // no free entry in the probe window
+ 	uint64_t rechecks = 0;      // members checked again after buffer discovery
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 8b7a20b4..ffb96b5b 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1494,6 +1494,7 @@ private:
+ 	std::shared_ptr<ImageSets::Table> m_image_sets; // shared with commit workers (ShareCaches)
+ 	uint64_t                          m_image_sets_report_ns = 0;
+ 	uint32_t                          m_image_sets_report_calls = 0;
++	uint64_t                          m_image_sets_bump_frame = 0; // ImageSets::TestRegistryBump
+ 	// KYTY_TABLE_IMAGES (docs/table-mode.md, stage 3): CommitBindings' part for a stage whose images
+ 	// and samplers are its own descriptor set (BindingLayout::image_table), after its transitions
+ 	// and FinishImageSet: the set to bind (the image set entry's persistent one when it still holds,
+@@ -1525,6 +1526,8 @@ private:
+ 	// Checks the set's member serials on the dense records (touches the members on a new frame or
+ 	// tick when `touch`). Returns false when a member changed structurally.
+ 	[[nodiscard]] bool ImageSetMembersHold(ImageSets::Entry& entry, bool touch);
++	// After image registrations: whether none was on the first page of a member.
++	[[nodiscard]] bool ImageSetPagesHold(const ImageSets::Entry& entry);
+ 	// Records the metadata clears a dispatch's buffer writes establish; whether it recorded one
+ 	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
+ 	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,

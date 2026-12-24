@@ -2,6 +2,34 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – Camera cuts and pitches: one new texture no longer makes every draw look up its textures again (Kyty 0056)
+
+**Seen:** `profiles/run-20261224-091530`: at camera cuts and after a pitch the command thread's draw commits take 13-15 ms
+a frame instead of 5-6. A draw costs 6-6.5 µs instead of 3.65, and a frame looks up ~10,000 textures instead of almost none.
+
+**Cause.** A draw's textures are resolved once as a set and reused while nothing about them changed (`KYTY_IMAGE_SETS`).
+But a new image *anywhere* counted as a change for every set, since it could lie where one of the set's textures is found.
+At a cut images come and go in every frame, so every set was resolved again in every frame ("ImageSets ... registry":
+14,000-19,000 sets in 10 s with cuts, 0 without).
+
+**Fix (`KYTY_IMAGE_SET_PAGES`, on by default).** The texture cache already counts changes per 1 MiB of guest memory, and
+the lookup of a single texture relies on that count. A set now notes the counts of its textures' pages; after a new image
+it compares them, and only a set with a change on one of its pages is resolved again. The log shows both: "registry N
+(held M)", M being the sets that were kept.
+
+**Measured in replays**, where nothing new appears, with `KYTY_TEST_IMAGE_REGISTRY_BUMP=1` (every frame counts as one with
+a new image), three alternating rounds:
+
+| command thread, ms a frame | no new image | one a frame, before | one a frame, 0056 |
+|---|---:|---:|---:|
+| wide shot | 15.3 | 17.2 | 15.0 |
+| two batters | 12.4 | 13.7 | 12.5 |
+
+**Exact:** `KYTY_IMAGE_SETS=verify` resolves every set anyway and compares: 0 mismatches in 2.5 million checks of the three
+recordings and 2.9 million of a start of the game to the menu, where 9,300 sets were kept and 2,100 resolved again after
+real new images. Pictures at pass 3 equal the references outside RivaTuner's overlay.
+**Still to confirm:** the shorter frames at cuts, with `profile-run.cmd` or the new `profile-full.cmd` (the full game).
+
 ## 2026-12-24 – The stutter after every pitch: the lighting average runs 2.4 times faster (Kyty 0055)
 
 **Seen:** `profiles/run-20261224-061321`: after every pitch about four frames in a row take 35-42 ms. In each, the game
@@ -29,8 +57,8 @@ reads the sums when the last group has counted itself, while others may still be
 RivaTuner, which was on. New test: `shader_recompiler_compute_tests --constant-loops-only` (also that a loop whose bound
 is read from memory is left alone).
 
-**Still to confirm:** the shorter stutter in a match (`profile-run.cmd`). Each pass of the program over an image still
-costs 1.7 ms at most, so the wait should fall from ~12 to ~5 ms, not to nothing.
+**In play** (`profiles/run-20261224-091530`, the demo game): the waits after a pitch are 5.1-5.7 ms instead of 12.1-12.4,
+in every burst. The frames of a burst still take 27-37 ms; FINDINGS.md, "Gameplay spikes", has what is in them.
 
 **Also confirmed:** the user played an RTTS match with 0054 with "virtually no graphical glitches" (`work/scratch/match-0054`):
 the crowd's table had 1,115 entries, tables held by GPU writes were read back instead of left empty, five reused view

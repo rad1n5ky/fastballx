@@ -18,6 +18,7 @@ run/ stays the working AnyPS5 layout and is only read. run-hybrid/ gets:
   play-record.cmd                  copy of tools/play-record.cmd (the full game, F10 records frames for replays)
   profile-hybrid.cmd               copy of tools/profile-hybrid.cmd (opt-in profiling launcher)
   profile-run.cmd                  copy of tools/profile-run.cmd (whole-run hitch profile, tools/run_report.py)
+  profile-full.cmd                 copy of tools/profile-full.cmd (the same for the full game)
   renderdoc-hybrid.cmd             copy of tools/renderdoc-hybrid.cmd (the game under RenderDoc, F1 captures)
   renderdoc-full.cmd               copy of tools/renderdoc-full.cmd (the full game under RenderDoc)
   hybrid-env.cmd                   copy of tools/hybrid-env.cmd (both launchers' switches and tuning)
@@ -173,7 +174,7 @@ def main():
         copy(sampler, OUT / "tools" / "thread_sampler.exe")
     if not (OUT / "play-hybrid.cmd").exists():
         copy(ROOT / "tools" / "play-hybrid.cmd", OUT / "play-hybrid.cmd")
-    for name in ("play-full.cmd", "play-record.cmd", "play-rtts-diagnostic.cmd", "renderdoc-full.cmd"):
+    for name in ("play-full.cmd", "play-record.cmd", "play-rtts-diagnostic.cmd", "profile-full.cmd", "renderdoc-full.cmd"):
         copy(ROOT / "tools" / name, OUT / name)
     copy(ROOT / "tools" / "profile-hybrid.cmd", OUT / "profile-hybrid.cmd")
     copy(ROOT / "tools" / "profile-run.cmd", OUT / "profile-run.cmd")

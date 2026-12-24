@@ -25,6 +25,17 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Texture sets that are never kept: ~140 a frame in the wide shot
+Status: Open
+Found: 2026-12-24, "ImageSets 10s" line of the wide shot's replay (`work/scratch/wb/t-bump/025058-none-1`)
+Issue: 82,000 of 710,000 stage preparations in 10 s resolve their textures anew, because the set's proof is refused every
+time ("refused: ... memo 80410"): one of its textures has no entry in the texture lookup's memory (an image found through
+a larger one, or with a changed view). ~140 a frame, at ~4.6 µs each (from the cost of resolving all sets again).
+Two batters: 43,000 in 10 s. In the match: 9,000-24,000.
+Proposed fix: find which condition of `TextureBindingMemo::Record` refuses them, and give that kind of answer a condition
+under which it can be kept.
+Expected gain: up to ~0.6 ms of command thread a frame in the wide shot, 0.1-0.2 ms in play.
+
 ### Game threads that wait for the GPU: check in a match what is left
 Status: Open
 Found: 2026-12-24, `cp-frames.csv` of the live captures of 2026-12-22 (`fault_handler_us`, summed over all threads)
@@ -325,8 +336,12 @@ in their build. What is left for us is the writer's own GPU time (above).
 Result 7 (2026-12-24, Kyty 0055, `KYTY_CONSTANT_LOOPS`): still the same in `profiles/run-20261224-061321` (29 waits of
 12.0-12.5 ms, four frames of 35-42 ms after each pitch). Timed alone (`work/scratch/avg/bench.cpp`), the atomics were not
 the cost: the 64-pass summing loop was, with its vote and bounds checks. Loops of a constant number of passes now branch
-without a vote and are unrolled: 15.8 -> 6.6 ns a workgroup, same sums. Expected in play: waits of ~5 ms, burst frames
-~7 ms shorter. **To confirm in a match**, with `profile-run.cmd`.
+without a vote and are unrolled: 15.8 -> 6.6 ns a workgroup, same sums.
+In play (`profiles/run-20261224-091530`, the demo game; the run before was the full game, so only the wait compares):
+12.1-12.4 -> 5.1-5.7 ms a frame, burst frames 27-37 ms (35-42 in the run before). What a burst frame holds now: ~21 ms
+of command thread (2,083 draws, 14.4 ms of commits: twice a normal frame), then ~5 ms of this wait and ~7 ms of the
+game's own code, one after the other, because the game waits in the middle of its frame. Part of the commit time was
+image sets resolved again after every new texture (Kyty 0056, `docs/port-notes.md`).
 
 ### Compute chains with an image stay ungrouped (~1.5 ms of CP a frame in the wide shot)
 Status: Open

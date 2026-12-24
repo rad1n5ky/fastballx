@@ -169,7 +169,7 @@ Needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program Files\LLVM`, 
 |---|---|
 | Whether a change made frames faster, without the player | **Replay:** the user records a heavy scene with `run-hybrid/play-record.cmd` and F10 (into `work/recordings/`); `bash tools/replay.sh work/scratch/<name> work/recordings/<rec> [VAR=value]` plays it with the game closed, `tools/replay_compare.py` compares. Use it for every command-thread change before asking for a match |
 | Why a scene is slow | **F12** in the game (20 s), then `py -3 -I tools/capture_report.py latest` |
-| Where stutters come from over a session | The user starts `run-hybrid/profile-run.cmd`; on exit `tools/run_report.py` writes `run-hybrid/profiles/run-<date>-<time>/report.txt`. Agents: `KYTY_RUN_PROFILE=1 KYTY_RUN_PROFILE_DIR=C:/fbx/work/scratch/<dir> KYTY_CAPTURE_GPU_OPS=0` with `hybrid_smoke.sh`, then `py -3 -I tools/run_report.py work/scratch/<dir>` |
+| Where stutters come from over a session | The user starts `run-hybrid/profile-run.cmd` (`profile-full.cmd`: the full game); on exit `tools/run_report.py` writes `run-hybrid/profiles/run-<date>-<time>/report.txt`. Agents: `KYTY_RUN_PROFILE=1 KYTY_RUN_PROFILE_DIR=C:/fbx/work/scratch/<dir> KYTY_CAPTURE_GPU_OPS=0` with `hybrid_smoke.sh`, then `py -3 -I tools/run_report.py work/scratch/<dir>` |
 
 - Compare the same scene on the same machine, before and after in alternating rounds, samplers off. Give the median and
   the 95th percentile frame time, not one fps reading.
