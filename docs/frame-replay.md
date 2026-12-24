@@ -49,7 +49,8 @@ other GPU programs.
   `KYTY_REPLAY_GPU_BYTES=0` writes it as before. **Compare pictures with 0:** the exposure the game carries from frame
   to frame on the GPU then starts every pass from the recorded value, otherwise from the last pass, slightly different.
 - **Like a live game that the GPU limits.** `KYTY_REPLAY_OVERLAP=1` lets the GPU run one frame behind (Kyty 0039).
-  Without it each frame waits for its GPU work, so the replay adds up what a live frame overlaps.
+  Without it each frame waits for its GPU work, so the replay adds up what a live frame overlaps: the wide shot reads
+  about 1.5 ms (5-6 fps) slower with any build. Numbers with and without it do not compare.
 - **Looking at it.** `KYTY_REPLAY_STEP_MS=900` keeps each frame on screen and prints which one it is.
   `RENDERDOC_PASS=<n>` (`replay.sh`) writes a RenderDoc capture of pass n to `run-hybrid/_RenderDoc`. Check the
   picture of every new recording before using its numbers.

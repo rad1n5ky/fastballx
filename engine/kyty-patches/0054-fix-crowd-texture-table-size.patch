@@ -1,0 +1,240 @@
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index c574cceb..bd1e6580 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -3480,7 +3480,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 	EXIT_IF(images.size() != program.info.images.size());
+ 	// KYTY_TEXTURE_HEAP: the heap's entries first, so a stage binding that replaces one of their
+ 	// images flags it for the commit (textureHeap.cpp).
+-	PrepareTextureHeap(prepared);
++	PrepareTextureHeap(prepared, true);
+ 	if (prepared.image_set_fast) {
+ 		// KYTY_IMAGE_SETS: a current set's views are its bindings' (PrepareImageSet), unless a member
+ 		// changed since (buffer discovery ran in between): then the normal acquisition below, as for
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp b/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
+index 37cc8249..abddcfe9 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
+@@ -267,7 +267,7 @@ bool RenderExecutor::TextureHeapTargetConflict() const {
+ 	});
+ }
+ 
+-void RenderExecutor::PrepareTextureHeap(PreparedBindings& prepared) {
++void RenderExecutor::PrepareTextureHeap(PreparedBindings& prepared, bool may_submit) {
+ 	prepared.texture_heap = nullptr;
+ 	const auto& program   = *prepared.runtime->program;
+ 	if (!program.bindings.texture_heap) {
+@@ -290,6 +290,16 @@ void RenderExecutor::PrepareTextureHeap(PreparedBindings& prepared) {
+ 	const uint64_t size    = value.dword_count == 4u ? table.GetSize() : 0u;
+ 	const auto     entries = static_cast<uint32_t>(
+         size > offset ? std::min<uint64_t>((size - offset) / 32u, IR::TextureHeapEntries) : 0u);
++	if (size > offset && (size - offset) / 32u > IR::TextureHeapEntries) [[unlikely]] {
++		// Keys past the heap's end sample its last entry: a wrong texture.
++		static std::atomic<uint32_t> logged {0};
++		if (logged.fetch_add(1, std::memory_order_relaxed) < 4u) {
++			std::fprintf(stderr,
++			             "TextureHeap: the T# table at 0x%012" PRIx64 " has %" PRIu64
++			             " entries, the heap holds the first %u\n",
++			             table.Base48() + offset, (size - offset) / 32u, IR::TextureHeapEntries);
++		}
++	}
+ 	const uint64_t address = table.Base48() + offset;
+ 	const uint64_t bytes   = uint64_t {entries} * 32u;
+ 	uint64_t       digest  = 0;
+@@ -305,8 +315,22 @@ void RenderExecutor::PrepareTextureHeap(PreparedBindings& prepared) {
+ 		prepared.texture_heap_serial = found->serial;
+ 		return;
+ 	}
++	if (!readable && may_submit) {
++		// The GPU wrote (part of) the table and its bytes are not back in guest memory yet: finish
++		// that writer and read them, as a shader's other resource tables do (ShaderReadAttempt). A
++		// heap of null slots instead drew the crowd and the seats without textures for that frame.
++		if (LibKernel::Memory::SynchronizeGpuBackingForRead(address, bytes)) {
++			readable = LibKernel::Memory::HashGpuCleanBacking(address, bytes, digest);
++		}
++		if (readable && m_texture_heaps->totals.read_back++ < 4u) {
++			std::fprintf(stderr,
++			             "TextureHeap: the T# table at 0x%012" PRIx64 " (%u entries) held GPU writes: "
++			             "read back\n",
++			             address, entries);
++		}
++	}
+ 	if (!readable) {
+-		// GPU writes to the table's pages are in flight: bound as an empty heap (every slot null).
++		// Bound as an empty heap (every slot null).
+ 		if (m_texture_heaps->totals.unreadable++ < 4u) {
+ 			std::fprintf(stderr,
+ 			             "TextureHeap: the T# table at 0x%012" PRIx64 " (%u entries) is not readable; "
+@@ -319,10 +343,16 @@ void RenderExecutor::PrepareTextureHeap(PreparedBindings& prepared) {
+ 	prepared.texture_heap_serial = heap.serial;
+ 	if (!heap.resolved) {
+ 		heap.table.assign(uint64_t {heap.entries} * 8u, 0u);
+-		if (heap.entries != 0u &&
+-		    !LibKernel::Memory::TryReadGpuCleanBacking(address, heap.table.data(), bytes)) {
+-			// Readable a moment ago; read as null rather than resolve garbage.
+-			std::ranges::fill(heap.table, 0u);
++		if (heap.entries != 0u) {
++			// The heap is found by the digest of what it holds: a game thread may have written the
++			// table since the hash above.
++			if (LibKernel::Memory::TryReadGpuCleanBackingDigest(address, heap.table.data(), bytes, digest)) {
++				heap.digest = digest;
++			} else {
++				// Readable a moment ago; read as null rather than resolve garbage, for this draw only.
++				std::ranges::fill(heap.table, 0u);
++				heap.valid = false;
++			}
+ 		}
+ 	}
+ 	if (TextureHeapCurrent(heap)) {
+@@ -331,13 +361,20 @@ void RenderExecutor::PrepareTextureHeap(PreparedBindings& prepared) {
+ 		return;
+ 	}
+ 	if (!heap.resolved || !TextureHeapHolds(heap)) {
+-		const bool first = m_texture_heaps->totals.resolves == 0;
+ 		ResolveTextureHeap(heap);
+-		if (first) {
++		if (heap.entries > m_texture_heaps->totals.largest) {
++			// A few lines a session: the table grows with the crowd's variety.
++			m_texture_heaps->totals.largest = heap.entries;
++			std::vector<ImageId> images;
++			for (const auto& binding: heap.bindings) {
++				images.push_back(binding.image_id);
++			}
++			std::ranges::sort(images);
++			const auto repeated = std::ranges::unique(images);
+ 			std::fprintf(stderr,
+-			             "TextureHeap: first heap, T# table at 0x%012" PRIx64 " with %u"
+-			             " entries, %zu usable 2D textures (KYTY_TEXTURE_HEAP)\n",
+-			             address, entries, heap.slots.size());
++			             "TextureHeap: largest table so far at 0x%012" PRIx64 ", %u entries, %zu"
++			             " usable 2D textures, %zu different images (KYTY_TEXTURE_HEAP)\n",
++			             address, heap.entries, heap.slots.size(), images.size() - repeated.size());
+ 		}
+ 	} else {
+ 		// The bindings stand: their images' bookkeeping, as a repeated texture binding gets it.
+@@ -374,7 +411,7 @@ void RenderExecutor::CommitTextureHeap(CommandBuffer& buffer, vk::PipelineBindPo
+ 	// reused for another table, or none, is prepared here.
+ 	if (stage->texture_heap == nullptr ||
+ 	    stage->texture_heap->serial != stage->texture_heap_serial) {
+-		PrepareTextureHeap(*stage);
++		PrepareTextureHeap(*stage, false);
+ 	}
+ 	auto& heap   = *stage->texture_heap;
+ 	auto& totals = m_texture_heaps->totals;
+@@ -383,9 +420,9 @@ void RenderExecutor::CommitTextureHeap(CommandBuffer& buffer, vk::PipelineBindPo
+ 			std::fprintf(stderr,
+ 			             "TextureHeap: %" PRIu64 " binds (%" PRIu64 " as they were), %" PRIu64
+ 			             " resolutions, %" PRIu64 " sets written, %" PRIu64 " table changes, %" PRIu64
+-			             " unreadable, %" PRIu64 " usable entries in the last\n",
++			             " read back, %" PRIu64 " unreadable, %" PRIu64 " usable entries in the last\n",
+ 			             totals.binds, totals.current_binds, totals.resolves, totals.sets_written,
+-			             totals.table_changes, totals.unreadable, totals.usable);
++			             totals.table_changes, totals.read_back, totals.unreadable, totals.usable);
+ 		}
+ 	};
+ 	if (TextureHeapCurrent(heap) && !TextureHeapTargetConflict()) {
+@@ -425,8 +462,11 @@ void RenderExecutor::CommitTextureHeap(CommandBuffer& buffer, vk::PipelineBindPo
+         return {nullptr, binding.image_view, image.backing.state.layout};
+ 	};
+ 	const Image::GuestTransitScope guest_transitions;
+-	std::array<vk::DescriptorImageInfo, IR::TextureHeapEntries> infos;
+-	infos.fill(transit(heap.null_binding));
++	// Only the table's own slots are gathered and compared (the last element is what every slot past
++	// them holds): this runs for about half of the heap's draws, most of them with a 3-entry table.
++	const auto null_info = transit(heap.null_binding);
++	auto&      infos     = m_texture_heaps->infos;
++	infos.assign(size_t {heap.entries} + 1u, null_info);
+ 	bool conflict = false;
+ 	for (size_t i = 0; i < heap.bindings.size(); i++) {
+ 		const auto& binding = heap.bindings[i];
+@@ -457,6 +497,8 @@ void RenderExecutor::CommitTextureHeap(CommandBuffer& buffer, vk::PipelineBindPo
+ 	}
+ 	if (!same_handles || !same_images) {
+ 		m_texture_heaps->Replace(heap);
++		heap.written.assign(infos.begin(), infos.end());
++		infos.resize(IR::TextureHeapEntries, null_info);
+ 		vk::WriteDescriptorSet write {};
+ 		write.dstSet          = heap.set;
+ 		write.dstBinding      = 0;
+@@ -465,7 +507,6 @@ void RenderExecutor::CommitTextureHeap(CommandBuffer& buffer, vk::PipelineBindPo
+ 		write.descriptorType  = vk::DescriptorType::eSampledImage;
+ 		write.pImageInfo      = infos.data();
+ 		m_context.GetGraphics().device.updateDescriptorSets(1, &write, 0, nullptr);
+-		heap.written.assign(infos.begin(), infos.end());
+ 		heap.written_images.clear();
+ 		for (const auto& binding: heap.bindings) {
+ 			heap.written_images.push_back(binding.image_id);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureHeap.h b/src/graphics/host_gpu/renderer/pipeline/textureHeap.h
+index 74454452..28633691 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureHeap.h
++++ b/src/graphics/host_gpu/renderer/pipeline/textureHeap.h
+@@ -50,7 +50,7 @@ struct TextureHeap {
+ 	// The binding every other slot holds.
+ 	TextureBinding                       null_binding;
+ 	bool                                 null_resolved = false;
+-	// What `set` holds, per slot.
++	// What `set` holds: per table entry, then what every slot past them holds.
+ 	std::vector<vk::DescriptorImageInfo> written;
+ 	// The images those views belong to (one per binding). The driver gives new views the handles of
+ 	// destroyed ones, so equal handles do not mean the same view: a set kept on them alone pointed at
+@@ -98,11 +98,16 @@ public:
+ 		uint64_t resolves      = 0; // heap resolutions (table entries through the texture cache)
+ 		uint64_t sets_written  = 0;
+ 		uint64_t table_changes = 0; // tables not seen before (a heap created or reused)
++		uint64_t read_back     = 0; // tables read after finishing the GPU's writes to them
+ 		uint64_t unreadable    = 0; // table reads that failed (bound as null)
+ 		uint64_t usable        = 0; // usable entries at the last resolution
++		uint64_t largest       = 0; // entries of the largest table resolved
+ 	};
+ 	Totals totals;
+ 
++	// CommitTextureHeap's scratch (the command processor only).
++	std::vector<vk::DescriptorImageInfo> infos;
++
+ private:
+ 	void CreatePool();
+ 	void FreeRetired(bool wait);
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 27331505..8b7a20b4 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1456,7 +1456,9 @@ private:
+ 	// KYTY_TEXTURE_HEAP (pipeline/textureHeap.cpp). RebindImages' part: reads the stage's T# table
+ 	// and resolves its entries (sets prepared.texture_heap). CommitBindings' part: transitions the
+ 	// heap's images and binds its set as set 1 (writing a new set when a view or layout changed).
+-	void PrepareTextureHeap(PreparedBindings& prepared);
++	// may_submit: before the draw's targets and descriptors are final, so a table the GPU wrote can
++	// be read back (submits and waits).
++	void PrepareTextureHeap(PreparedBindings& prepared, bool may_submit);
+ 	void CommitTextureHeap(CommandBuffer& buffer, vk::PipelineBindPoint point,
+ 	                       const PipelineCache::Pipeline&     pipeline,
+ 	                       std::span<PreparedBindings* const> prepared_bindings);
+diff --git a/src/graphics/shader/recompiler/ir/ShaderIR.h b/src/graphics/shader/recompiler/ir/ShaderIR.h
+index 124601dd..142696eb 100644
+--- a/src/graphics/shader/recompiler/ir/ShaderIR.h
++++ b/src/graphics/shader/recompiler/ir/ShaderIR.h
+@@ -563,9 +563,9 @@ struct DescriptorBinding {
+ // Texture heap (KYTY_TEXTURE_HEAP): a T# table read through a V# with a key the shader computes
+ // (DescriptorSource::IndirectDescriptor::WholeTable) is sampled as heap[key] from its own
+ // descriptor set instead of one binding per distinct T#. Keys past the last entry are clamped to
+-// it (MLB The Show 26's crowd and seat table holds 1,024 entries).
++// it. A table with more entries than this is reported ("TextureHeap: ... has N entries").
+ inline constexpr uint32_t TextureHeapSet     = 1u;
+-inline constexpr uint32_t TextureHeapEntries = 1024u;
++inline constexpr uint32_t TextureHeapEntries = 4096u;
+ 
+ // KYTY_TABLE_IMAGES (CodegenOptions::table_images): a stage's images and samplers are descriptor
+ // set ImageTableFirstSet + BindingGroup(stage), with the binding numbers they have in set 0
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
+index dd45e8b9..c3063a37 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp
+@@ -979,7 +979,7 @@ private:
+ 				// KYTY_TEXTURE_HEAP (default on; =0 off): a key with no material record behind it
+ 				// (MLB The Show's crowd and seat pixel shaders take it from a flat vertex attribute
+ 				// through a V_READFIRSTLANE waterfall loop) indexes the whole table the V# holds: a
+-				// texture heap (MLB's has 1024 entries and more than 255 distinct T#s). The image is
++				// texture heap (MLB's has over 1,024 entries, more than 255 distinct T#s). The image is
+ 				// sampled as heap[key] from the renderer's heap descriptor set (IsTextureHeapImage).
+ 				static const bool whole_table = [] {
+ 					const char* value = std::getenv("KYTY_TEXTURE_HEAP");

@@ -2,6 +2,42 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – Faces on shirts and seats: the crowd's texture table has more than 1,024 entries (Kyty 0054)
+
+**Seen:** in an RTTS match, crowd shirts and stadium seats with skin, hair and purple patches (two RenderDoc captures,
+`work/scratch/rtts-0053`), and red flashes too short to capture.
+
+**Cause of the wrong textures, from the second capture.** Each person and seat carries two texture numbers (vertex output
+4, word 1: high and low half) into the game's T# table. Our texture heap held 1,024 entries and sent larger numbers to its
+last one. The frame's depth pass uses numbers up to 1,086: 23 different ones above 1,023, in 36 drawn instances. Slot
+1,023 of the heap is a woman's face and hair atlas with a purple square: exactly what the shirts and seats showed. What
+the slot holds depends on the match: in the recorded close-ups (1,112 entries) it is a pale lilac shirt, which many
+spectators wore unnoticed. The wide shot's table has exactly 1,024 entries and was right.
+
+**Fix.** The heap holds up to 4,096 entries; a larger table is reported ("has N entries, the heap holds the first 4096").
+Alone this cost 0.4 ms a frame in the wide shot: every check of a heap filled and compared all slots, ~80 times a frame,
+mostly for a table of 3 entries. Now only the table's own slots are touched.
+
+**Table not readable.** The same session's log has four tables "not readable" at scene changes, the first at the start of
+gameplay (none in the two sessions before it): the GPU had written their bytes and they were not back in guest memory. The
+heap was then all empty slots, so crowd and seats were drawn without textures for that frame. Now the write is finished and
+read back first, as for the other resource tables ("held GPU writes: read back"). A possible cause of the red flashes,
+**not proven**.
+
+| settled frames, ms, 3 alternating rounds | 0053 | 0054 |
+|---|---:|---:|
+| wide shot | 17.66 | 17.38 |
+| two batters | 18.92 | 19.05 |
+| one batter | 17.30 | 17.41 |
+
+The close-ups are equal within their spread (two batters: 18.2 to 19.6 in both).
+
+**Pictures at pass 3:** the wide shot equals the reference in every pixel. Both close-ups differ, repeatably, where the
+crowd is: spectators get their own clothes instead of the lilac shirt (0053 still gives the old reference). The old
+close-up references were therefore wrong; the new ones are `work/scratch/wb/pic-n2-<recording>-3.png`.
+**Still to confirm:** the RTTS match itself. The log names each new largest table. The shaders change, so the first start
+builds them again.
+
 ## 2026-12-24 – Device loss: a texture table kept a deleted texture (Kyty 0053)
 
 **Seen:** the game stopped in a match as the swing analysis screen opened (`work/scratch/crash-1224`): device lost, one
@@ -20,7 +56,8 @@ the old memory: an unmapped read, or another texture's contents where the memory
 **Fix.** The heap also remembers the images (ids never repeat). "TextureHeap: new images have the view handles of deleted
 ones" in the log each time it would have gone wrong (first 16). The image-set tables compare change counters and the
 descriptor-set reuse lives within one recording: neither has this.
-**Not proven:** that this caused the loss. A line of that text in a play log would show that the case comes up.
+**In play:** the case comes up. The next RTTS session logged it three times (tables of 3 entries, `work/scratch/rtts-0053`)
+and did not crash. **Not proven:** that this caused the loss.
 
 ## 2026-12-24 – A CPU store over bytes the GPU made could be undone (Kyty 0052)
 
