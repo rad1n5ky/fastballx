@@ -25,6 +25,34 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### A log line can stop the command thread for as long as the disk needs
+Status: Open
+Found: 2026-12-24, 78.6 s of `work/scratch/prof-mab-2-new` (menu; `work/scratch/logio.py`): one 282 ms frame, 268 of them in a
+write to `stdout.log`
+Issue: Kyty prints and flushes on the thread that has something to say (308 `fflush(stdout)`), often the command thread; the
+write waits when the disk is busy. Once in 17 runs; never over 1 ms in the seven matches of that day.
+Proposed fix: at start, put a pipe with a large buffer behind the C runtime's stdout and let a thread of our own write the
+file; empty it before `EXIT` ends the process.
+Expected gain: a rare long stutter less.
+
+### A new render target uploads the old bytes of its memory
+Status: Open
+Found: 2026-12-24, 102.6 s of `profiles/run-20261224-175156` (`work/scratch/around.py`): one 85 ms frame, ~20 ms of it
+Issue: when a draw makes an image in memory the CPU wrote before, all of that memory is copied into it, also when it is a
+large target the GPU is about to overwrite. Which image it was is not known.
+Proposed fix: name the image (log creations with an upload over 16 MiB); if its memory was freed by the game since the CPU wrote
+it (`madvise(MADV_FREE)`), its contents are dead and need no copy.
+Expected gain: ~20 ms at a cut that makes such an image, seldom.
+
+### ~200 textures loaded and drawn in the same frame, at each pitch
+Status: Open
+Found: 2026-12-24, 132.0, 154.1, 169.8, 178.5, 191.1 s of `profiles/run-20261224-175156` (`work/scratch/late.py`)
+Issue: at each cut to the pitch the game loads 40-200 textures and draws them at once ("announced too late" in "Kyty textures
+ahead"): 5-6 ms of upload and 2-3 ms of page protection (240 calls) on top of a 22 ms frame, one 32 ms frame.
+Proposed fix: protect the pages of all textures announced together in one call per run of pages; copy their texels into the
+staging buffer on another thread when they are announced.
+Expected gain: 4-6 ms in one frame a pitch.
+
 ### Texture sets that are never kept: ~140 a frame in the wide shot
 Status: Open
 Found: 2026-12-24, "ImageSets 10s" line of the wide shot's replay (`work/scratch/wb/t-bump/025058-none-1`)

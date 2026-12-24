@@ -1,0 +1,354 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index de9d036d..e39255c0 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -91,6 +91,7 @@ uint64_t UploadRingSize() {
+ 	return SmallUploadRingEnabled() ? 128 * MiB : 512 * MiB;
+ }
+ 
++Live::Switch g_buffer_growth("KYTY_BUFFER_GROWTH", Live::ParseDefaultOn); // ResolveOverlaps
+ Live::Switch g_cpu_only_query("KYTY_CP_CPU_ONLY_QUERY", Live::ParseDefaultOff);
+ Live::Switch g_binding_memo_prefetch("KYTY_CP_BINDING_MEMO_PREFETCH", Live::ParseDefaultOff);
+ // KYTY_CP_BINDING_BATCH_PREFETCH (BufferCache::PrefetchReadBinding): 0 off, find (2) from
+@@ -4516,6 +4517,34 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
+ 			}
+ 		}
+ 	}
++	// KYTY_BUFFER_GROWTH (FastballX; live, default on; =0 off): a buffer that grows past an end takes room
++	// for more there, a quarter of its size, at most 8 MiB, up to the next buffer. Growing means a new
++	// buffer and a copy of everything in the old one, and above 64 MiB its own driver allocation. Grown to
++	// the byte asked for, the first frame of MLB's menu made 127 buffers of 16-84 MiB one after the other,
++	// 5 GiB in one frame, for steps of 50-300 KiB.
++	if (first != last && g_buffer_growth.On()) {
++		constexpr uint64_t MinJoined = uint64_t {1} << 20u;
++		constexpr uint64_t MaxRoom   = uint64_t {8} << 20u;
++		const auto&        lowest    = m_slot_buffers[first->second];
++		const auto&        highest   = m_slot_buffers[std::prev(last)->second];
++		const auto         old_begin = lowest.CpuAddress();
++		const auto         old_end   = highest.CpuAddress() + highest.Size();
++		if (old_end - old_begin >= MinJoined) {
++			const auto room = Common::AlignDown(std::min((old_end - old_begin) / 4, MaxRoom), CACHING_PAGESIZE);
++			if (vaddr + size > old_end) {
++				const auto limit = last != m_buffers.end() ? last->first : PageTable::kAddressSpaceSize;
++				end += std::min(room, limit - end);
++			}
++			if (vaddr < old_begin) {
++				uint64_t limit = CACHING_PAGESIZE * 2;
++				if (first != m_buffers.begin()) {
++					const auto& below = m_slot_buffers[std::prev(first)->second];
++					limit             = std::max(limit, below.CpuAddress() + below.Size());
++				}
++				begin -= std::min(room, begin - std::min(begin, limit));
++			}
++		}
++	}
+ 	return {first, last, begin, end, has_stream_leap};
+ }
+ 
+@@ -4571,9 +4600,40 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+ 		NoteBufferContentWrite(overlap.begin, overlap.end - overlap.begin);
+ 	}
+ 	Register(id);
++	NoteBufferCreated(vaddr, size, overlap.begin, overlap.end - overlap.begin, joined);
+ 	return id;
+ }
+ 
++// KYTY_BUFFER_GROWTH_LOG=1 (FastballX; default off): one "Kyty buffers" line every 10 s with new buffers,
++// and one for each of the first 2,000 of 16 MiB and more: what was asked for, and what it became.
++void BufferCache::NoteBufferCreated(uint64_t vaddr, uint64_t size, uint64_t begin, uint64_t bytes, bool joined) {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_BUFFER_GROWTH_LOG");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	if (!enabled) {
++		return;
++	}
++	auto& growth = m_growth;
++	growth.created++;
++	growth.joined += joined ? 1u : 0u;
++	growth.bytes += bytes;
++	growth.largest = std::max(growth.largest, bytes);
++	if (bytes >= (uint64_t {16} << 20u) && growth.logged < 2000) {
++		growth.logged++;
++		std::printf("Kyty buffer: 0x%" PRIx64 " +0x%" PRIx64 " for 0x%" PRIx64 " +0x%" PRIx64 "%s, frame %u\n",
++		            begin, bytes, vaddr, size, joined ? ", joined" : "", m_memory_tracker.Frame());
++	}
++	const auto now = std::chrono::steady_clock::now();
++	if (now >= growth.next_report) {
++		growth.next_report = now + std::chrono::seconds(10);
++		std::printf("Kyty buffers 10s: %" PRIu64 " created, %" PRIu64 " of them from smaller ones, %" PRIu64
++		            " MiB, largest %" PRIu64 " MiB\n",
++		            growth.created, growth.joined, growth.bytes >> 20u, growth.largest >> 20u);
++		growth.created = growth.joined = growth.bytes = growth.largest = 0;
++	}
++}
++
+ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
+                                     bool is_texel_buffer, BdaSyncStats* stats,
+                                     const char* upload_reason) {
+@@ -8965,19 +9025,24 @@ void BufferCache::RunGarbageCollector() {
+ 	// below (blind to BDA reads) only runs above the planning budget itself.
+ 	auto trigger  = m_trigger_gc_memory;
+ 	auto critical = m_critical_gc_memory;
++	auto used     = m_total_used_memory;
+ 	if (VramBudget::GcEnabled() && m_graphics.CanReportMemoryUsage()) {
+ 		// The budget once per frame (this runs on the command-processor thread after every
+ 		// completed submission).
+ 		if (frame != m_budget_frame) {
+ 			m_budget_frame    = frame;
+ 			const auto budget = m_graphics.GetTotalMemoryBudget();
++			m_budget          = budget;
+ 			m_budget_trigger  = VramBudget::BufferTrigger(budget);
+ 			m_budget_critical = VramBudget::BufferCritical(budget);
+ 		}
+ 		trigger  = m_budget_trigger;
+ 		critical = m_budget_critical;
++		if (used >= trigger && VramBudget::ReusableEnabled()) {
++			used = VramBudget::PlannedUsage(m_budget, used, m_graphics.GetReusableDeviceMemory());
++		}
+ 	}
+-	if (m_total_used_memory < trigger) {
++	if (used < trigger) {
+ 		return;
+ 	}
+ 	if (m_pressure_frames != 0) {
+@@ -8986,7 +9051,7 @@ void BufferCache::RunGarbageCollector() {
+ 		// of the submission-age collection below (no downloads).
+ 		if (frame != m_pressure_frame) {
+ 			m_pressure_frame = frame;
+-			RetireUnusedBuffers(frame, m_total_used_memory >= critical
++			RetireUnusedBuffers(frame, used >= critical
+ 			                               ? std::max<uint64_t>(m_pressure_frames / 4, 2)
+ 			                               : m_pressure_frames);
+ 		}
+@@ -8996,8 +9061,13 @@ void BufferCache::RunGarbageCollector() {
+ 	// them so the ownership checks and downloads below see a consistent state.
+ 	CompleteAllSideReadbacks();
+ 
+-	const bool     aggressive = m_total_used_memory >= critical;
++	const bool     aggressive = used >= critical;
+ 	const uint64_t age        = std::min<uint64_t>(aggressive ? 80 : 160, tick);
++	static std::atomic<uint32_t> reports {0};
++	if (reports.fetch_add(1, std::memory_order_relaxed) < 32) {
++		std::printf("Kyty VRAM: the buffer collector runs%s: %" PRIu64 " of %" PRIu64 " MiB used\n",
++		            aggressive ? " and waits for the GPU" : "", m_total_used_memory >> 20u, trigger >> 20u);
++	}
+ 	const size_t   limit      = aggressive ? 64 : 32;
+ 
+ 	std::array<BufferId, 64> dirty_buffers {};
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 7f7238b1..e1615058 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -1664,6 +1664,14 @@ private:
+ 	uint64_t                                          m_pressure_frame   = 0;
+ 	// KYTY_VRAM_GC_BUDGET: the marks from the budget, read once per frame.
+ 	uint64_t                                          m_budget_frame     = UINT64_MAX;
++	// KYTY_BUFFER_GROWTH_LOG.
++	struct BufferGrowth {
++		uint64_t                              created = 0, joined = 0, bytes = 0, largest = 0, logged = 0;
++		std::chrono::steady_clock::time_point next_report {};
++	};
++	BufferGrowth m_growth;
++	void NoteBufferCreated(uint64_t vaddr, uint64_t size, uint64_t begin, uint64_t bytes, bool joined);
++	uint64_t                                          m_budget           = 0;
+ 	uint64_t                                          m_budget_trigger   = 0;
+ 	uint64_t                                          m_budget_critical  = 0;
+ 	std::deque<std::pair<uint64_t, uint64_t>>         m_frame_ticks;
+diff --git a/src/graphics/host_gpu/renderer/cache/textureAhead.cpp b/src/graphics/host_gpu/renderer/cache/textureAhead.cpp
+index f31623b2..ec90eeb3 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureAhead.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureAhead.cpp
+@@ -73,10 +73,10 @@ void TextureAhead::NoteFreed(uint64_t address, uint64_t size, uint64_t frame) {
+ 		return;
+ 	}
+ 	std::scoped_lock lock(m_mutex);
+-	const auto       removed = std::erase_if(m_entries, [&](const Entry& entry) {
++	const auto       inside = [&](const Entry& entry) {
+         return entry.address >= address && entry.address - address < size;
+-    });
+-	m_totals.forgotten += removed;
++	};
++	m_totals.forgotten += std::erase_if(m_entries, inside) + std::erase_if(m_deferred, inside);
+ 	m_pending.store(m_entries.size(), std::memory_order_release);
+ 	m_freed.push_back({address, size, frame});
+ 	m_freed_pending.store(m_freed.size(), std::memory_order_release);
+@@ -135,6 +135,27 @@ void TextureAhead::NoteSkipped(uint64_t address, Skip reason) {
+ 	SetFate(address, Fate::Skipped);
+ }
+ 
++void TextureAhead::Defer(const Entry& entry) {
++	std::scoped_lock lock(m_mutex);
++	// Announced again since (its memory reused): the newer announcement is waiting or done.
++	std::erase_if(m_deferred, [&](const Entry& other) { return other.address == entry.address; });
++	m_deferred.push_back(entry);
++}
++
++void TextureAhead::RetryDeferred(size_t count) {
++	std::scoped_lock lock(m_mutex);
++	for (; count != 0 && !m_deferred.empty(); count--) {
++		// Only what still waits: a draw may have made it meanwhile.
++		if (const auto& slot = SlotAt(m_deferred.front().address);
++		    slot.address == m_deferred.front().address && slot.fate == Fate::Skipped) {
++			m_entries.push_back(m_deferred.front());
++			m_totals.retried++;
++		}
++		m_deferred.pop_front();
++	}
++	m_pending.store(m_entries.size(), std::memory_order_release);
++}
++
+ void TextureAhead::NoteEvicted(uint64_t address) {
+ 	std::scoped_lock lock(m_mutex);
+ 	SetFate(address, Fate::Evicted);
+@@ -212,7 +233,7 @@ void TextureAhead::Report() {
+ 	const auto [none, none_mb]       = drawn(Fate::None);
+ 	std::printf("Kyty textures ahead 10s: announced %" PRIu64 " (%" PRIu64 " waiting, %" PRIu64
+ 	            " freed first); built %" PRIu64 ", %.1f MiB, %.1f ms; not built: no room %" PRIu64
+-	            ", kind %" PRIu64 ", unmapped %" PRIu64 ", overwritten %" PRIu64
++	            " (%" PRIu64 " tried again), kind %" PRIu64 ", unmapped %" PRIu64 ", overwritten %" PRIu64
+ 	            " | created by draws: evicted before %" PRIu64 " (%.1f MiB), announced too late %" PRIu64
+ 	            " (%.1f), not built ahead %" PRIu64 " (%.1f), replaced %" PRIu64 " (%.1f) and %" PRIu64
+ 	            " (%.1f), never announced %" PRIu64 " (%.1f) | freed with the game's memory %" PRIu64
+@@ -221,7 +242,7 @@ void TextureAhead::Report() {
+ 	            total.built - m_reported.built,
+ 	            static_cast<double>(total.built_bytes - m_reported.built_bytes) / (1024.0 * 1024.0),
+ 	            static_cast<double>(total.built_ns - m_reported.built_ns) / 1e6, skipped(Skip::NoRoom),
+-	            skipped(Skip::Unusable), skipped(Skip::Unmapped), skipped(Skip::Overwritten), evicted,
++	            total.retried - m_reported.retried, skipped(Skip::Unusable), skipped(Skip::Unmapped), skipped(Skip::Overwritten), evicted,
+ 	            evicted_mb, late, late_mb, passed, passed_mb, built, built_mb, again, again_mb, none,
+ 	            none_mb, total.freed_images - m_reported.freed_images,
+ 	            static_cast<double>(total.freed_bytes - m_reported.freed_bytes) / (1024.0 * 1024.0));
+diff --git a/src/graphics/host_gpu/renderer/cache/textureAhead.h b/src/graphics/host_gpu/renderer/cache/textureAhead.h
+index f8677cae..4e9556b0 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureAhead.h
++++ b/src/graphics/host_gpu/renderer/cache/textureAhead.h
+@@ -84,6 +84,9 @@ public:
+ 	void               NoteBuilt(uint64_t address, uint64_t bytes, uint64_t ns);
+ 	void               NoteSkipped(uint64_t address, Skip reason);
+ 	void               NoteEvicted(uint64_t address);
++	// Skipped for want of room: kept, and pending again once RetryDeferred finds some.
++	void Defer(const Entry& entry);
++	void RetryDeferred(size_t count);
+ 	// A draw had to create the image of a sampled texture.
+ 	void NoteDrawCreated(uint64_t address, uint64_t bytes, uint32_t width, uint32_t height, uint32_t levels,
+ 	                     uint32_t format);
+@@ -104,6 +107,7 @@ private:
+ 
+ 	std::mutex        m_mutex;
+ 	std::deque<Entry> m_entries;
++	std::deque<Entry> m_deferred;
+ 	std::deque<Freed> m_freed;
+ 	// Direct-mapped by address, written with m_mutex held; NoteFreed reads Slot::address without it.
+ 	std::vector<Slot>     m_slots = std::vector<Slot>(SlotCount);
+@@ -111,7 +115,7 @@ private:
+ 	std::atomic<uint64_t> m_freed_pending {0};
+ 
+ 	struct Totals {
+-		uint64_t announced = 0, forgotten = 0, freed_images = 0, freed_bytes = 0;
++		uint64_t announced = 0, forgotten = 0, freed_images = 0, freed_bytes = 0, retried = 0;
+ 		uint64_t built = 0, built_bytes = 0, built_ns = 0;
+ 		std::array<uint64_t, static_cast<size_t>(Skip::Count)> skipped {};
+ 		std::array<uint64_t, static_cast<size_t>(Fate::Count)> drawn {}; // by the fate before the draw
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index d65fb7d7..de29938d 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -7455,6 +7455,12 @@ bool TextureCache::RunBudgetGarbageCollector(uint64_t frame) {
+ 	    budget, m_planned_usage, m_pressure_frames, m_pressure_retirement_bytes,
+ 	    VramBudget::TriggerPercent());
+ 	if (!plan.retire) {
++		// Textures skipped for want of room (KYTY_TEXTURE_AHEAD): some of them once there is some.
++		constexpr uint64_t RetryRoom = uint64_t {256} << 20u;
++		if (frame % 16 == 0 && m_planned_usage + RetryRoom <=
++		                           VramBudget::ImageTrigger(budget, VramBudget::TriggerPercent())) {
++			m_ahead.RetryDeferred(64);
++		}
+ 		return true;
+ 	}
+ 	const auto before  = m_idle_freed;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp b/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
+index 391c1f78..6778df5e 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
+@@ -280,6 +280,9 @@ uint64_t RenderExecutor::BuildTexturesAhead(uint64_t budget_ns, uint64_t max_byt
+ 		const auto ended   = now();
+ 		if (skipped) {
+ 			ahead.NoteSkipped(entry.address, *skipped);
++			if (*skipped == Skip::NoRoom) {
++				ahead.Defer(entry);
++			}
+ 		} else {
+ 			ahead.NoteBuilt(entry.address, bytes - before,
+ 			                static_cast<uint64_t>(std::chrono::nanoseconds(ended - begun).count()));
+diff --git a/src/graphics/host_gpu/vramBudget.h b/src/graphics/host_gpu/vramBudget.h
+index 493c8e72..e124f348 100644
+--- a/src/graphics/host_gpu/vramBudget.h
++++ b/src/graphics/host_gpu/vramBudget.h
+@@ -32,7 +32,9 @@
+ // KYTY_VRAM_GC_REUSABLE (FastballX; live, default on; =0 off): what the image collector compares with its
+ // marks is the usage without the free space inside the allocator's blocks (~650 MiB in MLB's menu). New
+ // images go there first, and freeing one more image seldom returns a block, so counted as used that space
+-// kept the collector above its trigger however much it freed. Above B itself all usage counts.
++// kept the collector above its trigger however much it freed. The buffer collector compares the same
++// number: with all usage it ran as soon as images filled their 90 percent, took buffers unused for two
++// frames and waited for the GPU to copy them back (344 ms in one frame of a match).
+ namespace Libs::Graphics::VramBudget {
+ 
+ [[nodiscard]] bool GcEnabled() noexcept;
+@@ -50,16 +52,28 @@ constexpr uint64_t DefaultTriggerPercent = 75;
+ // KYTY_VRAM_GC_REUSABLE.
+ [[nodiscard]] bool     ReusableEnabled() noexcept;
+ 
+-// The usage the image collector plans with (KYTY_VRAM_GC_REUSABLE): `reusable` bytes of it are free
+-// space inside the allocator's blocks.
+-[[nodiscard]] constexpr uint64_t PlannedUsage(uint64_t budget, uint64_t usage, uint64_t reusable) noexcept {
+-	return usage >= budget ? usage : usage - std::min(usage, reusable);
+-}
+-
+ [[nodiscard]] constexpr uint64_t Critical(uint64_t budget) noexcept {
+ 	return budget - budget / 16;
+ }
+ 
++// Where the driver's own budget comes close (B is seven eighths of it).
++[[nodiscard]] constexpr uint64_t HardLimit(uint64_t budget) noexcept {
++	return budget + budget / 16;
++}
++
++// The usage the collectors plan with (KYTY_VRAM_GC_REUSABLE): `reusable` bytes of it are free space
++// inside the allocator's blocks. Above HardLimit the whole usage matters: what is over it goes on top of
++// the critical mark, so the image collector frees that and a little more a frame, not everything down to
++// its trigger at once. Unless little is in use without the free space: freeing more would only make more
++// free space.
++[[nodiscard]] constexpr uint64_t PlannedUsage(uint64_t budget, uint64_t usage, uint64_t reusable) noexcept {
++	const auto used = usage - std::min(usage, reusable);
++	if (usage <= HardLimit(budget) || used <= ImageTrigger(budget)) {
++		return used;
++	}
++	return std::max(used, std::min(usage, Critical(budget) + (usage - HardLimit(budget))));
++}
++
+ [[nodiscard]] constexpr uint64_t BufferTrigger(uint64_t budget) noexcept {
+ 	return budget;
+ }
+diff --git a/tests/VramBudgetTests.cpp b/tests/VramBudgetTests.cpp
+index 24cbb5f2..0d5a0e47 100644
+--- a/tests/VramBudgetTests.cpp
++++ b/tests/VramBudgetTests.cpp
+@@ -80,7 +80,15 @@ void TestTriggerAndReusable() {
+ 	Expect(menu == 4132 * MiB, "free space inside blocks is not used");
+ 	Expect(PlanImages(small, 4780 * MiB, 0).retire, "all of it: above three quarters");
+ 	Expect(!PlanImages(small, menu, 0).retire, "without it: below");
+-	Expect(PlannedUsage(small, small + MiB, 648 * MiB) == small + MiB, "above the budget everything counts");
++	// A match with images up to the 93 percent mark: the buffer collector stays out of it.
++	Expect(PlannedUsage(small, 6500 * MiB, 648 * MiB) == 5852 * MiB, "not at the budget either");
++	Expect(PlannedUsage(small, 6500 * MiB, 648 * MiB) < BufferTrigger(small), "no buffer collection");
++	const auto over = PlannedUsage(small, HardLimit(small) + 100 * MiB, 648 * MiB);
++	Expect(over >= Critical(small) && over < BufferTrigger(small), "over the hard limit: critical");
++	const auto step = PlanImages(small, over, 0, 93);
++	Expect(step.retire && step.bytes >= 100 * MiB && step.bytes < 300 * MiB, "a bounded step");
++	Expect(PlannedUsage(small, 7600 * MiB, 648 * MiB) >= BufferTrigger(small), "the driver's budget: buffers too");
++	Expect(PlannedUsage(small, 7000 * MiB, 3000 * MiB) == 4000 * MiB, "mostly free space: nothing to free");
+ 	Expect(PlannedUsage(small, 100 * MiB, 200 * MiB) == 0, "no underflow");
+ 	const auto plan = PlanImagesWithRetirements(small, 5800 * MiB, 0, 0, 90);
+ 	Expect(plan.retire && plan.bytes == 5800 * MiB - ImageTrigger(small, 90), "down to the set trigger");

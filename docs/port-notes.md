@@ -2,6 +2,37 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – The long stalls at cuts were video memory: collectors and growing buffers (Kyty 0061)
+
+**Seen:** `profiles/run-20261224-175156`, the match with 0060. Its worst stalls (872 and 398 ms at 137 s, 145 at 84 s, 120 at
+138 s, 85 at 102 s; `work/scratch/around.py`, `alloc.py`):
+
+1. **The buffer collector waited for the GPU** (226 + 51 + 5 ms of samples there): it compared all usage with the budget, also
+   the ~300-650 MiB that are free inside the allocator's blocks. With images filling their 90 % that was over, so it took
+   buffers unused for two frames, and copied those the GPU had written back first. Now both collectors count that space as
+   free, until the driver's own budget is close; then the image collector frees a bounded step a frame.
+2. **Above the budget the image collector freed everything down to its mark at once**, 580 MB of textures the next cuts needed.
+   Same cause, same fix. A texture that could not be built ahead for want of room is now tried again once there is some.
+3. **Growing buffers** (~440 ms of driver allocation in the 872 ms): when the GPU touches memory just past a buffer, Kyty makes
+   a new one of exactly the needed size and copies the old one over. In steps of 50-300 KiB, that made 124 buffers of 16-84 MiB
+   in one frame of loading, 4.6 GiB, all alive until the GPU was done with the frame; above 64 MiB each is a driver allocation
+   of its own. A buffer that grows now takes room for more (`KYTY_BUFFER_GROWTH`).
+
+**Checked:** `vram_budget_tests` (new cases); start to menu, one build with the switch off and on:
+
+| one loading frame | off | on |
+|---|---:|---:|
+| buffers of 16 MiB and more | 124, 4,646 MiB | 52, 2,382 MiB |
+| driver allocation, ms | 85 | 35 |
+
+A full card in the menu (`KYTY_VRAM_BUDGET_MB=5300`), 0060 against this: textures built again after being evicted 1,033 -> 5,
+waits for the GPU 123 -> 62 ms. The three recordings with `KYTY_TEST_DISCARD=40`: no stop, pictures as before.
+
+**No slower** (alternating with the 0060 DLL): wide shot 18.76 ms (18.89), two batters 22.40 (22.30), menu 57.1 and 58.4 fps (57.8
+and 58.0; the PC was slower that evening for every build).
+
+**Open:** a match has to show that the long stalls are gone ("Kyty VRAM", "Kyty buffers" and "Kyty textures ahead" in its log).
+
 ## 2026-12-24 – Camera cuts: textures are built when the game has loaded them (Kyty 0060, AnyPS5 0006, game patch `texture_ready_advise_*`)
 
 **Seen:** `profiles/run-20261224-164005`, an exhibition match (331 s, 190 hitches). At a camera cut one frame created
@@ -36,8 +67,16 @@ pictures: no pixel differs from the references outside the Afterburner overlay. 
 **No slower** (alternating with the 0059 DLL, 4 rounds each, over a remote session, which slows both): wide shot 18.97 ms
 (before 19.10), two batters 22.26 (22.54); menu 59.6 fps, p95 19.0 ms (59.9, 18.3).
 
-**Open:** a match has to show what the cuts cost now. "Kyty textures ahead" in its log says how many images draws still had to
-create, and why.
+**In play** (`profiles/run-20261224-175156`, exhibition, AnyDesk; play without loading, `work/scratch/playcmp.py`):
+
+| presented frames, a minute | 0059 | 0060 |
+|---|---:|---:|
+| fps | 54.8 | 57.6 |
+| over 25 ms | 283 | 89 |
+| over 33 ms | 122 | 39 |
+| over 50 ms | 9.8 | 9.4 |
+
+The long ones stayed: they were memory, and partly this change's own doing. See Kyty 0061.
 
 A game patch whose stub ends inside an old instruction makes the relinker stop with "Cannot decode instruction"; the old
 `mlb26.exe` stays. Fill a stub to the end of the function it replaces.
