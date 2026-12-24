@@ -2,6 +2,45 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – Only the texture next to a new one is looked up again; the profile logs every long wait (Kyty 0057)
+
+**Seen:** `profiles/run-20261224-093922` (the full game, 275 s, 12 pitches, with 0056): 56.3 fps, frame median 16.7 ms,
+p95 23.0, p99 38.8, 375 hitches, 9.0 s lost to them. What the slow gameplay frames (24-60 ms, 440 of them) have more of
+than the others, mean per frame (`work/scratch/hvy.py`):
+
+| | other frames | slow frames |
+|---|---:|---:|
+| page-fault handling, summed over all threads | 2.2 ms | 25.7 ms |
+| of all threads' readbacks (`wait.ReadMemory`) | 4.5 ms | 27.9 ms |
+| page faults | 39 | 291 |
+| command thread idle | 1.8 ms | 8.1 ms |
+| command thread, draw commits | 6.6 ms | 10.3 ms |
+
+**1. The commits.** 0056 keeps a texture set unless a new image lies on the same 1 MiB as one of its textures. Many draws
+share a few textures, so one image on such a page still made most sets look up all their textures. Now only the texture
+on that page is looked up again (`TextureBindingMemo::RevalidateBinding`, the check single textures already had); the
+first set that asks leaves the answer for the others. When another texture has taken the shared entry, the set asks with
+its own copy of the description; without that, 63 % of the wide shot's sets still looked up everything.
+
+Replays with `KYTY_TEST_IMAGE_REGISTRY_BUMP=2` (every frame changes the pages of ~20 textures in use), three alternating
+rounds:
+
+| command thread, ms a frame | no new image | 0056 (`KYTY_IMAGE_SET_PAGES=pages`) | 0057 |
+|---|---:|---:|---:|
+| wide shot | 14.8 | 17.1 | 14.8 |
+| two batters | 12.4 | 13.5 | 12.6 |
+
+`KYTY_IMAGE_SETS=verify`: 0 mismatches in 2.5 million checks of the three recordings and 2.8 million of a start to the
+menu (10,500 sets kept after real new images, 3 resolved again). Pictures at pass 3 equal the references in every pixel.
+
+**2. The waits, the larger part, are not explained yet.** Game threads touch memory the GPU owns and wait for it, and the
+command thread then has nothing to do. The profile could not say which memory or which game code. A profile or F12
+capture now writes `slow-faults.csv`, one line for each such wait of 0.5 ms or more (game code and callers, address,
+thread, the way it waited, the GPU program before the last mark), and section 8 of `report.txt` ranks them. It costs
+nothing in normal play.
+
+**Still to do:** a `profile-full.cmd` session of a match, for both.
+
 ## 2026-12-24 – Camera cuts and pitches: one new texture no longer makes every draw look up its textures again (Kyty 0056)
 
 **Seen:** `profiles/run-20261224-091530`: at camera cuts and after a pitch the command thread's draw commits take 13-15 ms
@@ -28,7 +67,8 @@ a new image), three alternating rounds:
 **Exact:** `KYTY_IMAGE_SETS=verify` resolves every set anyway and compares: 0 mismatches in 2.5 million checks of the three
 recordings and 2.9 million of a start of the game to the menu, where 9,300 sets were kept and 2,100 resolved again after
 real new images. Pictures at pass 3 equal the references outside RivaTuner's overlay.
-**Still to confirm:** the shorter frames at cuts, with `profile-run.cmd` or the new `profile-full.cmd` (the full game).
+**In play** (`profiles/run-20261224-093922`, the full game): about 80 % of the sets were kept after new images, but the
+slowest frames still looked up ~10,000 textures: 0057, above.
 
 ## 2026-12-24 – The stutter after every pitch: the lighting average runs 2.4 times faster (Kyty 0055)
 

@@ -20,6 +20,8 @@ F12 capture folder works too (20 s instead of the whole run). The report goes to
   6. player marks    the hitches of the 3 s before each F12
   7. steady cost     what limits the frame rate outside hitches: the slowest segments' frames by stage,
                      the command thread's categories and functions over the whole run, threads.txt
+  8. slow faults     game threads that waited in a page fault (reads and writes of memory the GPU owns), by
+                     game code, thread and GPU program (slow-faults.csv)
 
 Hitch rule (the game's, perfCapture.cpp), on the game's frame time (pace.csv framesub_us, submission to
 submission; the presents are quantized by the 60 Hz vblank into 16.7/33.4 ms judder at a steady rate):
@@ -650,6 +652,59 @@ def steady(frames, ev, segment, top):
                 say("   " + line[3:])
 
 
+def slow_faults(folder, frames, top):
+    col, rows = rows_of(folder / "slow-faults.csv")
+    if not rows:
+        return
+    ends = [f["end"] for f in frames]
+    slow = [f["hitch"] for f in frames]
+    groups = {}
+    totals = [0, 0.0, 0, 0.0]
+    for r in rows:
+        i = bisect.bisect_left(ends, to_int(r[col["t_us"]]))
+        hitch = i < len(frames) and slow[i]
+        ms, command = to_int(r[col["us"]]) / 1000.0, to_int(r[col["command_us"]]) / 1000.0
+        key = (r[col["rw"]], r[col["code"]], r[col["caller1"]], r[col["mark_shader"]], r[col["mark_overlaps"]])
+        g = groups.setdefault(key, {"n": 0, "ms": 0.0, "hn": 0, "hms": 0.0, "max": 0.0, "command": 0.0,
+                                    "paths": collections.Counter(), "blocks": collections.Counter(),
+                                    "threads": collections.Counter()})
+        g["threads"][r[col["thread"]]] += 1
+        g["n"] += 1
+        g["ms"] += ms
+        g["max"] = max(g["max"], ms)
+        g["command"] += command
+        g["paths"][r[col["path"]] or "other"] += 1
+        g["blocks"][to_int_hex(r[col["address"]]) >> 16] += 1
+        totals[0] += 1
+        totals[1] += ms
+        if hitch:
+            g["hn"] += 1
+            g["hms"] += ms
+            totals[2] += 1
+            totals[3] += ms
+    say("")
+    say(f"8. slow page faults (slow-faults.csv): {totals[0]}, {totals[1]:.0f} ms over all threads; {totals[2]}, "
+        f"{totals[3]:.0f} ms of them in hitches")
+    say("   ranked by their time in hitches; 'after' = the compute shader before the last GPU mark of the page")
+    for key, g in sorted(groups.items(), key=lambda kv: (-kv[1]["hms"], -kv[1]["ms"]))[:2 * top]:
+        rw, code, caller, shader, overlaps = key
+        threads = ", ".join(f"{t} x{n}" for t, n in g["threads"].most_common(3))
+        blocks = ", ".join(f"0x{b << 16:x} x{n}" for b, n in g["blocks"].most_common(3))
+        paths = ", ".join(f"{p} {n}" for p, n in g["paths"].most_common(3))
+        say(f"   {g['hms']:7.0f} ms in {g['hn']:4d}, all {g['ms']:7.0f} ms in {g['n']:5d} (max {g['max']:.1f}, command "
+            f"thread {g['command'] / g['n']:.2f} each): {'write' if rw == 'w' else 'read'} {code} from {caller or '?'}, "
+            f"{len(g['threads'])} threads: {threads}")
+        say(f"           after {shader or '?'}, {'its own bytes' if overlaps == '1' else 'other bytes of the page'}; "
+            f"{paths}; {len(g['blocks'])} blocks: {blocks}")
+
+
+def to_int_hex(text):
+    try:
+        return int(text, 16)
+    except ValueError:
+        return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("folder")
@@ -713,6 +768,7 @@ def main():
             for _, (f, a) in found:
                 describe(f, a)
     steady(frames, ev, segment, args.top)
+    slow_faults(folder, frames, args.top)
     (folder / "report.txt").write_text("\n".join(OUT) + "\n", encoding="utf-8")
 
 

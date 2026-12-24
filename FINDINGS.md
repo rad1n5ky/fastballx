@@ -46,6 +46,9 @@ the C library.
 Proposed fix: after a match with 0051, read "Kyty write-fault unowned" and `fault_handler_us` in an F12 capture. If reads
 are what is left, `KYTY_READ_FAULT_UNOWNED=1` with `ASTROHYBRID_GUEST_LOAD_FAULTS=1` serves reads of bytes the GPU does
 not own; reads of bytes it does own need their writer to run earlier.
+Update 2026-12-24 (`profiles/run-20261224-093922`, a match with 0051-0056): this is the largest part of the slow gameplay
+frames. Frames of 24-60 ms have 25.7 ms of it over all threads (2.2 in the others) and the CP idle 6.4 ms more. Next: a
+profiled match with Kyty 0057, whose `slow-faults.csv` (section 8 of `report.txt`) names the game code and the memory.
 Expected gain: steadier frames in scenes where the game waits; not a lower GPU time.
 
 ### One cloth hold in eight ends early

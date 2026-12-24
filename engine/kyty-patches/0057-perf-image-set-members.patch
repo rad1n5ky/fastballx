@@ -1,0 +1,654 @@
+diff --git a/src/graphics/host_gpu/faultCost.cpp b/src/graphics/host_gpu/faultCost.cpp
+index 6c854f54..320a1004 100644
+--- a/src/graphics/host_gpu/faultCost.cpp
++++ b/src/graphics/host_gpu/faultCost.cpp
+@@ -1275,6 +1275,11 @@ void SetFaultInstruction(uint64_t rip) noexcept {
+ 	t_fault_rip = rip;
+ }
+ 
++FaultWait& CurrentFaultWait() noexcept {
++	static thread_local FaultWait t_wait;
++	return t_wait;
++}
++
+ int DescribeThread(char* name, uint64_t size) noexcept {
+ 	return CurrentThreadClass(name, size);
+ }
+diff --git a/src/graphics/host_gpu/faultCost.h b/src/graphics/host_gpu/faultCost.h
+index 9454834a..f77fedb1 100644
+--- a/src/graphics/host_gpu/faultCost.h
++++ b/src/graphics/host_gpu/faultCost.h
+@@ -177,6 +177,14 @@ int DescribeThread(char* name, uint64_t size) noexcept;
+ [[nodiscard]] uint64_t ExeBase() noexcept;
+ // The faulting instruction of the fault the calling thread is resolving (host exception handler).
+ void SetFaultInstruction(uint64_t rip) noexcept;
++// How the fault the calling thread is resolving waits, for the capture's slow-faults.csv
++// (gpuTouchedPages.h): reset by the exception handler, filled by BufferCache::ReadMemory.
++struct FaultWait {
++	uint64_t    stack      = 0; // the stack pointer at the fault
++	uint64_t    command_ns = 0; // the round trip to the command processor
++	const char* path       = "";
++};
++[[nodiscard]] FaultWait& CurrentFaultWait() noexcept;
+ // The calling thread resolves a host exception in the exception handler: the faulting instruction
+ // runs again when the handler returns, so a write that leaves its page protected faults once more
+ // (KYTY_READBACK_SIDE_WRITES relies on that second fault). Direct HandleFault calls are not.
+diff --git a/src/graphics/host_gpu/gpuTouchedPages.cpp b/src/graphics/host_gpu/gpuTouchedPages.cpp
+index 2c4c43b0..5553ffcb 100644
+--- a/src/graphics/host_gpu/gpuTouchedPages.cpp
++++ b/src/graphics/host_gpu/gpuTouchedPages.cpp
+@@ -10,6 +10,10 @@
+ #include <mutex>
+ #include <string>
+ 
++#if defined(_WIN32)
++#include <windows.h>
++#endif
++
+ // Performance-capture diagnostics of the sticky GPU-touched pages (gpuTouchedPages.h): which
+ // transition first marked a page, and which pages the sequencer's lockstep reads hit.
+ 
+@@ -35,8 +39,11 @@ struct FirstMark {
+ 	uint64_t ns     = 0;
+ 	uint8_t  source = 0;
+ 	uint32_t count  = 1; // marks of this range (last marks: during the capture)
++	uint64_t shader = 0; // SetMarkShader when it was marked
+ };
+ 
++thread_local uint64_t t_mark_shader = 0;
++
+ constexpr size_t kMaxMarks = size_t {1} << 20u;
+ 
+ using Marks = std::map<uint64_t, FirstMark>; // by range begin
+@@ -86,7 +93,7 @@ const FirstMark* Find(const Marks& marks, uint64_t address, uint64_t size, uint6
+ }
+ 
+ void Insert(Marks& marks, uint64_t begin, uint64_t end, uint64_t ns, uint8_t source, bool latest) {
+-	auto [it, added] = marks.try_emplace(begin, FirstMark {end, ns, source});
++	auto [it, added] = marks.try_emplace(begin, FirstMark {end, ns, source, 1, t_mark_shader});
+ 	if (added) {
+ 		return;
+ 	}
+@@ -95,9 +102,88 @@ void Insert(Marks& marks, uint64_t begin, uint64_t end, uint64_t ns, uint8_t sou
+ 		it->second.ns     = ns;
+ 		it->second.source = source;
+ 		it->second.end    = std::max(it->second.end, end);
++		it->second.shader = t_mark_shader;
+ 	} else if (end > it->second.end) {
+-		marks.try_emplace(it->second.end, FirstMark {end, ns, source});
++		marks.try_emplace(it->second.end, FirstMark {end, ns, source, 1, t_mark_shader});
++	}
++}
++
++FILE*    g_fault_file  = nullptr; // slow-faults.csv of capture g_fault_epoch
++uint32_t g_fault_epoch = 0;
++
++// Caller holds g_mutex.
++void SyncFaultFile(uint32_t epoch) {
++	if (epoch == g_fault_epoch) {
++		return;
++	}
++	if (g_fault_file != nullptr) {
++		std::fclose(g_fault_file);
++		g_fault_file = nullptr;
++	}
++	g_fault_epoch = epoch;
++	if (const auto dir = epoch != 0 ? PerfCapture::Dir(epoch) : std::string(); !dir.empty()) {
++		g_fault_file = std::fopen((dir + "slow-faults.csv").c_str(), "w");
++		if (g_fault_file != nullptr) {
++			std::fprintf(g_fault_file, "t_us,us,command_us,rw,thread,address,path,code,caller1,caller2,caller3,"
++			             "mark_source,mark_overlaps,mark_begin,mark_end,mark_age_ms,mark_shader\n");
++		}
++	}
++}
++
++// "module+0xoffset" of a code address.
++void CodeName(uint64_t address, char* out, size_t size) noexcept {
++#if defined(_WIN32)
++	HMODULE module = nullptr;
++	if (address != 0 &&
++	    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++	                       reinterpret_cast<LPCWSTR>(static_cast<uintptr_t>(address)), &module) != 0) {
++		char        path[MAX_PATH] {};
++		const DWORD length = GetModuleFileNameA(module, path, MAX_PATH);
++		const char* base   = length != 0 ? std::strrchr(path, '\\') : nullptr;
++		std::snprintf(out, size, "%s+0x%" PRIx64, base != nullptr ? base + 1 : path,
++		              address - reinterpret_cast<uint64_t>(module));
++		return;
++	}
++#endif
++	std::snprintf(out, size, "0x%" PRIx64, address);
++}
++
++// The first return addresses into the executable (the game's code) above `stack`: words that
++// point behind a call instruction. Memory is copied through the system, which reports an unreadable
++// address instead of faulting. Old values left on the stack can appear among them.
++void Callers(uint64_t stack, uint64_t (&out)[3]) noexcept {
++#if defined(_WIN32)
++	static const auto     base  = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
++	static const uint64_t image = [] {
++		const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
++		return static_cast<uint64_t>(
++		    reinterpret_cast<const IMAGE_NT_HEADERS*>(base + static_cast<uint64_t>(dos->e_lfanew))
++		        ->OptionalHeader.SizeOfImage);
++	}();
++	const auto process = GetCurrentProcess();
++	int        found   = 0;
++	uint64_t   words[64];
++	for (uint64_t at = stack & ~uint64_t {7}; at < stack + 4096 && found < 3; at += sizeof(words)) {
++		SIZE_T got = 0;
++		if (stack == 0 || ReadProcessMemory(process, reinterpret_cast<const void*>(at), words, sizeof(words), &got) == 0) {
++			return;
++		}
++		for (const auto word: words) {
++			uint8_t code[7] {};
++			if (word < base + 0x1000 || word >= base + image ||
++			    ReadProcessMemory(process, reinterpret_cast<const void*>(word - 7), code, sizeof(code), &got) == 0) {
++				continue;
++			}
++			// call rel32, or call r/m64 (FF /2) in its 2, 3, 6 and 7 byte forms.
++			const auto indirect = [&code](size_t length) {
++				return code[7 - length] == 0xff && (code[8 - length] & 0x38u) == 0x10u;
++			};
++			if ((code[2] == 0xe8 || indirect(2) || indirect(3) || indirect(6) || indirect(7)) && found < 3) {
++				out[found++] = word;
++			}
++		}
+ 	}
++#endif
+ }
+ 
+ // Caller holds g_mutex: the capture's file follows the running capture.
+@@ -186,4 +272,66 @@ void NoteLockstepRead(uint64_t address, uint64_t size, const char* what) noexcep
+ 	}
+ }
+ 
++void SetMarkShader(uint64_t hash) noexcept {
++	t_mark_shader = hash;
++}
++
++bool WantsSlowFault(uint64_t handler_ns) noexcept {
++	if (!On() || PerfCapture::Active() == 0) {
++		return false;
++	}
++	static const auto threshold = static_cast<uint64_t>(PerfCapture::Option("SLOW_FAULT_US", 500.0) * 1000.0);
++	return handler_ns >= threshold;
++}
++
++void NoteSlowFault(const SlowFault& fault) noexcept {
++	char     code[160];
++	char     caller[3][160] {};
++	uint64_t callers[3] {};
++	CodeName(fault.code, code, sizeof(code));
++	Callers(fault.stack, callers);
++	for (int i = 0; i < 3; i++) {
++		if (callers[i] != 0) {
++			CodeName(callers[i], caller[i], sizeof(caller[i]));
++		}
++	}
++	try {
++		std::lock_guard lock(g_mutex);
++		const auto      epoch = PerfCapture::Active();
++		if (epoch == 0) {
++			return;
++		}
++		SyncFaultFile(epoch);
++		if (g_fault_file == nullptr) {
++			return;
++		}
++		const auto  origin   = PerfCapture::OriginNs();
++		uint64_t    begin    = 0;
++		bool        overlaps = false;
++		const auto* mark     = epoch == g_last_epoch ? Find(g_last, fault.address, 1, begin, overlaps) : nullptr;
++		// The system's thread number, as in thread-samples.csv (game threads have no name here).
++		uint32_t tid = 0;
++#if defined(_WIN32)
++		tid = static_cast<uint32_t>(GetCurrentThreadId());
++#endif
++		std::fprintf(g_fault_file, "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%s,%s %u,0x%" PRIx64 ",%s,%s,%s,%s,%s,",
++		             fault.start_ns > origin ? (fault.start_ns - origin) / 1000u : 0, fault.handler_ns / 1000u,
++		             fault.command_ns / 1000u, fault.write ? "w" : "r", fault.thread, tid, fault.address, fault.path, code,
++		             caller[0], caller[1], caller[2]);
++		if (mark != nullptr) {
++			// Age at the fault: negative when the page was marked again while it waited.
++			std::fprintf(g_fault_file, "%s,%d,0x%" PRIx64 ",0x%" PRIx64 ",%.3f,%016" PRIx64 "\n",
++			             SourceName(mark->source), overlaps ? 1 : 0, begin, mark->end,
++			             (static_cast<double>(fault.start_ns) - static_cast<double>(mark->ns)) / 1e6, mark->shader);
++		} else {
++			std::fprintf(g_fault_file, ",,,,,\n");
++		}
++		static uint32_t rows = 0;
++		if (++rows % 64u == 0) {
++			std::fflush(g_fault_file);
++		}
++	} catch (...) {
++	}
++}
++
+ } // namespace Libs::Graphics::GpuTouched
+diff --git a/src/graphics/host_gpu/gpuTouchedPages.h b/src/graphics/host_gpu/gpuTouchedPages.h
+index 353b8ac9..a848d7f1 100644
+--- a/src/graphics/host_gpu/gpuTouchedPages.h
++++ b/src/graphics/host_gpu/gpuTouchedPages.h
+@@ -601,6 +601,27 @@ inline Pages g_pages;
+ void RecordMark(uint64_t begin, uint64_t end, uint8_t source, bool fresh) noexcept;
+ // what: "pairs" (register-indirect pairs), "commands" (command buffer bytes).
+ void NoteLockstepRead(uint64_t address, uint64_t size, const char* what) noexcept;
++// The compute shader whose bindings the calling thread resolves: the marks it records name it
++// (a draw's marks name the compute shader before it).
++void SetMarkShader(uint64_t hash) noexcept;
++
++// Performance capture: a page fault whose handling took at least KYTY_CAPTURE_SLOW_FAULT_US
++// (default 500), into <capture>/slow-faults.csv: when, who, which address, the game code that
++// touched it and its callers, how it waited, and the latest GPU mark of those bytes.
++struct SlowFault {
++	uint64_t    start_ns   = 0;
++	uint64_t    handler_ns = 0;
++	uint64_t    command_ns = 0;  // of it: the round trip to the command processor
++	uint64_t    address    = 0;
++	uint64_t    code       = 0;  // the faulting instruction
++	uint64_t    stack      = 0;  // the stack pointer at the fault
++	const char* path       = ""; // ReadMemory's way of waiting (empty: another one)
++	const char* thread     = "";
++	bool        write      = false;
++};
++// Longer than the threshold, and a capture runs.
++[[nodiscard]] bool WantsSlowFault(uint64_t handler_ns) noexcept;
++void               NoteSlowFault(const SlowFault& fault) noexcept;
+ 
+ // Coherence::Log::Append: the sources whose transitions can make a range unclean.
+ inline void NoteTransition(uint64_t begin, uint64_t end, bool unclean_source, uint8_t source) noexcept {
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 7b6a2ed1..4bc270d6 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -2557,6 +2557,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 		}
+ 	}
+ 	const auto diag_path = [&diag](const char* path) {
++		FaultCost::CurrentFaultWait().path = path;
+ 		if (diag) {
+ 			diag->SetPath(path);
+ 		}
+@@ -2685,7 +2686,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 
+ 	std::shared_ptr<SideReadback> issued;
+ 	auto                          result    = SideIssueResult::Other;
+-	const auto                    sync_mark = diag ? ReadFaultDiag::NowNs() : 0;
++	const auto                    sync_mark = ReadFaultDiag::NowNs();
+ 	gpu.SendCommandSync([&, this, vaddr, size, is_write] {
+ 		NoteSharedCandidate(vaddr);
+ 		if (!is_write || g_readback_eager_writes.On()) {
+@@ -2717,15 +2718,17 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 			m_write_fault_store = {};
+ 		}
+ 	});
++	const auto sync_ns                       = ReadFaultDiag::NowNs() - sync_mark;
++	FaultCost::CurrentFaultWait().command_ns = sync_ns;
+ 	if (diag) {
+-		diag->Fault().sendsync_ns = ReadFaultDiag::NowNs() - sync_mark;
+-		switch (result) {
+-			case SideIssueResult::Issued: diag_path("side-issued"); break;
+-			case SideIssueResult::Pending: diag_path("pending-after-issue"); break;
+-			case SideIssueResult::CurrentWriter: diag_path("drain-current-writer"); break;
+-			case SideIssueResult::Unbounded: diag_path("drain-unbounded"); break;
+-			case SideIssueResult::Other: diag_path("drain-other"); break;
+-		}
++		diag->Fault().sendsync_ns = sync_ns;
++	}
++	switch (result) {
++		case SideIssueResult::Issued: diag_path("side-issued"); break;
++		case SideIssueResult::Pending: diag_path("pending-after-issue"); break;
++		case SideIssueResult::CurrentWriter: diag_path("drain-current-writer"); break;
++		case SideIssueResult::Unbounded: diag_path("drain-unbounded"); break;
++		case SideIssueResult::Other: diag_path("drain-other"); break;
+ 	}
+ 	switch (result) {
+ 		case SideIssueResult::Issued: {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 3a69182b..0cc1e63b 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -1812,8 +1812,17 @@ bool RenderExecutor::PrepareImageSet(const ShaderRecompiler::IR::CompiledShaderI
+ 	}
+ 	if (entry.registry_epoch != registry_epoch) {
+ 		// Images were registered since. Their pages' versions moved with them: a member's lookup can
+-		// answer differently only when its own first page's did.
+-		if (!ImageSets::PageChecks() || !ImageSetPagesHold(entry)) {
++		// answer differently only when its own first page's did, and then it is made again.
++		if (ImageSets::TestPageBump() && m_image_sets_pages_frame != frame && entry.members.size() >= 8) [[unlikely]] {
++			m_image_sets_pages_frame = frame;
++			std::scoped_lock lock {texture_cache.m_lock};
++			for (const auto& member: entry.members) {
++				if (!member.null && texture_cache.m_page_versions) {
++					++texture_cache.m_page_versions[member.page];
++				}
++			}
++		}
++		if (!ImageSets::PageChecks() || !ImageSetPagesHold(entry, prepared.images)) {
+ 			return slow(totals.slow_registry);
+ 		}
+ 		entry.registry_epoch = registry_epoch; // read before the check: a later one is seen next time
+@@ -1916,14 +1925,29 @@ bool RenderExecutor::PrepareImageSetWorker(const ShaderRecompiler::IR::CompiledS
+ 	return true;
+ }
+ 
+-// Whether no member's first page changed its owner list since the set was proven
+-// (TextureCache::PageVersion, the condition TextureBindingMemo puts on its entries).
+-bool RenderExecutor::ImageSetPagesHold(const ImageSets::Entry& entry) {
++// Whether every member's first-page lookup still answers as when the set was proven: its page's owner
++// list did not change (TextureCache::PageVersion, the condition TextureBindingMemo puts on its
++// entries), or the lookup made again for the new list finds the same image (RevalidateBinding).
++bool RenderExecutor::ImageSetPagesHold(ImageSets::Entry& entry, std::span<const TextureBinding> bindings) {
+ 	auto&            texture_cache = m_context.GetTextureCache();
++	auto&            totals        = m_image_sets->GetTotals();
+ 	std::scoped_lock lock {texture_cache.m_lock};
+-	return std::ranges::all_of(entry.members, [&](const ImageSets::Member& member) {
+-		return member.null || texture_cache.PageVersion(member.page) == member.page_version;
+-	});
++	for (size_t i = 0; i < entry.members.size(); i++) {
++		auto& member = entry.members[i];
++		if (member.null) {
++			continue;
++		}
++		const auto version = texture_cache.PageVersion(member.page);
++		if (version == member.page_version) {
++			continue;
++		}
++		if (!ImageSets::MemberChecks() || !m_texture_memo.RevalidateBinding(texture_cache, bindings[i])) {
++			return false;
++		}
++		member.page_version = version;
++		totals.member_checks++;
++	}
++	return true;
+ }
+ 
+ bool RenderExecutor::ImageSetMembersHold(ImageSets::Entry& entry, bool touch) {
+@@ -2161,14 +2185,15 @@ void RenderExecutor::ReportImageSets() {
+ 	std::printf("ImageSets 10s: %" PRIu64 " stage preparations (%" PRIu64 " held, %" PRIu64
+ 	            " taken), %" PRIu64 " current (transitions skipped %" PRIu64 ", ran %" PRIu64
+ 	            "); slow: new %" PRIu64 " unresolved %" PRIu64 " changed %" PRIu64 " registry %" PRIu64
+-	            " (held %" PRIu64 ") held-elsewhere %" PRIu64 " no-slot %" PRIu64 "; touches %" PRIu64 ", rechecks %" PRIu64
++	            " (held %" PRIu64 ", members looked up %" PRIu64 ", entries gone since the start %" PRIu64 ") held-elsewhere %" PRIu64 " no-slot %" PRIu64 "; touches %" PRIu64 ", rechecks %" PRIu64
+ 	            " (changed %" PRIu64 "); proofs %" PRIu64 ", refused: storage %" PRIu64
+ 	            " memo %" PRIu64 " dcc %" PRIu64 " state %" PRIu64 " registry %" PRIu64 " empty %" PRIu64
+ 	            "; %u entries, %" PRIu64 " evictions; verify %" PRIu64 " checks, %" PRIu64
+ 	            " MISMATCH; run marks copied %" PRIu64 " taken %" PRIu64 " (verify %" PRIu64
+ 	            " checks, %" PRIu64 " MISMATCH)\n",
+ 	            t.prepares, t.current, t.taken, t.fast, t.skipped_transits, t.transits, t.slow_new,
+-	            t.slow_unresolved, t.slow_changed, t.slow_registry, t.registry_held, t.slow_held, t.slow_full, t.touches,
++	            t.slow_unresolved, t.slow_changed, t.slow_registry, t.registry_held, t.member_checks,
++	            m_texture_memo.GetTotals().bindings_lost, t.slow_held, t.slow_full, t.touches,
+ 	            t.rechecks, t.late_changed, t.proofs, t.refused[0], t.refused[1], t.refused[2],
+ 	            t.refused[3], t.refused[4], t.refused[5], m_image_sets->Used(), t.evictions,
+ 	            t.verify_checks, t.verify_mismatches, t.run_copies, t.run_takes, t.run_checks,
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+index dadbe9f2..cd7b831e 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -35,6 +35,9 @@ struct TextureBinding {
+ 	// TextureBindingMemo entry (slot, unique tag) whose description `desc` equals; tag 0: none.
+ 	uint64_t                   memo_tag  = 0;
+ 	uint32_t                   memo_slot = 0;
++	// FindImage's exact_format for `desc` (with memo_tag != 0; it outlives the entry, whose slot
++	// another texture may take: TextureBindingMemo::RevalidateBinding).
++	bool                       memo_exact_format = false;
+ };
+ 
+ struct PreparedBindings {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp b/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp
+index 37a9103c..e79637c5 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp
+@@ -34,10 +34,26 @@ bool PageChecks() {
+ 	return enabled;
+ }
+ 
++bool MemberChecks() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_IMAGE_SET_PAGES");
++		return value == nullptr || std::strcmp(value, "pages") != 0;
++	}();
++	return enabled;
++}
++
+ bool TestRegistryBump() {
+ 	static const bool enabled = [] {
+ 		const auto* value = std::getenv("KYTY_TEST_IMAGE_REGISTRY_BUMP");
+-		return value != nullptr && std::strcmp(value, "1") == 0;
++		return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "2") == 0);
++	}();
++	return enabled;
++}
++
++bool TestPageBump() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_TEST_IMAGE_REGISTRY_BUMP");
++		return value != nullptr && std::strcmp(value, "2") == 0;
+ 	}();
+ 	return enabled;
+ }
+diff --git a/src/graphics/host_gpu/renderer/pipeline/imageSet.h b/src/graphics/host_gpu/renderer/pipeline/imageSet.h
+index e3a18f74..de8c79bb 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/imageSet.h
++++ b/src/graphics/host_gpu/renderer/pipeline/imageSet.h
+@@ -42,10 +42,12 @@
+ // changes of images held by thousands of sets).
+ //  - A new image registration anywhere (g_image_registry_epoch) can change what a member's
+ //    first-page lookup finds. The registration advances the version of every page it covers
+-//    (TextureCache::PageVersion), so after one the set compares its members' first pages and is
+-//    resolved again only when one of them changed (KYTY_IMAGE_SET_PAGES=0: after every one, which
+-//    at a camera cut or after a pitch, where images come and go in every frame, resolved ~10,000
+-//    textures a frame again).
++//    (TextureCache::PageVersion), so after one the set compares its members' first pages. For a
++//    member whose page changed, only that member's lookup is made again
++//    (TextureBindingMemo::RevalidateBinding, whose answer all sets with this texture share), and the
++//    set is resolved again when it finds another image. KYTY_IMAGE_SET_PAGES=0: after every
++//    registration, which at a camera cut or after a pitch, where images come and go in every frame,
++//    resolved ~10,000 textures a frame again; =pages: when any member's page changed.
+ //  - FindImage's LRU/frame touches and last-use tick: done by the same loop, once per texture-cache
+ //    frame / GC tick and submission tick, as every memo hit does them per draw.
+ //  - Buffer discovery runs between the preparation and the views (FindBuffers): when any image
+@@ -75,9 +77,12 @@ enum class Mode : uint8_t { Off, On, Verify };
+ 
+ // KYTY_IMAGE_SET_PAGES (startup; default on, 0 off): see "A new image registration" above.
+ [[nodiscard]] bool PageChecks();
++[[nodiscard]] bool MemberChecks();
+ // KYTY_TEST_IMAGE_REGISTRY_BUMP=1 (startup; test only): every frame counts as one that registered an
+-// image, so a replay costs what a frame with new images does.
++// image, so a replay costs what a frame with new images does. =2: on the pages of the textures of the
++// frame's first set with at least 8.
+ [[nodiscard]] bool TestRegistryBump();
++[[nodiscard]] bool TestPageBump();
+ 
+ inline constexpr uint32_t kCapacity = 8192; // entries (power of two)
+ inline constexpr uint32_t kProbe    = 8;    // linear probe window
+@@ -167,7 +172,8 @@ struct Totals {
+ 	uint64_t slow_unresolved = 0;
+ 	uint64_t slow_changed = 0;  // a member changed structurally
+ 	uint64_t slow_registry = 0; // images were registered (on a member's page, with PageChecks)
+-	uint64_t registry_held = 0; // ... on none of its members' pages
++	uint64_t registry_held = 0; // ... and every member's lookup still answers the same
++	uint64_t member_checks = 0; // members whose page changed and whose lookup was made again
+ 	uint64_t slow_held = 0;     // held by another stage
+ 	uint64_t slow_full = 0;     // no free entry in the probe window
+ 	uint64_t rechecks = 0;      // members checked again after buffer discovery
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
+index 8abf255f..6e26c74a 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
+@@ -280,6 +280,7 @@ void TextureBindingMemo::ApplyHit(Entry& entry, uint32_t slot, TextureBinding& b
+ 		binding.desc      = entry.desc;
+ 		binding.memo_tag  = entry.tag;
+ 		binding.memo_slot = slot;
++		binding.memo_exact_format = entry.exact_format;
+ 	}
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::TextureBindingMemoHits);
+ 	m_totals.hits++;
+@@ -493,12 +494,48 @@ void TextureBindingMemo::Record(TextureCache& cache, const Key& key, uint64_t ha
+ 	entry.dcc_noop        = dcc_desc ? *dcc : TextureCache::MetadataNoop {};
+ 	binding.memo_tag      = entry.tag;
+ 	binding.memo_slot     = slot;
++	binding.memo_exact_format = exact_format;
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::TextureBindingMemoFills);
+ 	if (dcc_desc) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::CpCommitTexDccRecords);
+ 	}
+ }
+ 
++bool TextureBindingMemo::RevalidateBinding(const TextureCache& cache, const TextureBinding& binding) {
++	if (!m_entries || binding.memo_tag == 0 || !RevalidateEnabled()) {
++		return false;
++	}
++	const auto* image = cache.m_slot_images.try_get(binding.image_id);
++	if (image == nullptr || !image->registered) {
++		return false;
++	}
++	auto& entry = m_entries[SlotIndex(binding.memo_slot)];
++	if (entry.tag != binding.memo_tag || entry.image != binding.image_id) {
++		// Another texture took the entry's slot: the same lookup from the binding's own description.
++		m_totals.bindings_lost++;
++		TextureCache::ImagePageTable::PageRange pages {};
++		return binding.desc.info.metadata.kind != ImageMetadataKind::Dcc &&
++		       TextureCache::ImagePageTable::TryGetPageRange(image->info.data.address, image->info.data.size,
++		                                                     pages) &&
++		       cache.FindImageWithSameBacking(binding.desc.info, binding.memo_exact_format) == binding.image_id &&
++		       (image->alias_owner || image->info.HasStencil() ||
++		        !HasPartner(cache, pages.first, binding.image_id, *image));
++	}
++	if (entry.null_image || entry.dcc) {
++		return false;
++	}
++	if (const auto version = cache.PageVersion(entry.page); entry.page_version != version) {
++		if (cache.FindImageWithSameBacking(entry.desc.info, entry.exact_format) != entry.image) {
++			return false;
++		}
++		entry.has_partner  = HasPartner(cache, entry.page, entry.image, *image);
++		entry.page_version = version;
++		m_totals.revalidated++;
++	}
++	// As HitImage: what a full resolution, which would prove the set again, accepts.
++	return !entry.has_partner || image->alias_owner || image->info.HasStencil();
++}
++
+ const TextureBindingMemo::Entry* TextureBindingMemo::ViewEntry(const TextureBinding& binding) const {
+ 	if (!m_entries || binding.memo_tag == 0 ||
+ 	    binding.desc.type != TextureCache::BindingType::Texture) {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.h b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.h
+index 836a1ad2..16d31574 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.h
++++ b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.h
+@@ -167,6 +167,11 @@ public:
+ 	// `apply` each hit's touch and view, in binding order.
+ 	[[nodiscard]] bool TryRepeatViews(TextureCache& cache, std::span<TextureBinding> bindings,
+ 	                                  bool apply);
++	// KYTY_IMAGE_SETS, a binding of a proven set whose first page changed its owner list: whether
++	// TryResolve would hit with the binding's image again, as far as the owner list decides it (its
++	// revalidation, whose answer stays in the entry for the other sets with this texture; from the
++	// binding's own description when another texture took the entry). Caller holds cache.m_lock.
++	[[nodiscard]] bool RevalidateBinding(const TextureCache& cache, const TextureBinding& binding);
+ 	// The view recorded for the entry describing `binding` (verify mode, after TryRepeatViews).
+ 	[[nodiscard]] vk::ImageView EntryView(const TextureBinding& binding) const;
+ 
+@@ -185,6 +190,7 @@ public:
+ 		uint64_t hits        = 0;
+ 		uint64_t stale       = 0;
+ 		uint64_t revalidated = 0;
++		uint64_t bindings_lost = 0; // RevalidateBinding: the entry describes another texture now
+ 	};
+ 	[[nodiscard]] const Totals& GetTotals() const noexcept { return m_totals; }
+ 
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index ffb96b5b..64ef72c4 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1495,6 +1495,7 @@ private:
+ 	uint64_t                          m_image_sets_report_ns = 0;
+ 	uint32_t                          m_image_sets_report_calls = 0;
+ 	uint64_t                          m_image_sets_bump_frame = 0; // ImageSets::TestRegistryBump
++	uint64_t                          m_image_sets_pages_frame = 0; // ImageSets::TestPageBump
+ 	// KYTY_TABLE_IMAGES (docs/table-mode.md, stage 3): CommitBindings' part for a stage whose images
+ 	// and samplers are its own descriptor set (BindingLayout::image_table), after its transitions
+ 	// and FinishImageSet: the set to bind (the image set entry's persistent one when it still holds,
+@@ -1526,8 +1527,9 @@ private:
+ 	// Checks the set's member serials on the dense records (touches the members on a new frame or
+ 	// tick when `touch`). Returns false when a member changed structurally.
+ 	[[nodiscard]] bool ImageSetMembersHold(ImageSets::Entry& entry, bool touch);
+-	// After image registrations: whether none was on the first page of a member.
+-	[[nodiscard]] bool ImageSetPagesHold(const ImageSets::Entry& entry);
++	// After image registrations: whether every member's lookup would answer as at the set's proof
++	// (`bindings`: the set's).
++	[[nodiscard]] bool ImageSetPagesHold(ImageSets::Entry& entry, std::span<const TextureBinding> bindings);
+ 	// Records the metadata clears a dispatch's buffer writes establish; whether it recorded one
+ 	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
+ 	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 4faa2c09..d68a2d67 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -1067,6 +1067,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	} else if (!m_batch.jobs.empty()) {
+ 		FlushDispatchBatchLocked(buffer);
+ 	}
++	GpuTouched::SetMarkShader(program.shader_hash);
+ 	if (FaultCost::WriteWatchEnabled()) {
+ 		FaultCost::WriteWatchSetShader(program.shader_hash);
+ 	}
+@@ -1556,8 +1557,11 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	}
+ 	auto& pipeline = *pipeline_or_null;
+ 	auto& bindings = m_compute_bindings;
+-	if (FaultCost::WriteWatchEnabled() && input_info.stage.program != nullptr) {
+-		FaultCost::WriteWatchSetShader(input_info.stage.program->shader_hash);
++	if (input_info.stage.program != nullptr) {
++		GpuTouched::SetMarkShader(input_info.stage.program->shader_hash);
++		if (FaultCost::WriteWatchEnabled()) {
++			FaultCost::WriteWatchSetShader(input_info.stage.program->shader_hash);
++		}
+ 	}
+ 	CpGaps::Phase(CpGaps::Cat::DispatchBind);
+ 	PrepareBindings(input_info.stage, bindings, stage_plan);
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index 62a9def4..eca17a68 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -8,6 +8,7 @@
+ #include "graphics/guest_gpu/graphicsRun.h"
+ #include "graphics/host_gpu/cleanVerdictCache.h"
+ #include "graphics/host_gpu/faultCost.h"
++#include "graphics/host_gpu/gpuTouchedPages.h"
+ #include "graphics/host_gpu/memoryStats.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/syncEpoch.h"
+@@ -257,6 +258,13 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
+ 	const auto handler_ns  = FaultCost::NowNs() - start;
+ 	const bool found_dirty = access == PageFaultAccess::Write && MemoryTracker::TakeFaultFoundDirty();
+ 	FaultCost::NoteFault(handler_ns);
++	if (GpuTouched::WantsSlowFault(handler_ns)) {
++		char        thread[24] {};
++		const auto& wait = FaultCost::CurrentFaultWait();
++		(void)FaultCost::DescribeThread(thread, sizeof(thread));
++		GpuTouched::NoteSlowFault({start, handler_ns, wait.command_ns, fault_vaddr, FaultCost::FaultInstruction(),
++		                           wait.stack, wait.path, thread, access == PageFaultAccess::Write});
++	}
+ 	if (FaultCost::WriteWatchEnabled()) {
+ 		FaultCost::WriteWatchFault(fault_vaddr, access == PageFaultAccess::Write, handler_ns,
+ 		                           FaultCost::FaultInstruction());
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 9e38df7f..1449facd 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -576,9 +576,9 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
+ 		case CoreAccess::Execute: access = GpuAccess::Execute; break;
+ 		default: return false;
+ 	}
+-	if (Libs::Graphics::FaultCost::MapEnabled() || Libs::Graphics::FaultCost::WriteWatchEnabled()) {
+-		Libs::Graphics::FaultCost::SetFaultInstruction(info.exception_address);
+-	}
++	// The fault map, the write watch and the capture's slow-faults.csv name the faulting code.
++	Libs::Graphics::FaultCost::SetFaultInstruction(info.exception_address);
++	Libs::Graphics::FaultCost::CurrentFaultWait() = {info.rsp};
+ 	// ASTROHYBRID_GUEST_LOAD_FAULTS=1 (default off): a read fault taken by the game's own code (an
+ 	// instruction inside the AstroBot executable image) publishes its native context, as
+ 	// kyty_emulator's handler does for guest code (runtimeLinker.cpp), so KYTY_READ_FAULT_PUBLISHED
