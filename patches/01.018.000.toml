@@ -345,3 +345,51 @@ va          = 0x17ed305
 expected    = "e96dffffff"
 value       = "e9a6000000"
 description = "walk-up lighting: quick switch end through the props check"
+
+# ---- Freed heap blocks are announced to the renderer ----
+#
+# The game draws crowds and props from short-lived "instance batches": a block of its heap is allocated (0x784ed0 ->
+# heap allocate 0x72bef0), filled by a compute shader or by CPU jobs, drawn, and freed (0x782c30 -> heap free
+# 0x72c4e0). The PS5's CPU and GPU share memory, so a new batch writes over an old one at once. In the port the old
+# batch's bytes are in the PC's graphics memory: the first CPU write of the new batch waited 1-7 ms for a copy of
+# bytes nobody reads again (5 ms of every 24-60 ms frame in a match, work/scratch notes in docs/port-notes.md,
+# Kyty 0058). The free says exactly when and where contents end, so it now tells the system with the PS5's own call
+# for it, madvise(address, size, MADV_FREE): "the contents are no longer needed".
+#
+# Site 1. The heap's free calls the allocator's virtual free here, with the block in rsi, while it holds the heap's
+# lock (taken at 0x72c50b, released at the end by 0x72c1d0), so no other thread can get the block before the stub is
+# done. The allocator returns the block's size in rax: for the GPU heaps (0x736610, headers kept outside the memory)
+# exactly the bytes from the pointer on, for the others (0x73ace0) the block without its header; 0 when it refused
+# the pointer. The code after the call keeps only rax, r13, r15 and rbx, all as before.
+#   0x72c86c  call qword [r12+8]   ->   call 0x24304d0
+[[patch]]
+name        = "heap_free_advise_call"
+target      = "eboot.elf"
+va          = 0x72c86c
+expected    = "41ff542408"
+value       = "e85f3cd001"
+description = "heap free: the freed block goes through the madvise stub"
+
+# Site 2. The stub replaces a library wrapper that nothing calls or points to (0x24304d0, 56 bytes, the C++ wrapper of
+# sceKernelAprResolveFilepathsWithPrefixToIdsAndFileSizesForEach; the game's own APR reads use 0x24303a0). It frees the
+# block as before, passes (block, returned size, 5 = MADV_FREE) to madvise and returns the allocator's result. The
+# stack is 16-byte aligned at both calls.
+#   push rbp ; mov rbp, rsp ; push rsi ; push rsi ; call qword [r12+8] ; pop rdi ; mov [rbp-8], rax ; mov rsi, rax ;
+#   mov edx, 5 ; push rdx ; call 0x2671e80 (import) ; pop rdx ; pop rax ; pop rbp ; ret
+[[patch]]
+name        = "heap_free_advise_stub"
+target      = "eboot.elf"
+va          = 0x24304d0
+expected    = "4885ff0f94c04d85c0410f94c24108c2b80e0002807520554889e5e89019240085c0"
+value       = "554889e5565641ff5424085f488945f84889c6ba0500000052e8921924005a585dc3"
+description = "heap free: stub, free the block and madvise(block, size, MADV_FREE)"
+
+# Site 3. That wrapper held the only call of its libkernel import, so the import's name becomes madvise's
+# (C+Khtbbx2g8 -> Jahsnh4KKkg, both libkernel).
+[[patch]]
+name        = "heap_free_advise_import"
+target      = "eboot.elf"
+va          = 0x3c79191
+expected    = "432b4b6874626278326738"
+value       = "4a6168736e68344b4b6b67"
+description = "heap free: the unused import becomes madvise"

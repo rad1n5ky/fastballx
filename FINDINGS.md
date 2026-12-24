@@ -36,20 +36,24 @@ Proposed fix: find which condition of `TextureBindingMemo::Record` refuses them,
 under which it can be kept.
 Expected gain: up to ~0.6 ms of command thread a frame in the wide shot, 0.1-0.2 ms in play.
 
-### Game threads that wait for the GPU: check in a match what is left
-Status: Open
-Found: 2026-12-24, `cp-frames.csv` of the live captures of 2026-12-22 (`fault_handler_us`, summed over all threads)
-Issue: slow scenes had 12-59 ms a frame of page faults that wait for the GPU, with the CP idle 10-17 ms (one batter
-cap-20261222-121137: one 11.7 ms wait a frame, a write). Kyty 0051 serves plain stores without the wait. Reads still wait
-(cap-20261222-012813: 4-11 read faults a frame, up to 90 ms over all threads in its slow windows), and so do copies by
-the C library.
-Proposed fix: after a match with 0051, read "Kyty write-fault unowned" and `fault_handler_us` in an F12 capture. If reads
-are what is left, `KYTY_READ_FAULT_UNOWNED=1` with `ASTROHYBRID_GUEST_LOAD_FAULTS=1` serves reads of bytes the GPU does
-not own; reads of bytes it does own need their writer to run earlier.
-Update 2026-12-24 (`profiles/run-20261224-093922`, a match with 0051-0056): this is the largest part of the slow gameplay
-frames. Frames of 24-60 ms have 25.7 ms of it over all threads (2.2 in the others) and the CP idle 6.4 ms more. Next: a
-profiled match with Kyty 0057, whose `slow-faults.csv` (section 8 of `report.txt`) names the game code and the memory.
-Expected gain: steadier frames in scenes where the game waits; not a lower GPU time.
+### Game threads that wait for the GPU: what is left after freed memory
+Status: Open (the largest cause, memory the game had freed, is fixed by Kyty 0058 and a game patch; port notes)
+Found: 2026-12-24, `slow-faults.csv` of `profiles/run-20261224-120650` (a match with 0058): 11,911 waits, 41 s over all
+threads; before 0058 38,623 and 99 s
+Issue and proposed fix, by cause:
+1. **Eager copies of freed pages** (4,126 waits, 10.4 s). `KYTY_READBACK_EAGER_WRITES` copies pages back early that jobs
+   often write to; a job that touches one while the copy runs waits for it. Now that freed memory is known, forget a
+   page's eager state when all of its GPU bytes were freed.
+2. **Batches that share a 4 KiB page with a live neighbour** (1,568 waits, 5.3 s). Freeing one batch leaves the page's
+   other GPU bytes. The game asks for the batches' memory at rva 0x21e5a00 (three buffers through 0x792550): a game patch
+   that asks for page alignment removes the sharing. First find which argument is the alignment and what it costs in memory.
+3. **The main thread in a GPU-bound scene** (60-115 s of that run, ~45 fps): 15-20 ms at a time on memory at
+   `0x20b0.../0x20ce...`. Cause not read yet.
+4. **The light average read after each pitch** (~4.6 ms each, rva 0x17b76c4) and the half-float arrays (rva 0x186b695,
+   written by `cs:747e321321f41ae8` and `cs:89bdd959103d4835`): the CPU really reads what the GPU wrote, so either the
+   writer runs earlier or a game patch lets the reader use the last finished result.
+Expected gain: steadier frames in scenes where the game waits (1 and 2: up to 16 s of thread waits in 421 s); not a lower
+GPU time.
 
 ### One cloth hold in eight ends early
 Status: Open

@@ -1,0 +1,680 @@
+diff --git a/src/graphics/host_gpu/faultCost.h b/src/graphics/host_gpu/faultCost.h
+index f77fedb1..1d95498d 100644
+--- a/src/graphics/host_gpu/faultCost.h
++++ b/src/graphics/host_gpu/faultCost.h
+@@ -183,6 +183,8 @@ struct FaultWait {
+ 	uint64_t    stack      = 0; // the stack pointer at the fault
+ 	uint64_t    command_ns = 0; // the round trip to the command processor
+ 	const char* path       = "";
++	int32_t     page_bytes = -1; // bytes of the page the GPU owned (-1: not looked at)
++	bool        byte_owned = false; // the faulting byte was one of them
+ };
+ [[nodiscard]] FaultWait& CurrentFaultWait() noexcept;
+ // The calling thread resolves a host exception in the exception handler: the faulting instruction
+diff --git a/src/graphics/host_gpu/gpuTouchedPages.cpp b/src/graphics/host_gpu/gpuTouchedPages.cpp
+index 5553ffcb..4c3475fd 100644
+--- a/src/graphics/host_gpu/gpuTouchedPages.cpp
++++ b/src/graphics/host_gpu/gpuTouchedPages.cpp
+@@ -125,7 +125,8 @@ void SyncFaultFile(uint32_t epoch) {
+ 		g_fault_file = std::fopen((dir + "slow-faults.csv").c_str(), "w");
+ 		if (g_fault_file != nullptr) {
+ 			std::fprintf(g_fault_file, "t_us,us,command_us,rw,thread,address,path,code,caller1,caller2,caller3,"
+-			             "mark_source,mark_overlaps,mark_begin,mark_end,mark_age_ms,mark_shader\n");
++			             "mark_source,mark_overlaps,mark_begin,mark_end,mark_age_ms,mark_shader,"
++			             "page_gpu_bytes,byte_gpu\n");
+ 		}
+ 	}
+ }
+@@ -320,11 +321,16 @@ void NoteSlowFault(const SlowFault& fault) noexcept {
+ 		             caller[0], caller[1], caller[2]);
+ 		if (mark != nullptr) {
+ 			// Age at the fault: negative when the page was marked again while it waited.
+-			std::fprintf(g_fault_file, "%s,%d,0x%" PRIx64 ",0x%" PRIx64 ",%.3f,%016" PRIx64 "\n",
++			std::fprintf(g_fault_file, "%s,%d,0x%" PRIx64 ",0x%" PRIx64 ",%.3f,%016" PRIx64,
+ 			             SourceName(mark->source), overlaps ? 1 : 0, begin, mark->end,
+ 			             (static_cast<double>(fault.start_ns) - static_cast<double>(mark->ns)) / 1e6, mark->shader);
+ 		} else {
+-			std::fprintf(g_fault_file, ",,,,,\n");
++			std::fprintf(g_fault_file, ",,,,,");
++		}
++		if (fault.page_bytes >= 0) {
++			std::fprintf(g_fault_file, ",%d,%d\n", fault.page_bytes, fault.byte_owned ? 1 : 0);
++		} else {
++			std::fprintf(g_fault_file, ",,\n");
+ 		}
+ 		static uint32_t rows = 0;
+ 		if (++rows % 64u == 0) {
+diff --git a/src/graphics/host_gpu/gpuTouchedPages.h b/src/graphics/host_gpu/gpuTouchedPages.h
+index a848d7f1..22132254 100644
+--- a/src/graphics/host_gpu/gpuTouchedPages.h
++++ b/src/graphics/host_gpu/gpuTouchedPages.h
+@@ -618,6 +618,8 @@ struct SlowFault {
+ 	const char* path       = ""; // ReadMemory's way of waiting (empty: another one)
+ 	const char* thread     = "";
+ 	bool        write      = false;
++	int32_t     page_bytes = -1; // FaultCost::FaultWait
++	bool        byte_owned = false;
+ };
+ // Longer than the threshold, and a capture runs.
+ [[nodiscard]] bool WantsSlowFault(uint64_t handler_ns) noexcept;
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 4bc270d6..e32d5e53 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -513,6 +513,52 @@ void ReportWriteFaultUnowned() {
+ 	std::fflush(stdout);
+ }
+ 
++// KYTY_DISCARD (BufferCache::DiscardMemory, bufferCache.h). One "Kyty discard" line every 10 s while
++// the game discards memory. =2: nothing is dropped; a CPU or command-processor read of GPU-written
++// bytes the game had discarded, and nobody has written since, is counted and named instead.
++Live::Switch g_discard("KYTY_DISCARD", [](const char* value) -> int64_t {
++	return value == nullptr ? 1 : static_cast<int64_t>(std::strtol(value, nullptr, 10));
++});
++struct DiscardState {
++	std::atomic<uint64_t> calls {0};     // ranges the game discarded
++	std::atomic<uint64_t> owned {0};     // of which: the GPU owned one of their pages
++	std::atomic<uint64_t> ranges {0};    // of which: with GPU-written bytes
++	std::atomic<uint64_t> bytes {0};     // GPU-written bytes dropped (=2: that would be)
++	std::atomic<uint64_t> cp_ns {0};     // the command processor's time for them
++	std::atomic<uint64_t> faults {0};    // accesses that waited for no GPU work because of it
++	std::atomic<uint64_t> released {0};  // pages released
++	std::atomic<uint64_t> bad_reads {0}; // =2: reads of discarded bytes
++	uint32_t              logged    = 0;
++	std::atomic<uint64_t> report_ns {0};
++};
++DiscardState& Discards() {
++	static DiscardState state;
++	return state;
++}
++
++void ReportDiscards() {
++	auto&      state = Discards();
++	const auto now   = ReadFaultDiag::NowNs();
++	auto       last  = state.report_ns.load(std::memory_order_relaxed);
++	if (last == 0) {
++		state.report_ns.compare_exchange_strong(last, now);
++		return;
++	}
++	if (now - last < 10'000'000'000ull || !state.report_ns.compare_exchange_strong(last, now)) {
++		return;
++	}
++	const auto seconds = static_cast<double>(now - last) / 1e9;
++	std::printf("Kyty discard%s %.0fs: %" PRIu64 " ranges freed, %" PRIu64 " on GPU-owned pages, %" PRIu64
++	            " with GPU-written bytes (%.1f MiB dropped, %.2f ms of the command processor); %" PRIu64
++	            " accesses without a wait, %" PRIu64 " pages released; reads of discarded bytes %" PRIu64 "\n",
++	            g_discard.Get() == 2 ? " (checks only)" : "", seconds, state.calls.exchange(0),
++	            state.owned.exchange(0), state.ranges.exchange(0),
++	            static_cast<double>(state.bytes.exchange(0)) / (1u << 20u),
++	            static_cast<double>(state.cp_ns.exchange(0)) / 1e6, state.faults.exchange(0),
++	            state.released.exchange(0), state.bad_reads.load());
++	std::fflush(stdout);
++}
++
+ struct ReadFaultUnownedState {
+ 	std::atomic<uint64_t> served {0};
+ 	std::atomic<uint64_t> served_ns {0};
+@@ -2088,6 +2134,7 @@ BufferCache::~BufferCache() {
+ 	for (const auto& [vaddr, id]: m_buffers) {
+ 		(void)vaddr;
+ 		const auto& buffer = m_slot_buffers[id];
++		ReleaseEmptiedPages(buffer.CpuAddress(), buffer.Size());
+ 		if (m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size())) {
+ 			EXIT("BufferCache: destroyed with GPU-modified buffer\n");
+ 		}
+@@ -2687,7 +2734,24 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 	std::shared_ptr<SideReadback> issued;
+ 	auto                          result    = SideIssueResult::Other;
+ 	const auto                    sync_mark = ReadFaultDiag::NowNs();
++	const auto                    fault_rip = FaultCost::FaultInstruction();
++	auto&                         wait      = FaultCost::CurrentFaultWait();
+ 	gpu.SendCommandSync([&, this, vaddr, size, is_write] {
++		// For slow-faults.csv: whose bytes the page holds.
++		wait.page_bytes = 0;
++		m_gpu_modified_ranges.ForEachInRange(page_begin, page_end - page_begin, [&](uint64_t begin, uint64_t end) {
++			wait.page_bytes += static_cast<int32_t>(end - begin);
++		});
++		wait.byte_owned = m_gpu_modified_ranges.Intersects(vaddr, size);
++		// KYTY_DISCARD: the page may have nothing left that the GPU owns.
++		if (g_discard.Get() == 1 && ReleaseEmptiedForFault(page_begin, page_end - page_begin)) {
++			Discards().faults.fetch_add(1, std::memory_order_relaxed);
++			result = SideIssueResult::Released;
++			return;
++		}
++		if (!is_write && !m_discard_check.Empty()) [[unlikely]] {
++			NoteDiscardedRead(vaddr, size, fault_rip);
++		}
+ 		NoteSharedCandidate(vaddr);
+ 		if (!is_write || g_readback_eager_writes.On()) {
+ 			NoteEagerRead(vaddr, size, false);
+@@ -2729,6 +2793,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 		case SideIssueResult::CurrentWriter: diag_path("drain-current-writer"); break;
+ 		case SideIssueResult::Unbounded: diag_path("drain-unbounded"); break;
+ 		case SideIssueResult::Other: diag_path("drain-other"); break;
++		case SideIssueResult::Released: diag_path("released"); break;
+ 	}
+ 	switch (result) {
+ 		case SideIssueResult::Issued: {
+@@ -2766,6 +2831,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 		case SideIssueResult::Other:
+ 			Profiler::CountFrameEvent(Profiler::FrameEvent::ReadbackSideFallbackOther);
+ 			break;
++		case SideIssueResult::Released: break; // the access runs again
+ 	}
+ 	record(std::nullopt);
+ }
+@@ -2790,6 +2856,19 @@ void BufferCache::ReadMemoryDrain(uint64_t vaddr, uint64_t size, bool is_write,
+ 	}
+ 	auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
+ 
++	// KYTY_DISCARD: pages without any GPU-written byte left are not downloaded, so nothing below
++	// would release them.
++	if (const auto pages = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE),
++	    pages_size       = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - pages;
++	    m_emptied.Intersects(pages, pages_size)) [[unlikely]] {
++		CompleteSideReadbacks(pages, pages_size);
++		if (const auto tick = PendingBackingPublicationTick(pages, pages_size)) {
++			m_scheduler.Wait(*tick);
++			m_scheduler.WaitPriorityOperations(*tick);
++		}
++		ReleaseEmptiedPages(pages, pages_size);
++	}
++
+ 	// Widen nearby CPU reads so they share one GPU drain.
+ 	const uint64_t     WindowSize   = is_write ? WriteFaultWindow() : 512 * 1024;
+ 	const auto         buffer_begin = buffer.CpuAddress();
+@@ -2812,6 +2891,143 @@ void BufferCache::ReadMemoryDrain(uint64_t vaddr, uint64_t size, bool is_write,
+ 	}
+ }
+ 
++bool BufferCache::DiscardEnabled() noexcept {
++	return g_discard.Get() != 0;
++}
++
++void BufferCache::CountDiscardCall(bool gpu_owned) noexcept {
++	// The game frees over 1,000 blocks a frame from many threads: counted 256 at a time.
++	static thread_local uint32_t t_calls = 0;
++	if (gpu_owned) {
++		Discards().owned.fetch_add(1, std::memory_order_relaxed);
++	}
++	if (++t_calls == 256) {
++		t_calls = 0;
++		Discards().calls.fetch_add(256, std::memory_order_relaxed);
++		ReportDiscards(); // also when none of them was the GPU's
++	}
++}
++
++void BufferCache::RunDiscards() {
++	const auto start = ReadFaultDiag::NowNs();
++	m_discards_running.clear();
++	{
++		std::lock_guard lock(m_discard_mutex);
++		m_discards_running.swap(m_discards);
++	}
++	for (const auto& range: m_discards_running) {
++		DiscardRange(range.address, range.size);
++	}
++	Discards().cp_ns.fetch_add(ReadFaultDiag::NowNs() - start, std::memory_order_relaxed);
++	ReportDiscards();
++}
++
++void BufferCache::DiscardRange(uint64_t vaddr, uint64_t size) {
++	SettlePrivate(vaddr, size); // KYTY_DISPATCH_AHEAD
++	if (!m_gpu_modified_ranges.Intersects(vaddr, size)) {
++		return;
++	}
++	auto&      state   = Discards();
++	uint64_t   bytes   = 0;
++	const bool check   = g_discard.Get() == 2;
++	m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) {
++		bytes += end - begin;
++		if (check) {
++			m_discard_check.Add(begin, end - begin);
++			return;
++		}
++		CleanVerdict::Invalidate(begin, end - begin, Coherence::Source::BufferDirtySubtract);
++		NoteGpuRangeRemoval(begin, end - begin);
++		const auto first = Common::AlignDown(begin, TRACKER_PAGE_SIZE);
++		m_emptied.Add(first, Common::AlignUp(end, TRACKER_PAGE_SIZE) - first);
++	});
++	state.ranges.fetch_add(1, std::memory_order_relaxed);
++	state.bytes.fetch_add(bytes, std::memory_order_relaxed);
++	if (!check) {
++		m_gpu_modified_ranges.Subtract(vaddr, size);
++		// A recorded fill of these bytes says what the buffer holds, not what the next owner writes.
++		ForgetKnownFills(vaddr, size);
++	}
++}
++
++void BufferCache::ReleaseEmptiedPages(uint64_t vaddr, uint64_t size) {
++	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
++	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
++	if (!m_emptied.Intersects(begin, end - begin)) {
++		return;
++	}
++	std::vector<GuestRange> listed;
++	m_emptied.ForEachInRange(begin, end - begin, [&](uint64_t first, uint64_t last) {
++		listed.push_back({first, last - first});
++	});
++	const auto publishing = [this](uint64_t address, uint64_t bytes) {
++		return HasPendingBackingPublication(address, bytes) ||
++		       (!m_early_released.empty() && OverlapsUnpublished(address, bytes));
++	};
++	const PageManager::DeferUnprotectScope defer_unprotect;
++	const auto release = [this](uint64_t address, uint64_t bytes) {
++		m_memory_tracker.UnmarkRegionAsGpuModified(address, bytes);
++		m_emptied.Subtract(address, bytes);
++		Discards().released.fetch_add(bytes / TRACKER_PAGE_SIZE, std::memory_order_relaxed);
++	};
++	for (const auto& range: listed) {
++		if (!m_gpu_modified_ranges.Intersects(range.address, range.size) &&
++		    !publishing(range.address, range.size)) {
++			release(range.address, range.size);
++			continue;
++		}
++		uint64_t run = range.address; // start of the pages to release, up to `page`
++		for (auto page = range.address; page < range.End(); page += TRACKER_PAGE_SIZE) {
++			const bool written = m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE);
++			if (!written && !publishing(page, TRACKER_PAGE_SIZE)) {
++				continue;
++			}
++			if (page > run) {
++				release(run, page - run);
++			}
++			run = page + TRACKER_PAGE_SIZE;
++			if (written) {
++				// The GPU's bytes own it as usual (written again, or never all discarded).
++				m_emptied.Subtract(page, TRACKER_PAGE_SIZE);
++			}
++		}
++		if (range.End() > run) {
++			release(run, range.End() - run);
++		}
++	}
++}
++
++bool BufferCache::ReleaseEmptiedForFault(uint64_t vaddr, uint64_t size) {
++	if (!m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
++		return true; // another thread's fault released it since
++	}
++	if (!m_emptied.Intersects(vaddr, size)) {
++		return false;
++	}
++	// The next owner writes the whole block, usually from several threads: one round trip for the
++	// emptied pages around the fault instead of one per page.
++	constexpr uint64_t Around = 1024 * 1024;
++	const auto         begin  = Common::AlignDown(vaddr, Around);
++	ReleaseEmptiedPages(begin, Common::AlignUp(vaddr + size, Around) - begin);
++	return !m_memory_tracker.IsRegionGpuModified(vaddr, size);
++}
++
++void BufferCache::NoteDiscardedRead(uint64_t vaddr, uint64_t size, uint64_t rip) {
++	// KYTY_DISCARD=2, GPU thread.
++	if (!m_discard_check.Intersects(vaddr, size) || !m_gpu_modified_ranges.Intersects(vaddr, size)) {
++		return;
++	}
++	auto& state = Discards();
++	state.bad_reads.fetch_add(1, std::memory_order_relaxed);
++	if (state.logged++ < 64) {
++		std::printf("Kyty discard check: 0x%" PRIx64 " +0x%" PRIx64
++		            " was discarded and is read without having been written, by 0x%" PRIx64
++		            " (exe base 0x%" PRIx64 ")\n",
++		            vaddr, size, rip, FaultCost::ExeBase());
++		std::fflush(stdout);
++	}
++}
++
+ bool BufferCache::TryFalseSharingWrite(uint64_t vaddr, uint64_t size, ReadMemoryTrace& trace) {
+ 	// KYTY_FALSE_SHARING_WRITES (bufferCache.h). The written bytes must be none the GPU owns...
+ 	if (m_gpu_modified_ranges.Intersects(vaddr, size) || OverlapsUnpublished(vaddr, size)) {
+@@ -2936,6 +3152,9 @@ bool BufferCache::TryWriteFaultUnowned(uint64_t fault_vaddr) {
+ 	state.reasons[reason].fetch_add(1, std::memory_order_relaxed);
+ 	if (reason != WriteServed) {
+ 		log_refusal(reason);
++		if (reason == WriteNotGpuPage) {
++			t_write_fault_gpu_page = 0; // released meanwhile: the normal path has no wait to note
++		}
+ 		return false;
+ 	}
+ 	const auto end = ReadFaultDiag::NowNs();
+@@ -2983,6 +3202,11 @@ int BufferCache::WriteFaultUnownedOnCp(uint64_t address, uint32_t size, const ui
+ 	if (!m_memory_tracker.IsRegionGpuModified(page_begin, TRACKER_PAGE_SIZE)) {
+ 		return WriteNotGpuPage;
+ 	}
++	// KYTY_DISCARD: nothing of the GPU's is left there. Released, the page takes all its stores.
++	if (!m_emptied.Empty() && ReleaseEmptiedForFault(page_begin, TRACKER_PAGE_SIZE)) {
++		Discards().faults.fetch_add(1, std::memory_order_relaxed);
++		return WriteNotGpuPage;
++	}
+ 	// A copy of GPU bytes to guest memory already on its way (a backing publication, an early
+ 	// release) would land after this store with older bytes. Side and eager readbacks register the
+ 	// exact bytes they carry as a publication too: one on its way for other bytes of the page is fine.
+@@ -3574,6 +3798,9 @@ void BufferCache::CompleteAllSideReadbacks() {
+ }
+ 
+ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
++	if (!m_discard_check.Empty()) [[unlikely]] { // KYTY_DISCARD=2
++		m_discard_check.Subtract(vaddr, size);
++	}
+ 	if (m_side == nullptr) {
+ 		return;
+ 	}
+@@ -8511,6 +8738,7 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
+ 			continue;
+ 		}
+ 		auto& buffer = m_slot_buffers[id];
++		ReleaseEmptiedPages(buffer.CpuAddress(), buffer.Size()); // KYTY_DISCARD
+ 		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
+ 		                                           buffer.Size(), "idle retirement");
+ 		if (m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size())) {
+@@ -8523,7 +8751,38 @@ void BufferCache::RetireUnusedBuffers(uint64_t frame, uint64_t min_age) {
+ 	}
+ }
+ 
++void BufferCache::TestDiscards() {
++	// KYTY_TEST_DISCARD=<n> (test only, replays): n pieces of GPU-written memory a frame are discarded
++	// as if the game had freed them, though it did not. The picture may be wrong; what is tested is that
++	// emptied pages go through every path (faults, collection, unmap) without a stop.
++	static const auto count = [] {
++		const auto* value = std::getenv("KYTY_TEST_DISCARD");
++		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
++	}();
++	static uint32_t last_frame = 0;
++	static uint32_t random     = 12345;
++	const auto      frame      = m_memory_tracker.Frame();
++	if (count == 0 || frame == last_frame) {
++		return;
++	}
++	last_frame = frame;
++	std::vector<GuestRange> all;
++	m_gpu_modified_ranges.ForEach([&](uint64_t begin, uint64_t end) { all.push_back({begin, end - begin}); });
++	const auto next = [] { return random = random * 1664525u + 1013904223u; };
++	for (uint32_t i = 0; i < count && !all.empty(); i++) {
++		auto range = all[(next() >> 8u) % all.size()];
++		if (range.size > 64) { // a part that starts and ends inside pages
++			const auto skip = (next() >> 8u) % (range.size / 4u);
++			range.address += skip;
++			range.size -= skip + (next() >> 8u) % (range.size / 4u);
++		}
++		DiscardRange(range.address, range.size);
++	}
++	ReportDiscards();
++}
++
+ void BufferCache::RunGarbageCollector() {
++	TestDiscards();
+ 	MaintainShared();
+ 	MaintainHotPages();
+ 	const auto tick = m_gc_tick++;
+@@ -8589,12 +8848,18 @@ void BufferCache::RunGarbageCollector() {
+ 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
+ 		auto& buffer = m_slot_buffers[id];
+ 		EXIT_IF(buffer.is_deleted);
++		ReleaseEmptiedPages(buffer.CpuAddress(), buffer.Size()); // KYTY_DISCARD
+ 		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
+ 		                                           buffer.Size(), "garbage collection");
+ 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
+ 		if (dirty && !aggressive) {
+ 			return false;
+ 		}
++		// Discarded pages an image's copy to guest memory still covers: a later pass takes it.
++		if (dirty && m_emptied.Intersects(buffer.CpuAddress(), buffer.Size()) &&
++		    !m_gpu_modified_ranges.Intersects(buffer.CpuAddress(), buffer.Size())) {
++			return false;
++		}
+ 		if (dirty) {
+ 			EXIT_IF(!DownloadBufferMemory(buffer, buffer.CpuAddress(), buffer.Size()));
+ 			dirty_buffers[dirty_count++] = id;
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index ef4af001..1b46e81b 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -180,6 +180,26 @@ public:
+ 	[[nodiscard]] bool TryWriteFaultUnowned(uint64_t fault_vaddr);
+ 	// What the normal path took for a write fault TryWriteFaultUnowned did not serve. Guest thread.
+ 	void NoteWriteFaultWait(uint64_t fault_vaddr, uint64_t ns);
++	// KYTY_DISCARD (live, default on; =0 off; =2 checks only): the game no longer needs the contents of
++	// [vaddr, vaddr + size) (madvise MADV_FREE: a block of its heap was freed). The GPU's bytes there are
++	// dropped: they are never copied back to guest memory, so the first CPU write of the block's next
++	// owner no longer waits for the GPU and a readback of bytes nobody reads. Exactly these bytes: the
++	// GPU's other bytes on the same pages stay GPU-owned. `send` posts a command to the command
++	// processor; commands run in order and before any submission admitted later, so a GPU write of the
++	// block's next owner is never dropped. The pages keep their protection (no host call here): the
++	// first CPU access releases the emptied pages around it (ReleaseEmptiedPages). Any thread.
++	template <typename Send>
++	void DiscardMemory(uint64_t vaddr, uint64_t size, Send&& send) {
++		std::lock_guard lock(m_discard_mutex);
++		m_discards.push_back({vaddr, size});
++		// One command for everything queued until it runs. Sent under the lock: a thread that finds
++		// the queue not empty relies on a command that is already posted.
++		if (m_discards.size() == 1 && !send([this] { RunDiscards(); })) {
++			m_discards.clear();
++		}
++	}
++	[[nodiscard]] static bool DiscardEnabled() noexcept;
++	static void               CountDiscardCall(bool gpu_owned) noexcept;
+ 	// A replay's write (frameReplay.cpp) within one tracker page. When the GPU owns all of its bytes, it
+ 	// was this renderer's own readback when the frame was recorded, not the game's: guest memory only
+ 	// (with keep_gpu_bytes; without it the recorded values replace the GPU's as if the game wrote them).
+@@ -992,7 +1012,19 @@ private:
+ 		CurrentWriter,
+ 		Unbounded,
+ 		Other,
++		Released, // the GPU owns none of the pages (any more): the access only has to run again
+ 	};
++	// KYTY_DISCARD, GPU thread. RunDiscards: the queued ranges (DiscardMemory).
++	void RunDiscards();
++	void DiscardRange(uint64_t vaddr, uint64_t size);
++	void TestDiscards();
++	// Takes GPU ownership from the pages of [vaddr, vaddr + size) that a discard left without any
++	// GPU-written byte, unless a copy of GPU bytes to guest memory is still on its way for them.
++	void ReleaseEmptiedPages(uint64_t vaddr, uint64_t size);
++	// A guest access faulted on [vaddr, vaddr + size) (whole pages): releases the emptied pages
++	// around it. True when the GPU owns none of the faulting pages now.
++	[[nodiscard]] bool ReleaseEmptiedForFault(uint64_t vaddr, uint64_t size);
++	void               NoteDiscardedRead(uint64_t vaddr, uint64_t size, uint64_t rip);
+ 	[[nodiscard]] SideIssueResult TryIssueSideReadback(uint64_t vaddr, uint64_t size,
+ 	                                                  std::shared_ptr<SideReadback>& issued);
+ 	// Returns true when this call published the readback (false: it was already done).
+@@ -1047,6 +1079,15 @@ private:
+ 	BufferMap                                         m_buffers;
+ 	PageTable                                         m_page_table;
+ 	RangeSet                                          m_gpu_modified_ranges;
++	// KYTY_DISCARD. Queued by any thread; the sets belong to the GPU thread. m_emptied: tracker pages
++	// a discard took GPU-written bytes from, until they are released (a page the GPU wrote again since
++	// may still be listed: a release looks at its bytes). m_discard_check (=2): discarded bytes the GPU
++	// has not written again.
++	std::mutex                                        m_discard_mutex;
++	std::vector<GuestRange>                           m_discards;
++	std::vector<GuestRange>                           m_discards_running;
++	RangeSet                                          m_emptied;
++	RangeSet                                          m_discard_check;
+ 	uint64_t                                          m_unregister_epoch = 0;
+ 	struct KnownFillRange {
+ 		uint64_t address = 0;
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index eca17a68..d9e73e8b 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -263,7 +263,8 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
+ 		const auto& wait = FaultCost::CurrentFaultWait();
+ 		(void)FaultCost::DescribeThread(thread, sizeof(thread));
+ 		GpuTouched::NoteSlowFault({start, handler_ns, wait.command_ns, fault_vaddr, FaultCost::FaultInstruction(),
+-		                           wait.stack, wait.path, thread, access == PageFaultAccess::Write});
++		                           wait.stack, wait.path, thread, access == PageFaultAccess::Write,
++		                           wait.page_bytes, wait.byte_owned});
+ 	}
+ 	if (FaultCost::WriteWatchEnabled()) {
+ 		FaultCost::WriteWatchFault(fault_vaddr, access == PageFaultAccess::Write, handler_ns,
+@@ -301,6 +302,24 @@ bool RenderContext::PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
+ 	return InvalidateMemory(vaddr, size);
+ }
+ 
++void RenderContext::DiscardMemory(uint64_t vaddr, uint64_t size) {
++	if (!BufferCache::DiscardEnabled() || !GuestRange {vaddr, size}.Valid()) {
++		return;
++	}
++	const bool gpu_owned = m_buffer_cache.IsRegionGpuModifiedRelaxed(vaddr, size);
++	BufferCache::CountDiscardCall(gpu_owned);
++	if (!gpu_owned || !IsMapped(vaddr, size)) {
++		return;
++	}
++	std::shared_lock lock(m_gpu_notify_mutex);
++	if (m_gpu_notify == nullptr) {
++		return;
++	}
++	m_buffer_cache.DiscardMemory(vaddr, size, [this](Common::UniqueFunction<void>&& command) {
++		return m_gpu_notify->TrySendCommand(std::move(command));
++	});
++}
++
+ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
+ 	if (!GuestRange {vaddr, size}.Valid()) {
+ 		return false;
+diff --git a/src/graphics/host_gpu/renderer/renderContext.h b/src/graphics/host_gpu/renderer/renderContext.h
+index d1649d9b..378bb8cd 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.h
++++ b/src/graphics/host_gpu/renderer/renderContext.h
+@@ -155,6 +155,9 @@ public:
+ 	// when resource tracking watches any of its pages, one invalidation of the range (as the
+ 	// kernel's file reads make) instead of a write fault per page. False: nothing watched.
+ 	bool PrepareHostOverwrite(uint64_t vaddr, uint64_t size);
++	// The game no longer needs the contents of the range (BufferCache::DiscardMemory, KYTY_DISCARD).
++	// Any guest thread; nothing but a page-bit check when the GPU owns none of it.
++	void DiscardMemory(uint64_t vaddr, uint64_t size);
+ 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
+ 	// GPU preparation only, outside texture-cache/tracker locks. Does not download dirty images.
+ 	[[nodiscard]] bool SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size);
+diff --git a/src/hybrid/kytyGpuNids.inc b/src/hybrid/kytyGpuNids.inc
+index c20f552a..9667d3ad 100644
+--- a/src/hybrid/kytyGpuNids.inc
++++ b/src/hybrid/kytyGpuNids.inc
+@@ -279,15 +279,16 @@ KYTY_GPU_NID(276, "BHouLQzh0X0", "libkernel.prx", "KernelDirectMemoryQuery", KYT
+ KYTY_GPU_NID(277, "BQQniolj9tQ", "libkernel.prx", "KernelMapDirectMemory2", KYTY_GPU_BINDING_KYTY)
+ KYTY_GPU_NID(278, "DGMG3JshrZU", "libkernel.prx", "KernelSetVirtualRangeName", KYTY_GPU_BINDING_KYTY)
+ KYTY_GPU_NID(279, "IWIBBdTHit4", "libkernel.prx", "KernelMapFlexibleMemory", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(280, "L-Q3LEjIbgA", "libkernel.prx", "KernelMapDirectMemory", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(281, "MBuItvba6z8", "libkernel.prx", "KernelReleaseDirectMemory", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(282, "NcaWUxfMNIQ", "libkernel.prx", "KernelMapNamedDirectMemory", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(283, "aNz11fnnzi4", "libkernel.prx", "KernelAvailableFlexibleMemorySize", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(284, "cQke9UuBQOk", "libkernel.prx", "KernelMunmap", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(285, "mL8NDH86iQI", "libkernel.prx", "KernelMapNamedFlexibleMemory", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(286, "mkgXxsoxWHg", "libkernel.prx", "KernelClearVirtualRangeName", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(287, "n1-v6FgU7MQ", "libkernel.prx", "KernelConfiguredFlexibleMemorySize", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(288, "pO96TwzOm5E", "libkernel.prx", "KernelGetDirectMemorySize", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(289, "rTXw65xmLIA", "libkernel.prx", "KernelAllocateDirectMemory", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(290, "rVjRvHJ0X6c", "libkernel.prx", "KernelVirtualQuery", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(291, "vSMAm3cxYTY", "libkernel.prx", "KernelMprotect", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(280, "Jahsnh4KKkg", "libkernel.prx", "KernelMadvise", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(281, "L-Q3LEjIbgA", "libkernel.prx", "KernelMapDirectMemory", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(282, "MBuItvba6z8", "libkernel.prx", "KernelReleaseDirectMemory", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(283, "NcaWUxfMNIQ", "libkernel.prx", "KernelMapNamedDirectMemory", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(284, "aNz11fnnzi4", "libkernel.prx", "KernelAvailableFlexibleMemorySize", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(285, "cQke9UuBQOk", "libkernel.prx", "KernelMunmap", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(286, "mL8NDH86iQI", "libkernel.prx", "KernelMapNamedFlexibleMemory", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(287, "mkgXxsoxWHg", "libkernel.prx", "KernelClearVirtualRangeName", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(288, "n1-v6FgU7MQ", "libkernel.prx", "KernelConfiguredFlexibleMemorySize", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(289, "pO96TwzOm5E", "libkernel.prx", "KernelGetDirectMemorySize", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(290, "rTXw65xmLIA", "libkernel.prx", "KernelAllocateDirectMemory", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(291, "rVjRvHJ0X6c", "libkernel.prx", "KernelVirtualQuery", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(292, "vSMAm3cxYTY", "libkernel.prx", "KernelMprotect", KYTY_GPU_BINDING_KYTY)
+diff --git a/src/hybrid/kyty_gpu.def b/src/hybrid/kyty_gpu.def
+index 0ebcd414..eafb9da4 100644
+--- a/src/hybrid/kyty_gpu.def
++++ b/src/hybrid/kyty_gpu.def
+@@ -281,15 +281,16 @@ EXPORTS
+     "BQQniolj9tQ"=kyty_gpu_nid_277
+     "DGMG3JshrZU"=kyty_gpu_nid_278
+     "IWIBBdTHit4"=kyty_gpu_nid_279
+-    "L-Q3LEjIbgA"=kyty_gpu_nid_280
+-    "MBuItvba6z8"=kyty_gpu_nid_281
+-    "NcaWUxfMNIQ"=kyty_gpu_nid_282
+-    "aNz11fnnzi4"=kyty_gpu_nid_283
+-    "cQke9UuBQOk"=kyty_gpu_nid_284
+-    "mL8NDH86iQI"=kyty_gpu_nid_285
+-    "mkgXxsoxWHg"=kyty_gpu_nid_286
+-    "n1-v6FgU7MQ"=kyty_gpu_nid_287
+-    "pO96TwzOm5E"=kyty_gpu_nid_288
+-    "rTXw65xmLIA"=kyty_gpu_nid_289
+-    "rVjRvHJ0X6c"=kyty_gpu_nid_290
+-    "vSMAm3cxYTY"=kyty_gpu_nid_291
++    "Jahsnh4KKkg"=kyty_gpu_nid_280
++    "L-Q3LEjIbgA"=kyty_gpu_nid_281
++    "MBuItvba6z8"=kyty_gpu_nid_282
++    "NcaWUxfMNIQ"=kyty_gpu_nid_283
++    "aNz11fnnzi4"=kyty_gpu_nid_284
++    "cQke9UuBQOk"=kyty_gpu_nid_285
++    "mL8NDH86iQI"=kyty_gpu_nid_286
++    "mkgXxsoxWHg"=kyty_gpu_nid_287
++    "n1-v6FgU7MQ"=kyty_gpu_nid_288
++    "pO96TwzOm5E"=kyty_gpu_nid_289
++    "rTXw65xmLIA"=kyty_gpu_nid_290
++    "rVjRvHJ0X6c"=kyty_gpu_nid_291
++    "vSMAm3cxYTY"=kyty_gpu_nid_292
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 4dbae20f..28ab5e7b 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -1851,6 +1851,16 @@ bool PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
+ 	return g_gpu_resources->PrepareHostOverwrite(vaddr, size);
+ }
+ 
++int KYTY_SYSV_ABI KernelMadvise(void* addr, size_t len, int advice) {
++	// FreeBSD's MADV_FREE: the contents are no longer needed. The kernel may drop whole pages; the
++	// renderer drops the GPU's bytes in exactly this range. Every other advice is a hint without effect.
++	constexpr int AdviceFree = 5;
++	if (advice == AdviceFree && len != 0 && g_gpu_resources != nullptr) {
++		g_gpu_resources->DiscardMemory(reinterpret_cast<uint64_t>(addr), len);
++	}
++	return OK;
++}
++
+ void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
+ 	EXIT_IF(resources != nullptr && g_gpu_resources != nullptr);
+ 	g_gpu_resources = resources;
+diff --git a/src/kernel/memory.h b/src/kernel/memory.h
+index 9e0e8efc..82ab8667 100644
+--- a/src/kernel/memory.h
++++ b/src/kernel/memory.h
+@@ -266,6 +266,7 @@ int KYTY_SYSV_ABI KernelIsStack(void* addr, void** start, void** end);
+ int KYTY_SYSV_ABI KernelReserveVirtualRange(void** addr, size_t len, int flags, size_t alignment);
+ int KYTY_SYSV_ABI KernelAvailableFlexibleMemorySize(size_t* size);
+ int KYTY_SYSV_ABI KernelConfiguredFlexibleMemorySize(size_t* size);
++int KYTY_SYSV_ABI KernelMadvise(void* addr, size_t len, int advice);
+ int KYTY_SYSV_ABI KernelMprotect(const void* addr, size_t len, int prot);
+ int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int prot);
+ int KYTY_SYSV_ABI KernelBatchMap(KernelBatchMapEntry* entries, int num_entries,
+diff --git a/src/libs/libKernel.cpp b/src/libs/libKernel.cpp
+index a14b7f4f..61d63f03 100644
+--- a/src/libs/libKernel.cpp
++++ b/src/libs/libKernel.cpp
+@@ -3249,6 +3249,7 @@ LIB_DEFINE(InitLibKernel_1_Mem) {
+ 	LIB_FUNC("aNz11fnnzi4", Memory::KernelAvailableFlexibleMemorySize);
+ 	LIB_FUNC("n1-v6FgU7MQ", Memory::KernelConfiguredFlexibleMemorySize);
+ 	LIB_FUNC("vSMAm3cxYTY", Memory::KernelMprotect);
++	LIB_FUNC("Jahsnh4KKkg", Memory::KernelMadvise);
+ 	LIB_FUNC("9bfdLIyuwCY", Memory::KernelMtypeprotect);
+ 	LIB_FUNC("2SKEx6bSq-4", Memory::KernelBatchMap);
+ 	LIB_FUNC("kBJzF8x4SyE", Memory::KernelBatchMap2);
+diff --git a/tools/hybrid/gen_kyty_gpu_exports.py b/tools/hybrid/gen_kyty_gpu_exports.py
+index a6759ccb..68872b16 100644
+--- a/tools/hybrid/gen_kyty_gpu_exports.py
++++ b/tools/hybrid/gen_kyty_gpu_exports.py
+@@ -20,7 +20,7 @@ LIBRARIES = ("libSceAgc.prx", "libSceAgcDriver.prx", "libSceVideoOut.prx", "libk
+ KYTY_SOURCES = ("src/libs/libAgcDriver.cpp", "src/libs/libVideoOut.cpp", "src/libs/libKernel.cpp")
+ # libkernel: only the direct-memory side moves to Kyty (it owns GPU-visible memory in the hybrid);
+ # flexible memory, files, threads and the rest stay in AnyPS5's libkernel.
+-KERNEL_MEMORY = re.compile(r"Memory::Kernel(MapFlexibleMemory|MapNamedFlexibleMemory|AvailableFlexibleMemorySize|ConfiguredFlexibleMemorySize|AllocateDirectMemory|AllocateMainDirectMemory|DirectMemoryQuery|GetDirectMemorySize|MapDirectMemory|MapDirectMemory2|MapNamedDirectMemory|ReleaseDirectMemory|ReserveVirtualRange|Mprotect|Munmap|VirtualQuery|SetVirtualRangeName|ClearVirtualRangeName)$")
++KERNEL_MEMORY = re.compile(r"Memory::Kernel(MapFlexibleMemory|MapNamedFlexibleMemory|AvailableFlexibleMemorySize|ConfiguredFlexibleMemorySize|AllocateDirectMemory|AllocateMainDirectMemory|DirectMemoryQuery|GetDirectMemorySize|MapDirectMemory|MapDirectMemory2|MapNamedDirectMemory|ReleaseDirectMemory|ReserveVirtualRange|Madvise|Mprotect|Munmap|VirtualQuery|SetVirtualRangeName|ClearVirtualRangeName)$")
+ 
+ # Argument layouts compared with AnyPS5's declarations (Submit/include/Dcb.hpp, Acb.hpp,
+ # Resource/src/Registration.cpp): same Packet struct, same return values.
+@@ -49,7 +49,7 @@ EXTRA = {
+     "libkernel.prx": {"rTXw65xmLIA", "B+vc2AO2Zrc", "BHouLQzh0X0", "pO96TwzOm5E", "L-Q3LEjIbgA", "BQQniolj9tQ",
+                       "4h6F1LLbTiw", "NcaWUxfMNIQ", "mL8NDH86iQI", "vSMAm3cxYTY", "cQke9UuBQOk", "MBuItvba6z8",
+                       "rVjRvHJ0X6c", "aNz11fnnzi4", "n1-v6FgU7MQ", "DGMG3JshrZU", "mkgXxsoxWHg", "7oxv3PPCumo",
+-                      "IWIBBdTHit4"},
++                      "IWIBBdTHit4", "Jahsnh4KKkg"},
+ }
+ 
+ 

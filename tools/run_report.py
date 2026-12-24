@@ -667,7 +667,11 @@ def slow_faults(folder, frames, top):
         key = (r[col["rw"]], r[col["code"]], r[col["caller1"]], r[col["mark_shader"]], r[col["mark_overlaps"]])
         g = groups.setdefault(key, {"n": 0, "ms": 0.0, "hn": 0, "hms": 0.0, "max": 0.0, "command": 0.0,
                                     "paths": collections.Counter(), "blocks": collections.Counter(),
-                                    "threads": collections.Counter()})
+                                    "threads": collections.Counter(), "owner": collections.Counter()})
+        # Whose byte the access touched (Kyty 0058): the GPU's, another one on a page with GPU bytes, or none left.
+        if "byte_gpu" in col and r[col["byte_gpu"]] != "":
+            g["owner"]["GPU's bytes" if r[col["byte_gpu"]] == "1" else
+                       "beside GPU bytes" if r[col["page_gpu_bytes"]] != "0" else "no GPU bytes"] += 1
         g["threads"][r[col["thread"]]] += 1
         g["n"] += 1
         g["ms"] += ms
@@ -696,6 +700,8 @@ def slow_faults(folder, frames, top):
             f"{len(g['threads'])} threads: {threads}")
         say(f"           after {shader or '?'}, {'its own bytes' if overlaps == '1' else 'other bytes of the page'}; "
             f"{paths}; {len(g['blocks'])} blocks: {blocks}")
+        if g["owner"]:
+            say("           touched: " + ", ".join(f"{o} {n}" for o, n in g["owner"].most_common()))
 
 
 def to_int_hex(text):

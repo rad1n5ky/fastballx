@@ -2,6 +2,59 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – Freed memory is no longer waited for (Kyty 0058, AnyPS5 0005, game patch `heap_free_advise_*`)
+
+**Seen:** `profiles/run-20261224-111904`, a match with 0057 (386 s; 53.5 fps, median 16.8 ms, p95 26.0, p99 42.5; 627
+hitches, 15.0 s lost). `slow-faults.csv` has 38,623 waits of 0.5 ms or more. How long at least one thread waited, per
+frame, by the game code that touched the memory (`work/scratch/sfwall.py`):
+
+| ms a frame | frames < 17.5 ms | 17.5-24 ms | 24-60 ms |
+|---|---:|---:|---:|
+| all of them | 0.85 | 3.62 | 8.29 |
+| B: jobs fill an instance batch (exe+0x21e68f5, +0x21e6943) | 0.25 | 0.89 | **5.03** |
+| A: jobs read half-float arrays a compute shader wrote (+0x186b695) | 0.18 | 1.15 | 1.47 |
+| C: the main thread copies a batch's draw arguments (+0x222ff24) | 0.24 | 0.51 | 0.36 |
+
+**Cause of B and C.** An instance batch is a block of the game's heap: allocated, filled by a compute shader or by CPU
+jobs, drawn, freed. A new batch gets the memory of an old one whose bytes the GPU wrote. On the PS5 the CPU just writes
+over them. Here they are in graphics memory and the page belongs to the GPU, so the first write waited until the GPU's old
+bytes had been copied back, though nobody reads them again (1.7 ms median, 12.6 ms p95; 3 % of it the round trip to the
+command thread, the rest the copy).
+
+**Fix, at the root: the game says when contents end.** Its heap's free returns the block's exact size, so the patched free
+now calls the PS5's `madvise(block, size, MADV_FREE)` ("contents no longer needed"), through an import no code used.
+AnyPS5 passes it on and Kyty drops the GPU's ownership of exactly these bytes. No page protection changes at the free (that
+would cost the command thread): the pages are released, up to 1 MiB around it, at the first CPU access, which then costs one
+round trip and no copy. GPU bytes of a neighbouring block on the same page stay the GPU's, so such a page still waits.
+A discard runs in order before any submission made after the free, so it cannot drop newer GPU bytes.
+
+**Checked:** three recordings with 40 random pieces of GPU memory discarded in every frame (`KYTY_TEST_DISCARD=40`, up to
+1,400 a second, up to 36,000 pages released in 10 s): no stop. Pictures with normal settings equal the references in every
+pixel. The menu frees ~1,000 blocks a frame, none of them in memory the GPU wrote, so it cannot show the gain.
+
+**Also:** 0057 confirmed in this match: 96-97 % of the texture sets were kept after new images (80 % with 0056).
+`slow-faults.csv` now says whether the touched byte was the GPU's or only lay beside GPU bytes (`page_gpu_bytes`,
+`byte_gpu`).
+
+**In play** (`profiles/run-20261224-120650`, 421 s): 56.2 fps, median 16.7 ms, p95 24.6, p99 33.6; 400 hitches, 10.3 s
+lost; no stop. Waits of 0.5 ms or more: 38,623 -> 11,911 (99 -> 41 s over all threads). Up to 11,000 freed blocks (1 GiB)
+dropped in 10 s for 11 ms of command thread. This match drew less (1,005 draws a frame instead of 1,603), so only frames
+with the same number of draws compare (`work/scratch/bins.py`, from 130 s on; before -> after):
+
+| draws a frame | frames | batch waits (B + C, all threads), ms | p95, ms | p99, ms |
+|---|---:|---:|---:|---:|
+| 600-899 | 736 / 6,917 | 11.47 -> 1.03 | 20.3 -> 17.6 | 36.2 -> 21.6 |
+| 900-1,199 | 591 / 5,776 | 5.42 -> 0.83 | 24.9 -> 17.7 | 43.9 -> 20.2 |
+| 1,200-1,499 | 1,156 / 1,233 | 3.02 -> 2.55 | 24.1 -> 26.8 | 34.7 -> 36.3 |
+| 2,100-2,399 | 168 / 452 | 6.62 -> 0.04 | 43.1 -> 30.7 | 69.2 -> 33.1 |
+
+The waits are the direct measure; the frame times also hold what else differed between the matches. The median of the
+heaviest group did not move (22.6 / 24.7): it is not made of waits.
+
+**What is left of B and C** (6,045 waits, 16.8 s): 4,126 waited for an eager copy (`KYTY_READBACK_EAGER_WRITES` copies
+pages early that jobs often write to), 1,568 touched a byte beside a neighbouring batch's GPU bytes on the same 4 KiB page.
+Both are in FINDINGS.md.
+
 ## 2026-12-24 – Only the texture next to a new one is looked up again; the profile logs every long wait (Kyty 0057)
 
 **Seen:** `profiles/run-20261224-093922` (the full game, 275 s, 12 pitches, with 0056): 56.3 fps, frame median 16.7 ms,
@@ -39,7 +92,7 @@ capture now writes `slow-faults.csv`, one line for each such wait of 0.5 ms or m
 thread, the way it waited, the GPU program before the last mark), and section 8 of `report.txt` ranks them. It costs
 nothing in normal play.
 
-**Still to do:** a `profile-full.cmd` session of a match, for both.
+**In play** (`profiles/run-20261224-111904`): 96-97 % of the sets kept after new images; what the waits are: 0058, above.
 
 ## 2026-12-24 – Camera cuts and pitches: one new texture no longer makes every draw look up its textures again (Kyty 0056)
 
