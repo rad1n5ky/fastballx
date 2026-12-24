@@ -2,6 +2,41 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – The stutter after every pitch: the lighting average runs 2.4 times faster (Kyty 0055)
+
+**Seen:** `profiles/run-20261224-061321`: after every pitch about four frames in a row take 35-42 ms. In each, the game
+waits 12.0-12.5 ms for a colour the GPU computes (29 such waits; FINDINGS.md, "Gameplay spikes"). The time is that of one
+compute shader, `9a088ba48cbe3047`, which averages images of up to 4096x4096 pixels: 7 dispatches, 15.4 ns a workgroup.
+
+**Where its time goes.** A small Vulkan program (`work/scratch/avg/bench.cpp`) times the shader and variants of it alone, on
+random images, and compares the results. The suspects of December 11, the five atomic additions a group makes to the same
+addresses, cost little (without them 5.05 instead of 5.15 ms). About 70 % is the loop in which lane 0 adds up the 64 values
+of its group: every pass decided by a vote over all lanes whether to go on, and checked four addresses.
+
+**Fix, for every compute shader (`KYTY_CONSTANT_LOOPS=1`, `FindConstantLoops`).** When a loop's number of passes follows
+from constants alone (at most 64), all lanes decide alike, so the vote goes and the driver is told to unroll a small loop.
+Then all addresses are constants and the checks go too. In the three recordings and the menu the rule meets five programs:
+this one, `c9e1411b`, `e2b0a639` (unrolled), `10f2a7a6` and `f7c13e41` (vote only).
+
+| one dispatch of 512x512 groups, GPU | before | 0055 |
+|---|---:|---:|
+| as the game runs it (whole waves) | 4.15 ms (15.8 ns a group) | 1.74 ms (6.6 ns) |
+| as split waves (small dispatches) | 5.19 ms | 2.77 ms |
+
+**Exact:** the sums are the same bits in every run. The final average varies rarely, before and after: the game's program
+reads the sums when the last group has counted itself, while others may still be adding (about 1 in 400 runs before, 1 in
+60 now, by less than 0.001 %). Pictures at pass 3 of all three recordings equal the references outside the overlay of
+RivaTuner, which was on. New test: `shader_recompiler_compute_tests --constant-loops-only` (also that a loop whose bound
+is read from memory is left alone).
+
+**Still to confirm:** the shorter stutter in a match (`profile-run.cmd`). Each pass of the program over an image still
+costs 1.7 ms at most, so the wait should fall from ~12 to ~5 ms, not to nothing.
+
+**Also confirmed:** the user played an RTTS match with 0054 with "virtually no graphical glitches" (`work/scratch/match-0054`):
+the crowd's table had 1,115 entries, tables held by GPU writes were read back instead of left empty, five reused view
+handles were caught, and up to 164,661 stores over GPU-owned bytes in 10 s caused no flashes. That covers what 0052, 0053
+and 0054 left to confirm at normal speed.
+
 ## 2026-12-24 – Faces on shirts and seats: the crowd's texture table has more than 1,024 entries (Kyty 0054)
 
 **Seen:** in an RTTS match, crowd shirts and stadium seats with skin, hair and purple patches (two RenderDoc captures,

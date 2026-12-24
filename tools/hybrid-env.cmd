@@ -217,6 +217,11 @@ rem runner scene). cs:0x17052baf (runner scene, 1.8 ms a frame) has 100 of its 1
 rem uniform. Changes the shader cache key. Set KYTY_WAVE64_WARPS_UNIFORM_BRANCHES=0 to vote on every branch,
 rem =verify to vote and count decisions where a half's own value differed (SplitWaveVerify lines, must stay 0).
 if not defined KYTY_WAVE64_WARPS_UNIFORM_BRANCHES set "KYTY_WAVE64_WARPS_UNIFORM_BRANCHES=1"
+rem Constant loops (FastballX, Kyty patch 0055): a compute shader's loop whose number of passes follows from
+rem constants branches without a vote over the wave, and the driver is asked to unroll it. For the lighting colour
+rem average the game waits for after every pitch (cs:0x9a088ba4, docs/port-notes.md, 2026-12-24). Changes the
+rem shader cache key. Set KYTY_CONSTANT_LOOPS=0 to turn it off.
+if not defined KYTY_CONSTANT_LOOPS set "KYTY_CONSTANT_LOOPS=1"
 rem End-of-frame interrupt ahead of the GPU (FastballX, Kyty patch 0001): MLB waits for the previous frame's
 rem end-of-pipe interrupt before submitting the next frame, so each frame cost the command thread plus the
 rem GPU's tail in series. The interrupt is raised once its submission is recorded, at most one frame ahead

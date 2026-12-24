@@ -322,6 +322,11 @@ copies on a transfer queue. Before it, their path flushed the open batch and wai
 the same: side copies wait only for the producing recording (`ReadMemory`, AstroHybrid series), and Result 3 shows
 the waited tick holds only the writer. Nothing to gain for us. The player also still saw big stutters between pitches
 in their build. What is left for us is the writer's own GPU time (above).
+Result 7 (2026-12-24, Kyty 0055, `KYTY_CONSTANT_LOOPS`): still the same in `profiles/run-20261224-061321` (29 waits of
+12.0-12.5 ms, four frames of 35-42 ms after each pitch). Timed alone (`work/scratch/avg/bench.cpp`), the atomics were not
+the cost: the 64-pass summing loop was, with its vote and bounds checks. Loops of a constant number of passes now branch
+without a vote and are unrolled: 15.8 -> 6.6 ns a workgroup, same sums. Expected in play: waits of ~5 ms, burst frames
+~7 ms shorter. **To confirm in a match**, with `profile-run.cmd`.
 
 ### Compute chains with an image stay ungrouped (~1.5 ms of CP a frame in the wide shot)
 Status: Open

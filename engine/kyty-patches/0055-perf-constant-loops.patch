@@ -1,0 +1,465 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f98e79e8..ab6c7432 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1282,6 +1282,7 @@ if(BUILD_TESTING)
+ 		ENVIRONMENT "KYTY_TEST_COMPARE_LINEAR_USES=1")
+ 	add_test(NAME upsync2_opcodes COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --new-opcodes-only)
+ 	add_test(NAME gather_writes COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gather-writes-only)
++	add_test(NAME constant_loops COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --constant-loops-only)
+ 	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
+ 	# KYTY_CB_SHADER_MASK_EXPORTS=1 (the preset's value): upstream 21a1346e2's compact export ordinals.
+ 	add_test(NAME shader_cfg_cb_shader_mask_exports COMMAND $<TARGET_FILE:shader_cfg_tests>)
+diff --git a/src/graphics/shader/recompiler/CodegenFingerprint.cpp b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+index 2cfcd59f..bae036b7 100644
+--- a/src/graphics/shader/recompiler/CodegenFingerprint.cpp
++++ b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+@@ -144,6 +144,9 @@ std::vector<uint8_t> CodegenFingerprint() {
+ 			b.Text("wave64_uniform_branches_verify");
+ 		}
+ 	}
++	if (options.constant_loops) {
++		b.Text("constant_loops");
++	}
+ 	if (options.native_float_min_max) {
+ 		b.Text("native_float_min_max");
+ 	}
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.cpp b/src/graphics/shader/recompiler/CodegenOptions.cpp
+index c0a23bc4..f6de04b8 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.cpp
++++ b/src/graphics/shader/recompiler/CodegenOptions.cpp
+@@ -50,6 +50,7 @@ CodegenOptions FromEnvironment() {
+ 		    : std::strcmp(mode, "0") == 0    ? CodegenOptions::UniformBranches::Off
+ 		                                     : CodegenOptions::UniformBranches::On;
+ 	}
++	options.constant_loops     = EnvFlag("KYTY_CONSTANT_LOOPS", options.constant_loops);
+ 	options.fast_pkrtz         = EnvFlag("KYTY_FAST_PKRTZ", options.fast_pkrtz);
+ 	options.single_f2i_saturation =
+ 	    EnvFlag("KYTY_SINGLE_F2I_SATURATION", options.single_f2i_saturation);
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.h b/src/graphics/shader/recompiler/CodegenOptions.h
+index 5e8390f1..7c407975 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.h
++++ b/src/graphics/shader/recompiler/CodegenOptions.h
+@@ -184,6 +184,12 @@ struct CodegenOptions {
+ 	// processor reports ("SplitWaveVerify"; must stay 0).
+ 	enum class UniformBranches : uint8_t { Off, On, Verify };
+ 	UniformBranches wave64_uniform_branches = UniformBranches::Off;
++	// KYTY_CONSTANT_LOOPS=1 (FastballX; default off): a compute program's loop whose number of passes
++	// follows from constants alone (at most 64: FindConstantLoops) branches on the lane's own
++	// condition instead of a ballot over the wave, and a small one carries the Unroll hint. The host
++	// compiler then unrolls it: workgroup-memory addresses made from the counter become constants
++	// and their bounds checks go. Exact.
++	bool constant_loops = false;
+ 	// KYTY_FAST_PKRTZ=0: convert V_CVT_PKRTZ_F16_F32 halves with the original select chain instead
+ 	// of the shorter integer formulation.
+ 	bool fast_pkrtz = true;
+diff --git a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+index d8bca56b..0506b22a 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+@@ -844,6 +844,19 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program,
+ 			}
+ 		}
+ 	}
++	if (GetCodegenOptions().constant_loops && program.stage == ShaderType::Compute) {
++		auto              loops = FindConstantLoops(program);
++		static const bool log   = std::getenv("KYTY_CONSTANT_LOOPS_LOG") != nullptr;
++		if (log && !loops.exits.empty()) {
++			std::printf("ConstantLoops CS %016" PRIx64 ": %zu loops, %zu to unroll%s\n",
++			            program.shader_hash, loops.exits.size(), loops.unrolled.size(),
++			            state.split_wave ? " (split wave)" : "");
++		}
++		if (!state.split_wave) {
++			state.constant_exits = std::move(loops.exits);
++		}
++		state.unrolled_loops = std::move(loops.unrolled);
++	}
+ 	state.wave_clusters = state.lane_count == 1 && WaveClustersActive(program);
+ 	if (state.wave_clusters && program.stage != ShaderType::Compute) {
+ 		NoteClusteredProgram(program);
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
+index a05fbae0..d9e70958 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp
+@@ -649,6 +649,225 @@ std::unordered_set<const IR::Block*> SplitWaveUniformBranches(
+ 	return result;
+ }
+ 
++namespace {
++
++// The value of an expression of immediates and `counter` (which holds `count`), or nullopt when it
++// takes anything else in. U1 results are 0 or 1.
++std::optional<uint32_t> EvaluateCounterExpression(const IR::Value& value, const IR::Inst* counter,
++                                                  uint32_t count, uint32_t depth = 0) {
++	using Op            = IR::ValueOpcode;
++	const auto resolved = value.Resolve();
++	if (resolved.IsImmediate()) {
++		switch (resolved.GetType()) {
++			case IR::Type::U1: return resolved.U1() ? 1u : 0u;
++			case IR::Type::U32: return resolved.U32();
++			default: return std::nullopt;
++		}
++	}
++	const auto* inst = resolved.TryInstruction();
++	if (inst == nullptr || depth > 8u) {
++		return std::nullopt;
++	}
++	if (inst == counter) {
++		return count;
++	}
++	if (inst->NumArgs() == 0 || inst->NumArgs() > 2) {
++		return std::nullopt;
++	}
++	if (inst->GetOpcode() == Op::CompositeExtractU32x2) {
++		// S_ADD_U32: the sum of an addition that also gives its carry.
++		const auto  part = inst->Arg(1).Resolve();
++		const auto* add  = inst->Arg(0).Resolve().TryInstruction();
++		if (!part.IsImmediate() || part.U32() != 0u || add == nullptr ||
++		    add->GetOpcode() != Op::IAddCarry32) {
++			return std::nullopt;
++		}
++		const auto lhs = EvaluateCounterExpression(add->Arg(0), counter, count, depth + 1);
++		const auto rhs = EvaluateCounterExpression(add->Arg(1), counter, count, depth + 1);
++		return lhs.has_value() && rhs.has_value() ? std::optional<uint32_t>(*lhs + *rhs)
++		                                          : std::nullopt;
++	}
++	switch (inst->GetOpcode()) {
++		case Op::IAdd32:
++		case Op::ISub32:
++		case Op::SLessThan32:
++		case Op::SLessThanEqual32:
++		case Op::SGreaterThan32:
++		case Op::SGreaterThanEqual32:
++		case Op::ULessThan32:
++		case Op::ULessThanEqual32:
++		case Op::UGreaterThan32:
++		case Op::UGreaterThanEqual32:
++		case Op::IEqual32:
++		case Op::INotEqual32:
++		case Op::LogicalNot: break;
++		default: return std::nullopt;
++	}
++	const auto first = EvaluateCounterExpression(inst->Arg(0), counter, count, depth + 1);
++	if (!first.has_value()) {
++		return std::nullopt;
++	}
++	if (inst->GetOpcode() == Op::LogicalNot) {
++		return *first ^ 1u;
++	}
++	const auto second = EvaluateCounterExpression(inst->Arg(1), counter, count, depth + 1);
++	if (!second.has_value()) {
++		return std::nullopt;
++	}
++	const auto a  = *first;
++	const auto b  = *second;
++	const auto sa = static_cast<int32_t>(a);
++	const auto sb = static_cast<int32_t>(b);
++	switch (inst->GetOpcode()) {
++		case Op::IAdd32: return a + b;
++		case Op::ISub32: return a - b;
++		case Op::SLessThan32: return sa < sb ? 1u : 0u;
++		case Op::SLessThanEqual32: return sa <= sb ? 1u : 0u;
++		case Op::SGreaterThan32: return sa > sb ? 1u : 0u;
++		case Op::SGreaterThanEqual32: return sa >= sb ? 1u : 0u;
++		case Op::ULessThan32: return a < b ? 1u : 0u;
++		case Op::ULessThanEqual32: return a <= b ? 1u : 0u;
++		case Op::UGreaterThan32: return a > b ? 1u : 0u;
++		case Op::UGreaterThanEqual32: return a >= b ? 1u : 0u;
++		case Op::IEqual32: return a == b ? 1u : 0u;
++		case Op::INotEqual32: return a != b ? 1u : 0u;
++		default: return std::nullopt;
++	}
++}
++
++// The counter phi an expression reads: the only instruction in it that is not a pure operation.
++const IR::Inst* CounterOf(const IR::Value& value, uint32_t depth = 0) {
++	const auto* inst = value.Resolve().TryInstruction();
++	if (inst == nullptr || inst->GetOpcode() == IR::ValueOpcode::Phi || depth > 8u) {
++		return inst;
++	}
++	for (size_t arg = 0; arg < inst->NumArgs(); arg++) {
++		if (const auto* found = CounterOf(inst->Arg(arg), depth + 1); found != nullptr) {
++			return found;
++		}
++	}
++	return nullptr;
++}
++
++} // namespace
++
++ConstantLoops FindConstantLoops(const IR::Program& program) {
++	ConstantLoops result;
++	const auto&   blocks = program.blocks;
++	const auto    count  = blocks.size();
++	if (program.block_info.size() != count || program.dispatcher_fallback) {
++		return result;
++	}
++	std::unordered_map<const IR::Block*, size_t> index;
++	std::unordered_map<uint32_t, size_t>         by_id;
++	for (size_t block = 0; block < count; block++) {
++		index.emplace(blocks[block], block);
++		by_id.emplace(program.block_info[block].id, block);
++	}
++	for (size_t header = 0; header < count; header++) {
++		const auto& term        = program.block_info[header].terminator;
++		const auto  merge_found = by_id.find(term.merge_block);
++		if (!term.loop_header || merge_found == by_id.end()) {
++			continue;
++		}
++		const auto merge = merge_found->second;
++		// The loop's blocks: what the header reaches without its merge block, optionally without
++		// one more block.
++		const auto reach = [&](size_t without) {
++			std::vector<bool>   seen(count, false);
++			std::vector<size_t> work;
++			if (header != without) {
++				work.push_back(header);
++			}
++			while (!work.empty()) {
++				const auto block = work.back();
++				work.pop_back();
++				if (seen[block]) {
++					continue;
++				}
++				seen[block] = true;
++				for (const auto* successor: blocks[block]->ImmSuccessors()) {
++					const auto next = index.at(successor);
++					if (next != merge && next != without) {
++						work.push_back(next);
++					}
++				}
++			}
++			return seen;
++		};
++		const auto body      = reach(count);
++		size_t     exit      = count;
++		size_t     latch     = count;
++		size_t     size      = 0;
++		bool       innermost = true;
++		bool       simple    = true;
++		for (size_t block = 0; block < count && simple; block++) {
++			if (!body[block]) {
++				continue;
++			}
++			size += static_cast<size_t>(std::distance(blocks[block]->begin(), blocks[block]->end()));
++			innermost = innermost && (block == header || !program.block_info[block].terminator.loop_header);
++			const auto successors = blocks[block]->ImmSuccessors();
++			simple                = !successors.empty(); // a path that ends the program leaves the loop
++			for (const auto* successor: successors) {
++				const auto next = index.at(successor);
++				if (next == merge) {
++					simple = simple && exit == count;
++					exit   = block;
++				} else if (next == header) {
++					simple = simple && latch == count;
++					latch  = block;
++				}
++			}
++		}
++		// One way out and one way back, and every pass meets the way out.
++		if (!simple || exit == count || latch == count || (exit != latch && reach(exit)[latch])) {
++			continue;
++		}
++		const auto& exit_info = program.block_info[exit];
++		if (!IsWaveBranch(exit_info.terminator) || exit_info.condition.IsEmpty() ||
++		    exit_info.terminator.true_block == exit_info.terminator.false_block) {
++			continue;
++		}
++		const auto* counter = CounterOf(exit_info.condition);
++		if (counter == nullptr || counter->GetOpcode() != IR::ValueOpcode::Phi ||
++		    counter->GetType() != IR::Type::U32 || counter->NumArgs() != 2) {
++			continue;
++		}
++		const auto from_latch = counter->PhiBlock(0) == blocks[latch] ? 0u : 1u;
++		const auto in_header  = std::any_of(blocks[header]->begin(), blocks[header]->end(),
++		                                    [&](const IR::Inst& inst) { return &inst == counter; });
++		const auto start      = counter->Arg(1u - from_latch).Resolve();
++		if (!in_header || counter->PhiBlock(from_latch) != blocks[latch] || !start.IsImmediate() ||
++		    start.GetType() != IR::Type::U32) {
++			continue;
++		}
++		const bool leaves_on = exit_info.terminator.true_block == term.merge_block;
++		auto       value     = start.U32();
++		uint32_t   passes    = 0;
++		for (uint32_t pass = 1; pass <= ConstantLoops::MaxPasses; pass++) {
++			const auto taken = EvaluateCounterExpression(exit_info.condition, counter, value);
++			const auto next  = EvaluateCounterExpression(counter->Arg(from_latch), counter, value);
++			if (!taken.has_value() || !next.has_value()) {
++				break;
++			}
++			if ((*taken != 0u) == leaves_on) {
++				passes = pass;
++				break;
++			}
++			value = *next;
++		}
++		if (passes == 0) {
++			continue;
++		}
++		result.exits.insert(blocks[exit]);
++		if (innermost && passes > 1u && size * passes <= ConstantLoops::MaxUnrolledInstructions) {
++			result.unrolled.insert(blocks[header]);
++		}
++	}
++	return result;
++}
++
+ std::vector<bool> BlocksInLoops(const IR::Program& program) {
+ 	// Members of a strongly connected component of two or more blocks, or blocks that branch to
+ 	// themselves (Tarjan's algorithm, iterative).
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+index 4ceff7ea..06f14027 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+@@ -170,6 +170,11 @@ struct EmitterState {
+ 	// Whole-wave branches whose condition both halves hold alike (SplitWaveUniformBranches,
+ 	// KYTY_WAVE64_WARPS_UNIFORM_BRANCHES): taken without the vote.
+ 	std::unordered_set<const IR::Block*>             wave_uniform_branches;
++	// KYTY_CONSTANT_LOOPS (ConstantLoops): branches out of loops of a constant number of passes,
++	// taken without a vote (not in a split wave, whose uniform branches cover them), and the
++	// headers of the loops the host compiler is asked to unroll.
++	std::unordered_set<const IR::Block*>             constant_exits;
++	std::unordered_set<const IR::Block*>             unrolled_loops;
+ 	// The probe emission: every branch is half-local, and wave_sync_blocks collects the blocks
+ 	// that synchronize the halves.
+ 	bool                                             wave_probe              = false;
+@@ -581,6 +586,19 @@ std::unordered_set<const IR::Block*> SplitWaveLocalBranches(
+ // on its way merges paths a half-local branch split.
+ std::unordered_set<const IR::Block*> SplitWaveUniformBranches(
+     const IR::Program& program, const std::unordered_set<const IR::Block*>& local_branches);
++// KYTY_CONSTANT_LOOPS: the loops whose number of passes follows from constants alone (a counter that
++// starts at one, steps by one and is compared with one), up to MaxPasses.
++struct ConstantLoops {
++	static constexpr uint32_t MaxPasses               = 64;
++	static constexpr size_t   MaxUnrolledInstructions = 4096;
++
++	// The blocks whose branch leaves such a loop: every lane holds the same condition.
++	std::unordered_set<const IR::Block*> exits;
++	// The headers of those worth unrolling: no loop inside, and at most MaxUnrolledInstructions IR
++	// instructions once unrolled.
++	std::unordered_set<const IR::Block*> unrolled;
++};
++ConstantLoops FindConstantLoops(const IR::Program& program);
+ // A waterfall loop's V_READFIRSTLANE (split waves read each half's own first lane).
+ bool IsWaterfallRead(const IR::Inst& inst);
+ // KYTY_WAVE64_WARPS_WIDE_GROUPS: how many blocks on a CFG cycle would make the split halves meet
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+index 8edb9111..8113ea91 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+@@ -329,6 +329,11 @@ uint32_t BranchCondition(ValueEmitContext& ctx, const IR::BlockInfo& info) {
+ 	    info.terminator.condition == CFG::BranchCondition::GotoVariable) {
+ 		return ctx.Def(info.condition);
+ 	}
++	// KYTY_CONSTANT_LOOPS: every lane holds the condition alike, and without the ballot the host
++	// compiler sees how often the loop runs.
++	if (ctx.state.constant_exits.contains(ctx.state.current_block)) {
++		return ctx.Def(info.condition);
++	}
+ 	// KYTY_WAVE64_WARPS_UNIFORM_BRANCHES: both halves hold the condition alike
+ 	// (SplitWaveUniformBranches), so each takes the branch on its own value, without the vote.
+ 	const bool uniform = ctx.state.split_wave &&
+@@ -369,7 +374,9 @@ void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block,
+ 			const auto* cont  = TargetBlock(program, term.continue_block);
+ 			if (merge != nullptr && cont != nullptr) {
+ 				ctx.state.builder.AddFunction(spv::OpLoopMerge, ctx.Label(merge), ctx.Label(cont),
+-				                              spv::LoopControlMaskNone);
++				                              ctx.state.unrolled_loops.contains(block)
++				                                  ? spv::LoopControlUnrollMask
++				                                  : spv::LoopControlMaskNone);
+ 			}
+ 		} else if (term.kind == CFG::TerminatorKind::ConditionalBranch &&
+ 		           term.merge_block != UINT32_MAX) {
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 7cf66007..c2fd6cd4 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -43684,6 +43684,75 @@ TestCase SimpleLoop() {
+            O::S_BRANCH, O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
+ }
+ 
++// KYTY_CONSTANT_LOOPS: a loop fills LDS words 0-15 with 7, 8, ..., another adds the first `passes`
++// of them up. The second loop's bound is a constant, or comes out of LDS (the program must then
++// not take the number of passes for known).
++TestCase CountedLdsSum(u32 passes, bool constant_bound) {
++  using O = ShaderOpcode;
++
++  TestCase test;
++  test.name = constant_bound ? "CountedLdsSum" : "CountedLdsSumLoadedBound";
++  auto &code = test.code;
++  code.push_back(EncodeSMovB32(0, InlineU32(0)));
++  const auto fill = code.size();
++  code.push_back(EncodeVop1(0x01, 2, 0));
++  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 2));
++  code.push_back(EncodeVop2(0x25, 2, InlineU32(7), 2));
++  code.push_back(EncodeDs0(0x0d, 0)); // ds_write_b32 v1, v2
++  code.push_back(EncodeDs1(0, 2, 1));
++  code.push_back(EncodeSop2(0x02, 0, 0, InlineU32(1)));
++  code.push_back(EncodeSopc(0x04, 0, InlineU32(16)));
++  code.push_back(EncodeSopp(0x05, static_cast<u32>(fill - code.size() - 1) & 0xffffu));
++  AppendVMovU32(&code, 1, 64);
++  AppendVMovU32(&code, 2, passes);
++  code.push_back(EncodeDs0(0x0d, 0));
++  code.push_back(EncodeDs1(0, 2, 1));
++  code.push_back(EncodeDs0(0x36, 0)); // ds_read_b32 v5, v1
++  code.push_back(EncodeDs1(5, 0, 1));
++  code.push_back(EncodeVop1(0x02, 5, Vgpr(5))); // v_readfirstlane_b32 s5, v5
++  AppendVMovU32(&code, 3, 0);
++  code.push_back(EncodeSMovB32(0, InlineU32(0)));
++  const auto sum = code.size();
++  code.push_back(EncodeVop1(0x01, 1, 0));
++  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 1));
++  code.push_back(EncodeDs0(0x36, 0));
++  code.push_back(EncodeDs1(4, 0, 1));
++  code.push_back(EncodeVop2(0x25, 3, Vgpr(4), 3));
++  code.push_back(EncodeSop2(0x00, 0, 0, InlineU32(1)));
++  code.push_back(EncodeSopc(0x0a, 0, constant_bound ? InlineU32(passes) : 5u));
++  code.push_back(EncodeSopp(0x05, static_cast<u32>(sum - code.size() - 1) & 0xffffu));
++  AppendStoreVgpr(&code, 3, 0);
++  AppendEnd(&code);
++  test.expected = {passes * 7u + passes * (passes - 1u) / 2u};
++  test.opcodes  = {O::S_MOV_B32, O::V_MOV_B32, O::DS_WRITE_B32, O::DS_READ_B32,
++                   O::S_ADD_I32, O::S_ADD_U32, O::S_CMP_LT_I32, O::S_CMP_LT_U32,
++                   O::S_CBRANCH_SCC1, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
++  return test;
++}
++
++void RunConstantLoops(VulkanHarness *vulkan) {
++  // Both loops of the first are unrolled, only the fill loop of the second.
++  const auto unrolled = [](const std::vector<u32> &spirv) {
++    size_t count = 0;
++    for (size_t at = 5; at < spirv.size(); at += spirv[at] >> 16u) {
++      count += (spirv[at] & 0xffffu) == static_cast<u32>(spv::OpLoopMerge) &&
++               (spirv[at + 3] & static_cast<u32>(spv::LoopControlUnrollMask)) != 0u;
++    }
++    return count;
++  };
++  RunCase(vulkan, SimpleLoop());
++  for (const bool constant_bound : {true, false}) {
++    for (const u32 passes : {1u, 2u, 11u, 16u}) {
++      const auto test = CountedLdsSum(passes, constant_bound);
++      RunCase(vulkan, test);
++      const size_t expected = constant_bound && passes > 1u ? 2 : 1;
++      const auto   found = unrolled(CompileCase(test).spirv);
++      Require(test.name, "loops to unroll", found == expected,
++              "found " + std::to_string(found) + ", expected " + std::to_string(expected));
++    }
++  }
++}
++
+ TestCase SharedReturnKeepsSelectedValues() {
+   using O = ShaderOpcode;
+ 
+@@ -59332,6 +59401,12 @@ int main(int argc, char **argv) {
+     RunGatheredRecordStores(&vulkan);
+     return 0;
+   }
++  if (argc == 2 && std::strcmp(argv[1], "--constant-loops-only") == 0) {
++    SetEnvironment("KYTY_CONSTANT_LOOPS", "1"); // before its first use
++    VulkanHarness vulkan;
++    RunConstantLoops(&vulkan);
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--buffer-snorm-store-only") == 0) {
+     VulkanHarness vulkan;
+     RunCase(&vulkan, BufferStoreFormatXyzwSnorm16CapturedSkinningVectors());
