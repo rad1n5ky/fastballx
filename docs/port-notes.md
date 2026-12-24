@@ -2,6 +2,19 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – The crowd: two attempts, neither kept
+
+Both ideas followed from the hair work, were built, gave the installed build's picture and were taken out again. Details
+and numbers are in FINDINGS "Dropped".
+
+- **The crowd as mesh programs:** 0.3 ms slower. The crowd waits for its own vertex program (~6 M runs a frame), not for
+  the fixed path that held the hair back.
+- **Without the "does this lane run" test** that every translated vertex program makes around each load and output: half
+  the branches, 0.1 ms with one batter, nothing with two or in the wide shot.
+
+What is left in the crowd is the amount of work: more triangles than shaded pixels. A gain there has to come from running
+the vertex program less often, not from running it another way.
+
 ## 2026-12-23 – Hair strips run as mesh programs (Kyty 0050)
 
 **Where the time went.** With two batters the hair's depth and shadow passes draw 8 million triangles each. The shadow

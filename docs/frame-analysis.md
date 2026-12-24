@@ -92,6 +92,10 @@ batter). These are ceilings: the part is missing from the picture. 60 fps needs 
 - **Image creation flags and the driver's bounds checks:** no effect on the RTX 3060 Ti (FINDINGS "Dropped").
 - **Relaxing the shaders' float rules:** at most 0.2 ms, and it breaks eyes, sleeves and hair (FINDINGS "Dropped").
 
+- **The crowd as mesh programs:** same picture, 0.3 ms slower. Its own vertex program is the cost, ~6 M runs a frame,
+  not the fixed path that held the hair back (FINDINGS "Dropped").
+- **The "does this lane run" test in every vertex program:** removing it halves the branches and gives 0.1 ms in one
+  scene, nothing in the others (FINDINGS "Dropped").
 - **Hair on the asynchronous compute queue:** correct results, 18 of 115 ms of true overlap, and 0.5-1.0 ms *slower*
   (26.4-26.9 -> 27.1-27.9 ms). Hair waits on memory and so do the shadow draws it overlaps with; and each frame's
   first piece waits for the skinning on the graphics queue.

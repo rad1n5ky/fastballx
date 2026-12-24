@@ -491,6 +491,31 @@ Result: built as a probe and measured, overlapped replays: 26.44/26.64/26.93 ms 
 results equal. Both sides wait on memory, and each frame's first piece waits ~18 ms for skinning on the graphics queue.
 Cloth on that queue lost the device both times (cause unknown). Reverted.
 
+### Vertex programs ask before every load and output whether their lane runs
+Status: Dropped (2026-12-24)
+Found: 2026-12-23, SPIR-V of the 150 vertex programs in the recordings' cache: each builds a mask of its wave's first n
+lanes and tests the lane's own bit of it around every load and output. Every lane that runs is in that mask, so the
+answer is always yes.
+Result: folded in the translator (only the per-lane question, the mask stays for programs that loop over lanes). The crowd
+program went from 14,812 to 11,724 SPIR-V words and from 112 to 42 branch instructions, pictures as the installed build.
+Frame medians of 3 alternating rounds: one batter 18.23 -> 18.13 ms, two batters 20.67 -> 20.55 (inside its spread), wide
+shot 17.04 -> 17.04. Stamped: the one-batter crowd 2.95 -> 2.84 ms; the two-batter crowd and the hair passes unchanged.
+Kyty's own `KYTY_FOLD_LANE_MASKS=1` alone: 18.31 -> 18.30 ms.
+Why dropped: at most 0.1 ms in one scene. The driver already handles the test almost for free, so fewer branches in SPIR-V
+do not predict GPU time. Code removed.
+
+### Crowd as mesh programs, like the hair strips
+Status: Dropped (2026-12-23)
+Found: 2026-12-23, `vs:7cb55c88` and its shadow draw: ~6,000 people from 193 mesh parts, 5.3-5.7 M triangles a frame,
+of which only ~30 % face the camera and touch a sample. That looked like the hair case (Kyty 0050).
+Result: built for indexed, instanced draws (index lists cut into groups of 32 vertices / ~30 triangles, the draw's own
+vertex program inside a mesh program) and measured on one batter. Picture equal to the installed build's; frame 18.30 ->
+18.58 ms, the draws 2.87 -> 3.19 ms (stamped).
+Why dropped: the crowd waits for its vertex program, not for the fixed path around it. Built up step by step (stamped,
+vertex pipeline / mesh): nearly empty programs 1.18 / 0.35 ms, with the vertex program 1.88 / 1.81, the whole draw 2.87 /
+3.19. The program runs ~6 M times, and inside a mesh program it costs more than the fixed path it saves; normals, colours
+and texture coordinates alone are ~0.77 ms. The best form imaginable gains ~0.2 ms. Code removed.
+
 ### Crowd draws: skip the texture loops, or draw their depth first
 Status: Dropped (2026-12-22)
 Found: 2026-12-22, close-up recordings `rec-20261222-121106` and `-121127`: `vs:7cb55c88|ps:cf88ed5a`, 2.6 / 3.2 ms a
