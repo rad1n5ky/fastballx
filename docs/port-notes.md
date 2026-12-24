@@ -2,6 +2,57 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – The waits left after 0058: copies of freed bytes, shared pages, the frame's memory (Kyty 0059, game patches `batch_pages_*`, `frame_memory_advise_*`)
+
+**Seen:** `profiles/run-20261224-120650`, the match with 0058: 11,911 waits, 41 s over all threads. Three causes, all of
+them memory whose contents had ended (`work/scratch/leftover.py`, `beside.py`, `mainarena.py`):
+
+1. **An early copy was already under way** (`KYTY_READBACK_EAGER_WRITES`): 4,126 waits of batch jobs, 10.4 s. The free
+   dropped the GPU's bytes, but not those a copy had taken over, and the page waited for the end of that copy's recording.
+   Now a free also takes its bytes out of the copies under way, on the thread that frees. A copy with nothing left ends at
+   once; only its staging slot stays taken until the GPU is done with it. Pages that are copied early only because the CPU
+   wrote to them are forgotten when their memory is freed; pages something reads stay.
+2. **Two batches on one 4 KiB page**: 1,568 waits, 5.3 s. The game asks for 4-byte alignment. Game patch `batch_pages_*`:
+   the three buffers of an instance batch get whole pages; every other buffer is allocated as before.
+3. **The main thread, 15-20 ms at a time**, in a scene the GPU is busy with: 2,126 waits, 15.2 s, all in two areas of 30 MiB
+   exactly 30 MiB apart. They are the game's linear memory for a frame's short-lived data, used in turn; the GPU writes
+   pieces of 1,072 bytes into them, and two frames later the CPU writes over them. Game patch `frame_memory_advise_*`: where
+   the game empties an area (0x7576e0) it now calls `madvise(start, used, MADV_FREE)` first.
+
+**Checked:** the three recordings with `KYTY_TEST_DISCARD=40`, which now also makes random GPU pages read-hot and stops or
+shortens the copies under way from another thread: up to 430 stopped and 440 shortened a second, no stop. Menu with `KYTY_DISCARD=2` (nothing dropped, reads of freed bytes counted): 0 reads. Pictures of the three
+recordings: no pixel differs from the references outside the Afterburner overlay (top left).
+
+**No slower:** menu (last 40 s, `work/scratch/menufps.py`) and two recordings, alternating with the 0058 DLL:
+
+| | before | now |
+|---|---:|---:|
+| menu: fps / p95 / p99, ms | 58.1-59.5 / 18.9-19.9 / 22.0-22.9 | 59.9 / 18.3 / 19.9 |
+| wide shot, 3 rounds: settled frame, ms | 17.70 | 17.50 |
+| two batters, 6 rounds: settled frame / median p95, ms | 18.71 / 21.1 | 18.50 / 21.3 |
+
+The recordings hold no frees, so they show that the change costs nothing, not what it gains.
+
+"Kyty discard" now also prints freed blocks of whole pages (2,500 a second in the menu: the batches) and the early copies
+stopped and shortened; `slow-faults.csv` says for waits on a copy under way too whose bytes the page held.
+
+**In play** (`profiles/run-20261224-164005`, an exhibition match over AnyDesk, 331 s; no stop): 55.9 fps, median 16.7 ms, p95
+23.1, p99 33.8; 190 hitches (34 a minute; 57 with 0058, 98 with 0057).
+
+| waits | 0057 | 0058 | 0059 |
+|---|---:|---:|---:|
+| of 0.5 ms or more, all threads | 38,623, 99 s | 11,911, 41 s | 8,567, 23 s |
+| batches (B + C) |  | 6,045, 16.8 s | about 160, 0.3 s |
+| the frame's memory (`0x20b0.../0x20ce...`) |  | 2,125, 15.2 s | 141, 0.4 s |
+| at least one thread waits, ms per frame of 24-60 ms | 8.24 | 3.20 | 1.17 |
+
+What is left is family A (jobs read half-float arrays the GPU wrote): about 17 of the 23 s.
+
+**Not faster in the middle:** frames of 900-1,199 draws took 18.5 ms (16.7 with 0058), with 7.7 ms of command thread for the
+draws instead of 4.2. The 0058 match spent that band in one calm view (4 ms, the same for minutes); the 0057 match needed
+6.0. The patches are not the cause as far as it can be measured: the discards cost 6 us a frame (`work/scratch/cpfn.py`),
+and the menu, the same scene in both builds, needs 7.2-7.3 ms where 0058 needed 7.6. AnyDesk was capturing the screen.
+
 ## 2026-12-24 – Freed memory is no longer waited for (Kyty 0058, AnyPS5 0005, game patch `heap_free_advise_*`)
 
 **Seen:** `profiles/run-20261224-111904`, a match with 0057 (386 s; 53.5 fps, median 16.8 ms, p95 26.0, p99 42.5; 627

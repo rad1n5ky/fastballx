@@ -1,0 +1,474 @@
+diff --git a/src/graphics/host_gpu/eagerReadbackPages.h b/src/graphics/host_gpu/eagerReadbackPages.h
+index 5bb0ab20..68d618fb 100644
+--- a/src/graphics/host_gpu/eagerReadbackPages.h
++++ b/src/graphics/host_gpu/eagerReadbackPages.h
+@@ -39,8 +39,8 @@ public:
+ 	explicit EagerReadbackPages(Limits limits): m_limits(limits) {}
+ 
+ 	// A reader needed a readback of `page` (tracker-page aligned) in `frame`. cp: the reader was
+-	// the GPU (command processor) thread.
+-	void NoteRead(uint64_t page, uint32_t frame, bool cp) {
++	// the GPU (command processor) thread. write: the CPU wrote to the page, it read nothing.
++	void NoteRead(uint64_t page, uint32_t frame, bool cp, bool write = false) {
+ 		auto it = m_pages.find(page);
+ 		if (it == m_pages.end()) {
+ 			if (m_limits.capacity == 0) {
+@@ -54,6 +54,29 @@ public:
+ 		}
+ 		it->second.last_read = frame;
+ 		it->second.cp        = it->second.cp || cp;
++		it->second.reader    = it->second.reader || !write;
++	}
++
++	// The contents of [address, address + size) are no longer needed: pages that are hot only because
++	// the CPU wrote next to GPU bytes are forgotten. Pages something read stay hot: a block that is
++	// freed and allocated again every frame is read again.
++	void ForgetWritten(uint64_t address, uint64_t size) {
++		if (m_pages.empty() || size == 0 || address + size <= m_low || address >= m_high) {
++			return;
++		}
++		bool erased = false;
++		for (auto it = m_pages.lower_bound(address & ~(TRACKER_PAGE_SIZE - 1));
++		     it != m_pages.end() && it->first < address + size;) {
++			if (it->second.reader) {
++				++it;
++			} else {
++				it     = Erase(it);
++				erased = true;
++			}
++		}
++		if (erased) {
++			UpdateBounds();
++		}
+ 	}
+ 
+ 	// GPU contents of [address, address + size) are written: hot pages in the range become
+@@ -147,6 +170,7 @@ private:
+ 		uint32_t budget_frame = 0;
+ 		uint32_t issued       = 0;
+ 		bool     cp           = false;
++		bool     reader       = false;
+ 		bool     candidate    = false;
+ 	};
+ 	using Map = std::map<uint64_t, Page>;
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index e32d5e53..de9d036d 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -521,6 +521,7 @@ Live::Switch g_discard("KYTY_DISCARD", [](const char* value) -> int64_t {
+ });
+ struct DiscardState {
+ 	std::atomic<uint64_t> calls {0};     // ranges the game discarded
++	std::atomic<uint64_t> whole {0};     // of which: whole pages
+ 	std::atomic<uint64_t> owned {0};     // of which: the GPU owned one of their pages
+ 	std::atomic<uint64_t> ranges {0};    // of which: with GPU-written bytes
+ 	std::atomic<uint64_t> bytes {0};     // GPU-written bytes dropped (=2: that would be)
+@@ -528,7 +529,9 @@ struct DiscardState {
+ 	std::atomic<uint64_t> faults {0};    // accesses that waited for no GPU work because of it
+ 	std::atomic<uint64_t> released {0};  // pages released
+ 	std::atomic<uint64_t> bad_reads {0}; // =2: reads of discarded bytes
+-	uint32_t              logged    = 0;
++	std::atomic<uint64_t> eager_drops {0}; // eager copies under way that ended because of it
++	std::atomic<uint64_t> eager_parts {0}; // eager copies under way that lost a part of their bytes
++	uint32_t             logged    = 0;
+ 	std::atomic<uint64_t> report_ns {0};
+ };
+ DiscardState& Discards() {
+@@ -548,14 +551,17 @@ void ReportDiscards() {
+ 		return;
+ 	}
+ 	const auto seconds = static_cast<double>(now - last) / 1e9;
+-	std::printf("Kyty discard%s %.0fs: %" PRIu64 " ranges freed, %" PRIu64 " on GPU-owned pages, %" PRIu64
++	std::printf("Kyty discard%s %.0fs: %" PRIu64 " ranges freed, %" PRIu64 " whole pages, %" PRIu64
++	            " on GPU-owned pages, %" PRIu64
+ 	            " with GPU-written bytes (%.1f MiB dropped, %.2f ms of the command processor); %" PRIu64
+-	            " accesses without a wait, %" PRIu64 " pages released; reads of discarded bytes %" PRIu64 "\n",
++	            " accesses without a wait, %" PRIu64 " pages released, %" PRIu64 " early copies stopped, %" PRIu64
++	            " shortened; reads of discarded bytes %" PRIu64 "\n",
+ 	            g_discard.Get() == 2 ? " (checks only)" : "", seconds, state.calls.exchange(0),
+-	            state.owned.exchange(0), state.ranges.exchange(0),
++	            state.whole.exchange(0), state.owned.exchange(0), state.ranges.exchange(0),
+ 	            static_cast<double>(state.bytes.exchange(0)) / (1u << 20u),
+ 	            static_cast<double>(state.cp_ns.exchange(0)) / 1e6, state.faults.exchange(0),
+-	            state.released.exchange(0), state.bad_reads.load());
++	            state.released.exchange(0), state.eager_drops.exchange(0), state.eager_parts.exchange(0),
++	            state.bad_reads.load());
+ 	std::fflush(stdout);
+ }
+ 
+@@ -1115,8 +1121,12 @@ struct BufferCache::SideReadback {
+ 	uint64_t                producer    = 0;
+ 	// HangTrace clock at issue (eager rows report issue-to-publication time).
+ 	uint64_t                issue_ns    = 0;
+-	// Staged at (address - begin) within the slot.
++	// Staged at (address - begin) within the slot. After the issue only DropEagerCopies changes them,
++	// holding `mutex` and SideReadbackState::pending_mutex: a reader holds either.
+ 	std::vector<GuestRange> ranges;
++	// Eager: ended by DropEagerCopies. The recording may still write the slot, so it stays taken
++	// until the completion runner sees the recording done (FinishEagerReadback).
++	bool                    dropped     = false;
+ };
+ 
+ struct BufferCache::SideReadbackState {
+@@ -2116,6 +2126,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ }
+ 
+ BufferCache::~BufferCache() {
++	m_test_dropper = std::jthread();
+ 	m_mirror.reset();
+ 	if (g_defer_cache == this) {
+ 		g_defer_cache = nullptr;
+@@ -2652,6 +2663,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 		// (or finish) its publication instead of copying again. Writes and GPU-thread reads must
+ 		// also be ordered after it.
+ 		uint32_t eager = 0;
++		if (!gpu_thread) {
++			NotePendingBytes(page_begin, page_end, vaddr, size);
++		}
+ 		{
+ 			Profiler::ScopedFrameWait side_wait(Profiler::FrameWait::ReadbackSideWait);
+ 			eager = CompleteSideReadbacks(page_begin, page_end - page_begin);
+@@ -2688,7 +2702,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 				NoteSharedCandidate(vaddr);
+ 			}
+ 			if (!is_write || g_readback_eager_writes.On()) {
+-				NoteEagerRead(vaddr, size, gpu_thread);
++				NoteEagerRead(vaddr, size, gpu_thread, is_write);
+ 			}
+ 			CpGaps::Note(is_write ? CpGaps::Event::DrainWrite : CpGaps::Event::DrainOther);
+ 			m_write_fault_store = fault_store;
+@@ -2754,7 +2768,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 		}
+ 		NoteSharedCandidate(vaddr);
+ 		if (!is_write || g_readback_eager_writes.On()) {
+-			NoteEagerRead(vaddr, size, false);
++			NoteEagerRead(vaddr, size, false, is_write);
+ 		}
+ 		result = TryIssueSideReadback(vaddr, size, issued);
+ 		if ((result == SideIssueResult::CurrentWriter || result == SideIssueResult::Unbounded) &&
+@@ -2895,9 +2909,12 @@ bool BufferCache::DiscardEnabled() noexcept {
+ 	return g_discard.Get() != 0;
+ }
+ 
+-void BufferCache::CountDiscardCall(bool gpu_owned) noexcept {
++void BufferCache::CountDiscardCall(bool gpu_owned, bool whole_pages) noexcept {
+ 	// The game frees over 1,000 blocks a frame from many threads: counted 256 at a time.
+ 	static thread_local uint32_t t_calls = 0;
++	if (whole_pages) {
++		Discards().whole.fetch_add(1, std::memory_order_relaxed);
++	}
+ 	if (gpu_owned) {
+ 		Discards().owned.fetch_add(1, std::memory_order_relaxed);
+ 	}
+@@ -2916,6 +2933,8 @@ void BufferCache::RunDiscards() {
+ 		m_discards_running.swap(m_discards);
+ 	}
+ 	for (const auto& range: m_discards_running) {
++		// Again for a copy issued between the free and this command.
++		DropEagerCopies(range.address, range.size);
+ 		DiscardRange(range.address, range.size);
+ 	}
+ 	Discards().cp_ns.fetch_add(ReadFaultDiag::NowNs() - start, std::memory_order_relaxed);
+@@ -2924,6 +2943,9 @@ void BufferCache::RunDiscards() {
+ 
+ void BufferCache::DiscardRange(uint64_t vaddr, uint64_t size) {
+ 	SettlePrivate(vaddr, size); // KYTY_DISPATCH_AHEAD
++	if (g_discard.Get() == 1) {
++		m_eager.ForgetWritten(vaddr, size);
++	}
+ 	if (!m_gpu_modified_ranges.Intersects(vaddr, size)) {
+ 		return;
+ 	}
+@@ -3642,7 +3664,12 @@ bool BufferCache::CompleteSideReadback(SideReadback& readback) {
+ 		const auto tick   = readback.eager ? readback.value : readback.producer;
+ 		diag->wait_tick   = tick;
+ 		diag->byte_known  = true;
+-		for (const auto& range: readback.ranges) {
++		std::vector<GuestRange> ranges;
++		{
++			std::lock_guard pending_lock(m_side->pending_mutex);
++			ranges = readback.ranges;
++		}
++		for (const auto& range: ranges) {
+ 			diag->byte_dirty |= diag->fault_vaddr >= range.address &&
+ 			                    diag->fault_vaddr < range.address + range.size;
+ 		}
+@@ -3747,6 +3774,105 @@ bool BufferCache::CompleteSideReadback(SideReadback& readback) {
+ 	return true;
+ }
+ 
++void BufferCache::FinishEagerReadback(SideReadback& readback) {
++	if (CompleteSideReadback(readback)) {
++		return;
++	}
++	// Somebody else ended it. `done` is set, so `dropped` no longer changes.
++	if (readback.dropped) {
++		m_scheduler.GetMasterSemaphore().Wait(readback.value);
++		m_side->eager_busy[readback.slot].store(false, std::memory_order_release);
++	}
++}
++
++void BufferCache::DropEagerCopies(uint64_t vaddr, uint64_t size) {
++	if (g_discard.Get() != 1 || m_side == nullptr ||
++	    m_side->pending_count.load(std::memory_order_acquire) == 0) {
++		return;
++	}
++	auto&                                      side = *m_side;
++	const auto                                 stop = vaddr + size;
++	std::vector<std::shared_ptr<SideReadback>> overlapping;
++	{
++		std::lock_guard lock(side.pending_mutex);
++		for (const auto& entry: side.pending) {
++			if (entry->eager && entry->begin < stop && vaddr < entry->end) {
++				overlapping.push_back(entry);
++			}
++		}
++	}
++	for (const auto& entry: overlapping) {
++		auto& readback = *entry;
++		// A thread that completes it holds the mutex until the GPU is done: not waited for.
++		std::unique_lock lock(readback.mutex, std::try_to_lock);
++		if (!lock.owns_lock() || readback.done.load(std::memory_order_acquire)) {
++			continue;
++		}
++		std::vector<GuestRange> left;
++		uint64_t                bytes = 0;
++		for (const auto& range: readback.ranges) {
++			const auto first = std::max(range.address, vaddr);
++			const auto last  = std::min(range.End(), stop);
++			if (first >= last) {
++				left.push_back(range);
++				continue;
++			}
++			bytes += last - first;
++			if (range.address < first) {
++				left.push_back({range.address, first - range.address});
++			}
++			if (last < range.End()) {
++				left.push_back({last, range.End() - last});
++			}
++		}
++		if (bytes == 0) {
++			continue;
++		}
++		const bool all = left.empty();
++		{
++			std::lock_guard pending_lock(side.pending_mutex);
++			readback.ranges = std::move(left);
++		}
++		if (!all) {
++			Discards().eager_parts.fetch_add(1, std::memory_order_relaxed);
++			continue;
++		}
++		// The end of CompleteSideReadback, with nothing to write to guest memory.
++		EndBackingPublication(readback.publication);
++		(void)m_memory_tracker.UnmarkReadbackPending(readback.begin, readback.end - readback.begin);
++		readback.dropped = true;
++		readback.done.store(true, std::memory_order_release);
++		{
++			std::lock_guard pending_lock(side.pending_mutex);
++			const auto      found = std::find(side.pending.begin(), side.pending.end(), entry);
++			EXIT_IF(found == side.pending.end());
++			side.pending.erase(found);
++			side.pending_count.store(side.pending.size(), std::memory_order_release);
++		}
++		Discards().eager_drops.fetch_add(1, std::memory_order_relaxed);
++	}
++}
++
++void BufferCache::NotePendingBytes(uint64_t begin, uint64_t end, uint64_t vaddr, uint64_t size) {
++	auto& wait      = FaultCost::CurrentFaultWait();
++	wait.page_bytes = 0;
++	wait.byte_owned = false;
++	std::lock_guard lock(m_side->pending_mutex);
++	for (const auto& entry: m_side->pending) {
++		if (entry->begin >= end || begin >= entry->end) {
++			continue;
++		}
++		for (const auto& range: entry->ranges) {
++			const auto first = std::max(range.address, begin);
++			const auto last  = std::min(range.End(), end);
++			if (first < last) {
++				wait.page_bytes += static_cast<int32_t>(last - first);
++			}
++			wait.byte_owned = wait.byte_owned || (range.address < vaddr + size && vaddr < range.End());
++		}
++	}
++}
++
+ bool BufferCache::OverlapsPendingSideReadback(uint64_t begin, uint64_t end) const {
+ 	if (m_side == nullptr || m_side->pending_count.load(std::memory_order_acquire) == 0) {
+ 		return false;
+@@ -4137,7 +4263,8 @@ void BufferCache::RetagShaderWrite(uint64_t vaddr, uint64_t size, uint64_t prepa
+ 	}
+ }
+ 
+-void BufferCache::NoteEagerRead(uint64_t vaddr, uint64_t size, bool gpu_thread_reader) {
++void BufferCache::NoteEagerRead(uint64_t vaddr, uint64_t size, bool gpu_thread_reader,
++                                bool is_write) {
+ 	if (!m_eager_enabled || size == 0 || size > EagerReadMaxBytes ||
+ 	    !GuestRange {vaddr, size}.Valid()) {
+ 		return;
+@@ -4149,7 +4276,7 @@ void BufferCache::NoteEagerRead(uint64_t vaddr, uint64_t size, bool gpu_thread_r
+ 		if (!m_eager.IsHot(page)) {
+ 			Profiler::CountFrameEvent(Profiler::FrameEvent::ReadbackEagerHotPages);
+ 		}
+-		m_eager.NoteRead(page, frame, gpu_thread_reader);
++		m_eager.NoteRead(page, frame, gpu_thread_reader, is_write);
+ 	}
+ }
+ 
+@@ -4302,7 +4429,7 @@ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page
+ 	// Queued for this recording's tick: the completion runner publishes it once the recording
+ 	// has finished, unless a reader (guest fault, CP read) completed it first.
+ 	m_scheduler.DeferPriorityOperation(
+-	    [this, readback = std::move(readback)] { CompleteSideReadback(*readback); });
++	    [this, readback = std::move(readback)] { FinishEagerReadback(*readback); });
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::ReadbackEagerCopies);
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::ReadbackEagerCopyBytes, bytes);
+ 	return Result::Issued;
+@@ -8776,8 +8903,39 @@ void BufferCache::TestDiscards() {
+ 			range.address += skip;
+ 			range.size -= skip + (next() >> 8u) % (range.size / 4u);
+ 		}
++		DropEagerCopies(range.address, range.size);
+ 		DiscardRange(range.address, range.size);
+ 	}
++	// Early copies: random GPU-written pages become read-hot, and while the frame runs another thread
++	// (the game frees memory on its own threads) stops or shortens some of the copies under way.
++	if (m_side != nullptr && !all.empty()) {
++		for (uint32_t i = 0; i < count; i++) {
++			const auto& range = all[(next() >> 8u) % all.size()];
++			NoteEagerRead(range.address + ((next() >> 8u) % range.size), 1, false, (i & 1u) != 0);
++		}
++		m_test_dropper = std::jthread(); // stops the last frame's
++		m_test_dropper = std::jthread([this, seed = next()](const std::stop_token& stop) mutable {
++			while (!stop.stop_requested()) {
++				std::vector<GuestRange> copies;
++				{
++					std::lock_guard lock(m_side->pending_mutex);
++					for (const auto& entry: m_side->pending) {
++						seed = seed * 1664525u + 1013904223u;
++						if (entry->eager && (seed >> 8u) % 16u == 0) {
++							copies.push_back((seed >> 16u) % 2u == 0
++							                     ? GuestRange {entry->begin, entry->end - entry->begin}
++							                     : GuestRange {entry->ranges.front().address,
++							                                   (entry->ranges.front().size + 1) / 2});
++						}
++					}
++				}
++				for (const auto& range: copies) {
++					DropEagerCopies(range.address, range.size);
++				}
++				std::this_thread::sleep_for(std::chrono::microseconds(200));
++			}
++		});
++	}
+ 	ReportDiscards();
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 1b46e81b..7f7238b1 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -28,6 +28,7 @@
+ #include <mutex>
+ #include <optional>
+ #include <span>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+@@ -190,6 +191,7 @@ public:
+ 	// first CPU access releases the emptied pages around it (ReleaseEmptiedPages). Any thread.
+ 	template <typename Send>
+ 	void DiscardMemory(uint64_t vaddr, uint64_t size, Send&& send) {
++		DropEagerCopies(vaddr, size);
+ 		std::lock_guard lock(m_discard_mutex);
+ 		m_discards.push_back({vaddr, size});
+ 		// One command for everything queued until it runs. Sent under the lock: a thread that finds
+@@ -199,7 +201,8 @@ public:
+ 		}
+ 	}
+ 	[[nodiscard]] static bool DiscardEnabled() noexcept;
+-	static void               CountDiscardCall(bool gpu_owned) noexcept;
++	// whole_pages: the range starts and ends at a page (the game's batches, patch batch_pages_*).
++	static void               CountDiscardCall(bool gpu_owned, bool whole_pages) noexcept;
+ 	// A replay's write (frameReplay.cpp) within one tracker page. When the GPU owns all of its bytes, it
+ 	// was this renderer's own readback when the frame was recorded, not the game's: guest memory only
+ 	// (with keep_gpu_bytes; without it the recorded values replace the GPU's as if the game wrote them).
+@@ -1025,6 +1028,15 @@ private:
+ 	// around it. True when the GPU owns none of the faulting pages now.
+ 	[[nodiscard]] bool ReleaseEmptiedForFault(uint64_t vaddr, uint64_t size);
+ 	void               NoteDiscardedRead(uint64_t vaddr, uint64_t size, uint64_t rip);
++	// Takes discarded bytes out of the eager copies under way. A copy with nothing left ends at once:
++	// its page is released without waiting for the GPU, only its staging slot stays taken until the
++	// GPU is done. A copy another thread is completing right now is left alone. Any thread: the copies
++	// that exist when the game frees the memory hold what it freed, never its next owner's bytes.
++	void DropEagerCopies(uint64_t vaddr, uint64_t size);
++	// An eager copy's recording is done: publishes it, or gives back the slot of a dropped one.
++	void FinishEagerReadback(SideReadback& readback);
++	// For slow-faults.csv: the GPU bytes the pending copies of [begin, end) hold.
++	void NotePendingBytes(uint64_t begin, uint64_t end, uint64_t vaddr, uint64_t size);
+ 	[[nodiscard]] SideIssueResult TryIssueSideReadback(uint64_t vaddr, uint64_t size,
+ 	                                                  std::shared_ptr<SideReadback>& issued);
+ 	// Returns true when this call published the readback (false: it was already done).
+@@ -1033,7 +1045,7 @@ private:
+ 	// Every GPU-side write of cached buffer contents for a guest range (GPU thread).
+ 	void NoteBufferContentWrite(uint64_t vaddr, uint64_t size);
+ 	// A reader needed a readback of [vaddr, vaddr + size): its pages become read-hot (GPU thread).
+-	void NoteEagerRead(uint64_t vaddr, uint64_t size, bool gpu_thread_reader);
++	void NoteEagerRead(uint64_t vaddr, uint64_t size, bool gpu_thread_reader, bool is_write = false);
+ 	[[nodiscard]] EagerReadbackPages::IssueResult TryIssueEagerReadback(uint64_t page,
+ 	                                                                    uint64_t tick);
+ 
+@@ -1088,7 +1100,8 @@ private:
+ 	std::vector<GuestRange>                           m_discards_running;
+ 	RangeSet                                          m_emptied;
+ 	RangeSet                                          m_discard_check;
+-	uint64_t                                          m_unregister_epoch = 0;
++	std::jthread                                      m_test_dropper; // KYTY_TEST_DISCARD only
++	uint64_t                                         m_unregister_epoch = 0;
+ 	struct KnownFillRange {
+ 		uint64_t address = 0;
+ 		uint64_t size    = 0;
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index d9e73e8b..c8e4f0e7 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -307,7 +307,7 @@ void RenderContext::DiscardMemory(uint64_t vaddr, uint64_t size) {
+ 		return;
+ 	}
+ 	const bool gpu_owned = m_buffer_cache.IsRegionGpuModifiedRelaxed(vaddr, size);
+-	BufferCache::CountDiscardCall(gpu_owned);
++	BufferCache::CountDiscardCall(gpu_owned, ((vaddr | size) & (TRACKER_PAGE_SIZE - 1)) == 0);
+ 	if (!gpu_owned || !IsMapped(vaddr, size)) {
+ 		return;
+ 	}
+diff --git a/tests/MemoryTrackerTests.cpp b/tests/MemoryTrackerTests.cpp
+index afb7f513..6fd47552 100644
+--- a/tests/MemoryTrackerTests.cpp
++++ b/tests/MemoryTrackerTests.cpp
+@@ -836,6 +836,22 @@ void TestEagerReadbackPages() {
+   none.NoteRead(0x10000, 1, true);
+   Check(none.Empty() && !none.NoteWrite(0x10000, 4),
+         "eager: capacity 0 kept a hot page");
++
++  // Freed memory: pages hot only from CPU writes are forgotten with their candidate, read ones stay.
++  EagerReadbackPages freed(limits);
++  freed.NoteRead(0x10000, 1, false, true);
++  freed.NoteRead(0x11000, 1, false, true);
++  freed.NoteRead(0x12000, 1, false, true);
++  freed.NoteRead(0x12000, 1, false, false);
++  (void)freed.NoteWrite(0x10000, 3 * page);
++  freed.ForgetWritten(0x11ff0, 0x100);
++  Check(freed.IsHot(0x10000) && !freed.IsHot(0x11000) && freed.IsHot(0x12000) &&
++            freed.Candidates() == 2,
++        "eager: freed memory did not forget exactly the pages only written");
++  freed.ForgetWritten(0x20000, page);
++  freed.ForgetWritten(0x10000, 3 * page);
++  Check(freed.Size() == 1 && freed.IsCandidate(0x12000) && freed.Candidates() == 1,
++        "eager: freed memory forgot a page that is read");
+ }
+ 
+ void TestReadbackPendingUnmark() {

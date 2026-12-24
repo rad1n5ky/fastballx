@@ -36,24 +36,25 @@ Proposed fix: find which condition of `TextureBindingMemo::Record` refuses them,
 under which it can be kept.
 Expected gain: up to ~0.6 ms of command thread a frame in the wide shot, 0.1-0.2 ms in play.
 
-### Game threads that wait for the GPU: what is left after freed memory
-Status: Open (the largest cause, memory the game had freed, is fixed by Kyty 0058 and a game patch; port notes)
-Found: 2026-12-24, `slow-faults.csv` of `profiles/run-20261224-120650` (a match with 0058): 11,911 waits, 41 s over all
-threads; before 0058 38,623 and 99 s
-Issue and proposed fix, by cause:
-1. **Eager copies of freed pages** (4,126 waits, 10.4 s). `KYTY_READBACK_EAGER_WRITES` copies pages back early that jobs
-   often write to; a job that touches one while the copy runs waits for it. Now that freed memory is known, forget a
-   page's eager state when all of its GPU bytes were freed.
-2. **Batches that share a 4 KiB page with a live neighbour** (1,568 waits, 5.3 s). Freeing one batch leaves the page's
-   other GPU bytes. The game asks for the batches' memory at rva 0x21e5a00 (three buffers through 0x792550): a game patch
-   that asks for page alignment removes the sharing. First find which argument is the alignment and what it costs in memory.
-3. **The main thread in a GPU-bound scene** (60-115 s of that run, ~45 fps): 15-20 ms at a time on memory at
-   `0x20b0.../0x20ce...`. Cause not read yet.
-4. **The light average read after each pitch** (~4.6 ms each, rva 0x17b76c4) and the half-float arrays (rva 0x186b695,
-   written by `cs:747e321321f41ae8` and `cs:89bdd959103d4835`): the CPU really reads what the GPU wrote, so either the
-   writer runs earlier or a game patch lets the reader use the last finished result.
-Expected gain: steadier frames in scenes where the game waits (1 and 2: up to 16 s of thread waits in 421 s); not a lower
-GPU time.
+### Every GPU write scans the list of known fills
+Status: Open
+Found: 2026-12-24, command-thread samples of `profiles/run-20261224-164005` (`work/scratch/cpfn.py`)
+Issue: `BufferCache::ForgetKnownFills` runs for every GPU write and write fault, takes a lock and compares the range with up
+to 64 and more remembered fills one by one: 426 us of command thread a frame in this match, 120 and 198 in the two before,
+140-180 in the menu.
+Proposed fix: keep the fills sorted by address (they never overlap) and search; keep their age only for the rare eviction.
+Expected gain: 0.1-0.35 ms of command thread a frame.
+
+### Game threads that wait for the GPU: data the CPU really reads
+Status: Open (memory whose contents had ended is fixed by Kyty 0058 and 0059 and game patches; port notes)
+Found: 2026-12-24, `slow-faults.csv` of `profiles/run-20261224-164005` (a match with 0059): 8,567 waits, 23 s over all
+threads; 38,623 and 99 s with 0057
+Issue: jobs read half-float arrays (rva 0x186b695 and 0x186b6cb, about 17 of the 23 s; written by `cs:747e321321f41ae8`,
+`cs:89bdd959103d4835`, `cs:6aff9a78726acbd9`), and the main thread reads the light average after each pitch (~4.6 ms each,
+rva 0x17b76c4).
+Proposed fix: the CPU really reads what the GPU wrote, so either the writer runs earlier or a game patch lets the reader
+use the last finished result.
+Expected gain: small now: at least one thread waits 1.2 ms in a frame of 24-60 ms, 0.3 ms in the others.
 
 ### One cloth hold in eight ends early
 Status: Open
