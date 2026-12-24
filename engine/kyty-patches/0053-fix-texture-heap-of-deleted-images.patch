@@ -1,0 +1,160 @@
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+index 536a3b77..0b956be7 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+@@ -23,6 +23,9 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
+ #include <limits>
+ #include <span>
+ #include <vector>
+@@ -630,6 +633,61 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	}
+ }
+ 
++// KYTY_FIND_DRIVER_SHADER=<hash>[,<hash>...] (hex): names the compute program behind a shader hash of
++// the driver, as an NVIDIA crash dump gives it (_device_fault.nv-gpudmp without its first 56 bytes:
++// "Shader hash"). Every compute pipeline is built a second time into a cache of its own, and the ones
++// whose cache holds the hash are printed. Slow, for a run made for this only
++// (with KYTY_PIPELINE_PREWARM_COMPUTE=1, which builds all recorded programs at the start).
++static const std::vector<uint64_t>& WantedDriverShaders() {
++	static const std::vector<uint64_t> wanted = [] {
++		std::vector<uint64_t> hashes;
++		const char*           text = std::getenv("KYTY_FIND_DRIVER_SHADER");
++		while (text != nullptr && *text != '\0') {
++			char*      end  = nullptr;
++			const auto hash = std::strtoull(text, &end, 16);
++			if (end == text) {
++				break;
++			}
++			hashes.push_back(hash);
++			text = *end == ',' ? end + 1 : end;
++		}
++		return hashes;
++	}();
++	return wanted;
++}
++
++static void LookForDriverShader(GraphicContext& graphics, const vk::ComputePipelineCreateInfo& info,
++                                uint64_t shader_hash) {
++	static std::atomic<uint32_t> looked {0};
++	const auto                   device = graphics.device;
++	vk::PipelineCache            cache;
++	vk::Pipeline                 pipeline;
++	const vk::PipelineCacheCreateInfo create {};
++	if (device.createPipelineCache(&create, nullptr, &cache) != vk::Result::eSuccess) {
++		return;
++	}
++	const auto           made = device.createComputePipelines(cache, 1, &info, nullptr, &pipeline);
++	size_t               size = 0;
++	std::vector<uint8_t> data;
++	if (made == vk::Result::eSuccess && device.getPipelineCacheData(cache, &size, nullptr) == vk::Result::eSuccess) {
++		data.resize(size);
++		(void)device.getPipelineCacheData(cache, &size, data.data());
++	}
++	for (const auto hash: WantedDriverShaders()) {
++		const auto* bytes = reinterpret_cast<const uint8_t*>(&hash);
++		if (std::search(data.begin(), data.end(), bytes, bytes + sizeof(hash)) != data.end()) {
++			std::printf("Driver shader 0x%016" PRIx64 " is compute program 0x%016" PRIx64 "\n", hash, shader_hash);
++			std::fflush(stdout);
++		}
++	}
++	if (const auto count = looked.fetch_add(1, std::memory_order_relaxed) + 1; count % 50 == 0) {
++		std::printf("Driver shader search: %u compute pipelines, last cache %zu bytes\n", count, data.size());
++		std::fflush(stdout);
++	}
++	device.destroyPipeline(pipeline, nullptr);
++	device.destroyPipelineCache(cache, nullptr);
++}
++
+ // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                             const ShaderComputeInputInfo& input_info,
+@@ -693,6 +751,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	LOGF("PipelineTrace: vkCreateComputePipelines done result=%s pipeline=%p\n",
+ 	     vk::to_string(result).c_str(), static_cast<void*>(pipeline.pipeline));
+ 	if (result_out != nullptr) {
++		if (result == vk::Result::eSuccess && !WantedDriverShaders().empty()) {
++			LookForDriverShader(graphics, info, input_info.stage.program->shader_hash);
++		}
+ 		// The caller can live without this pipeline (an optional ray-tracing kernel): report the
+ 		// failure instead of stopping the emulator, and give back what was created for it.
+ 		*result_out = result;
+@@ -713,6 +774,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+ 
+ 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
++	if (!WantedDriverShaders().empty()) {
++		LookForDriverShader(graphics, info, input_info.stage.program->shader_hash);
++	}
+ }
+ 
+ } // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp b/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
+index b0216cc0..37cc8249 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
+@@ -127,6 +127,7 @@ TextureHeap& TextureHeapCache::Find(uint64_t digest, uint32_t entries) {
+ 		heap->slots.clear();
+ 		heap->bindings.clear();
+ 		heap->written.clear();
++		heap->written_images.clear();
+ 	}
+ 	heap->digest      = digest;
+ 	heap->entries     = entries;
+@@ -442,9 +443,19 @@ void RenderExecutor::CommitTextureHeap(CommandBuffer& buffer, vk::PipelineBindPo
+ 			conflict |= texture_cache.AliasContents(binding.image_id) != TextureCache::AliasState::Current;
+ 		}
+ 	}
+-	const bool same = heap.set != nullptr && heap.written.size() == infos.size() &&
+-	                  std::ranges::equal(heap.written, infos, SameImageInfo);
+-	if (!same) {
++	const bool same_handles = heap.set != nullptr && heap.written.size() == infos.size() &&
++	                          std::ranges::equal(heap.written, infos, SameImageInfo);
++	const bool same_images  = std::ranges::equal(heap.written_images, heap.bindings, {}, {}, &TextureBinding::image_id);
++	if (same_handles && !same_images) {
++		// Rare: named, so that a play log shows that it happens.
++		static std::atomic<uint32_t> logged {0};
++		if (logged.fetch_add(1, std::memory_order_relaxed) < 16u) {
++			std::printf("TextureHeap: new images have the view handles of deleted ones (%u entries): set written again\n",
++			            heap.entries);
++			std::fflush(stdout);
++		}
++	}
++	if (!same_handles || !same_images) {
+ 		m_texture_heaps->Replace(heap);
+ 		vk::WriteDescriptorSet write {};
+ 		write.dstSet          = heap.set;
+@@ -455,6 +466,10 @@ void RenderExecutor::CommitTextureHeap(CommandBuffer& buffer, vk::PipelineBindPo
+ 		write.pImageInfo      = infos.data();
+ 		m_context.GetGraphics().device.updateDescriptorSets(1, &write, 0, nullptr);
+ 		heap.written.assign(infos.begin(), infos.end());
++		heap.written_images.clear();
++		for (const auto& binding: heap.bindings) {
++			heap.written_images.push_back(binding.image_id);
++		}
+ 		m_texture_heaps->totals.sets_written++;
+ 	}
+ 	buffer.BindTextureHeap(point, pipeline.pipeline_layout, heap.set);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureHeap.h b/src/graphics/host_gpu/renderer/pipeline/textureHeap.h
+index ffada907..74454452 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureHeap.h
++++ b/src/graphics/host_gpu/renderer/pipeline/textureHeap.h
+@@ -52,7 +52,12 @@ struct TextureHeap {
+ 	bool                                 null_resolved = false;
+ 	// What `set` holds, per slot.
+ 	std::vector<vk::DescriptorImageInfo> written;
+-	vk::DescriptorSet                    set           = nullptr;
++	// The images those views belong to (one per binding). The driver gives new views the handles of
++	// destroyed ones, so equal handles do not mean the same view: a set kept on them alone pointed at
++	// the freed image's memory (device loss, 2026-12-24). An ImageId names one image ever, and its
++	// views live as long as it does.
++	std::vector<ImageId>                 written_images;
++	vk::DescriptorSet                  set           = nullptr;
+ 	vk::DescriptorPool                   set_pool      = nullptr;
+ 	// The bindings were resolved from `table` (false: resolve before the next use).
+ 	bool                                 resolved      = false;

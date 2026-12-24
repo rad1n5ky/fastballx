@@ -2,6 +2,26 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – Device loss: a texture table kept a deleted texture (Kyty 0053)
+
+**Seen:** the game stopped in a match as the swing analysis screen opened (`work/scratch/crash-1224`): device lost, one
+read at an unmapped address.
+
+**Which shader:** the driver's dump gives the hash of the compute shader; building all recorded programs again finds it:
+`94e6d46a9594149c` (both steps: `docs/kyty-switches.md`, "After a device loss"). It picks a texture from the texture heap
+(set 1) by an index of the game. Its buffer reads are bounds-checked by the driver.
+
+**Wrong in the code.** `CommitTextureHeap` writes a heap's descriptor set again only when an image view or layout differs
+from what the set holds, and compared the views by their handles. The driver hands out handles again: in
+`work/scratch/crash-1224/viewreuse.cpp`, a cache of 100 images, 3,897 of 4,000 new views had the handle of a deleted one.
+So when a texture of the table had been deleted and made anew, its view could look unchanged, and the set kept pointing at
+the old memory: an unmapped read, or another texture's contents where the memory was in use again.
+
+**Fix.** The heap also remembers the images (ids never repeat). "TextureHeap: new images have the view handles of deleted
+ones" in the log each time it would have gone wrong (first 16). The image-set tables compare change counters and the
+descriptor-set reuse lives within one recording: neither has this.
+**Not proven:** that this caused the loss. A line of that text in a play log would show that the case comes up.
+
 ## 2026-12-24 – A CPU store over bytes the GPU made could be undone (Kyty 0052)
 
 **Seen:** flashes of brightness and darkness in the first match with 0051 (`profiles/run-20261224-061321`). Its log has

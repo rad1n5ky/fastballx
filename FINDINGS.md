@@ -103,9 +103,11 @@ have ~335 waves in the same ~14.7 KB of machine code, going round what looks lik
 after 07:59, nearly all with overlap off and an unknown share with Kyty 0028: not proof that it is gone. Suspects,
 none proven: the shaders whose translation Kyty 0021 changed (`17052baf`, `f7c13e41`; the first timeout, 02:15, came
 19 minutes after its commit), or a loop fed by the stale texture-heap images that 0028 fixed.
-Proposed fix: measure what `KYTY_DEVICE_FAULT_DIAGNOSTICS=1` costs in the menu (`tools/menu_live_ab.sh` needs a live
-switch, so two runs); if little, turn it on in `play-full.cmd` so the next loss names its shader. Otherwise compile
-the cached programs with pipeline statistics and look for the one with a ~14.7 KB binary.
+The dumps do name it (2026-12-24, `docs/kyty-switches.md`, "After a device loss"): 075923 is a **vertex** shader of
+15,104 bytes, driver hash `3b56f8ac20084b8a`. So neither suspect above (both compute programs). The other device loss,
+2026-12-24, is a different one (an unmapped read in `94e6d46a`, `docs/port-notes.md`, Kyty 0053).
+Proposed fix: extend `KYTY_FIND_DRIVER_SHADER` to graphics pipelines, which gives the vertex program's name (if the
+driver still makes the same code for it), then read what its loop is fed with.
 Expected gain: no frame time; removes the crash and the reason to run with slow settings.
 
 ### Can Kyty detect the first CPU read of a GPU-written texture and copy it back on demand?

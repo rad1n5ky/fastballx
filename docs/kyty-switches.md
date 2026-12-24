@@ -93,6 +93,18 @@ One capture from launch to exit (`KYTY_RUN_PROFILE_DIR`, else `<capture dir>/run
 | `KYTY_DISPATCH_HOLD_LOG=<n>` | After n dispatch holds, 400 of them are printed: what ended each and its jobs by step and program ("HoldLog", Kyty 0051) |
 | `KYTY_OP_MEM_TRACE=1` (`play-memtrace.cmd`) | An F12 capture also writes `op-memory.txt`, the guest memory every op of 3 frames in 120 touches (traced frames are slow). `tools/hold_sim.py` replays it through the dispatch hold's rules (what ends holds, dependent layers), `tools/op_reorder_sim.py` asks how far chosen programs' dispatches could be deferred |
 
+## After a device loss
+
+`run-hybrid/_device_fault.nv-gpudmp` holds the driver's dump (copy it before the next loss). It names the shader without
+any switch:
+
+1. Write the file again without its first 56 bytes (Vulkan's own header).
+2. Nsight's MCP server: `gpu_crash_debugging.write_json_report` on that copy. It gives the fault (address, kind), and the
+   shader's type, size, hash of the driver and the place in its code.
+3. `KYTY_FIND_DRIVER_SHADER=<hash>[,...]` with `KYTY_PIPELINE_PREWARM_COMPUTE=1` in a run to the menu (Kyty 0053): builds
+   every recorded compute pipeline once more into a cache of its own and prints "Driver shader ... is compute program ..."
+   for the ones that hold the hash. Compute programs only so far. Slow: for such a run alone.
+
 ## Finding wrong pictures and wrong data
 
 | Switch | What it gives |
