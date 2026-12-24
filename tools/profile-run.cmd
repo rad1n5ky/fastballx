@@ -29,6 +29,8 @@ set "KYTY_RUN_PROFILE=1"
 set "KYTY_RUN_PROFILE_DIR=%profile%"
 rem The GPU op profiler slows the frames it measures by design: off unless set before this launcher.
 if not defined KYTY_CAPTURE_GPU_OPS set "KYTY_CAPTURE_GPU_OPS=0"
+rem Textures a draw had to create without an announcement (stdout.log).
+if not defined KYTY_TEXTURE_AHEAD_LOG set "KYTY_TEXTURE_AHEAD_LOG=1"
 rem The player's switches (hybrid-env.cmd keeps every value set above).
 call "%~dp0hybrid-env.cmd"
 set "ANYPS5_LOG_FILE=%profile%\anyps5.log"

@@ -304,6 +304,14 @@ rem its export; it was 20 % of the menu's GPU samples (Nsight). Menu A/B, altern
 rem draws ~1.0 -> ~0.02 ms a frame, GPU busy median 11.06/11.04 -> 9.09/9.06 ms. Changes the shader cache key:
 rem the first start after switching recompiles every shader. Set KYTY_CFG_CLONE_EXITS=0 to turn it off.
 if not defined KYTY_CFG_CLONE_EXITS set "KYTY_CFG_CLONE_EXITS=1"
+rem Textures stay in video memory while it has room (FastballX, Kyty patch 0060). Kyty's preset frees every image
+rem unused for 600 frames, and above three quarters of the budget (4.8 GB on an 8 GB card, less than the menu uses)
+rem those unused for 30: a camera that comes back had to build and upload them again. Nothing is freed for its age
+rem now, and the budget collector (oldest first) starts at 90 percent. KYTY_VRAM_IDLE_FRAMES=600 and
+rem KYTY_VRAM_GC_TRIGGER=75 are the old behaviour. The same patch builds textures when the game has loaded them
+rem (KYTY_TEXTURE_AHEAD, on by itself with the game patch texture_ready_advise).
+if not defined KYTY_VRAM_IDLE_FRAMES set "KYTY_VRAM_IDLE_FRAMES=0"
+if not defined KYTY_VRAM_GC_TRIGGER set "KYTY_VRAM_GC_TRIGGER=90"
 
 if exist "%~dp0kyty-preset.cmd" (
     call "%~dp0kyty-preset.cmd"

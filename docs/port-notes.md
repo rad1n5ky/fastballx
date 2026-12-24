@@ -2,6 +2,46 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – Camera cuts: textures are built when the game has loaded them (Kyty 0060, AnyPS5 0006, game patch `texture_ready_advise_*`)
+
+**Seen:** `profiles/run-20261224-164005`, an exhibition match (331 s, 190 hitches). At a camera cut one frame created
+600-1,550 images and uploaded 350-918 MB: 50-370 ms. The PS5's GPU samples a texture where the game loaded it, so there a
+cut costs nothing. The port did three things of its own at a cut (`work/scratch/imgflow.py`, `cuts2.py`, `cuts3.py`: of the
+command thread's time in the 57 cut frames of 33 ms and more, 30 % were textures and 4 % the shader check):
+
+1. **It learned of a texture only when a draw sampled it**, long after the game had loaded it. Every loader of the game ends
+   in 0x797870 ("this detail level is the current one"), when the texels are in memory and the descriptor is complete. The
+   game patch calls `madvise(T#, 32, MADV_WILLNEED)` there, and the command thread builds the image when it has nothing else
+   to do (`cache/textureAhead.h`).
+2. **It threw textures away that the next cut needed:** Kyty's preset frees images unused for 600 frames, and above 75 % of
+   the video memory budget (4.8 GB; the menu alone uses that) those unused for 30. Now nothing goes for its age, the
+   collector starts at 90 %, and memory free inside the allocator's blocks counts as free. In return the images of textures
+   whose memory the game has freed are freed at once (the free was already announced, Kyty 0058).
+3. **It checked a new shader variant on the command thread:** `KYTY_HIDDEN_VERTICES` makes a variant of a pixel program the
+   first time a scene needs it, and `spirv-val` alone takes 45-55 ms for a large one: three single stutters in that match
+   (160, 233 and 265 s). Variants (also `KYTY_STRIP_MESH`'s) are now made on another thread; the draw runs as usual until then.
+
+**Checked:** start and menu:
+
+| start to 60 s of menu | before | now |
+|---|---:|---:|
+| images a draw had to create | 2,958 | about 730 |
+| images built ahead |  | 9,239, 2.2 GB, 330 ms of the command thread's idle time |
+| images evicted in the menu | 1,209 | 0 |
+
+Of those a draw still creates, ~400 are made by the GPU itself while loading (the players' composited uniforms: 102 images of
+2048x1024) and ~240 are drawn right after they were loaded. The three recordings with `KYTY_TEST_DISCARD=40`: no stop; their
+pictures: no pixel differs from the references outside the Afterburner overlay. `vram_budget_tests`: passed.
+
+**No slower** (alternating with the 0059 DLL, 4 rounds each, over a remote session, which slows both): wide shot 18.97 ms
+(before 19.10), two batters 22.26 (22.54); menu 59.6 fps, p95 19.0 ms (59.9, 18.3).
+
+**Open:** a match has to show what the cuts cost now. "Kyty textures ahead" in its log says how many images draws still had to
+create, and why.
+
+A game patch whose stub ends inside an old instruction makes the relinker stop with "Cannot decode instruction"; the old
+`mlb26.exe` stays. Fill a stub to the end of the function it replaces.
+
 ## 2026-12-24 – The waits left after 0058: copies of freed bytes, shared pages, the frame's memory (Kyty 0059, game patches `batch_pages_*`, `frame_memory_advise_*`)
 
 **Seen:** `profiles/run-20261224-120650`, the match with 0058: 11,911 waits, 41 s over all threads. Three causes, all of

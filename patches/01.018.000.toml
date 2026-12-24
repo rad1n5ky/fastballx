@@ -462,3 +462,39 @@ va          = 0x2430440
 expected    = "554889e5e8071a240085c078025dc3e81ce923008b088d810000028085c90f44c15d"
 value       = "488b3b488b73104829fe740cba0500000052e8291a24005a488b034887431031c9c3"
 description = "frame memory: stub, madvise(start, used bytes, MADV_FREE) and empty the area"
+
+# ---- A loaded texture is announced ----
+#
+# On the PS5 the GPU samples a texture where the game loaded it, so the first frame that shows it costs nothing. In the
+# port the GPU needs an image of its own, and the renderer learned about a texture only when a draw sampled it: a camera
+# cut made 600-1,550 images and uploaded 350-900 MB in one frame of 50-370 ms, of textures loaded long before.
+#
+# A texture object (0x240 bytes) has up to four descriptors (T#) at +0x48, one per detail level, and the memory of each
+# at +0x68. All loaders end alike (0x7bbaf1, 0x7c0003, 0x7c0328, 0x7c33d2, 0x7c363e, 0x7ba9ab): the file's bytes are in
+# that memory, 0x79f0e0 writes its address into the T#, then 0x797870(texture, level) makes the level the current one.
+# There the texture is complete, so there the port passes the T# to madvise(T#, 32, 3 = MADV_WILLNEED), and the renderer
+# builds the image when it has time.
+#
+# Site 1, the start of 0x797870 (edi/rsi: texture, level):
+#   0x797870  cmp esi, 3 ; jne 0x79787d   ->   jmp 0x2430470
+[[patch]]
+name        = "texture_ready_advise_jump"
+target      = "eboot.elf"
+va          = 0x797870
+expected    = "83fe037508"
+value       = "e9fb8bc901"
+description = "textures: making a loaded level current goes through the madvise stub"
+
+# Site 2. The stub replaces another library wrapper that nothing calls or points to (0x2430470, 46 bytes). It calls
+# madvise (the import of heap_free_advise_import) with the level's T#, puts the arguments back and goes on in 0x797870
+# where the replaced compare would have gone. A level above 3 only goes on. The stack is 16-byte aligned at the call.
+#   cmp esi, 3 ; ja out ; push rsi ; push rdi ; push rax ; mov eax, esi ; mov rdi, [rdi+rax*8+0x48] ; push 0x20 ;
+#   pop rsi ; push 3 ; pop rdx ; call 0x2671e80 (import) ; pop rax ; pop rdi ; pop rsi ; cmp esi, 3 ; je 0x797875 ;
+#   out: jmp 0x79787d ; int3 x3 (to the end of the wrapper: the relinker decodes the code it leaves behind)
+[[patch]]
+name        = "texture_ready_advise_stub"
+target      = "eboot.elf"
+va          = 0x2430470
+expected    = "4885c9740f554889e5e8e219240085c078085dc3b80e000280c3e8e1e823008b088d810000028085c90f44c15dc3"
+value       = "83fe03772156575089f0488b7cc7486a205e6a035ae8f6192400585f5e83fe030f84df7336fee9e27336fecccccc"
+description = "textures: stub, madvise(T#, 32, MADV_WILLNEED), then as before"

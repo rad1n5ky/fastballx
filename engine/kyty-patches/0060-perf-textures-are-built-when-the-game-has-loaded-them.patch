@@ -1,0 +1,1401 @@
+diff --git a/src/common/profiler.cpp b/src/common/profiler.cpp
+index a4b94b9d..df774ca0 100644
+--- a/src/common/profiler.cpp
++++ b/src/common/profiler.cpp
+@@ -231,6 +231,13 @@ constexpr std::array<const char*, kFrameEventCount> kFrameEventNames {
+     "FrameEvent.TextureUploadBytesStaging.Cumulative",
+     "FrameEvent.TextureUploadBytesAsync.Cumulative",
+     "FrameEvent.TextureInvalidateSkips.Cumulative",
++    "FrameEvent.TextureAheadBuilt.Cumulative",
++    "FrameEvent.TextureAheadBytes.Cumulative",
++    "FrameEvent.TextureAheadSkips.Cumulative",
++    "FrameEvent.TextureDrawnAfterEviction.Cumulative",
++    "FrameEvent.TextureDrawnBeforeAhead.Cumulative",
++    "FrameEvent.TextureDrawnAfterSkip.Cumulative",
++    "FrameEvent.TextureDrawnUnannounced.Cumulative",
+     "FrameEvent.TexelImageSyncDownloads.Cumulative",
+     "FrameEvent.TexelImageSyncSkips.Cumulative",
+     "FrameEvent.TexelImageSyncOverGpuDirty.Cumulative",
+diff --git a/src/common/profiler.h b/src/common/profiler.h
+index 944c0abf..bf73b168 100644
+--- a/src/common/profiler.h
++++ b/src/common/profiler.h
+@@ -377,6 +377,16 @@ enum class FrameEvent : uint32_t {
+ 	// Guest write-fault invalidations answered without the texture-cache lock because no
+ 	// registered image covers the faulting 1 MiB page (KYTY_TEXTURE_FAULT_FAST_PATH).
+ 	TextureInvalidateSkips,
++	// KYTY_TEXTURE_AHEAD (textureAhead.h): announced textures built ahead of their first draw, their
++	// bytes, and those not built; and why a draw had to create a sampled texture's image: a collector
++	// had freed it, it was announced and still waiting, announced and not built, or anything else.
++	TextureAheadBuilt,
++	TextureAheadBytes,
++	TextureAheadSkips,
++	TextureDrawnAfterEviction,
++	TextureDrawnBeforeAhead,
++	TextureDrawnAfterSkip,
++	TextureDrawnUnannounced,
+ 	// Texel-buffer reads of image-backed memory (BufferCache::SynchronizeBufferFromImage):
+ 	// image downloads recorded, and downloads skipped because neither the image nor the buffer
+ 	// changed since the previous one (KYTY_TEXEL_SYNC_SKIP).
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 4ac46cb2..2a27e554 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -1762,6 +1762,69 @@ void GuestGpu::ReplayStores(std::span<const ReplayStoreRun> runs, bool unowned,
+ 	});
+ }
+ 
++void GuestGpu::WakeIdle() {
++	Common::LockGuard lock(m_queue_mutex);
++	m_work_available.Signal();
++}
++
++// How the announced textures are built: slices of 200 us, so a submission that arrives meanwhile waits no
++// longer (plus one texture); a submit every 32 MiB; at most two such submits the GPU has not finished, so
++// the upload ring never makes this thread wait and a frame in play shares the bus with 64 MiB at most.
++constexpr uint64_t AheadSliceNs     = 200'000;
++constexpr uint64_t AheadSubmitBytes = uint64_t {32} << 20u;
++constexpr size_t   AheadMaxSubmits  = 2;
++
++bool GuestGpu::BuildAhead() {
++	auto&      scheduler = m_renderer.GetCommandScheduler();
++	const bool pending   = TextureAhead::Enabled() && m_renderer.GetTextureCache().Ahead().Pending();
++	if (!pending && m_ahead_tick == 0) {
++		return false;
++	}
++	while (!m_ahead_ticks.empty() && scheduler.IsFree(m_ahead_ticks.front())) {
++		m_ahead_ticks.pop_front();
++	}
++	const bool build = pending && m_ahead_ticks.size() < AheadMaxSubmits;
++	if (!build && m_ahead_tick == 0) {
++		return false;
++	}
++	m_processing = true;
++	m_queue_mutex.Unlock();
++	{
++		const CpGaps::Scope gap(CpGaps::Cat::Service);
++		if (build) {
++			m_gfx_cp->BufferInit();
++			{
++				RenderLockGuard lock(m_renderer.GetMutex());
++				m_ahead_bytes +=
++				    m_renderer.GetRenderExecutor().BuildTexturesAhead(AheadSliceNs, AheadSubmitBytes);
++			}
++			m_ahead_tick = scheduler.CurrentTick();
++			// As after a service command: other command-processor work.
++			SyncEpoch::Advance(SyncEpoch::CauseService);
++			if (DrawRun::Enabled()) {
++				DrawRun::NoteForeignActivity("textures ahead");
++			}
++		}
++		if (!build || m_ahead_bytes >= AheadSubmitBytes) {
++			FlushAhead();
++		}
++	}
++	m_queue_mutex.Lock();
++	m_processing = false;
++	return true;
++}
++
++void GuestGpu::FlushAhead() {
++	// A submission that came in between has taken the recording along.
++	if (m_ahead_tick == m_renderer.GetCommandScheduler().CurrentTick()) {
++		m_gfx_cp->BufferInit();
++		m_gfx_cp->BufferFlush();
++	}
++	m_ahead_ticks.push_back(m_ahead_tick);
++	m_ahead_bytes = 0;
++	m_ahead_tick  = 0;
++}
++
+ /// Body of the GPU thread. Raises the thread's host priority on Windows, then takes queued commands
+ /// and submissions one at a time and runs them until the GPU is told to stop.
+ /// @param data the GuestGpu that owns the queues
+@@ -1802,11 +1865,19 @@ void GuestGpu::ThreadRun(void* data) {
+ 					gpu->m_queue_mutex.Lock();
+ 					continue;
+ 				}
++				if (gpu->BuildAhead()) {
++					continue;
++				}
+ 				gpu->m_processing = false;
+ 				gpu->m_idle.Signal();
+ 				HangWatchdog::Scope idle("cp-no-work", reinterpret_cast<uint64_t>(gpu));
+ 				const CpGaps::Scope gap(CpGaps::Cat::Idle);
+-				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
++				if (TextureAhead::Enabled() && gpu->m_renderer.GetTextureCache().Ahead().Pending()) {
++					// Until the GPU has finished one of the submits BuildAhead waits for.
++					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 500);
++				} else {
++					gpu->m_work_available.Wait(&gpu->m_queue_mutex);
++				}
+ 			}
+ 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0) {
+ 				gpu->m_processing = false;
+@@ -1859,6 +1930,9 @@ void GuestGpu::ThreadRun(void* data) {
+ 						gpu->m_queue_mutex.Lock();
+ 						continue;
+ 					}
++					if (gpu->BuildAhead()) {
++						continue;
++					}
+ 					HangWatchdog::Scope suspended("cp-all-queues-suspended",
+ 					                              reinterpret_cast<uint64_t>(gpu),
+ 					                              gpu->m_submission_count);
+diff --git a/src/graphics/guest_gpu/graphicsRun.h b/src/graphics/guest_gpu/graphicsRun.h
+index 444d11db..94d5e9b0 100644
+--- a/src/graphics/guest_gpu/graphicsRun.h
++++ b/src/graphics/guest_gpu/graphicsRun.h
+@@ -81,6 +81,8 @@ public:
+ 	// Something a suspended (blocked) queue may wait for has changed: clear the blocked marks so
+ 	// the scheduler retries them now, and wake it. Any thread.
+ 	void NotifyProgress();
++	// Wakes the command processor when it has no work: textures were announced (BuildAhead). Any thread.
++	void WakeIdle();
+ 	// Some async compute queue has a submission that is not suspended. GPU thread.
+ 	[[nodiscard]] bool HasRunnableComputeWork();
+ 
+@@ -184,6 +186,10 @@ private:
+ 	// next graphics list submits it first (SubmitOwedNow). GPU thread.
+ 	[[nodiscard]] bool SubmitOwed() const;
+ 	void               SubmitOwedNow();
++	// KYTY_TEXTURE_AHEAD (textureAhead.h): with nothing to run, a slice of the announced textures, or the
++	// submit of the slices recorded so far. m_queue_mutex held; released meanwhile. False: nothing done.
++	bool               BuildAhead();
++	void               FlushAhead();
+ 	static void       ThreadRun(void* data);
+ 	CommandProcessor& GetProcessor(uint32_t queue_id);
+ 
+@@ -211,6 +217,9 @@ private:
+ 	uint32_t                                       m_next_queue        = 0;
+ 	uint32_t                                       m_submission_count  = 0;
+ 	uint64_t                                       m_owed_submit_tick  = 0; // SubmitOwed: its recording
++	uint64_t                                       m_ahead_bytes       = 0; // BuildAhead: recorded,
++	uint64_t                                       m_ahead_tick        = 0; // in this recording (0: none)
++	std::deque<uint64_t>                           m_ahead_ticks;           // submitted, GPU not done
+ 	uint64_t                                       m_replay_frame_tick = 0; // ReplayWaitIdle
+ 	bool                                           m_processing        = false;
+ 	bool                                           m_graphics_done     = true;
+diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
+index c917165b..355ca2f7 100644
+--- a/src/graphics/host_gpu/graphicContext.h
++++ b/src/graphics/host_gpu/graphicContext.h
+@@ -236,6 +236,8 @@ struct GraphicContext {
+ 	void               LogMemoryBudget() const;
+ 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
+ 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
++	// The part of it that is free space inside the allocator's blocks (KYTY_VRAM_GC_REUSABLE).
++	[[nodiscard]] uint64_t GetReusableDeviceMemory() const;
+ 	// Optionally return usage from the same heap-budget snapshot.
+ 	[[nodiscard]] uint64_t GetTotalMemoryBudget(uint64_t* usage_out = nullptr) const;
+ 
+diff --git a/src/graphics/host_gpu/renderer/cache/textureAhead.cpp b/src/graphics/host_gpu/renderer/cache/textureAhead.cpp
+new file mode 100644
+index 00000000..f31623b2
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/textureAhead.cpp
+@@ -0,0 +1,231 @@
++#include "graphics/host_gpu/renderer/cache/textureAhead.h"
++
++#include "common/liveSwitch.h"
++#include "common/profiler.h"
++
++#include <chrono>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace Libs::Graphics {
++
++namespace {
++
++Live::Switch g_texture_ahead("KYTY_TEXTURE_AHEAD", Live::ParseDefaultOn);
++
++// KYTY_TEXTURE_AHEAD_LOG=1 (default off): the first 4,000 sampled textures of 64 KiB and more that a draw
++// had to create without an announcement, one line each on stdout.
++bool LogUnannounced() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_TEXTURE_AHEAD_LOG");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	return enabled;
++}
++
++uint64_t NowNs() {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                 std::chrono::steady_clock::now().time_since_epoch())
++	                                 .count());
++}
++
++uint64_t BaseAddress(const TextureAhead::Words& words) {
++	return (uint64_t {words[0]} | (uint64_t {words[1] & 0xffu} << 32u)) << 8u;
++}
++
++} // namespace
++
++bool TextureAhead::Enabled() noexcept {
++	return g_texture_ahead.On();
++}
++
++TextureAhead::Slot& TextureAhead::SlotAt(uint64_t address) {
++	return m_slots[((address >> 8u) * 0x9e3779b97f4a7c15ull) >> 49u];
++}
++
++void TextureAhead::SetFate(uint64_t address, Fate fate) {
++	auto& slot = SlotAt(address);
++	std::atomic_ref(slot.address).store(address, std::memory_order_relaxed);
++	slot.fate = fate;
++}
++
++bool TextureAhead::Announce(const Words& words, uint64_t frame) {
++	const auto address = BaseAddress(words);
++	if (address == 0) {
++		return false;
++	}
++	std::scoped_lock lock(m_mutex);
++	const bool       first = m_entries.empty();
++	m_entries.push_back({words, address, frame});
++	m_pending.store(m_entries.size(), std::memory_order_release);
++	m_totals.announced++;
++	SetFate(address, Fate::Announced);
++	return first;
++}
++
++void TextureAhead::NoteFreed(uint64_t address, uint64_t size, uint64_t frame) {
++	// A texture starts at the first 256-byte boundary of its block.
++	const auto texture = (address + 255u) & ~uint64_t {255u};
++	if (texture - address >= size ||
++	    std::atomic_ref(SlotAt(texture).address).load(std::memory_order_relaxed) != texture) {
++		return;
++	}
++	std::scoped_lock lock(m_mutex);
++	const auto       removed = std::erase_if(m_entries, [&](const Entry& entry) {
++        return entry.address >= address && entry.address - address < size;
++    });
++	m_totals.forgotten += removed;
++	m_pending.store(m_entries.size(), std::memory_order_release);
++	m_freed.push_back({address, size, frame});
++	m_freed_pending.store(m_freed.size(), std::memory_order_release);
++	SetFate(texture, Fate::None);
++}
++
++bool TextureAhead::TakeFreed(uint64_t up_to_frame, Freed& out) {
++	if (m_freed_pending.load(std::memory_order_acquire) == 0) {
++		return false;
++	}
++	std::scoped_lock lock(m_mutex);
++	if (m_freed.empty() || m_freed.front().frame > up_to_frame) {
++		return false;
++	}
++	out = m_freed.front();
++	m_freed.pop_front();
++	m_freed_pending.store(m_freed.size(), std::memory_order_release);
++	return true;
++}
++
++void TextureAhead::NoteFreedImage(uint64_t address, uint64_t bytes) {
++	std::scoped_lock lock(m_mutex);
++	m_totals.freed_images++;
++	m_totals.freed_bytes += bytes;
++	// FreeImage noted an eviction there.
++	if (auto& slot = SlotAt(address); slot.address == address && slot.fate == Fate::Evicted) {
++		slot.fate = Fate::None;
++	}
++}
++
++bool TextureAhead::Take(Entry& out) {
++	std::scoped_lock lock(m_mutex);
++	if (m_entries.empty()) {
++		return false;
++	}
++	out = m_entries.front();
++	m_entries.pop_front();
++	m_pending.store(m_entries.size(), std::memory_order_release);
++	return true;
++}
++
++void TextureAhead::NoteBuilt(uint64_t address, uint64_t bytes, uint64_t ns) {
++	Profiler::CountFrameEvent(Profiler::FrameEvent::TextureAheadBuilt);
++	Profiler::CountFrameEvent(Profiler::FrameEvent::TextureAheadBytes, bytes);
++	std::scoped_lock lock(m_mutex);
++	m_totals.built++;
++	m_totals.built_bytes += bytes;
++	m_totals.built_ns += ns;
++	SetFate(address, Fate::Built);
++}
++
++void TextureAhead::NoteSkipped(uint64_t address, Skip reason) {
++	Profiler::CountFrameEvent(Profiler::FrameEvent::TextureAheadSkips);
++	std::scoped_lock lock(m_mutex);
++	m_totals.skipped[static_cast<size_t>(reason)]++;
++	SetFate(address, Fate::Skipped);
++}
++
++void TextureAhead::NoteEvicted(uint64_t address) {
++	std::scoped_lock lock(m_mutex);
++	SetFate(address, Fate::Evicted);
++}
++
++void TextureAhead::NoteDrawCreated(uint64_t address, uint64_t bytes, uint32_t width, uint32_t height,
++                                   uint32_t levels, uint32_t format) {
++	auto fate = Fate::None;
++	{
++		std::scoped_lock lock(m_mutex);
++		auto&            slot = SlotAt(address);
++		if (slot.address == address) {
++			fate = slot.fate;
++		}
++		SetFate(address, Fate::Drawn);
++		m_totals.drawn[static_cast<size_t>(fate)]++;
++		m_totals.drawn_bytes[static_cast<size_t>(fate)] += bytes;
++	}
++	switch (fate) {
++		case Fate::Evicted:
++			Profiler::CountFrameEvent(Profiler::FrameEvent::TextureDrawnAfterEviction);
++			break;
++		case Fate::Announced: Profiler::CountFrameEvent(Profiler::FrameEvent::TextureDrawnBeforeAhead); break;
++		case Fate::Skipped: Profiler::CountFrameEvent(Profiler::FrameEvent::TextureDrawnAfterSkip); break;
++		default: Profiler::CountFrameEvent(Profiler::FrameEvent::TextureDrawnUnannounced); break;
++	}
++	if (LogUnannounced() && fate == Fate::None && bytes >= 65536) {
++		static std::atomic<uint32_t> logged {0};
++		if (logged.fetch_add(1, std::memory_order_relaxed) < 4000) {
++			std::printf("Kyty texture without announcement: 0x%" PRIx64 " +0x%" PRIx64
++			            " %ux%u levels %u format %u\n",
++			            address, bytes, width, height, levels, format);
++		}
++	}
++}
++
++TextureAhead::Fate TextureAhead::LastFate(uint64_t address) {
++	std::scoped_lock lock(m_mutex);
++	const auto&      slot = SlotAt(address);
++	return slot.address == address ? slot.fate : Fate::None;
++}
++
++void TextureAhead::Report() {
++	const auto now = NowNs();
++	if (now < m_next_report_ns) {
++		return;
++	}
++	m_next_report_ns = now + 10'000'000'000ull;
++	Totals   total;
++	uint64_t pending = 0;
++	{
++		std::scoped_lock lock(m_mutex);
++		total   = m_totals;
++		pending = m_entries.size();
++	}
++	if (total.announced == m_reported.announced && total.built == m_reported.built &&
++	    total.drawn == m_reported.drawn && total.freed_images == m_reported.freed_images) {
++		return;
++	}
++	const auto drawn = [&](Fate fate) {
++		const auto index = static_cast<size_t>(fate);
++		return std::pair {total.drawn[index] - m_reported.drawn[index],
++		                  static_cast<double>(total.drawn_bytes[index] - m_reported.drawn_bytes[index]) /
++		                      (1024.0 * 1024.0)};
++	};
++	const auto skipped = [&](Skip reason) {
++		const auto index = static_cast<size_t>(reason);
++		return total.skipped[index] - m_reported.skipped[index];
++	};
++	const auto [late, late_mb]       = drawn(Fate::Announced);
++	const auto [passed, passed_mb]   = drawn(Fate::Skipped);
++	const auto [evicted, evicted_mb] = drawn(Fate::Evicted);
++	const auto [built, built_mb]     = drawn(Fate::Built);
++	const auto [again, again_mb]     = drawn(Fate::Drawn);
++	const auto [none, none_mb]       = drawn(Fate::None);
++	std::printf("Kyty textures ahead 10s: announced %" PRIu64 " (%" PRIu64 " waiting, %" PRIu64
++	            " freed first); built %" PRIu64 ", %.1f MiB, %.1f ms; not built: no room %" PRIu64
++	            ", kind %" PRIu64 ", unmapped %" PRIu64 ", overwritten %" PRIu64
++	            " | created by draws: evicted before %" PRIu64 " (%.1f MiB), announced too late %" PRIu64
++	            " (%.1f), not built ahead %" PRIu64 " (%.1f), replaced %" PRIu64 " (%.1f) and %" PRIu64
++	            " (%.1f), never announced %" PRIu64 " (%.1f) | freed with the game's memory %" PRIu64
++	            " (%.1f MiB)\n",
++	            total.announced - m_reported.announced, pending, total.forgotten - m_reported.forgotten,
++	            total.built - m_reported.built,
++	            static_cast<double>(total.built_bytes - m_reported.built_bytes) / (1024.0 * 1024.0),
++	            static_cast<double>(total.built_ns - m_reported.built_ns) / 1e6, skipped(Skip::NoRoom),
++	            skipped(Skip::Unusable), skipped(Skip::Unmapped), skipped(Skip::Overwritten), evicted,
++	            evicted_mb, late, late_mb, passed, passed_mb, built, built_mb, again, again_mb, none,
++	            none_mb, total.freed_images - m_reported.freed_images,
++	            static_cast<double>(total.freed_bytes - m_reported.freed_bytes) / (1024.0 * 1024.0));
++	m_reported = total;
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/cache/textureAhead.h b/src/graphics/host_gpu/renderer/cache/textureAhead.h
+new file mode 100644
+index 00000000..f8677cae
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/textureAhead.h
+@@ -0,0 +1,127 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXTUREAHEAD_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXTUREAHEAD_H_
++
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <deque>
++#include <mutex>
++#include <vector>
++
++// KYTY_TEXTURE_AHEAD (FastballX; live, default on; =0 off): textures are built when the game has loaded
++// them, not when a draw first samples them.
++//
++// The console's GPU samples a texture where the game loaded it. Here it needs a native image with the
++// texels copied and detiled into it, and its guest pages watched. Made at the first draw, that work comes
++// all at once at a camera cut: MLB's cuts created 600-1,550 images and uploaded 350-900 MB in one frame of
++// 50-370 ms, although the game had loaded those textures seconds or minutes before.
++//
++// The game announces a texture with madvise(T#, 32, MADV_WILLNEED) (KernelMadvise): the eight words of its
++// descriptor, once its texels are in memory (for MLB a game patch does). TextureAhead keeps the
++// announcements; the command processor's thread, whenever it has no work, builds their images through the
++// path a draw takes (RenderExecutor::BuildTexturesAhead), one at a time, and only while video memory has
++// room for them without freeing an image used lately. Nothing depends on an announcement: a texture without
++// one, or whose memory changed since, is built or refreshed by its draw as before.
++//
++// The other end of a texture's life is announced too: when the game frees its memory (madvise(MADV_FREE),
++// KYTY_DISCARD), its image is freed a few frames later, unless it was used since. Video memory then holds
++// the textures the game has loaded, not those it had, and the collector rarely has to choose.
++//
++// It also remembers, per guest address, what last happened to a texture there, so that a draw that has to
++// create an image can say why (NoteDrawCreated): one "Kyty textures ahead" line every 10 s with changes.
++namespace Libs::Graphics {
++
++class TextureAhead {
++public:
++	using Words = std::array<uint32_t, 8>;
++
++	struct Entry {
++		Words    words {};
++		uint64_t address = 0; // the T#'s base address
++		uint64_t frame   = 0; // announced in this frame
++	};
++
++	// What last happened to the texture at an address.
++	enum class Fate : uint8_t {
++		None,
++		Announced, // waiting to be built
++		Skipped,   // announced, not built (Skip)
++		Built,     // built ahead
++		Drawn,     // created by a draw
++		Evicted,   // freed by a collector to make room or for its age
++		Count
++	};
++
++	enum class Skip : uint8_t {
++		NoRoom,     // video memory
++		Unusable,   // not a sampled 2D float texture
++		Unmapped,   // its memory is gone
++		Overwritten, // a newer image or GPU-written bytes are there now
++		Count
++	};
++
++	[[nodiscard]] static bool Enabled() noexcept;
++
++	// Any thread. Returns true when nothing was pending before (the command processor may sleep).
++	bool Announce(const Words& words, uint64_t frame);
++	// Any thread: the game freed the block at `address`. When a texture is known there, announcements in it
++	// are not built and the range is kept for TakeFreed. Costs one read for any other block (the game frees
++	// tens of thousands a second).
++	void NoteFreed(uint64_t address, uint64_t size, uint64_t frame);
++	// Command processor's thread, once a frame: the next range freed in `up_to_frame` or before.
++	struct Freed {
++		uint64_t address = 0;
++		uint64_t size    = 0;
++		uint64_t frame   = 0;
++	};
++	[[nodiscard]] bool TakeFreed(uint64_t up_to_frame, Freed& out);
++	// The image of a freed texture is gone.
++	void NoteFreedImage(uint64_t address, uint64_t bytes);
++
++	[[nodiscard]] bool Pending() const noexcept { return m_pending.load(std::memory_order_acquire) != 0; }
++	// Command processor's thread.
++	[[nodiscard]] bool Take(Entry& out);
++	void               NoteBuilt(uint64_t address, uint64_t bytes, uint64_t ns);
++	void               NoteSkipped(uint64_t address, Skip reason);
++	void               NoteEvicted(uint64_t address);
++	// A draw had to create the image of a sampled texture.
++	void NoteDrawCreated(uint64_t address, uint64_t bytes, uint32_t width, uint32_t height, uint32_t levels,
++	                     uint32_t format);
++	void Report();
++
++	[[nodiscard]] Fate LastFate(uint64_t address);
++
++private:
++	struct Slot {
++		uint64_t address = 0;
++		Fate     fate    = Fate::None;
++	};
++	static constexpr size_t SlotCount = 1u << 15u;
++
++	[[nodiscard]] Slot& SlotAt(uint64_t address);
++	// m_mutex held.
++	void SetFate(uint64_t address, Fate fate);
++
++	std::mutex        m_mutex;
++	std::deque<Entry> m_entries;
++	std::deque<Freed> m_freed;
++	// Direct-mapped by address, written with m_mutex held; NoteFreed reads Slot::address without it.
++	std::vector<Slot>     m_slots = std::vector<Slot>(SlotCount);
++	std::atomic<uint64_t> m_pending {0};
++	std::atomic<uint64_t> m_freed_pending {0};
++
++	struct Totals {
++		uint64_t announced = 0, forgotten = 0, freed_images = 0, freed_bytes = 0;
++		uint64_t built = 0, built_bytes = 0, built_ns = 0;
++		std::array<uint64_t, static_cast<size_t>(Skip::Count)> skipped {};
++		std::array<uint64_t, static_cast<size_t>(Fate::Count)> drawn {}; // by the fate before the draw
++		std::array<uint64_t, static_cast<size_t>(Fate::Count)> drawn_bytes {};
++	};
++	Totals   m_totals;
++	Totals   m_reported;
++	uint64_t m_next_report_ns = 0;
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_TEXTUREAHEAD_H_
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index eefc3a9c..d65fb7d7 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1253,6 +1253,12 @@ void TextureCache::FreeImage(ImageId id, HangTrace::ImageFreeReason reason) {
+ 	if (VramStats::Enabled() && image.registered) {
+ 		NoteVramFree(image, reason);
+ 	}
++	if (image.usage.texture && TextureAhead::Enabled() &&
++	    (reason == HangTrace::ImageFreeReason::GarbageCollect ||
++	     reason == HangTrace::ImageFreeReason::PressureCollect ||
++	     reason == HangTrace::ImageFreeReason::ResidentIdle)) {
++		m_ahead.NoteEvicted(image.info.data.address);
++	}
+ 	// The garbage collectors free a GPU-modified image that is safe to download only after
+ 	// downloading it into guest memory.
+ 	const bool collected = (reason == HangTrace::ImageFreeReason::GarbageCollect ||
+@@ -4720,6 +4726,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup
+ 			    (AliasBytesEnabled() && OtherImagesOwnBytes(inserted.live, result))) {
+ 				inserted.MarkBufferModified();
+ 			}
++			if (desc.type == BindingType::Texture && !m_building_ahead && TextureAhead::Enabled()) {
++				m_ahead.NoteDrawCreated(desc.info.data.address, desc.info.data.size,
++				                        desc.info.extent.width, desc.info.extent.height,
++				                        desc.info.resources.levels,
++				                        static_cast<uint32_t>(desc.info.guest_format));
++			}
+ 		}
+ 		auto& image = m_slot_images[result];
+ 		if (view_mip >= 0) {
+@@ -7436,8 +7448,12 @@ bool TextureCache::RunBudgetGarbageCollector(uint64_t frame) {
+ 	m_budget_frame    = frame;
+ 	const auto budget = m_graphics.GetTotalMemoryBudget();
+ 	m_budget_last     = budget;
++	m_planned_usage   = VramBudget::PlannedUsage(
++        budget, m_total_used_memory,
++        VramBudget::ReusableEnabled() ? m_graphics.GetReusableDeviceMemory() : 0);
+ 	const auto plan = VramBudget::PlanImagesWithRetirements(
+-	    budget, m_total_used_memory, m_pressure_frames, m_pressure_retirement_bytes);
++	    budget, m_planned_usage, m_pressure_frames, m_pressure_retirement_bytes,
++	    VramBudget::TriggerPercent());
+ 	if (!plan.retire) {
+ 		return true;
+ 	}
+@@ -7451,12 +7467,76 @@ void TextureCache::NoteFrameTick(uint64_t frame, uint64_t tick) {
+ 	if (m_frame_ticks.empty() || m_frame_ticks.back().first != frame) {
+ 		m_frame_ticks.emplace_back(frame, tick);
+ 	}
+-	const auto keep = std::max({m_idle_frames, m_pressure_frames, VramBudget::DefaultAgeFrames}) + 64;
++	const auto keep = std::max({m_idle_frames, m_pressure_frames, VramBudget::DefaultAgeFrames,
++	                            TextureAhead::Enabled() ? AheadEvictFrames : 0}) +
++	                  64;
+ 	while (m_frame_ticks.size() > keep) {
+ 		m_frame_ticks.pop_front();
+ 	}
+ }
+ 
++bool TextureCache::MayBuildAhead(uint64_t address, uint64_t size, uint64_t frame) {
++	std::scoped_lock lock {m_lock};
++	if (m_buffer_cache.HasGpuDirtyBytes(address, size)) {
++		return false;
++	}
++	for (const auto id: FindImagesInRegion(address, size, false)) {
++		const auto* image = m_slot_images.try_get(id);
++		if (image == nullptr) {
++			continue;
++		}
++		// The GPU's own contents, or another texture put there and drawn since the announcement.
++		if (image->IsGpuModified() || image->depth_id || image->info.IsDepth() ||
++		    (image->info.data != GuestRange {address, size} && image->frame_accessed_last > frame)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++bool TextureCache::MakeRoomAhead(uint64_t bytes) {
++	if (!m_graphics.CanReportMemoryUsage()) {
++		return true;
++	}
++	constexpr uint64_t Margin = uint64_t {64} << 20u;
++	uint64_t           usage  = 0;
++	const auto         budget = m_graphics.GetTotalMemoryBudget(&usage);
++	usage = VramBudget::PlannedUsage(
++	    budget, usage, VramBudget::ReusableEnabled() ? m_graphics.GetReusableDeviceMemory() : 0);
++	std::scoped_lock lock {m_lock};
++	usage -= std::min(usage, m_pressure_retirement_bytes);
++	const auto trigger = VramBudget::ImageTrigger(budget, VramBudget::TriggerPercent());
++	const auto wanted  = usage + bytes + Margin;
++	if (wanted <= trigger) {
++		return true;
++	}
++	return RetireUnusedImages(m_frame.load(std::memory_order_relaxed), AheadEvictFrames, 64,
++	                          wanted - trigger) >= wanted - trigger;
++}
++
++void TextureCache::RetireFreedTextures(uint64_t frame) {
++	if (frame < AheadFreedFrames) {
++		return;
++	}
++	for (TextureAhead::Freed freed; m_ahead.TakeFreed(frame - AheadFreedFrames, freed);) {
++		for (const auto id: FindImagesInRegion(freed.address, freed.size, false)) {
++			// Freeing a depth image frees its stencil associations: look every image up.
++			const auto* image = m_slot_images.try_get(id);
++			if (image == nullptr || !image->usage.texture ||
++			    image->info.data.address < freed.address ||
++			    image->info.data.address - freed.address + image->info.data.size > freed.size ||
++			    image->frame_accessed_last > freed.frame + 1 ||
++			    !IdleRetirable(*image, frame, AheadFreedFrames - 2)) {
++				continue;
++			}
++			const auto address = image->info.data.address;
++			const auto bytes   = image->AccountedSize();
++			FreeImage(id, HangTrace::ImageFreeReason::GarbageCollect);
++			m_ahead.NoteFreedImage(address, bytes);
++		}
++	}
++}
++
+ // The game's texture pools (one-level arrays it samples through views of moving layer ranges) can
+ // go unused for minutes while the camera is elsewhere; retired by age, the next view rebuilds the
+ // whole pool from guest memory (chenxiao07/KytyPS5 928366303: 1.3-2 GB uploads, 150-460 ms
+@@ -7583,6 +7663,7 @@ void TextureCache::RunGarbageCollector() {
+ 	}
+ 	// Always (one entry per frame): KYTY_VRAM_GC_BUDGET is a live switch and needs recent frames.
+ 	NoteFrameTick(frame, tick);
++	RetireFreedTextures(frame);
+ 	if (m_idle_frames != 0 && frame >= m_idle_next_frame) {
+ 		m_idle_next_frame = frame + 32;
+ 		(void)RetireUnusedImages(frame, m_idle_frames, 512, UINT64_MAX, true);
+@@ -7973,15 +8054,18 @@ void TextureCache::ReportVram() {
+ 	                : m_pressure_gc_enabled ? "pressure policy"
+ 	                                        : "submission age",
+ 	                ToMiB(m_total_used_memory),
+-	                ToMiB(budget_mode ? VramBudget::ImageTrigger(m_budget_last) : m_trigger_gc_memory),
+-	                ToMiB(budget_mode ? VramBudget::ImageTrigger(m_budget_last) : m_pressure_gc_memory),
++	                ToMiB(budget_mode ? VramBudget::ImageTrigger(m_budget_last, VramBudget::TriggerPercent())
++	                                  : m_trigger_gc_memory),
++	                ToMiB(budget_mode ? VramBudget::ImageTrigger(m_budget_last, VramBudget::TriggerPercent())
++	                                  : m_pressure_gc_memory),
+ 	                ToMiB(budget_mode ? VramBudget::Critical(m_budget_last) : m_critical_gc_memory),
+ 	                ToMiB(m_registered_image_memory), ToMiB(m_pressure_retirement_bytes),
+ 	                static_cast<unsigned long long>(m_gc_tick), ToMiB(scratch_idle), ToMiB(scratch_limit));
+ 	if (budget_mode) {
+-		VramStats::Line("budget GC: planning budget %.1f MiB, freed %llu images / %.1f MiB in total (age %llu "
+-		                "frames, a quarter above the critical mark)",
+-		                ToMiB(m_budget_last), static_cast<unsigned long long>(m_budget_freed),
++		VramStats::Line("budget GC: planning budget %.1f MiB, planned usage %.1f MiB, freed %llu images / %.1f "
++		                "MiB in total (age %llu frames, a quarter above the critical mark)",
++		                ToMiB(m_budget_last), ToMiB(m_planned_usage),
++		                static_cast<unsigned long long>(m_budget_freed),
+ 		                ToMiB(m_budget_freed_bytes),
+ 		                static_cast<unsigned long long>(m_pressure_frames != 0 ? m_pressure_frames
+ 		                                                                       : VramBudget::DefaultAgeFrames));
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index 97fa3f4a..905c4873 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -13,6 +13,7 @@
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/host_gpu/renderer/cache/imageCacheGcPolicy.h"
+ #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
++#include "graphics/host_gpu/renderer/cache/textureAhead.h"
+ #include "graphics/host_gpu/renderer/image/blitHelper.h"
+ #include "graphics/host_gpu/renderer/image/dccClear.h"
+ #include "graphics/host_gpu/renderer/image/image.h"
+@@ -258,6 +259,20 @@ public:
+ 	// render-target sizes and aliases, the largest images, the GC thresholds (GPU thread).
+ 	void ReportVram();
+ 
++	// KYTY_TEXTURE_AHEAD (textureAhead.h). BuildingAhead: the images FindImage creates meanwhile are not
++	// a draw's (command processor's thread). MayBuildAhead: what is in the range now is not newer than the
++	// announcement of `frame`. MakeRoomAhead: video memory has room for that many bytes below the image
++	// collector's trigger, if need be after freeing images unused for AheadEvictFrames (30 s at 60 fps).
++	static constexpr uint64_t AheadEvictFrames = 1800;
++	[[nodiscard]] TextureAhead& Ahead() noexcept { return m_ahead; }
++	void                        BuildingAhead(bool on) noexcept { m_building_ahead = on; }
++	[[nodiscard]] bool          MayBuildAhead(uint64_t address, uint64_t size, uint64_t frame);
++	[[nodiscard]] bool          MakeRoomAhead(uint64_t bytes);
++	// Frees the images of textures whose memory the game freed AheadFreedFrames ago and that nothing used
++	// since (m_lock held).
++	static constexpr uint64_t AheadFreedFrames = 4;
++	void                      RetireFreedTextures(uint64_t frame);
++
+ 	// KYTY_ALIAS_BYTES (default on; =0 restores whole-image ownership). GPU ownership follows the
+ 	// bytes a write can reach: a write takes only those bytes from overlapping images (a draw only
+ 	// the 64 KiB blocks under its scissor), and every other image keeps the rest of its bytes.
+@@ -606,6 +621,9 @@ private:
+ 	uint64_t           m_budget_freed_bytes = 0;
+ 	uint64_t           m_budget_freed       = 0;
+ 	uint64_t           m_budget_last        = 0; // planning budget at the last collection
++	uint64_t           m_planned_usage      = 0; // VramBudget::PlannedUsage then
++	TextureAhead       m_ahead;
++	bool               m_building_ahead = false;
+ 	std::deque<std::pair<uint64_t, uint64_t>> m_frame_ticks;
+ 	// KYTY_VRAM_STATS: images created and freed (per HangTrace::ImageFreeReason) since the last
+ 	// report, {count, native bytes}.
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 0cc1e63b..8744ac6b 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -1255,6 +1255,11 @@ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResourc
+ 	}
+ }
+ 
++GuestRange TextureGuestRange(const ShaderRecompiler::IR::ImageResource& resource,
++                             const ShaderTextureResource&               descriptor) {
++	return BuildTextureDescription(resource, descriptor).info.data;
++}
++
+ static bool SamplerMemoEnabled() {
+ 	static const bool enabled = [] {
+ 		const auto* value = std::getenv("KYTY_SAMPLER_MEMO");
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+index cd7b831e..eda2a593 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -156,6 +156,10 @@ bool WriteMipStatsFields(const ShaderRecompiler::IR::CompiledShaderInfo& program
+                          const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
+                          std::vector<uint32_t>&                          shader_data);
+ 
++// The guest memory of a texture, as its binding would describe it (empty: bound as null).
++[[nodiscard]] GuestRange TextureGuestRange(const ShaderRecompiler::IR::ImageResource& resource,
++                                           const ShaderTextureResource&               descriptor);
++
+ // Description of the fallback image for a null shader image descriptor.
+ [[nodiscard]] TextureCache::ImageDesc
+ NullTextureDesc(const ShaderRecompiler::IR::ImageResource& resource,
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 26831080..60d2f852 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -1586,9 +1586,19 @@ struct PipelineCache::Permutation {
+ 	// a copy. Then the variants, by plain and HiddenVertexProgram (render thread only).
+ 	std::array<std::span<const uint8_t>, 2>       stored_words {};
+ 	std::array<std::vector<uint32_t>, 2>          own_words {};
++	// Made on another thread (MakeProgramVariant): `making` until its result was taken over.
++	struct MadeVariant {
++		std::vector<uint32_t> spirv; // empty: this program cannot have the variant
++		vk::ShaderModule      module;
++		bool                  keeps_samples      = false;
++		int32_t               attribute_location = -1;
++		uint64_t              ns                 = 0;
++	};
+ 	struct HiddenVertexVariant {
+-		bool          made = false;
+-		ShaderProgram program;
++		bool                            made = false;
++		std::shared_future<MadeVariant> making;
++		uint32_t                        making_target = 0;
++		ShaderProgram                   program;
+ 	};
+ 	mutable std::array<std::array<HiddenVertexVariant, static_cast<size_t>(HiddenVertexProgram::Count)>, 2>
+ 	    hidden_vertex {};
+@@ -7650,40 +7660,76 @@ ShaderProgram PipelineCache::PlainPixelProgram(const StagePrep& prep) {
+ 	return prep.permutation != nullptr ? prep.permutation->plain : ShaderProgram {};
+ }
+ 
++// A variant of a published program: its words rewritten by `make` (which fills MadeVariant::spirv and what
++// it learned), validated and turned into a module, on a thread of the pool. The validator alone takes 45 ms
++// for a large pixel program; on the render thread that was a stutter for each program the first time a
++// scene needed its variant. `stored` stays valid for the program cache's lifetime.
++template <typename Make>
++auto PipelineCache::MakeProgramVariant(const Permutation& permutation, size_t plain, const char* label,
++                                       vk::Device device, bool maintenance8_enabled, Make make) {
++	return std::async(std::launch::async,
++	                  [stored = permutation.stored_words[plain], own = permutation.own_words[plain], label, device,
++	                   maintenance8_enabled, hash = permutation.program.shader_hash, make]() mutable {
++		                  const auto begin = CompileClockNs();
++		                  if (own.empty()) (void)ProgramCache::CopyStoredWords(stored, own);
++		                  Permutation::MadeVariant made;
++		                  make(std::span<const uint32_t>(own), made);
++		                  if (!made.spirv.empty() &&
++		                      !ValidateShaderSpirv(label, hash, made.spirv, maintenance8_enabled)) {
++			                  made.spirv.clear();
++		                  }
++		                  if (!made.spirv.empty()) {
++			                  made.module = CompileSPV(made.spirv, device);
++			                  EXIT_IF(made.module == nullptr);
++		                  }
++		                  made.ns = CompileClockNs() - begin;
++		                  return made;
++	                  })
++	    .share();
++}
++
+ ShaderProgram PipelineCache::GetHiddenVertexProgram(const StagePrep& prep, bool plain, HiddenVertexProgram kind,
+-                                                    uint32_t id_location) {
++                                                    uint32_t id_location, bool& pending) {
++	pending = false;
+ 	if (prep.permutation == nullptr) return {};
+ 	const auto& permutation = *prep.permutation;
+ 	const auto  id_target   = kind == HiddenVertexProgram::WritePrimitiveId ? id_location : 0u;
+ 	auto&       variant     = permutation.hidden_vertex[plain ? 1u : 0u][static_cast<size_t>(kind)];
+ 	if (variant.made) return variant.program.id_target == id_target ? variant.program : ShaderProgram {};
+-	variant.made = true;
+-	const auto            begin = CompileClockNs();
+-	std::vector<uint32_t> copied;
+-	const auto&           own   = permutation.own_words[plain ? 1u : 0u];
+-	std::span<const uint32_t> words(own);
+-	if (own.empty() && ProgramCache::CopyStoredWords(permutation.stored_words[plain ? 1u : 0u], copied)) {
+-		words = copied;
+-	}
+-	const auto spirv = MakeHiddenVertexProgram(words, kind, id_location);
+-	if (spirv.empty() || !ValidateShaderSpirv("hidden-vertex variant", permutation.program.shader_hash, spirv,
+-	                                          m_graphics.maintenance8_enabled)) {
++	if (!variant.making.valid()) {
++		variant.making_target = id_target;
++		variant.making        = MakeProgramVariant(
++            permutation, plain ? 1u : 0u, "hidden-vertex variant", m_graphics.device,
++            m_graphics.maintenance8_enabled,
++            [kind, id_location](std::span<const uint32_t> words, Permutation::MadeVariant& made) {
++                made.spirv         = MakeHiddenVertexProgram(words, kind, id_location);
++                made.keeps_samples = kind == HiddenVertexProgram::CountLost && PixelProgramKeepsSamples(words);
++            });
++	}
++	if (variant.making.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
++		pending = true;
++		return {};
++	}
++	const auto  making = std::exchange(variant.making, {});
++	const auto& made   = making.get();
++	variant.made       = true;
++	if (made.spirv.empty()) {
+ 		PipelineCacheLog("Hidden vertices: shader 0x{:016x} cannot have variant {}", permutation.program.shader_hash,
+ 		                 static_cast<uint32_t>(kind));
+ 		return {};
+ 	}
+-	const auto module = CompileSPV(spirv, m_graphics.device);
+-	EXIT_IF(module == nullptr);
+-	g_shader_modules.Add(module, spirv);
++	g_shader_modules.Add(made.module, made.spirv);
+ 	const auto id = m_program_cache->next_shader_id.fetch_add(1, std::memory_order_relaxed) + 1u;
+ 	GpuOpProfiler::RegisterShader(id, ProgramCache::ProgramStageName(permutation.program.stage),
+ 	                              permutation.program.shader_hash);
+-	variant.program = {
+-	    .id = id, .module = module, .extra_push_bytes = sizeof(HiddenVertexPush), .id_target = id_target};
+-	variant.program.keeps_samples = kind == HiddenVertexProgram::CountLost && PixelProgramKeepsSamples(words);
+-	PipelineCacheLog("Hidden vertices: shader 0x{:016x} variant {} made ({} us)", permutation.program.shader_hash,
+-	                 static_cast<uint32_t>(kind), (CompileClockNs() - begin) / 1000);
+-	return variant.program;
++	variant.program               = {.id               = id,
++	                                 .module           = made.module,
++	                                 .extra_push_bytes = sizeof(HiddenVertexPush),
++	                                 .id_target        = variant.making_target};
++	variant.program.keeps_samples = made.keeps_samples;
++	PipelineCacheLog("Hidden vertices: shader 0x{:016x} variant {} made ({} us in the background)",
++	                 permutation.program.shader_hash, static_cast<uint32_t>(kind), made.ns / 1000);
++	return variant.program.id_target == id_target ? variant.program : ShaderProgram {};
+ }
+ 
+ ShaderProgram PipelineCache::GetStripMeshProgram(const StagePrep& prep, StripMeshKind kind) {
+@@ -7691,31 +7737,39 @@ ShaderProgram PipelineCache::GetStripMeshProgram(const StagePrep& prep, StripMes
+ 	const auto& permutation = *prep.permutation;
+ 	auto&       variant     = permutation.strip_mesh[kind.Index()];
+ 	if (variant.made) return variant.program;
+-	variant.made = true;
+-	std::vector<uint32_t>     copied;
+-	std::span<const uint32_t> words(permutation.own_words[0]);
+-	if (words.empty() && ProgramCache::CopyStoredWords(permutation.stored_words[0], copied)) words = copied;
+-	const auto program = MakeStripMeshProgram(words, kind);
+-	if (program.spirv.empty() || !ValidateShaderSpirv("strip mesh program", permutation.program.shader_hash,
+-	                                                  program.spirv, m_graphics.maintenance8_enabled)) {
++	if (!variant.making.valid()) {
++		variant.making = MakeProgramVariant(
++		    permutation, 0, "strip mesh program", m_graphics.device, m_graphics.maintenance8_enabled,
++		    [kind](std::span<const uint32_t> words, Permutation::MadeVariant& made) {
++			    auto program            = MakeStripMeshProgram(words, kind);
++			    made.spirv              = std::move(program.spirv);
++			    made.attribute_location = program.attribute_location;
++		    });
++	}
++	if (variant.making.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
++		return {}; // the draw stays a vertex program meanwhile
++	}
++	const auto  making = std::exchange(variant.making, {});
++	const auto& made   = making.get();
++	variant.made       = true;
++	if (made.spirv.empty()) {
+ 		PipelineCacheLog("Strip mesh: shader 0x{:016x} stays a vertex program", permutation.program.shader_hash);
+ 		return {};
+ 	}
+-	const auto module = CompileSPV(program.spirv, m_graphics.device);
+-	EXIT_IF(module == nullptr);
+-	g_shader_modules.Add(module, program.spirv);
++	g_shader_modules.Add(made.module, made.spirv);
+ 	const auto id = m_program_cache->next_shader_id.fetch_add(1, std::memory_order_relaxed) + 1u;
+ 	GpuOpProfiler::RegisterShader(id, ProgramCache::ProgramStageName(permutation.program.stage),
+ 	                              permutation.program.shader_hash);
+ 	variant.program = {.id                 = id,
+-	                   .module             = module,
++	                   .module             = made.module,
+ 	                   .extra_push_bytes   = StripMeshPushOffset + sizeof(StripMeshPush) -
+ 	                                         ShaderRecompiler::IR::NativePushConstantSize,
+ 	                   .mesh_from_vertex   = true,
+-	                   .attribute_location = program.attribute_location};
+-	PipelineCacheLog("Strip mesh: shader 0x{:016x} made ({}{}{})", permutation.program.shader_hash,
+-	                 kind.strip ? "strip" : "list", kind.primitive_ids ? ", primitive ids" : "",
+-	                 kind.four_samples ? ", 4 samples" : "");
++	                   .attribute_location = made.attribute_location};
++	PipelineCacheLog("Strip mesh: shader 0x{:016x} made ({}{}{}, {} us in the background)",
++	                 permutation.program.shader_hash, kind.strip ? "strip" : "list",
++	                 kind.primitive_ids ? ", primitive ids" : "", kind.four_samples ? ", 4 samples" : "",
++	                 made.ns / 1000);
+ 	return variant.program;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index a29f8cd3..42a08238 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -219,12 +219,14 @@ public:
+ 	// feedback (same bindings and pipeline layout), or an empty program when it has none.
+ 	[[nodiscard]] static ShaderProgram PlainPixelProgram(const StagePrep& prep);
+ 	// KYTY_HIDDEN_VERTICES: a variant of the prepared program (or of its plain variant), made from
+-	// its SPIR-V on the first request and kept for the cache's lifetime; empty when it cannot have
+-	// one. id_location: the triangle ids' target (WritePrimitiveId; one per program). Render thread
+-	// only.
++	// its SPIR-V on another thread from the first request on and kept for the cache's lifetime;
++	// empty while it is being made (`pending`) and when it cannot have one. id_location: the triangle
++	// ids' target (WritePrimitiveId; one per program). Render thread only.
+ 	[[nodiscard]] ShaderProgram GetHiddenVertexProgram(const StagePrep& prep, bool plain,
+-	                                                   HiddenVertexProgram kind, uint32_t id_location);
+-	// KYTY_STRIP_MESH: the mesh program for the prepared vertex program, as above.
++	                                                   HiddenVertexProgram kind, uint32_t id_location,
++	                                                   bool& pending);
++	// KYTY_STRIP_MESH: the mesh program for the prepared vertex program, as above (empty: the draw
++	// runs its vertex program).
+ 	[[nodiscard]] ShaderProgram GetStripMeshProgram(const StagePrep& prep, StripMeshKind kind);
+ 
+ 	GraphicsPrograms
+@@ -449,6 +451,10 @@ private:
+ 	struct LibraryState;
+ 	struct FastFirstState;
+ 
++	template <typename Make>
++	static auto MakeProgramVariant(const Permutation& permutation, size_t plain, const char* label,
++	                               vk::Device device, bool maintenance8_enabled, Make make);
++
+ 	struct GraphicsPipelineKey {
+ 		PipelineRenderingState   rendering;
+ 		std::array<uint64_t, 3>  vertex_shader_ids {};
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp b/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
+index abddcfe9..391c1f78 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/textureHeap.cpp
+@@ -12,10 +12,12 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cinttypes>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <optional>
+ 
+ namespace Libs::Graphics {
+ 
+@@ -227,6 +229,70 @@ void RenderExecutor::ResolveTextureHeap(TextureHeap& heap) {
+ 	m_texture_heaps->totals.usable = heap.slots.size();
+ }
+ 
++// KYTY_TEXTURE_AHEAD (cache/textureAhead.h). A texture is resolved as a heap slot is, a sampled 2D float
++// image whose view comes from the T# itself: the image a draw's lookup finds by address, size, layout and
++// format, with its texels uploaded and its pages watched. The draw then only makes its own view, if it
++// needs another one.
++uint64_t RenderExecutor::BuildTexturesAhead(uint64_t budget_ns, uint64_t max_bytes) {
++	using Skip                = TextureAhead::Skip;
++	auto&       texture_cache = m_context.GetTextureCache();
++	auto&       ahead         = texture_cache.Ahead();
++	const auto& resource      = HeapImageResource();
++	const auto  now           = [] { return std::chrono::steady_clock::now(); };
++	const auto  start         = now();
++	uint64_t    bytes         = 0;
++
++	const auto build = [&](const TextureAhead::Entry& entry) -> std::optional<Skip> {
++		IR::DescriptorValue value {};
++		value.dword_count = 8u;
++		std::ranges::copy(entry.words, value.dwords.begin());
++		if (!IR::TextureHeapEntryUsable(value)) {
++			return Skip::Unusable;
++		}
++		const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
++		const auto range      = TextureGuestRange(resource, descriptor);
++		if (range.Empty()) {
++			return Skip::Unusable;
++		}
++		if (!m_context.IsMapped(range.address, range.size)) {
++			return Skip::Unmapped;
++		}
++		if (!texture_cache.MayBuildAhead(range.address, range.size, entry.frame)) {
++			return Skip::Overwritten;
++		}
++		if (!texture_cache.MakeRoomAhead(range.size)) {
++			return Skip::NoRoom;
++		}
++		TextureBinding binding;
++		texture_cache.BuildingAhead(true);
++		ResolveTextureFull(resource, descriptor, {}, entry.address >> 8u, false, binding);
++		binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
++		texture_cache.BuildingAhead(false);
++		texture_cache.GetImage(binding.image_id).usage.texture = true;
++		bytes += range.size;
++		return std::nullopt;
++	};
++
++	TextureAhead::Entry entry;
++	for (auto begun = start; ahead.Take(entry);) {
++		const auto before  = bytes;
++		const auto skipped = build(entry);
++		const auto ended   = now();
++		if (skipped) {
++			ahead.NoteSkipped(entry.address, *skipped);
++		} else {
++			ahead.NoteBuilt(entry.address, bytes - before,
++			                static_cast<uint64_t>(std::chrono::nanoseconds(ended - begun).count()));
++		}
++		begun = ended;
++		if (bytes >= max_bytes ||
++		    static_cast<uint64_t>(std::chrono::nanoseconds(ended - start).count()) >= budget_ns) {
++			break;
++		}
++	}
++	return bytes;
++}
++
+ bool RenderExecutor::TextureHeapHolds(const TextureHeap& heap) {
+ 	auto&            texture_cache = m_context.GetTextureCache();
+ 	std::scoped_lock lock {texture_cache.m_lock};
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 64ef72c4..b8115227 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1238,6 +1238,11 @@ public:
+ 	// A commit worker's fragment was cut back or not spliced: the sets it wrote are not written.
+ 	void ForgetDescriptorSets() noexcept { m_descriptor_set_reuse.Forget(); }
+ 
++	// KYTY_TEXTURE_AHEAD (textureAhead.h), command processor's thread between submissions with a
++	// recording open: builds announced textures, at least one, until `budget_ns` have passed or
++	// `max_bytes` are reached. Returns the bytes of the textures built.
++	uint64_t BuildTexturesAhead(uint64_t budget_ns, uint64_t max_bytes);
++
+ 	// allow_batch: the command processor flushes a dispatch batch (KYTY_DISPATCH_BATCH) before
+ 	// its next operation, so this dispatch may join one.
+ 	void DispatchDirect(uint64_t submit_id, CommandBuffer& buffer, uint32_t thread_group_x,
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index c8e4f0e7..7985fb12 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -302,7 +302,20 @@ bool RenderContext::PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
+ 	return InvalidateMemory(vaddr, size);
+ }
+ 
++void RenderContext::AnnounceTexture(const TextureAhead::Words& words) {
++	if (!TextureAhead::Enabled() || !m_texture_cache.Ahead().Announce(words, m_texture_cache.Frame())) {
++		return;
++	}
++	std::shared_lock lock(m_gpu_notify_mutex);
++	if (m_gpu_notify != nullptr) {
++		m_gpu_notify->WakeIdle();
++	}
++}
++
+ void RenderContext::DiscardMemory(uint64_t vaddr, uint64_t size) {
++	if (TextureAhead::Enabled()) {
++		m_texture_cache.Ahead().NoteFreed(vaddr, size, m_texture_cache.Frame());
++	}
+ 	if (!BufferCache::DiscardEnabled() || !GuestRange {vaddr, size}.Valid()) {
+ 		return;
+ 	}
+@@ -524,6 +537,7 @@ void RenderContext::RunGarbageCollector() {
+ 	}
+ 	m_texture_cache.ProcessDownloadImages();
+ 	m_texture_cache.RunGarbageCollector();
++	m_texture_cache.Ahead().Report();
+ 	m_buffer_cache.RunGarbageCollector();
+ 	m_graphics.TrimRetiredImages();
+ 	if (VramStats::ReportDue()) {
+diff --git a/src/graphics/host_gpu/renderer/renderContext.h b/src/graphics/host_gpu/renderer/renderContext.h
+index 378bb8cd..94dfc591 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.h
++++ b/src/graphics/host_gpu/renderer/renderContext.h
+@@ -158,6 +158,9 @@ public:
+ 	// The game no longer needs the contents of the range (BufferCache::DiscardMemory, KYTY_DISCARD).
+ 	// Any guest thread; nothing but a page-bit check when the GPU owns none of it.
+ 	void DiscardMemory(uint64_t vaddr, uint64_t size);
++	// The game loaded a texture (the words of its T#): built before its first draw when the command
++	// processor has time (KYTY_TEXTURE_AHEAD, textureAhead.h). Any guest thread.
++	void AnnounceTexture(const TextureAhead::Words& words);
+ 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
+ 	// GPU preparation only, outside texture-cache/tracker locks. Does not download dirty images.
+ 	[[nodiscard]] bool SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size);
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 6c7b6a07..a9ad2d28 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -4769,6 +4769,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 			// Skip: its own programs, drawing a list of triangles.
+ 			const bool skip              = hidden_role == HiddenRole::Skip;
+ 			auto       hidden_programs   = *programs;
++			bool       hidden_pending    = false; // its program is being made
+ 			if (!skip) {
+ 				uint32_t id_location = 0; // behind the guest's targets
+ 				for (const auto& color: colors_span) {
+@@ -4779,7 +4780,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 					    state.stage_preps.pixel, plain_pixel,
+ 					    hidden_role == HiddenRole::Ids ? HiddenVertexProgram::WritePrimitiveId
+ 					                                   : HiddenVertexProgram::CountLost,
+-					    id_location);
++					    id_location, hidden_pending);
+ 					hidden_only_ids = hidden_role == HiddenRole::Ids && m_hidden_vertices->OnlyIds();
+ 					hidden_keeps    = hidden_programs.pixel.keeps_samples;
+ 					hidden_programs.pixel.ids_only = hidden_only_ids;
+@@ -4788,7 +4789,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 				}
+ 			}
+ 			if (!hidden_programs.pixel) {
+-				m_hidden_vertices->NoProgram();
++				if (hidden_pending) {
++					m_hidden_vertices->NotReady();
++				} else {
++					m_hidden_vertices->NoProgram();
++				}
+ 			} else {
+ 				hidden_pipeline = pipeline_cache.FindGraphicsPipelineVariant(
+ 				    colors_span, depth, vertex_stages, buffer, ps_input,
+diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
+index 5864ea91..4aac1746 100644
+--- a/src/graphics/host_gpu/vma.cpp
++++ b/src/graphics/host_gpu/vma.cpp
+@@ -165,8 +165,12 @@ bool PoolPressure(const GraphicContext& graphics, uint64_t* planning_budget = nu
+ 	if (planning_budget != nullptr) {
+ 		*planning_budget = budget;
+ 	}
+-	const auto mark = VramBudget::GcEnabled() ? VramBudget::ImageTrigger(budget) : budget;
+-	return usage >= mark;
++	if (!VramBudget::GcEnabled()) {
++		return usage >= budget;
++	}
++	const auto reusable = VramBudget::ReusableEnabled() ? graphics.GetReusableDeviceMemory() : 0;
++	return VramBudget::PlannedUsage(budget, usage, reusable) >=
++	       VramBudget::ImageTrigger(budget, VramBudget::TriggerPercent());
+ }
+ 
+ bool CanRecycleImage(const vk::ImageCreateInfo& info) {
+@@ -851,6 +855,22 @@ uint64_t GraphicContext::GetDeviceMemoryUsage() const {
+ 	return usage;
+ }
+ 
++uint64_t GraphicContext::GetReusableDeviceMemory() const {
++	if (allocator == nullptr) {
++		return 0;
++	}
++	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
++	vmaGetHeapBudgets(allocator, budgets);
++	uint64_t reusable = 0;
++	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
++		if (physical_device_memory_properties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
++			const auto& statistics = budgets[heap].statistics;
++			reusable += statistics.blockBytes - std::min(statistics.blockBytes, statistics.allocationBytes);
++		}
++	}
++	return reusable;
++}
++
+ uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const {
+ 	if (allocator == nullptr) {
+ 		return 0;
+diff --git a/src/graphics/host_gpu/vramBudget.cpp b/src/graphics/host_gpu/vramBudget.cpp
+index 88e9253d..79030a29 100644
+--- a/src/graphics/host_gpu/vramBudget.cpp
++++ b/src/graphics/host_gpu/vramBudget.cpp
+@@ -2,16 +2,35 @@
+ 
+ #include "common/liveSwitch.h"
+ 
++#include <algorithm>
++#include <cstdlib>
++
+ namespace Libs::Graphics::VramBudget {
+ 
+ namespace {
+ 
+ Live::Switch g_vram_gc_budget("KYTY_VRAM_GC_BUDGET", Live::ParseDefaultOff);
+ 
++Live::Switch g_vram_gc_trigger("KYTY_VRAM_GC_TRIGGER", [](const char* value) -> int64_t {
++	const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : DefaultTriggerPercent;
++	// Always below the critical mark (15/16).
++	return static_cast<int64_t>(std::clamp<unsigned long long>(parsed, 50, 93));
++});
++
++Live::Switch g_vram_gc_reusable("KYTY_VRAM_GC_REUSABLE", Live::ParseDefaultOn);
++
+ } // namespace
+ 
+ bool GcEnabled() noexcept {
+ 	return g_vram_gc_budget.On();
+ }
+ 
++uint64_t TriggerPercent() noexcept {
++	return static_cast<uint64_t>(g_vram_gc_trigger.Get());
++}
++
++bool ReusableEnabled() noexcept {
++	return g_vram_gc_reusable.On();
++}
++
+ } // namespace Libs::Graphics::VramBudget
+diff --git a/src/graphics/host_gpu/vramBudget.h b/src/graphics/host_gpu/vramBudget.h
+index f9ed1079..493c8e72 100644
+--- a/src/graphics/host_gpu/vramBudget.h
++++ b/src/graphics/host_gpu/vramBudget.h
+@@ -25,14 +25,35 @@
+ //   - buffers: the stock buffer collector runs only above B (it is the last resort: its LRU cannot
+ //     see BDA reads), with its downloads only above Critical(B) + B / 16.
+ // KYTY_VRAM_PRESSURE_FRAMES (if set) is the age; otherwise 30 frames.
++//
++// KYTY_VRAM_GC_TRIGGER=<percent> (FastballX; live, default 75, 50-93): ImageTrigger(B) as a percentage of
++// B. An 8 GB card's B is ~6.2 GiB, so three quarters leave 1.6 GiB of it empty while the images a camera
++// cut away from are freed after half a second and uploaded again at the next cut to them.
++// KYTY_VRAM_GC_REUSABLE (FastballX; live, default on; =0 off): what the image collector compares with its
++// marks is the usage without the free space inside the allocator's blocks (~650 MiB in MLB's menu). New
++// images go there first, and freeing one more image seldom returns a block, so counted as used that space
++// kept the collector above its trigger however much it freed. Above B itself all usage counts.
+ namespace Libs::Graphics::VramBudget {
+ 
+ [[nodiscard]] bool GcEnabled() noexcept;
+ 
+-constexpr uint64_t DefaultAgeFrames = 30;
++constexpr uint64_t DefaultAgeFrames      = 30;
++constexpr uint64_t DefaultTriggerPercent = 75;
++
++[[nodiscard]] constexpr uint64_t ImageTrigger(uint64_t budget,
++                                              uint64_t percent = DefaultTriggerPercent) noexcept {
++	return percent == DefaultTriggerPercent ? budget / 4 * 3 : budget / 100 * percent;
++}
++
++// KYTY_VRAM_GC_TRIGGER.
++[[nodiscard]] uint64_t TriggerPercent() noexcept;
++// KYTY_VRAM_GC_REUSABLE.
++[[nodiscard]] bool     ReusableEnabled() noexcept;
+ 
+-[[nodiscard]] constexpr uint64_t ImageTrigger(uint64_t budget) noexcept {
+-	return budget / 4 * 3;
++// The usage the image collector plans with (KYTY_VRAM_GC_REUSABLE): `reusable` bytes of it are free
++// space inside the allocator's blocks.
++[[nodiscard]] constexpr uint64_t PlannedUsage(uint64_t budget, uint64_t usage, uint64_t reusable) noexcept {
++	return usage >= budget ? usage : usage - std::min(usage, reusable);
+ }
+ 
+ [[nodiscard]] constexpr uint64_t Critical(uint64_t budget) noexcept {
+@@ -54,8 +75,9 @@ struct ImagePlan {
+ };
+ 
+ // What the image collector does this frame at `usage` of planning budget `budget`.
+-[[nodiscard]] constexpr ImagePlan PlanImages(uint64_t budget, uint64_t usage, uint64_t age_frames) noexcept {
+-	const auto trigger = ImageTrigger(budget);
++[[nodiscard]] constexpr ImagePlan PlanImages(uint64_t budget, uint64_t usage, uint64_t age_frames,
++                                             uint64_t percent = DefaultTriggerPercent) noexcept {
++	const auto trigger = ImageTrigger(budget, percent);
+ 	if (budget == 0 || usage <= trigger) {
+ 		return {};
+ 	}
+@@ -66,11 +88,11 @@ struct ImagePlan {
+ // Deferred destruction remains in reported usage. Avoid a second eviction for those bytes.
+ // Critical pressure still uses actual usage, since destruction may not have completed.
+ [[nodiscard]] constexpr ImagePlan PlanImagesWithRetirements(uint64_t budget, uint64_t usage,
+-    uint64_t age_frames, uint64_t pending_bytes) noexcept {
++    uint64_t age_frames, uint64_t pending_bytes, uint64_t percent = DefaultTriggerPercent) noexcept {
+ 	if (usage < Critical(budget)) {
+ 		usage -= std::min(usage, pending_bytes);
+ 	}
+-	return PlanImages(budget, usage, age_frames);
++	return PlanImages(budget, usage, age_frames, percent);
+ }
+ 
+ } // namespace Libs::Graphics::VramBudget
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 28ab5e7b..428f6a12 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -1853,10 +1853,21 @@ bool PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
+ 
+ int KYTY_SYSV_ABI KernelMadvise(void* addr, size_t len, int advice) {
+ 	// FreeBSD's MADV_FREE: the contents are no longer needed. The kernel may drop whole pages; the
+-	// renderer drops the GPU's bytes in exactly this range. Every other advice is a hint without effect.
+-	constexpr int AdviceFree = 5;
+-	if (advice == AdviceFree && len != 0 && g_gpu_resources != nullptr) {
++	// renderer drops the GPU's bytes in exactly this range. MADV_WILLNEED of the 32 bytes of a texture
++	// descriptor: the texture will be sampled and its texels are in memory (KYTY_TEXTURE_AHEAD,
++	// textureAhead.h). Every other advice is a hint without effect.
++	constexpr int    AdviceWillNeed      = 3;
++	constexpr int    AdviceFree          = 5;
++	constexpr size_t TextureDescriptorSize = 32;
++	if (g_gpu_resources == nullptr) {
++		return OK;
++	}
++	if (advice == AdviceFree && len != 0) {
+ 		g_gpu_resources->DiscardMemory(reinterpret_cast<uint64_t>(addr), len);
++	} else if (advice == AdviceWillNeed && len == TextureDescriptorSize && addr != nullptr) {
++		std::array<uint32_t, 8> words;
++		std::memcpy(words.data(), addr, sizeof(words));
++		g_gpu_resources->AnnounceTexture(words);
+ 	}
+ 	return OK;
+ }
+diff --git a/tests/VramBudgetTests.cpp b/tests/VramBudgetTests.cpp
+index d5edbe2f..24cbb5f2 100644
+--- a/tests/VramBudgetTests.cpp
++++ b/tests/VramBudgetTests.cpp
+@@ -69,9 +69,28 @@ void TestPendingRetirements() {
+ 	Expect(!PlanImagesWithRetirements(0, usage, 0, 0).retire, "no reported budget");
+ }
+ 
++void TestTriggerAndReusable() {
++	const uint64_t small = 6349 * MiB; // an 8 GB card's planning budget
++	Expect(ImageTrigger(small, 75) == ImageTrigger(small), "75 percent is the default trigger");
++	Expect(ImageTrigger(small, 90) > 5700 * MiB && ImageTrigger(small, 90) < Critical(small),
++	       "90 percent: 5.7 GB, still below the critical mark");
++	Expect(ImageTrigger(small, 93) < Critical(small), "the highest trigger is below the critical mark");
++	// MLB's menu: 4,780 MiB used, 648 of it free inside the allocator's blocks.
++	const auto menu = PlannedUsage(small, 4780 * MiB, 648 * MiB);
++	Expect(menu == 4132 * MiB, "free space inside blocks is not used");
++	Expect(PlanImages(small, 4780 * MiB, 0).retire, "all of it: above three quarters");
++	Expect(!PlanImages(small, menu, 0).retire, "without it: below");
++	Expect(PlannedUsage(small, small + MiB, 648 * MiB) == small + MiB, "above the budget everything counts");
++	Expect(PlannedUsage(small, 100 * MiB, 200 * MiB) == 0, "no underflow");
++	const auto plan = PlanImagesWithRetirements(small, 5800 * MiB, 0, 0, 90);
++	Expect(plan.retire && plan.bytes == 5800 * MiB - ImageTrigger(small, 90), "down to the set trigger");
++	Expect(!PlanImagesWithRetirements(small, 5600 * MiB, 0, 0, 90).retire, "nothing below it");
++}
++
+ } // namespace
+ 
+ int main() {
++	TestTriggerAndReusable();
+ 	TestMarks();
+ 	TestPlans();
+ 	TestPendingRetirements();
