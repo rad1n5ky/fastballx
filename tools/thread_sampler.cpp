@@ -23,7 +23,17 @@
 // running samples stay in memory for the last kRingUs (8 s) and only those inside a window the game
 // published (a hitch, a baseline frame, a player mark) go to <samples.csv>; the summary file is
 // still the whole run.
+//
+// Two more files beside <samples.csv>:
+// - <samples.csv minus .csv>-waits.csv, same columns and stack ids: the samples of the game's own threads
+//   that were waiting (Kyty's worker threads are left out). They tell what a frame that nobody worked
+//   on waited for.
+// - other-programs.csv, twice a second: how many logical processors were in use, by the game and by
+//   everything else, how busy the two halves of the command thread's core were (it has that core to
+//   itself inside the game only: another program there slows it by a fifth or more), and the programs
+//   that used most.
 #include <windows.h>
+#include <winternl.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 
@@ -33,10 +43,13 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+
+#include <x86intrin.h>
 
 namespace {
 
@@ -136,6 +149,114 @@ struct RingSample {
     std::uint64_t t_us;
     DWORD tid;
     std::string frames;
+    bool waiting;
+};
+
+// Kyty's own workers: what they wait for is known.
+bool IsWorker(const std::wstring& name) {
+    for (const wchar_t* prefix : {L"CpSequencer", L"CP recorder", L"DrawPrep", L"Upload DMA", L"Vulkan queue"}) {
+        if (name.rfind(prefix, 0) == 0) return true;
+    }
+    return false;
+}
+
+// What the other programs take from the game (other-programs.csv). Reads counters only; works without
+// administrator rights, also for programs this user may not open.
+class OtherPrograms {
+public:
+    OtherPrograms(const std::string& path, DWORD game) : m_game(game) {
+        m_query = reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation")));
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        m_processors = std::min<DWORD>(info.dwNumberOfProcessors, 64);
+        m_file = m_query != nullptr ? std::fopen(path.c_str(), "w") : nullptr;
+        if (m_file != nullptr) std::fprintf(m_file, "t_us,span_us,in_use,game,others,cp_core_a,cp_core_b,programs\n");
+    }
+    ~OtherPrograms() {
+        if (m_file != nullptr) std::fclose(m_file);
+    }
+    OtherPrograms(const OtherPrograms&) = delete;
+    OtherPrograms& operator=(const OtherPrograms&) = delete;
+
+    // `core`: the processors the command thread may use (0: not known).
+    void Sample(std::uint64_t t_us, std::uint64_t core) {
+        if (m_file == nullptr) return;
+        ULONG got = 0;
+        // 5: SystemProcessInformation. It grows with the number of threads.
+        while (m_query(5, m_buffer.data(), static_cast<ULONG>(m_buffer.size()), &got) < 0) {
+            if (got <= m_buffer.size() || m_buffer.size() > (64u << 20)) return;
+            m_buffer.resize(got + (got >> 2));
+        }
+        ULONG64 idle[64] = {};
+        ULONG bytes = sizeof(idle);
+        if (!QueryIdleProcessorCycleTime(&bytes, idle)) return;
+        const std::uint64_t now = __rdtsc();
+        const double span = static_cast<double>(now - m_lastTsc);
+        std::vector<std::pair<double, std::string>> use;
+        std::unordered_map<std::uint64_t, std::uint64_t> cycles;
+        double game = 0;
+        for (std::size_t at = 0;;) {
+            const auto* p = m_buffer.data() + at;
+            std::uint32_t next = 0;
+            std::uint64_t spent = 0, pid = 0;
+            UNICODE_STRING name{};
+            std::memcpy(&next, p, sizeof(next));
+            std::memcpy(&spent, p + 0x18, sizeof(spent));  // CycleTime
+            std::memcpy(&name, p + 0x38, sizeof(name));    // ImageName
+            std::memcpy(&pid, p + 0x50, sizeof(pid));      // UniqueProcessId
+            if (pid != 0) {
+                cycles.emplace(pid, spent);
+                const auto before = m_cycles.find(pid);
+                const double used = before != m_cycles.end() && spent > before->second ? static_cast<double>(spent - before->second) / span : 0.0;
+                if (pid == m_game) {
+                    game = used;
+                } else if (used >= 0.02) {
+                    std::string text;
+                    for (USHORT i = 0; name.Buffer != nullptr && i < name.Length / 2; ++i) {
+                        const wchar_t c = name.Buffer[i];
+                        text += c >= 32 && c < 127 && c != ',' && c != ';' && c != ':' ? static_cast<char>(c) : '_';
+                    }
+                    use.emplace_back(used, std::move(text));
+                }
+            }
+            if (next == 0) break;
+            at += next;
+        }
+        if (m_lastTsc != 0) {
+            double inUse = 0, half[2] = {};
+            int halves = 0;
+            for (DWORD i = 0; i < m_processors; ++i) {
+                const double busy = std::clamp(1.0 - static_cast<double>(idle[i] - m_idle[i]) / span, 0.0, 1.0);
+                inUse += busy;
+                if ((core >> i & 1) != 0 && halves < 2) half[halves++] = busy;
+            }
+            std::sort(use.rbegin(), use.rend());
+            std::string programs;
+            for (std::size_t i = 0; i < use.size() && i < 5; ++i) {
+                char text[200];
+                std::snprintf(text, sizeof(text), "%s%s:%.2f", i != 0 ? ";" : "", use[i].second.c_str(), use[i].first);
+                programs += text;
+            }
+            std::fprintf(m_file, "%llu,%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%s\n", static_cast<unsigned long long>(t_us), static_cast<unsigned long long>(t_us - m_lastUs), inUse, game,
+                         std::max(0.0, inUse - game), half[0], half[1], programs.c_str());
+        }
+        m_lastTsc = now;
+        m_lastUs = t_us;
+        m_cycles = std::move(cycles);
+        std::copy(std::begin(idle), std::end(idle), std::begin(m_idle));
+    }
+
+private:
+    using Query = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+    Query m_query = nullptr;
+    FILE* m_file = nullptr;
+    DWORD m_game = 0;
+    DWORD m_processors = 0;
+    std::vector<unsigned char> m_buffer = std::vector<unsigned char>(1u << 20);
+    std::unordered_map<std::uint64_t, std::uint64_t> m_cycles;
+    ULONG64 m_idle[64] = {};
+    std::uint64_t m_lastTsc = 0;
+    std::uint64_t m_lastUs = 0;
 };
 
 }  // namespace
@@ -197,11 +318,19 @@ int main(int argc, char** argv) {
     std::unordered_map<std::string, std::uint32_t> stackIds;
     std::vector<const std::string*> stackOrder;
     std::unordered_map<std::uintptr_t, bool> afterSyscall;  // instruction pointer -> waiting
-    const auto writeRaw = [&](std::uint64_t t_us, DWORD tid, const std::string& frames) {
+    FILE* waits = raw != nullptr ? std::fopen((rawBase + "-waits.csv").c_str(), "w") : nullptr;
+    if (waits != nullptr) std::fprintf(waits, "t_us,tid,stack\n");
+    const auto writeRaw = [&](std::uint64_t t_us, DWORD tid, const std::string& frames, bool waiting) {
+        FILE* file = waiting ? waits : raw;
+        if (file == nullptr) return;
         auto [it, added] = stackIds.try_emplace(frames, static_cast<std::uint32_t>(stackOrder.size()));
         if (added) stackOrder.push_back(&it->first);
-        std::fprintf(raw, "%llu,%lu,%u\n", static_cast<unsigned long long>(t_us), tid, it->second);
+        std::fprintf(file, "%llu,%lu,%u\n", static_cast<unsigned long long>(t_us), tid, it->second);
     };
+    std::unique_ptr<OtherPrograms> others;
+    if (raw != nullptr) others = std::make_unique<OtherPrograms>(rawBase.substr(0, rawBase.find_last_of("/\\") + 1) + "other-programs.csv", pid);
+    std::uint64_t lastOthers = 0;
+    std::uint64_t commandCore = 0;  // the processors "Thread_Gpu" was given (Kyty's KYTY_CPU_RESERVE)
     // The windows published since the last round: their samples go to the file, then the ring
     // forgets what is older than kRingUs.
     const auto drainWindows = [&](std::uint64_t now_us) {
@@ -220,12 +349,13 @@ int main(int argc, char** argv) {
             for (const auto& sample : ring) {
                 if (sample.t_us < begin || (writtenUntil != 0 && sample.t_us <= writtenUntil)) continue;
                 if (sample.t_us > end) break;
-                writeRaw(sample.t_us, sample.tid, sample.frames);
+                writeRaw(sample.t_us, sample.tid, sample.frames, sample.waiting);
                 wrote = true;
             }
             writtenUntil = std::max(writtenUntil, end);
         }
         if (wrote) std::fflush(raw);
+        if (wrote && waits != nullptr) std::fflush(waits);
         while (!ring.empty() && ring.front().t_us + kRingUs < now_us) ring.pop_front();
     };
 
@@ -242,6 +372,10 @@ int main(int argc, char** argv) {
     while (seconds <= 0 || SteadyNs() - start < static_cast<std::uint64_t>(seconds * 1e9)) {
         const auto now = SteadyNs();
         if (windows != nullptr) drainWindows(now > origin ? (now - origin) / 1000 : 0);
+        if (others != nullptr && now - lastOthers >= 500000000ull) {
+            lastOthers = now;
+            others->Sample(now > origin ? (now - origin) / 1000 : 0, commandCore);
+        }
         if (now - lastRefresh >= 1000000000ull) {
             lastRefresh = now;
             modules = LoadModules(process);
@@ -272,6 +406,11 @@ int main(int argc, char** argv) {
                 const auto cpu = ThreadCpu(state.handle);
                 state.active = cpu - state.checkCpu >= 500000;  // 50 ms in 100 ns units
                 state.checkCpu = cpu;
+                if (commandCore == 0 && state.description == L"Thread_Gpu") {
+                    GROUP_AFFINITY sets[4] = {};
+                    USHORT count = 0;
+                    if (GetThreadSelectedCpuSetMasks(state.handle, sets, 4, &count) && count > 0) commandCore = sets[0].Mask;
+                }
             }
         }
         DWORD code = 0;
@@ -315,7 +454,8 @@ int main(int argc, char** argv) {
                 const bool waiting = ReadProcessMemory(process, reinterpret_cast<const void*>(rip - 2), bytes, 2, &got2) && got2 == 2 && bytes[0] == 0x0F && bytes[1] == 0x05;
                 waitIt = afterSyscall.emplace(rip, waiting).first;
             }
-            if (waitIt->second) continue;
+            const bool waiting = waitIt->second;
+            if (waiting && (waits == nullptr || IsWorker(state.description))) continue;
             std::string frames = Describe(modules, rip);
             std::size_t kept = 1;
             for (std::size_t index = 0; index < read / sizeof(std::uint64_t) && kept < kRawFrames; ++index) {
@@ -329,9 +469,9 @@ int main(int argc, char** argv) {
             }
             const std::uint64_t t_us = sampleNs > origin ? (sampleNs - origin) / 1000 : 0;
             if (windows != nullptr) {
-                ring.push_back({t_us, id, std::move(frames)});
+                ring.push_back({t_us, id, std::move(frames), waiting});
             } else {
-                writeRaw(t_us, id, frames);
+                writeRaw(t_us, id, frames, waiting);
             }
         }
         ++rounds;
@@ -350,6 +490,7 @@ int main(int argc, char** argv) {
         if (windows != nullptr) drainWindows(~0ull - kRingUs);
         if (windowsLost != 0) std::fprintf(stderr, "thread_sampler: %llu windows lost (ring overrun)\n", static_cast<unsigned long long>(windowsLost));
         std::fclose(raw);
+        if (waits != nullptr) std::fclose(waits);
         if (FILE* file = std::fopen((rawBase + "-stacks.txt").c_str(), "w"); file != nullptr) {
             for (std::size_t index = 0; index < stackOrder.size(); ++index) std::fprintf(file, "%zu %s\n", index, stackOrder[index]->c_str());
             std::fclose(file);

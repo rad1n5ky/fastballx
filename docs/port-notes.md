@@ -2,6 +2,55 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – Textures were evicted with 1.3 GB of video memory free; known fills are searched (Kyty 0062)
+
+**Seen:** `profiles/run-20261224-182939`: single frames of 37-54 ms at cuts (220, 279, 291, 303 s; `work/scratch/late.py`) drew
+65-153 textures again that the image collector had freed, 100-260 MiB per 10 s. The caches planned with the driver's budget minus
+an eighth, and the collector starts at 93 % of that: 5.8 GB, where the driver allows 7.1.
+
+**Built:** `KYTY_VRAM_RESERVE_MB=448`: a sixteenth stays in reserve, and a sixteenth above that for bursts, as before. The mark is
+now 6.2 GB. `KnownFills` (`cache/knownFills.h`): the GPU fills nothing has overwritten are sorted by address, and a small bitmap
+answers most questions without the lock.
+
+**Checked** on the installed DLL: `known_fills_tests`; the three recordings with `KYTY_TEST_DISCARD=40` (no stop), and without it
+one frame of each against its reference: no pixel differs. Menu with 768 MiB more in use (`KYTY_DISPATCH_AHEAD_MB=1024`), old
+reserve and new: 55.7 and 56.2 fps, textures not built ahead for want of room 542 -> 291, usage up to 6,211 MiB without a stall.
+Known fills in the menu: 89 -> 1 µs of command thread a frame.
+
+**No slower** (alternating with the 0061 DLL): wide shot 17.44 ms (17.56; six rounds, AnyDesk idle), two batters 22.22 (22.41; three
+rounds, AnyDesk compressing).
+
+**Open:** a match has to show fewer textures "evicted before", and no stall with usage near the mark ("video memory X of Y MiB").
+
+## 2026-12-24 – AnyDesk takes a fifth of the command thread's speed; profiles now record other programs
+
+**Seen:** `profiles/run-20261224-182939`: for 0.2-2.5 s at a time every part of the command thread's work took 1.2-1.5 times as
+long, with the same draws (283-291 s: 4.4 µs a draw, then 5.6; `work/scratch/slowseconds.py`). In replays too, 3-19 % of the
+frames.
+
+**Cause:** the other half of the command thread's core was busy then (`work/scratch/lpbusy.cpp`, `lpjoin.py`: correlation 0.68
+at one time offset, 0.00 at the others; busy 0.40 in normal frames, 0.79-0.85 in slow ones). `KYTY_CPU_RESERVE` keeps the game's
+own threads off that core, not other programs. **AnyDesk compresses the picture on the CPU: 2.5 processors while it moves**
+(`whoelse.cpp`). Two batters, same build, the replay's window on the screen or outside it, where AnyDesk has nothing to send;
+later on the screen again, with AnyDesk idle:
+
+| | AnyDesk compressing | outside the screen | AnyDesk idle |
+|---|---:|---:|---:|
+| frame, ms | 22.35, 22.57 | 17.72, 18.26 | 18.88, 19.35 |
+| command thread, ms | 16.8, 16.5 | 12.6, 12.4 | 12.6, 12.6 |
+
+So the matches and replays of that evening are ~4 ms a frame slower than the port is. Parsec compresses on the graphics card and
+is installed on this PC too.
+
+**Holding that half does not pay** (`holdlp.cpp`): a high-priority thread asleep in MWAITX there keeps everybody out and the slow
+stretches vanish (10 % of the frames -> 1 %), but the median frame costs 10 % more (15.5 -> 17.3 ms). The processor keeps the
+core split in two for a thread asleep in user mode: stores run as slowly as beside a busy thread (`smtcost.cpp`: 0.29 ms alone,
+0.47 beside MWAITX or a busy loop). Only a processor Windows itself put to sleep gives its half back.
+
+**Built:** `tools/thread_sampler.cpp` writes `other-programs.csv` (twice a second: processors used by the game and by others, the
+two halves of the command thread's core, the busiest programs) and `thread-samples-waits.csv` (what the game's own threads
+waited for); section 9 of `tools/run_report.py` sums the first up and warns when a run cannot be compared.
+
 ## 2026-12-24 – The long stalls at cuts were video memory: collectors and growing buffers (Kyty 0061)
 
 **Seen:** `profiles/run-20261224-175156`, the match with 0060. Its worst stalls (872 and 398 ms at 137 s, 145 at 84 s, 120 at
@@ -31,7 +80,9 @@ waits for the GPU 123 -> 62 ms. The three recordings with `KYTY_TEST_DISCARD=40`
 **No slower** (alternating with the 0060 DLL): wide shot 18.76 ms (18.89), two batters 22.40 (22.30), menu 57.1 and 58.4 fps (57.8
 and 58.0; the PC was slower that evening for every build).
 
-**Open:** a match has to show that the long stalls are gone ("Kyty VRAM", "Kyty buffers" and "Kyty textures ahead" in its log).
+**In play** (`profiles/run-20261224-182939`, exhibition, AnyDesk; play without loading, `work/scratch/playcmp.py`): the buffer
+collector never ran, the driver's allocations took 112 ms in the whole match (573 with 0060), and the 872 ms stall is gone.
+Presented frames over 50 ms: 6.1 a minute (0060: 9.4), over 100 ms: 0.8 (1.8). 57.0 fps (57.6 in 0060's shorter match).
 
 ## 2026-12-24 – Camera cuts: textures are built when the game has loaded them (Kyty 0060, AnyPS5 0006, game patch `texture_ready_advise_*`)
 

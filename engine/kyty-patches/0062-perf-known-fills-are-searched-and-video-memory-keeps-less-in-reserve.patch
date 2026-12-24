@@ -1,0 +1,602 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ab6c7432..c8ba3ae8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -917,6 +917,10 @@ target_include_directories(shader_code_snapshot_tests PRIVATE ${inc_headers})
+ add_executable(vram_budget_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VramBudgetTests.cpp")
+ target_include_directories(vram_budget_tests PRIVATE "${KYTY_SOURCE_DIR}")
+ 
++# The GPU fills nothing has overwritten since (graphics/host_gpu/renderer/cache/knownFills.h).
++add_executable(known_fills_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KnownFillsTests.cpp")
++target_include_directories(known_fills_tests PRIVATE "${KYTY_SOURCE_DIR}")
++
+ # Device-capability choices for AMD, Intel and older NVIDIA GPUs (graphics/host_gpu/deviceCompat.h).
+ add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCompatTests.cpp")
+ target_link_libraries(device_compat_tests Vulkan::Headers)
+@@ -1443,6 +1447,7 @@ if(BUILD_TESTING)
+ 		ENVIRONMENT "KYTY_PIPELINE_PREFETCH=1;KYTY_DRAW_RUN=exit;KYTY_PIPELINE_COLD_SALT=128"
+ 		TIMEOUT 180)
+ 	add_test(NAME vram_budget COMMAND $<TARGET_FILE:vram_budget_tests>)
++	add_test(NAME known_fills COMMAND $<TARGET_FILE:known_fills_tests>)
+ 	add_test(NAME device_compat COMMAND $<TARGET_FILE:device_compat_tests>)
+ 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
+ 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
+@@ -2578,6 +2583,7 @@ if(BUILD_TESTING)
+ 		pipeline_snapshot_tests
+ 		pipeline_list_tests
+ 		vram_budget_tests
++		known_fills_tests
+ 		device_compat_tests
+ 		shader_precompile_tests
+ 		shader_vertex_metadata_tests
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index e39255c0..5d7992a1 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -8341,84 +8341,32 @@ void BufferCache::RecordKnownFill(uint64_t vaddr, uint64_t size, uint32_t value)
+ 		return;
+ 	}
+ 	std::scoped_lock lock(m_known_fill_mutex);
+-	ForgetKnownFillsLocked(vaddr, size);
+-	if (m_known_fills.size() >= 64) {
+-		m_known_fills.erase(m_known_fills.begin());
+-	}
+-	m_known_fills.push_back({vaddr, size, value});
+-	m_has_known_fills.store(true, std::memory_order_release);
++	m_known_fills.Record(vaddr, size, value);
+ 	m_known_fill_generation.fetch_add(1, std::memory_order_acq_rel);
+ }
+ 
+ std::optional<uint32_t> BufferCache::KnownFill(uint64_t vaddr, uint64_t size) const {
+ 	std::scoped_lock lock(m_known_fill_mutex);
+-	return KnownFillLocked(vaddr, size);
++	return m_known_fills.Find(vaddr, size);
+ }
+ 
+ std::optional<uint32_t> BufferCache::KnownFill(uint64_t vaddr, uint64_t size,
+                                                uint64_t& generation) const {
+ 	std::scoped_lock lock(m_known_fill_mutex);
+ 	generation = m_known_fill_generation.load(std::memory_order_relaxed);
+-	return KnownFillLocked(vaddr, size);
+-}
+-
+-std::optional<uint32_t> BufferCache::KnownFillLocked(uint64_t vaddr, uint64_t size) const {
+-	// The range may be covered by several adjacent fills (e.g. per-slice consumption); all of
+-	// them must carry the same value.
+-	const uint64_t          end    = vaddr + size;
+-	uint64_t                cursor = vaddr;
+-	std::optional<uint32_t> value;
+-	while (cursor < end) {
+-		const auto covering =
+-		    std::find_if(m_known_fills.begin(), m_known_fills.end(), [cursor](const KnownFillRange& fill) {
+-			    return cursor >= fill.address && cursor < fill.address + fill.size;
+-		    });
+-		if (covering == m_known_fills.end() || (value && *value != covering->value)) {
+-			return std::nullopt;
+-		}
+-		value  = covering->value;
+-		cursor = covering->address + covering->size;
+-	}
+-	return value;
++	return m_known_fills.Find(vaddr, size);
+ }
+ 
+ void BufferCache::ForgetKnownFills(uint64_t vaddr, uint64_t size) {
+ 	// Every guest write fault and writable binding lands here; almost always nothing is known.
+ 	// A fill recorded concurrently with this check is ordered after this write either way.
+-	if (!m_has_known_fills.load(std::memory_order_acquire)) {
++	if (!m_known_fills.MayMeet(vaddr, size)) {
+ 		return;
+ 	}
+ 	std::scoped_lock lock(m_known_fill_mutex);
+-	ForgetKnownFillsLocked(vaddr, size);
+-}
+-
+-void BufferCache::ForgetKnownFillsLocked(uint64_t vaddr, uint64_t size) {
+-	// Keep the parts of each fill outside the written range.
+-	const uint64_t end      = vaddr + size;
+-	const bool     overlaps = std::any_of(
+-        m_known_fills.begin(), m_known_fills.end(), [vaddr, end](const KnownFillRange& fill) {
+-            return vaddr < fill.address + fill.size && fill.address < end;
+-        });
+-	if (!overlaps) {
++	if (!m_known_fills.Forget(vaddr, size)) {
+ 		return;
+ 	}
+-	std::vector<KnownFillRange> kept;
+-	kept.reserve(m_known_fills.size() + 1);
+-	for (const auto& fill: m_known_fills) {
+-		const uint64_t fill_end = fill.address + fill.size;
+-		if (end <= fill.address || fill_end <= vaddr) {
+-			kept.push_back(fill);
+-			continue;
+-		}
+-		if (fill.address < vaddr) {
+-			kept.push_back({fill.address, vaddr - fill.address, fill.value});
+-		}
+-		if (end < fill_end) {
+-			kept.push_back({end, fill_end - end, fill.value});
+-		}
+-	}
+-	m_known_fills.swap(kept);
+-	m_has_known_fills.store(!m_known_fills.empty(), std::memory_order_release);
+ 	m_known_fill_generation.fetch_add(1, std::memory_order_acq_rel);
+ 	if (!GuestGpu::IsGpuThread()) {
+ 		m_known_fill_foreign.fetch_add(1, std::memory_order_acq_rel);
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index e1615058..74e8d080 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -12,6 +12,7 @@
+ #include "graphics/host_gpu/renderer/cache/bindingProbe.h"
+ #include "graphics/host_gpu/renderer/cache/faultManager.h"
+ #include "graphics/host_gpu/renderer/cache/guestMirror.h"
++#include "graphics/host_gpu/renderer/cache/knownFills.h"
+ #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+ #include "graphics/host_gpu/renderer/cache/workerStream.h"
+@@ -1102,18 +1103,9 @@ private:
+ 	RangeSet                                          m_discard_check;
+ 	std::jthread                                      m_test_dropper; // KYTY_TEST_DISCARD only
+ 	uint64_t                                         m_unregister_epoch = 0;
+-	struct KnownFillRange {
+-		uint64_t address = 0;
+-		uint64_t size    = 0;
+-		uint32_t value   = 0;
+-	};
+ 	void                                              ForgetKnownFills(uint64_t vaddr, uint64_t size);
+-	void                                              ForgetKnownFillsLocked(uint64_t vaddr, uint64_t size);
+-	[[nodiscard]] std::optional<uint32_t>             KnownFillLocked(uint64_t vaddr, uint64_t size) const;
+ 	mutable std::mutex                                m_known_fill_mutex;
+-	std::vector<KnownFillRange>                       m_known_fills;
+-	// m_known_fills is nonempty; written under m_known_fill_mutex, read without it.
+-	std::atomic<bool>                                 m_has_known_fills {false};
++	KnownFills                                        m_known_fills; // MayMeet: without the mutex
+ 	// Advanced under m_known_fill_mutex by every change of m_known_fills (KnownFillGeneration), and
+ 	// by those made off the GPU thread (ForeignKnownFillChanges).
+ 	std::atomic<uint64_t>                             m_known_fill_generation {1};
+diff --git a/src/graphics/host_gpu/renderer/cache/knownFills.h b/src/graphics/host_gpu/renderer/cache/knownFills.h
+new file mode 100644
+index 00000000..01e9f44a
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/knownFills.h
+@@ -0,0 +1,156 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_KNOWNFILLS_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_KNOWNFILLS_H_
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++// The GPU fills whose bytes nothing has overwritten since (BufferCache::RecordKnownFill).
++//
++// Every GPU write and every guest write fault asks whether it meets one, thousands of times a frame, and
++// nearly always the answer is no. The fills never overlap, so they are kept sorted by address and searched;
++// before that, MayMeet answers most calls from a small bitmap of 64 KiB blocks without the owner's lock.
++//
++// Everything but MayMeet needs the owner's lock. The bitmap holds the blocks of every fill at any moment
++// (more after a removal, never fewer: a word goes from one superset to another), so a "no" is right for
++// every fill recorded before the call.
++namespace Libs::Graphics {
++
++class KnownFills {
++public:
++	static constexpr size_t MaxFills = 64;
++
++	// Replaces what the range held. The oldest fill goes when there are too many.
++	void Record(uint64_t address, uint64_t size, uint32_t value) {
++		(void)Cut(address, size);
++		if (m_fills.size() >= MaxFills) {
++			m_fills.erase(std::min_element(m_fills.begin(), m_fills.end(),
++			                               [](const Fill& a, const Fill& b) { return a.age < b.age; }));
++		}
++		m_fills.insert(FirstEndingAfter(address), {address, size, m_next_age++, value});
++		Publish();
++	}
++
++	// Forgets the range's bytes. False: no fill had any.
++	bool Forget(uint64_t address, uint64_t size) {
++		if (!Cut(address, size)) {
++			return false;
++		}
++		Publish();
++		return true;
++	}
++
++	// The value of every byte of the range, which adjacent fills of one value may cover together.
++	[[nodiscard]] std::optional<uint32_t> Find(uint64_t address, uint64_t size) const {
++		const uint64_t          end    = address + size;
++		uint64_t                cursor = address;
++		std::optional<uint32_t> value;
++		for (auto fill = FirstEndingAfter(address); cursor < end; ++fill) {
++			if (fill == m_fills.end() || fill->address > cursor || (value && *value != fill->value)) {
++				return std::nullopt;
++			}
++			value  = fill->value;
++			cursor = fill->address + fill->size;
++		}
++		return value;
++	}
++
++	// Any thread, without the lock. False: no fill recorded before this call has a byte of the range.
++	[[nodiscard]] bool MayMeet(uint64_t address, uint64_t size) const noexcept {
++		if (size == 0 || m_count.load(std::memory_order_acquire) == 0) {
++			return false;
++		}
++		const uint64_t first = address >> BlockBits, last = (address + size - 1) >> BlockBits;
++		if (last - first >= MaxProbes) {
++			return true;
++		}
++		for (uint64_t block = first; block <= last; block++) {
++			if ((m_blocks[Word(block)].load(std::memory_order_acquire) >> (block % 64u) & 1u) != 0) {
++				return true;
++			}
++		}
++		return false;
++	}
++
++	[[nodiscard]] size_t Count() const noexcept { return m_fills.size(); }
++
++private:
++	struct Fill {
++		uint64_t address = 0;
++		uint64_t size    = 0;
++		uint64_t age     = 0; // the order they were recorded in
++		uint32_t value   = 0;
++	};
++	static constexpr uint32_t BlockBits = 16;
++	static constexpr size_t   Words     = 128; // 8,192 blocks, 512 MiB until addresses share a bit
++	static constexpr uint64_t MaxProbes = 32;
++
++	[[nodiscard]] static constexpr size_t Word(uint64_t block) noexcept {
++		return static_cast<size_t>(block / 64u % Words);
++	}
++
++	[[nodiscard]] std::vector<Fill>::const_iterator FirstEndingAfter(uint64_t address) const {
++		return std::partition_point(m_fills.begin(), m_fills.end(), [address](const Fill& fill) {
++			return fill.address + fill.size <= address;
++		});
++	}
++
++	// Removes the range's bytes; what stays of a fill keeps its age.
++	bool Cut(uint64_t address, uint64_t size) {
++		const uint64_t end   = address + size;
++		const auto     first = m_fills.begin() + (FirstEndingAfter(address) - m_fills.cbegin());
++		auto           last  = first;
++		while (last != m_fills.end() && last->address < end) {
++			++last;
++		}
++		if (size == 0 || first == last) {
++			return false;
++		}
++		std::array<Fill, 2> rest {};
++		size_t              count = 0;
++		if (first->address < address) {
++			rest[count++] = {first->address, address - first->address, first->age, first->value};
++		}
++		const Fill& back = *(last - 1);
++		if (const uint64_t back_end = back.address + back.size; end < back_end) {
++			rest[count++] = {end, back_end - end, back.age, back.value};
++		}
++		const auto at = m_fills.erase(first, last);
++		m_fills.insert(at, rest.begin(), rest.begin() + static_cast<ptrdiff_t>(count));
++		return true;
++	}
++
++	void Publish() {
++		std::array<uint64_t, Words> blocks {};
++		for (const auto& fill: m_fills) {
++			const uint64_t first = fill.address >> BlockBits;
++			const uint64_t last  = (fill.address + fill.size - 1) >> BlockBits;
++			if (last - first >= Words * 64u) {
++				blocks.fill(~uint64_t {0});
++				break;
++			}
++			for (uint64_t block = first; block <= last; block++) {
++				blocks[Word(block)] |= uint64_t {1} << (block % 64u);
++			}
++		}
++		for (size_t i = 0; i < Words; i++) {
++			if (m_blocks[i].load(std::memory_order_relaxed) != blocks[i]) {
++				m_blocks[i].store(blocks[i], std::memory_order_release);
++			}
++		}
++		m_count.store(static_cast<uint32_t>(m_fills.size()), std::memory_order_release);
++	}
++
++	std::vector<Fill>                        m_fills; // sorted by address, never overlapping
++	uint64_t                                 m_next_age = 0;
++	std::array<std::atomic<uint64_t>, Words> m_blocks {};
++	std::atomic<uint32_t>                    m_count {0};
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_KNOWNFILLS_H_
+diff --git a/src/graphics/host_gpu/renderer/cache/textureAhead.cpp b/src/graphics/host_gpu/renderer/cache/textureAhead.cpp
+index ec90eeb3..007265a6 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureAhead.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureAhead.cpp
+@@ -198,7 +198,7 @@ TextureAhead::Fate TextureAhead::LastFate(uint64_t address) {
+ 	return slot.address == address ? slot.fate : Fate::None;
+ }
+ 
+-void TextureAhead::Report() {
++void TextureAhead::Report(uint64_t used, uint64_t trigger) {
+ 	const auto now = NowNs();
+ 	if (now < m_next_report_ns) {
+ 		return;
+@@ -237,7 +237,7 @@ void TextureAhead::Report() {
+ 	            " | created by draws: evicted before %" PRIu64 " (%.1f MiB), announced too late %" PRIu64
+ 	            " (%.1f), not built ahead %" PRIu64 " (%.1f), replaced %" PRIu64 " (%.1f) and %" PRIu64
+ 	            " (%.1f), never announced %" PRIu64 " (%.1f) | freed with the game's memory %" PRIu64
+-	            " (%.1f MiB)\n",
++	            " (%.1f MiB) | video memory %" PRIu64 " of %" PRIu64 " MiB\n",
+ 	            total.announced - m_reported.announced, pending, total.forgotten - m_reported.forgotten,
+ 	            total.built - m_reported.built,
+ 	            static_cast<double>(total.built_bytes - m_reported.built_bytes) / (1024.0 * 1024.0),
+@@ -245,7 +245,8 @@ void TextureAhead::Report() {
+ 	            total.retried - m_reported.retried, skipped(Skip::Unusable), skipped(Skip::Unmapped), skipped(Skip::Overwritten), evicted,
+ 	            evicted_mb, late, late_mb, passed, passed_mb, built, built_mb, again, again_mb, none,
+ 	            none_mb, total.freed_images - m_reported.freed_images,
+-	            static_cast<double>(total.freed_bytes - m_reported.freed_bytes) / (1024.0 * 1024.0));
++	            static_cast<double>(total.freed_bytes - m_reported.freed_bytes) / (1024.0 * 1024.0), used >> 20u,
++	            trigger >> 20u);
+ 	m_reported = total;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/cache/textureAhead.h b/src/graphics/host_gpu/renderer/cache/textureAhead.h
+index 4e9556b0..56d6d20c 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureAhead.h
++++ b/src/graphics/host_gpu/renderer/cache/textureAhead.h
+@@ -90,7 +90,8 @@ public:
+ 	// A draw had to create the image of a sampled texture.
+ 	void NoteDrawCreated(uint64_t address, uint64_t bytes, uint32_t width, uint32_t height, uint32_t levels,
+ 	                     uint32_t format);
+-	void Report();
++	// The line every 10 s; the collectors' usage of video memory and the mark above which they free (vramBudget.h).
++	void Report(uint64_t used, uint64_t trigger);
+ 
+ 	[[nodiscard]] Fate LastFate(uint64_t address);
+ 
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index de29938d..d9b46628 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -7469,6 +7469,10 @@ bool TextureCache::RunBudgetGarbageCollector(uint64_t frame) {
+ 	return true;
+ }
+ 
++void TextureCache::ReportAhead() {
++	m_ahead.Report(m_planned_usage, VramBudget::ImageTrigger(m_budget_last, VramBudget::TriggerPercent()));
++}
++
+ void TextureCache::NoteFrameTick(uint64_t frame, uint64_t tick) {
+ 	if (m_frame_ticks.empty() || m_frame_ticks.back().first != frame) {
+ 		m_frame_ticks.emplace_back(frame, tick);
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index 905c4873..1dafb184 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -265,6 +265,7 @@ public:
+ 	// collector's trigger, if need be after freeing images unused for AheadEvictFrames (30 s at 60 fps).
+ 	static constexpr uint64_t AheadEvictFrames = 1800;
+ 	[[nodiscard]] TextureAhead& Ahead() noexcept { return m_ahead; }
++	void                        ReportAhead();
+ 	void                        BuildingAhead(bool on) noexcept { m_building_ahead = on; }
+ 	[[nodiscard]] bool          MayBuildAhead(uint64_t address, uint64_t size, uint64_t frame);
+ 	[[nodiscard]] bool          MakeRoomAhead(uint64_t bytes);
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index 7985fb12..f74f80f1 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -537,7 +537,7 @@ void RenderContext::RunGarbageCollector() {
+ 	}
+ 	m_texture_cache.ProcessDownloadImages();
+ 	m_texture_cache.RunGarbageCollector();
+-	m_texture_cache.Ahead().Report();
++	m_texture_cache.ReportAhead();
+ 	m_buffer_cache.RunGarbageCollector();
+ 	m_graphics.TrimRetiredImages();
+ 	if (VramStats::ReportDue()) {
+diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
+index 4aac1746..af6b04d2 100644
+--- a/src/graphics/host_gpu/vma.cpp
++++ b/src/graphics/host_gpu/vma.cpp
+@@ -57,6 +57,19 @@ uint64_t BudgetCapBytes() {
+ 	return cap;
+ }
+ 
++// KYTY_VRAM_RESERVE_MB=<n> (FastballX; default 0: an eighth of the driver's budget, at most 1 GiB): what
++// GetTotalMemoryBudget leaves of the driver's budget. The caches keep a sixteenth above that for bursts
++// (VramBudget::HardLimit), so on an 8 GB card an eighth leaves 1.3 GiB empty while the image collector
++// frees textures the next camera cut needs. Never less than a sixteenth of the budget.
++uint64_t BudgetReserve(uint64_t budget) {
++	static const uint64_t configured = [] {
++		const auto* value = std::getenv("KYTY_VRAM_RESERVE_MB");
++		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull) * 1024ull * 1024ull;
++	}();
++	const auto usual = std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
++	return configured != 0 ? std::clamp(configured, budget / 16, std::max(usual, budget / 16)) : usual;
++}
++
+ // Streamed textures churn through a few create-info classes (e.g. 2048^2/4096^2 BC4/BC5/BC7
+ // with full mip chains, 2.8-22 MB each) at hundreds of images per second. The pool must
+ // hold roughly one retirement period of that churn or most creates miss: 128 MB kept only
+@@ -922,7 +935,7 @@ uint64_t GraphicContext::GetTotalMemoryBudget(uint64_t* usage_out) const {
+ 		budget = std::min(budget, cap);
+ 	}
+ 	if (discrete) {
+-		uint64_t reserve = std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
++		uint64_t reserve = BudgetReserve(budget);
+ 		// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's frame generation context and swapchain, the
+ 		// copies of depth and motion vectors, and DLSS's own memory are allocated outside the
+ 		// caches that plan with this budget. As much again is left for them, so that the image
+diff --git a/tests/KnownFillsTests.cpp b/tests/KnownFillsTests.cpp
+new file mode 100644
+index 00000000..1a95e03f
+--- /dev/null
++++ b/tests/KnownFillsTests.cpp
+@@ -0,0 +1,158 @@
++// KnownFills (knownFills.h) against the plain list it replaced, over random fills, writes and questions.
++#include "graphics/host_gpu/renderer/cache/knownFills.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++
++using Libs::Graphics::KnownFills;
++
++namespace {
++
++int g_checks = 0;
++
++#define CHECK(condition)                                                                            \
++	do {                                                                                            \
++		g_checks++;                                                                                 \
++		if (!(condition)) {                                                                         \
++			std::printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #condition);                      \
++			std::exit(1);                                                                           \
++		}                                                                                           \
++	} while (false)
++
++// The list as BufferCache kept it: in the order recorded, every question walks all of it.
++class Plain {
++public:
++	bool Forget(uint64_t address, uint64_t size) {
++		const uint64_t    end     = address + size;
++		bool              changed = false;
++		std::vector<Fill> kept;
++		for (const auto& fill: m_fills) {
++			const uint64_t fill_end = fill.address + fill.size;
++			if (size == 0 || end <= fill.address || fill_end <= address) {
++				kept.push_back(fill);
++				continue;
++			}
++			changed = true;
++			if (fill.address < address) {
++				kept.push_back({fill.address, address - fill.address, fill.age, fill.value});
++			}
++			if (end < fill_end) {
++				kept.push_back({end, fill_end - end, fill.age, fill.value});
++			}
++		}
++		m_fills.swap(kept);
++		return changed;
++	}
++	void Record(uint64_t address, uint64_t size, uint32_t value) {
++		(void)Forget(address, size);
++		m_fills.push_back({address, size, m_age++, value});
++	}
++	std::optional<uint32_t> Find(uint64_t address, uint64_t size) const {
++		std::optional<uint32_t> value;
++		for (uint64_t cursor = address; cursor < address + size;) {
++			const Fill* covering = nullptr;
++			for (const auto& fill: m_fills) {
++				if (cursor >= fill.address && cursor < fill.address + fill.size) {
++					covering = &fill;
++				}
++			}
++			if (covering == nullptr || (value && *value != covering->value)) {
++				return std::nullopt;
++			}
++			value  = covering->value;
++			cursor = covering->address + covering->size;
++		}
++		return value;
++	}
++	[[nodiscard]] bool Meets(uint64_t address, uint64_t size) const {
++		for (const auto& fill: m_fills) {
++			if (size != 0 && address < fill.address + fill.size && fill.address < address + size) {
++				return true;
++			}
++		}
++		return false;
++	}
++	[[nodiscard]] size_t Count() const { return m_fills.size(); }
++
++private:
++	struct Fill {
++		uint64_t address, size, age;
++		uint32_t value;
++	};
++	std::vector<Fill> m_fills;
++	uint64_t          m_age = 0;
++};
++
++void Random(uint32_t seed, uint64_t span, uint64_t largest) {
++	std::mt19937_64 random(seed);
++	KnownFills      fills;
++	Plain           plain;
++	uint32_t        met = 0, missed = 0;
++	const uint64_t  base = 0x1492000000;
++	for (int i = 0; i < 200'000; i++) {
++		const uint64_t address = base + random() % span * 256u;
++		const uint64_t size    = (1 + random() % largest) * 256u;
++		const auto     what    = random() % 16;
++		// The plain list has no limit: stay under the other's.
++		if (what == 0 && plain.Count() + 1 < KnownFills::MaxFills) {
++			const auto value = static_cast<uint32_t>(random() % 3);
++			fills.Record(address, size, value);
++			plain.Record(address, size, value);
++		} else if (what < 3) {
++			CHECK(fills.Forget(address, size) == plain.Forget(address, size));
++		} else {
++			const bool meets = plain.Meets(address, size);
++			CHECK(!meets || fills.MayMeet(address, size));
++			CHECK(fills.Find(address, size) == plain.Find(address, size));
++			(meets ? met : missed)++;
++		}
++		CHECK(fills.Count() == plain.Count());
++	}
++	CHECK(met > 1000 && missed > 1000);
++}
++
++} // namespace
++
++int main() {
++	{
++		KnownFills fills;
++		CHECK(!fills.MayMeet(0, ~uint64_t {0}));
++		CHECK(!fills.Forget(0x1000, 0x1000));
++		fills.Record(0x100000, 0x20000, 7);
++		CHECK(fills.Find(0x100000, 0x20000) == 7u);
++		CHECK(fills.Find(0x110000, 0x100) == 7u);
++		CHECK(!fills.Find(0x110000, 0x20000));
++		CHECK(!fills.MayMeet(0x200000, 0x1000));
++		CHECK(fills.MayMeet(0x11ffff, 1));
++		CHECK(fills.MayMeet(0, uint64_t {1} << 40u));
++		CHECK(!fills.Forget(0x110000, 0));
++		CHECK(fills.Forget(0x108000, 0x100)); // splits it
++		CHECK(fills.Count() == 2);
++		CHECK(!fills.Find(0x100000, 0x20000));
++		CHECK(fills.Find(0x108100, 0x17f00) == 7u);
++		fills.Record(0x108000, 0x100, 7); // and closes the gap
++		CHECK(fills.Find(0x100000, 0x20000) == 7u);
++		CHECK(fills.Forget(0, uint64_t {1} << 40u));
++		CHECK(fills.Count() == 0);
++		CHECK(!fills.MayMeet(0x100000, 0x20000));
++	}
++	{
++		// The oldest goes first, also when it has the highest address.
++		KnownFills fills;
++		for (uint64_t i = 0; i < KnownFills::MaxFills + 1; i++) {
++			fills.Record((1000 - i) << 20u, 0x1000, static_cast<uint32_t>(i));
++		}
++		CHECK(fills.Count() == KnownFills::MaxFills);
++		CHECK(!fills.Find(uint64_t {1000} << 20u, 0x1000));
++		CHECK(fills.Find(uint64_t {999} << 20u, 0x1000) == 1u);
++		// A fill of more blocks than the bitmap has.
++		fills.Record(uint64_t {1} << 32u, uint64_t {1} << 31u, 9);
++		CHECK(fills.MayMeet((uint64_t {1} << 32u) + 0x12345678, 16));
++	}
++	Random(1, 4096, 512);
++	Random(2, 1u << 18u, 4096);
++	Random(3, 1u << 22u, 40000);
++	std::printf("known_fills_tests: %d checks passed\n", g_checks);
++	return 0;
++}

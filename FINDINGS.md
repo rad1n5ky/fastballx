@@ -64,15 +64,6 @@ Proposed fix: find which condition of `TextureBindingMemo::Record` refuses them,
 under which it can be kept.
 Expected gain: up to ~0.6 ms of command thread a frame in the wide shot, 0.1-0.2 ms in play.
 
-### Every GPU write scans the list of known fills
-Status: Open
-Found: 2026-12-24, command-thread samples of `profiles/run-20261224-164005` (`work/scratch/cpfn.py`)
-Issue: `BufferCache::ForgetKnownFills` runs for every GPU write and write fault, takes a lock and compares the range with up
-to 64 and more remembered fills one by one: 426 us of command thread a frame in this match, 120 and 198 in the two before,
-140-180 in the menu.
-Proposed fix: keep the fills sorted by address (they never overlap) and search; keep their age only for the rare eviction.
-Expected gain: 0.1-0.35 ms of command thread a frame.
-
 ### Game threads that wait for the GPU: data the CPU really reads
 Status: Open (memory whose contents had ended is fixed by Kyty 0058 and 0059 and game patches; port notes)
 Found: 2026-12-24, `slow-faults.csv` of `profiles/run-20261224-164005` (a match with 0059): 8,567 waits, 23 s over all
@@ -452,6 +443,13 @@ re-preparation on a worker could replace the CP's.
 Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-prep work).
 
 ## Fixed
+
+### Every GPU write scans the list of known fills
+Status: Fixed (2026-12-24, Kyty 0062, `cache/knownFills.h`; port notes). Menu: 89 -> 1 us of command thread a frame
+(`work/scratch/fillcost.py`); `known_fills_tests`: 1.66 million random checks against the old list
+Found: 2026-12-24, command-thread samples of `profiles/run-20261224-164005` (`work/scratch/cpfn.py`)
+Issue: `BufferCache::ForgetKnownFills` ran for every GPU write and write fault, took a lock and compared the range with up to 64
+and more remembered fills one by one: 426 us of command thread a frame in this match, 120 and 198 in the two before.
 
 ### Hidden hair costs as much as visible hair
 Status: Fixed (2026-12-23, Kyty 0047, `KYTY_HIDDEN_VERTICES=1`; port notes). The player confirmed picture and speed in

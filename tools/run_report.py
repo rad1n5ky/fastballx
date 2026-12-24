@@ -22,6 +22,8 @@ F12 capture folder works too (20 s instead of the whole run). The report goes to
                      the command thread's categories and functions over the whole run, threads.txt
   8. slow faults     game threads that waited in a page fault (reads and writes of memory the GPU owns), by
                      game code, thread and GPU program (slow-faults.csv)
+  9. other programs  what the rest of the PC took: processors in use, the command thread's core shared with
+                     other programs, which ones (other-programs.csv)
 
 Hitch rule (the game's, perfCapture.cpp), on the game's frame time (pace.csv framesub_us, submission to
 submission; the presents are quantized by the 60 Hz vblank into 16.7/33.4 ms judder at a steady rate):
@@ -704,6 +706,41 @@ def slow_faults(folder, frames, top):
             say("           touched: " + ", ".join(f"{o} {n}" for o, n in g["owner"].most_common()))
 
 
+def other_programs(folder, frames):
+    """What the rest of the PC took from the game (thread_sampler's other-programs.csv)."""
+    col, rows = rows_of(folder / "other-programs.csv")
+    if not rows:
+        return
+    begin, end = frames[0]["start"], frames[-1]["end"]
+    kept = []
+    for r in rows:
+        try:
+            t, others = to_int(r[col["t_us"]]), float(r[col["others"]])
+            halves = float(r[col["cp_core_a"]]), float(r[col["cp_core_b"]])
+        except (ValueError, IndexError):
+            continue
+        if begin <= t <= end:
+            kept.append((t, others, float(r[col["game"]]), min(halves), r[col["programs"]]))
+    if not kept:
+        return
+    say("")
+    say(f"9. other programs (other-programs.csv): {statistics.mean(k[1] for k in kept):.1f} logical processors on average, "
+        f"the game {statistics.mean(k[2] for k in kept):.1f}")
+    shared = [k[3] for k in kept]
+    say(f"   the other half of the command thread's core was busy {100 * statistics.mean(shared):.0f} % of the time; over "
+        f"half the time in {100 * sum(s > 0.5 for s in shared) / len(shared):.0f} % of the seconds")
+    use = collections.Counter()
+    for k in kept:
+        for item in k[4].split(";"):
+            name, _, value = item.rpartition(":")
+            if name:
+                use[name] += float(value)
+    say("   most used by: " + ", ".join(f"{name} {total / len(kept):.2f}" for name, total in use.most_common(6)))
+    # The game's own driver work counts as "System": about one processor and a quarter of that half without other programs.
+    if statistics.mean(k[1] for k in kept) > 1.8 or statistics.mean(shared) > 0.45:
+        say("   CAUTION: other programs slow this run down. Compare it only with runs that had the same load.")
+
+
 def to_int_hex(text):
     try:
         return int(text, 16)
@@ -775,6 +812,7 @@ def main():
                 describe(f, a)
     steady(frames, ev, segment, args.top)
     slow_faults(folder, frames, args.top)
+    other_programs(folder, frames)
     (folder / "report.txt").write_text("\n".join(OUT) + "\n", encoding="utf-8")
 
 

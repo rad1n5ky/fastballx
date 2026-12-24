@@ -312,6 +312,9 @@ rem KYTY_VRAM_GC_TRIGGER=75 are the old behaviour. The same patch builds texture
 rem (KYTY_TEXTURE_AHEAD, on by itself with the game patch texture_ready_advise).
 if not defined KYTY_VRAM_IDLE_FRAMES set "KYTY_VRAM_IDLE_FRAMES=0"
 if not defined KYTY_VRAM_GC_TRIGGER set "KYTY_VRAM_GC_TRIGGER=93"
+rem The caches plan with the driver's budget minus this (Kyty 0062; 0: an eighth, 894 MiB here). With an eighth they
+rem freed textures from 5.8 GB on, although the driver allows 7.1: 100-260 MiB came back every 10 s of a match.
+if not defined KYTY_VRAM_RESERVE_MB set "KYTY_VRAM_RESERVE_MB=448"
 
 if exist "%~dp0kyty-preset.cmd" (
     call "%~dp0kyty-preset.cmd"
