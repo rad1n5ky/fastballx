@@ -43,7 +43,11 @@ other GPU programs.
   through the same mappings the game used (Kyty's page protection sees them, as in the game), submits the same
   commands, and waits for the command thread and the GPU after each burst. After the last frame it puts the changed
   bytes back and starts again. A changed page the recorder found write-protected is written like any other, unless the
-  GPU holds newer bytes there: a page the game wrote and a draw then used is protected again too.
+  GPU holds newer bytes there: a page the game wrote and a draw then used is protected again too. A changed run that
+  lies wholly in bytes the GPU owns was Kyty's own readback, whatever the page's protection said: it goes to guest
+  memory only (Kyty 0051; before, each made the player wait for the GPU, up to 5 ms a frame no game waited).
+  `KYTY_REPLAY_GPU_BYTES=0` writes it as before. **Compare pictures with 0:** the exposure the game carries from frame
+  to frame on the GPU then starts every pass from the recorded value, otherwise from the last pass, slightly different.
 - **Like a live game that the GPU limits.** `KYTY_REPLAY_OVERLAP=1` lets the GPU run one frame behind (Kyty 0039).
   Without it each frame waits for its GPU work, so the replay adds up what a live frame overlaps.
 - **Looking at it.** `KYTY_REPLAY_STEP_MS=900` keeps each frame on screen and prints which one it is.
@@ -62,6 +66,11 @@ Not the game's frame rate:
 - The player waits for the GPU after every burst. How the CPU and the GPU overlap in the game is not reproduced.
 - What the GPU computed in the last frame is not undone when the frames start again, and refused images hold what the
   guest memory held. Neither showed in the match recording; GPU time is only roughly right.
+- The first frames of every pass start with an empty GPU, so with `KYTY_REPLAY_OVERLAP=1` they show the CPU's time, not
+  the GPU's. For a GPU change take the last three frames of each pass; the median over all frames once read 16.1 ms
+  where the settled frames took 17.3.
+- The player writes the game's bytes and records commands one after the other (2-8 ms + the CP). The game does them at
+  the same time, so a scene can be CPU-limited in the replay and not in the game.
 - Looped frames repeat, so costs of things seen for the first time (new shaders, new buffers, uploads) show less.
 - Memory mapped or unmapped while recording is not followed (`info.txt` says so when it happened).
 

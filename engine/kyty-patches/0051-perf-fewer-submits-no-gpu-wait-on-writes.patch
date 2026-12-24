@@ -1,0 +1,1064 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3fae5ada..f98e79e8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -941,6 +941,10 @@ target_include_directories(dispatch_hold_tests PRIVATE ${inc_headers})
+ add_executable(dispatch_ahead_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DispatchAheadTests.cpp")
+ target_include_directories(dispatch_ahead_tests PRIVATE ${inc_headers})
+ 
++# KYTY_WRITE_FAULT_UNOWNED: serving a page's stores or waiting for the GPU (cache/storeBudget.h).
++add_executable(store_budget_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/StoreBudgetTests.cpp")
++target_include_directories(store_budget_tests PRIVATE ${inc_headers})
++
+ add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
+ 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
+diff --git a/src/common/guestLoad.h b/src/common/guestLoad.h
+index b24c6afb..e77e8618 100644
+--- a/src/common/guestLoad.h
++++ b/src/common/guestLoad.h
+@@ -71,11 +71,11 @@ private:
+ struct Store {
+ 	uint64_t address = 0; // [address, address + size)
+ 	uint32_t size    = 0;
+-	// KYTY_WRITE_FAULT_UNOWNED: the instruction's length and, for stores of at most 16 bytes from a
+-	// general or XMM register or an immediate, the bytes it writes.
++	// KYTY_WRITE_FAULT_UNOWNED: the instruction's length and, for stores from a general, XMM or (on
++	// Windows) YMM register or an immediate, the bytes it writes.
+ 	uint8_t length    = 0;
+ 	bool    has_value = false;
+-	uint8_t value[16] {};
++	uint8_t value[32] {};
+ };
+ inline thread_local Store t_store {};
+ // KYTY_WRITE_FAULT_UNOWNED: set by the fault handling when it performed the store itself; the
+diff --git a/src/graphics/guest_gpu/frameReplay.cpp b/src/graphics/guest_gpu/frameReplay.cpp
+index 01cf910b..a3161907 100644
+--- a/src/graphics/guest_gpu/frameReplay.cpp
++++ b/src/graphics/guest_gpu/frameReplay.cpp
+@@ -926,7 +926,19 @@ void ApplyRuns(GuestGpu& gpu, std::span<const Run> runs, ApplyStats& stats) {
+ 		}
+ 	}
+ 	const auto owned = gpu.ReplayGpuOwned(ranges);
+-	size_t     at    = 0;
++	// The other runs may still be Kyty's: a readback that finished while the frame was recorded had left
++	// its page writable. Written as the guest would, each made the player wait for the GPU, up to 5 ms a
++	// frame that the game never waited. So a run of bytes the GPU owns here goes to guest memory only.
++	// KYTY_REPLAY_GPU_BYTES=0 lets the recorded values replace the GPU's, as before 2026-12-24: needed to
++	// compare pictures with older ones, since the exposure the game carries from frame to frame on the GPU
++	// then starts every pass from the recorded value.
++	// KYTY_WRITE_FAULT_UNOWNED: the recording does not know the game's store instructions, so the bytes
++	// beside them that change on such a page take that path a run at a time; what it refuses is written
++	// like the rest.
++	static const bool                     unowned   = EnvNumber("KYTY_WRITE_FAULT_UNOWNED", 0) != 0;
++	static const bool                     gpu_bytes = EnvNumber("KYTY_REPLAY_GPU_BYTES", 1) != 0;
++	std::vector<GuestGpu::ReplayStoreRun> stores;
++	size_t                                at = 0;
+ 	for (const auto& run: runs) {
+ 		auto flags = run.flags;
+ 		if ((flags & RunByRenderer) != 0 && owned[at++] == 0) {
+@@ -935,8 +947,19 @@ void ApplyRuns(GuestGpu& gpu, std::span<const Run> runs, ApplyStats& stats) {
+ 		} else if ((flags & RunByRenderer) != 0) {
+ 			stats.gpu_owned++;
+ 		}
++		if ((gpu_bytes || unowned) && (flags & RunByRenderer) == 0) {
++			stores.push_back({run.vaddr, run.bytes, run.data});
++			continue;
++		}
+ 		Apply(run.vaddr, run.data, run.bytes, flags, stats);
+ 	}
++	if (!stores.empty()) {
++		// The compare in Apply finds what this did in place.
++		gpu.ReplayStores(stores, unowned, gpu_bytes);
++		for (const auto& run: stores) {
++			Apply(run.vaddr, run.data, run.bytes, 0, stats);
++		}
++	}
+ }
+ 
+ bool Fatal(const char* what) {
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 7664a7ea..4ac46cb2 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -933,12 +933,50 @@ static uint64_t SubmitMinIntervalNs() {
+ // GPU thread (every command processor runs there): the last submit, with the interval on.
+ static uint64_t g_last_submit_ns = 0;
+ 
+-static bool OptionalSubmitAllowed() {
++// KYTY_SUBMIT_BUSY_US=<n> (FastballX; live, default 0 = off; needs KYTY_SUBMIT_MIN_INTERVAL_US): while
++// the GPU still works on earlier submissions, the optional submits keep n microseconds apart, and the
++// end of a guest command list that another one follows is no submit at all (GuestGpu::JoinsNext): the
++// recording goes on. MLB sends a frame as ~54 command lists. A submission ends the render pass and
++// starts with its own run of hair dispatches (KYTY_DISPATCH_AHEAD), each as long as its slowest piece,
++// so fewer of them save GPU time. An idle GPU gets its work as before.
++static Live::Switch g_submit_busy_us("KYTY_SUBMIT_BUSY_US", [](const char* value) -> int64_t {
++	const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
++	return static_cast<int64_t>(std::min<unsigned long long>(parsed, 100'000ull));
++});
++
++// KYTY_SUBMIT_BUSY_DEPTH=<n> (live, default 1): how many earlier submissions the GPU must still have
++// unfinished for a submit to wait. With 1 it can run dry before the next one arrives.
++static Live::Switch g_submit_busy_depth("KYTY_SUBMIT_BUSY_DEPTH", [](const char* value) -> int64_t {
++	const auto parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 1ull;
++	return static_cast<int64_t>(std::clamp<unsigned long long>(parsed, 1ull, 64ull));
++});
++
++// Whether a submit can wait because the GPU has unfinished work and the last one is recent.
++static bool SubmitCanWait(MasterSemaphore& master) {
++	const auto busy_ns = static_cast<uint64_t>(g_submit_busy_us.Get()) * 1000u;
++	if (busy_ns == 0 || SubmitMinIntervalNs() == 0) {
++		return false;
++	}
++	const auto now = CpNowNs();
++	if (now - g_last_submit_ns >= busy_ns) {
++		return false;
++	}
++	// Submitted and not known to be done: ask the driver, at most every 100 us.
++	static uint64_t refreshed_ns = 0;
++	const auto      depth        = static_cast<uint64_t>(g_submit_busy_depth.Get());
++	if (master.KnownGpuTick() + depth < master.CurrentTick() && now - refreshed_ns >= 100'000u) {
++		refreshed_ns = now;
++		master.Refresh();
++	}
++	return master.KnownGpuTick() + depth < master.CurrentTick();
++}
++
++static bool OptionalSubmitAllowed(MasterSemaphore& master) {
+ 	if (DispatchGroup::HoldDefersSubmit()) {
+ 		return false; // KYTY_DISPATCH_HOLD: the submission would end the hold
+ 	}
+ 	const auto interval = SubmitMinIntervalNs();
+-	if (interval == 0 || CpNowNs() - g_last_submit_ns >= interval) {
++	if (interval == 0 || (CpNowNs() - g_last_submit_ns >= interval && !SubmitCanWait(master))) {
+ 		return true;
+ 	}
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::SubmitIntervalDeferrals);
+@@ -999,7 +1037,8 @@ uint32_t CommandProcessor::EopFlushPacketLimit() {
+ }
+ 
+ void CommandProcessor::BufferFlushForEop() {
+-	if (++m_deferred_eop_flushes >= static_cast<uint32_t>(g_eop_flush_batch.Get()) && OptionalSubmitAllowed()) {
++	if (++m_deferred_eop_flushes >= static_cast<uint32_t>(g_eop_flush_batch.Get()) &&
++	    OptionalSubmitAllowed(GetScheduler().GetMasterSemaphore())) {
+ 		BufferFlush();
+ 	}
+ }
+@@ -1073,7 +1112,7 @@ void CommandProcessor::MaybeFlushIdleGpu(uint32_t draws) {
+ 			return;
+ 		}
+ 	}
+-	if (!OptionalSubmitAllowed()) {
++	if (!OptionalSubmitAllowed(master)) {
+ 		return;
+ 	}
+ 	Profiler::CountFrameEvent(in_pass ? Profiler::FrameEvent::IdleFlushesInPass
+@@ -1699,6 +1738,30 @@ std::vector<uint8_t> GuestGpu::ReplayGpuOwned(std::span<const std::pair<uint64_t
+ 	return owned;
+ }
+ 
++void GuestGpu::ReplayStores(std::span<const ReplayStoreRun> runs, bool unowned, bool keep_gpu_bytes) {
++	EXIT_IF(IsGpuThread());
++	SendCommandSync([this, runs, unowned, keep_gpu_bytes] {
++		if (auto& scheduler = m_renderer.GetCommandScheduler();
++		    !scheduler.Active() || scheduler.Current().IsInvalid()) {
++			return;
++		}
++		constexpr uint64_t Page = 4096;
++		auto&              cache = m_renderer.GetBufferCache();
++		for (auto run: runs) {
++			while (run.bytes != 0) {
++				const auto part  = static_cast<uint32_t>(std::min<uint64_t>(run.bytes, Page - run.vaddr % Page));
++				const auto alias = Libs::LibKernel::Memory::GuestBackingAlias(run.vaddr, part);
++				if (alias != nullptr && std::memcmp(alias, run.data, part) != 0) {
++					cache.ReplayStoreToGpuPage(run.vaddr, part, run.data, unowned, keep_gpu_bytes);
++				}
++				run.vaddr += part;
++				run.data += part;
++				run.bytes -= part;
++			}
++		}
++	});
++}
++
+ /// Body of the GPU thread. Raises the thread's host priority on Windows, then takes queued commands
+ /// and submissions one at a time and runs them until the GPU is told to stop.
+ /// @param data the GuestGpu that owns the queues
+@@ -1733,6 +1796,12 @@ void GuestGpu::ThreadRun(void* data) {
+ 		{
+ 			Common::LockGuard lock(gpu->m_queue_mutex);
+ 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
++				if (gpu->SubmitOwed()) { // KYTY_SUBMIT_BUSY_US: nothing follows after all
++					gpu->m_queue_mutex.Unlock();
++					gpu->SubmitOwedNow();
++					gpu->m_queue_mutex.Lock();
++					continue;
++				}
+ 				gpu->m_processing = false;
+ 				gpu->m_idle.Signal();
+ 				HangWatchdog::Scope idle("cp-no-work", reinterpret_cast<uint64_t>(gpu));
+@@ -1784,6 +1853,12 @@ void GuestGpu::ThreadRun(void* data) {
+ 					Profiler::CountFrameEvent(Profiler::FrameEvent::FrameFenceHolds);
+ 				}
+ 				if (selected_queue < 0) {
++					if (gpu->SubmitOwed()) { // KYTY_SUBMIT_BUSY_US: before any wait
++						gpu->m_queue_mutex.Unlock();
++						gpu->SubmitOwedNow();
++						gpu->m_queue_mutex.Lock();
++						continue;
++					}
+ 					HangWatchdog::Scope suspended("cp-all-queues-suspended",
+ 					                              reinterpret_cast<uint64_t>(gpu),
+ 					                              gpu->m_submission_count);
+@@ -1840,6 +1915,9 @@ void GuestGpu::ThreadRun(void* data) {
+ 			EXIT_IF(g_current_processor != nullptr);
+ 			HangWatchdog::Scope service("cp-service-execute", reinterpret_cast<uint64_t>(gpu));
+ 			const CpGaps::Scope gap(CpGaps::Cat::Service);
++			if (gpu->SubmitOwed()) {
++				gpu->SubmitOwedNow(); // KYTY_SUBMIT_BUSY_US: it may wait for the finished lists
++			}
+ 			command();
+ 			SyncEpoch::Advance(SyncEpoch::CauseService);
+ 			// KYTY_DRAW_RUN: a service command is other command-processor work.
+@@ -1943,7 +2021,40 @@ void GuestGpu::ThreadRun(void* data) {
+ 	}
+ }
+ 
++bool GuestGpu::JoinsNext(const Submission& submission) {
++	auto& scheduler = m_renderer.GetCommandScheduler();
++	if (submission.queue_id != 0 || !SubmitCanWait(scheduler.GetMasterSemaphore())) {
++		return false;
++	}
++	Common::LockGuard lock(m_queue_mutex);
++	// Only a list of the same frame that nothing else comes before: no service command, no compute
++	// queue, no thread that waits for this list.
++	if (m_queues[0].empty() || !m_commands.empty() || m_done_waiters != 0 || m_stopping ||
++	    m_submission_count != m_queues[0].size()) {
++		return false;
++	}
++	const auto& next = m_queues[0].front();
++	if (next.type != SubmissionType::Graphics || next.reset_processor || next.started || next.blocked ||
++	    next.frame_fence != submission.frame_fence) {
++		return false;
++	}
++	m_owed_submit_tick = scheduler.CurrentTick();
++	return true;
++}
++
++bool GuestGpu::SubmitOwed() const {
++	return m_owed_submit_tick != 0 && m_owed_submit_tick == m_renderer.GetCommandScheduler().CurrentTick();
++}
++
++void GuestGpu::SubmitOwedNow() {
++	m_gfx_cp->BufferInit();
++	m_gfx_cp->BufferFlush();
++}
++
+ bool GuestGpu::Process(Submission& submission) {
++	if (submission.queue_id != 0 && SubmitOwed()) {
++		SubmitOwedNow();
++	}
+ 	if (m_sequencer != nullptr && submission.queue_id == 0) {
+ 		return ProcessSequenced(submission);
+ 	}
+@@ -2061,7 +2172,7 @@ bool GuestGpu::ProcessGraphicsDirect(Submission& submission, CommandProcessor& c
+ 		}
+ 	}
+ 	submission.slice_progress = progressed;
+-	if (progressed) {
++	if (progressed || SubmitOwed()) {
+ 		if (complete) {
+ 			m_renderer.RunGarbageCollector();
+ 		}
+@@ -2131,13 +2242,18 @@ bool GuestGpu::ProcessSequenced(Submission& submission) {
+ 		if (complete) {
+ 			m_renderer.RunGarbageCollector();
+ 			cp.PrepareCpuFlip(submission.flip_request_id);
++		} else if (SubmitOwed()) {
++			cp.BufferFlush(); // before this queue is suspended
+ 		}
+ 		return complete;
+ 	}
+ 	submission.slice_progress = progressed;
+-	if (progressed) {
++	if (progressed || SubmitOwed()) {
+ 		if (complete) {
+ 			m_renderer.RunGarbageCollector();
++			if (JoinsNext(submission)) {
++				return complete;
++			}
+ 		}
+ 		cp.BufferFlush();
+ 	} else if (complete) {
+@@ -2447,7 +2563,8 @@ bool CommandProcessor::ProcessPacket(Pm4Execution& execution) {
+ 	            guest_packet);
+ 	TrackAdoptPacket(packet, packet_dw, guest_packet);
+ 	if (!reference && !sequencer && m_deferred_eop_flushes != 0 &&
+-	    ++m_packets_since_eop_request >= EopFlushPacketLimit() && OptionalSubmitAllowed()) {
++	    ++m_packets_since_eop_request >= EopFlushPacketLimit() &&
++	    OptionalSubmitAllowed(GetScheduler().GetMasterSemaphore())) {
+ 		// Bound how long a batched end-of-pipe interrupt can wait inside a long slice.
+ 		BufferFlush();
+ 	}
+@@ -6950,7 +7067,8 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+ 			if (m_deferred_eop_flushes != 0) {
+ 				m_packets_since_eop_request +=
+ 				    static_cast<uint32_t>(std::min<uint64_t>(packet - m_resolver_packets, 1u << 20u));
+-				if (m_packets_since_eop_request >= EopFlushPacketLimit() && OptionalSubmitAllowed()) {
++				if (m_packets_since_eop_request >= EopFlushPacketLimit() &&
++				    OptionalSubmitAllowed(GetScheduler().GetMasterSemaphore())) {
+ 					// Bound how long a batched end-of-pipe interrupt waits (at an op, not a packet).
+ 					BufferFlush();
+ 				}
+@@ -6986,7 +7104,7 @@ Pm4ProcessResult CommandProcessor::ResolveSubmission(Pm4Execution& execution, ui
+ 					MaybeYieldSlice();
+ 				}
+ 				if (m_deferred_eop_flushes != 0 && m_packets_since_eop_request >= EopFlushPacketLimit() &&
+-				    OptionalSubmitAllowed()) {
++				    OptionalSubmitAllowed(GetScheduler().GetMasterSemaphore())) {
+ 					BufferFlush();
+ 				}
+ 				m_retry_op                = 0;
+diff --git a/src/graphics/guest_gpu/graphicsRun.h b/src/graphics/guest_gpu/graphicsRun.h
+index 24780488..444d11db 100644
+--- a/src/graphics/guest_gpu/graphicsRun.h
++++ b/src/graphics/guest_gpu/graphicsRun.h
+@@ -60,6 +60,14 @@ public:
+ 	void ReplayPublishImages();
+ 	// Whether the GPU holds newer bytes than guest memory in each range (address, size): 1 or 0.
+ 	[[nodiscard]] std::vector<uint8_t> ReplayGpuOwned(std::span<const std::pair<uint64_t, uint64_t>> ranges);
++	// The replay's writes that change bytes on GPU-owned pages (BufferCache::ReplayStoreToGpuPage);
++	// what is not done here still differs from guest memory and is left to the caller.
++	struct ReplayStoreRun {
++		uint64_t       vaddr = 0;
++		uint32_t       bytes = 0;
++		const uint8_t* data  = nullptr;
++	};
++	void ReplayStores(std::span<const ReplayStoreRun> runs, bool unowned, bool keep_gpu_bytes);
+ 
+ 	[[nodiscard]] static bool IsGpuThread() noexcept;
+ 	// KYTY_COMMIT_WORKERS=1: a commit worker thread answers IsGpuThread while it commits a phase's
+@@ -169,6 +177,13 @@ private:
+ 	// The submission may start (or continue) now as far as the frame fence is concerned.
+ 	// Requires m_queue_mutex.
+ 	[[nodiscard]] bool FrameFencePassed(const Submission& submission) const;
++	// KYTY_SUBMIT_BUSY_US (graphicsRun.cpp): at the end of a complete command list. True: the next
++	// list goes on in the same recording, whose submit this one still owes (SubmitOwed).
++	[[nodiscard]] bool JoinsNext(const Submission& submission);
++	// Whether the current recording holds a finished list that was not submitted; anything but the
++	// next graphics list submits it first (SubmitOwedNow). GPU thread.
++	[[nodiscard]] bool SubmitOwed() const;
++	void               SubmitOwedNow();
+ 	static void       ThreadRun(void* data);
+ 	CommandProcessor& GetProcessor(uint32_t queue_id);
+ 
+@@ -195,6 +210,7 @@ private:
+ 	Common::CondVar                                m_done_progress;
+ 	uint32_t                                       m_next_queue        = 0;
+ 	uint32_t                                       m_submission_count  = 0;
++	uint64_t                                       m_owed_submit_tick  = 0; // SubmitOwed: its recording
+ 	uint64_t                                       m_replay_frame_tick = 0; // ReplayWaitIdle
+ 	bool                                           m_processing        = false;
+ 	bool                                           m_graphics_done     = true;
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 0ee75cfd..67071219 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -21,6 +21,7 @@
+ #include "graphics/host_gpu/renderer/cache/bufferLookupStats.h"
+ #include "graphics/host_gpu/renderer/cache/coherenceTrace.h"
+ #include "graphics/host_gpu/renderer/cache/drawCopyCheck.h"
++#include "graphics/host_gpu/renderer/cache/storeBudget.h"
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+ #include "graphics/host_gpu/renderer/cache/uploadDma.h"
+ #include "graphics/host_gpu/renderer/commandRecorder.h"
+@@ -461,9 +462,11 @@ enum WriteFaultUnownedReason : int {
+ 	WriteImage,         // an image lies over the page
+ 	WriteUnbounded,     // an address-writing shader may still write the page
+ 	WriteOther,         // no single registered buffer, staging full, upload batching off
++	WriteBurst,         // serving the stores costs more than one wait, which opens the page (StoreBudget)
+ 	WriteReasonCount
+ };
+ struct WriteFaultUnownedState {
++	StoreBudget           budget;
+ 	std::atomic<uint64_t> reasons[WriteReasonCount] {};
+ 	std::atomic<uint64_t> shared {0}; // served stores over bytes the GPU owns
+ 	std::atomic<uint32_t> logged {0};
+@@ -471,6 +474,9 @@ struct WriteFaultUnownedState {
+ 	std::atomic<uint64_t> served_max_ns {0};
+ 	std::atomic<uint64_t> report_ns {0};
+ };
++// The page of this thread's write fault while the GPU owned it and its store was not served: the normal
++// path then waits. A retried store faults again on the page that wait released, which is no wait.
++thread_local uint64_t   t_write_fault_gpu_page = 0;
+ WriteFaultUnownedState& WriteFaultUnowned() {
+ 	static WriteFaultUnownedState state;
+ 	return state;
+@@ -494,13 +500,14 @@ void ReportWriteFaultUnowned() {
+ 	const auto served_ns = state.served_ns.exchange(0);
+ 	std::printf("Kyty write-fault unowned %.0fs: served %" PRIu64 " (%" PRIu64 " over GPU-owned bytes; %.1f us avg, "
+ 	            "%.1f us max); normal path: not a plain store %" PRIu64 ", page not GPU-owned %" PRIu64
+-	            ", publication pending %" PRIu64 ", image %" PRIu64 ", unbounded writer %" PRIu64 ", other %" PRIu64 "\n",
++	            ", publication pending %" PRIu64 ", image %" PRIu64 ", unbounded writer %" PRIu64 ", other %" PRIu64
++	            ", burst %" PRIu64 "\n",
+ 	            static_cast<double>(now - last) / 1e9, count[WriteServed], state.shared.exchange(0),
+ 	            count[WriteServed] != 0 ? static_cast<double>(served_ns) / 1e3 / static_cast<double>(count[WriteServed])
+ 	                                    : 0.0,
+ 	            static_cast<double>(state.served_max_ns.exchange(0)) / 1e3, count[WriteNotPlain],
+ 	            count[WriteNotGpuPage], count[WriteGpuBytes], count[WriteImage], count[WriteUnbounded],
+-	            count[WriteOther]);
++	            count[WriteOther], count[WriteBurst]);
+ 	std::fflush(stdout);
+ }
+ 
+@@ -2880,6 +2887,21 @@ bool BufferCache::TryWriteFaultUnowned(uint64_t fault_vaddr) {
+ 		return false;
+ 	}
+ 	auto&      state = WriteFaultUnowned();
++	const auto page  = Common::AlignDown(fault_vaddr, TRACKER_PAGE_SIZE);
++	// Most write faults are on pages the GPU does not own: nothing to wait for, nothing to ask. (Just
++	// taken by the GPU: the normal path waits, as without the switch.)
++	if (!m_memory_tracker.IsRegionGpuModifiedRelaxed(page, TRACKER_PAGE_SIZE)) {
++		state.reasons[WriteNotGpuPage].fetch_add(1, std::memory_order_relaxed);
++		return false;
++	}
++	// A loop over the page faults on every store, a wait opens the page for all of them: whichever is
++	// cheaper (StoreBudget).
++	const auto start       = ReadFaultDiag::NowNs();
++	t_write_fault_gpu_page = page;
++	if (!state.budget.Serve(page, start)) {
++		state.reasons[WriteBurst].fetch_add(1, std::memory_order_relaxed);
++		return false;
++	}
+ 	const auto store = GuestLoad::t_store;
+ 	ReportWriteFaultUnowned();
+ 	// KYTY_WRITE_FAULT_UNOWNED_LOG=<N>: the first N faults the path did not serve, one line each
+@@ -2903,47 +2925,75 @@ bool BufferCache::TryWriteFaultUnowned(uint64_t fault_vaddr) {
+ 		log_refusal(WriteNotPlain);
+ 		return false;
+ 	}
+-	const auto start  = ReadFaultDiag::NowNs();
+-	int        reason = WriteOther;
+-	m_scheduler.Context().GetGpu().SendCommandSync([&, this] { reason = WriteFaultUnownedOnCp(store); });
++	int reason = WriteOther;
++	m_scheduler.Context().GetGpu().SendCommandSync(
++	    [&, this] { reason = WriteFaultUnownedOnCp(store.address, store.size, store.value); });
+ 	state.reasons[reason].fetch_add(1, std::memory_order_relaxed);
+ 	if (reason != WriteServed) {
+ 		log_refusal(reason);
+ 		return false;
+ 	}
+-	const auto ns = ReadFaultDiag::NowNs() - start;
++	const auto end = ReadFaultDiag::NowNs();
++	const auto ns  = end - start;
++	state.budget.Served(page, ns, end);
+ 	state.served_ns.fetch_add(ns, std::memory_order_relaxed);
+ 	auto max = state.served_max_ns.load(std::memory_order_relaxed);
+ 	while (ns > max && !state.served_max_ns.compare_exchange_weak(max, ns, std::memory_order_relaxed)) {
+ 	}
++	t_write_fault_gpu_page    = 0;
+ 	GuestLoad::t_store_served = true;
+ 	return true;
+ }
+ 
+-int BufferCache::WriteFaultUnownedOnCp(const GuestLoad::Store& store) {
++void BufferCache::NoteWriteFaultWait(uint64_t fault_vaddr, uint64_t ns) {
++	const auto page = Common::AlignDown(fault_vaddr, TRACKER_PAGE_SIZE);
++	if (std::exchange(t_write_fault_gpu_page, 0) == page) {
++		WriteFaultUnowned().budget.Waited(page, ns);
++	}
++}
++
++void BufferCache::ReplayStoreToGpuPage(uint64_t address, uint32_t size, const uint8_t* bytes, bool unowned,
++                                       bool keep_gpu_bytes) {
++	SettlePrivate(Common::AlignDown(address, TRACKER_PAGE_SIZE), TRACKER_PAGE_SIZE); // KYTY_DISPATCH_AHEAD
++	if (!m_memory_tracker.IsRegionGpuModified(address, size)) {
++		return;
++	}
++	uint64_t owned = 0;
++	m_gpu_modified_ranges.ForEachInRange(address, size,
++	                                     [&](uint64_t begin, uint64_t end) { owned += end - begin; });
++	if (keep_gpu_bytes && owned == size) {
++		Libs::LibKernel::Memory::WriteBacking(address, bytes, size);
++	} else if (unowned) {
++		const auto reason = WriteFaultUnownedOnCp(address, size, bytes);
++		WriteFaultUnowned().reasons[reason].fetch_add(1, std::memory_order_relaxed);
++		ReportWriteFaultUnowned();
++	}
++}
++
++int BufferCache::WriteFaultUnownedOnCp(uint64_t address, uint32_t size, const uint8_t* bytes) {
+ 	// GPU thread, at a service-command boundary: every GPU write recorded so far is in
+-	// m_gpu_modified_ranges or a pending publication or side readback.
+-	const auto page_begin = Common::AlignDown(store.address, TRACKER_PAGE_SIZE);
++	// m_gpu_modified_ranges or a pending publication.
++	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+ 	SettlePrivate(page_begin, TRACKER_PAGE_SIZE); // KYTY_DISPATCH_AHEAD
+ 	if (!m_memory_tracker.IsRegionGpuModified(page_begin, TRACKER_PAGE_SIZE)) {
+ 		return WriteNotGpuPage;
+ 	}
+-	// A copy of GPU bytes to guest memory already on its way (a backing publication, a side or
+-	// eager readback, an early release) would land after this store with older bytes.
+-	if ((!m_early_released.empty() && OverlapsUnpublished(store.address, store.size)) ||
+-	    HasPendingBackingPublication(store.address, store.size) ||
+-	    OverlapsPendingSideReadback(page_begin, page_begin + TRACKER_PAGE_SIZE)) {
++	// A copy of GPU bytes to guest memory already on its way (a backing publication, an early
++	// release) would land after this store with older bytes. Side and eager readbacks register the
++	// exact bytes they carry as a publication too: one on its way for other bytes of the page is fine.
++	if ((!m_early_released.empty() && OverlapsUnpublished(address, size)) ||
++	    HasPendingBackingPublication(address, size)) {
+ 		return WriteGpuBytes;
+ 	}
+ 	if (m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick)) {
+ 		return WriteUnbounded;
+ 	}
+-	const auto* owner = m_page_table.Find(store.address >> PageTable::kPageBits);
++	const auto* owner = m_page_table.Find(address >> PageTable::kPageBits);
+ 	if (owner == nullptr || !*owner || IsBufferInvalid(*owner) || !UploadBatchEnabled()) {
+ 		return WriteOther;
+ 	}
+ 	auto& buffer = m_slot_buffers[*owner];
+-	if (!buffer.IsInBounds(store.address, store.size)) {
++	if (!buffer.IsInBounds(address, size)) {
+ 		return WriteOther;
+ 	}
+ 	{
+@@ -2952,26 +3002,26 @@ int BufferCache::WriteFaultUnownedOnCp(const GuestLoad::Store& store) {
+ 			return WriteImage;
+ 		}
+ 	}
+-	auto [staging, staging_offset] = m_staging_buffer.Map(store.size, 4);
++	auto [staging, staging_offset] = m_staging_buffer.Map(size, 4);
+ 	if (staging == nullptr) {
+ 		return WriteOther;
+ 	}
+-	std::memcpy(staging, store.value, store.size);
++	std::memcpy(staging, bytes, size);
+ 	m_staging_buffer.Commit();
+ 	// The guest copy (the page stays no-access for the guest) and, behind every recorded GPU
+ 	// command, the buffer's copy. The other bytes of the page are left as they are. Bytes the GPU
+ 	// owns (true sharing) stay GPU-owned: the buffer now holds the CPU's value written after the
+ 	// GPU's, as the drain would order it, and a later download publishes that value to the guest.
+-	if (m_gpu_modified_ranges.Intersects(store.address, store.size)) {
++	if (m_gpu_modified_ranges.Intersects(address, size)) {
+ 		WriteFaultUnowned().shared.fetch_add(1, std::memory_order_relaxed);
+ 	}
+-	ForgetKnownFills(store.address, store.size);
+-	Libs::LibKernel::Memory::WriteBacking(store.address, store.value, store.size);
+-	std::array<vk::BufferCopy, 1> copies {vk::BufferCopy {staging_offset, buffer.Offset(store.address), store.size}};
++	ForgetKnownFills(address, size);
++	Libs::LibKernel::Memory::WriteBacking(address, bytes, size);
++	std::array<vk::BufferCopy, 1> copies {vk::BufferCopy {staging_offset, buffer.Offset(address), size}};
+ 	auto&      command = m_scheduler.Current();
+ 	const auto source  = StageUploadDma(m_staging_buffer.Handle(), copies, nullptr, false);
+ 	command.RequestUploadCopy(source, buffer.Handle(), copies);
+-	NoteUpload(store.address, store.size); // KYTY_DISPATCH_AHEAD
++	NoteUpload(address, size); // KYTY_DISPATCH_AHEAD
+ 	buffer.MarkContentWritten();
+ 	if (m_upload_batch_depth == 0) {
+ 		command.FlushBarriers();
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 99bd55b3..ef4af001 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -164,19 +164,30 @@ public:
+ 	bool WaitSharedWriters(uint64_t vaddr, uint64_t size);
+ 	// KYTY_WRITE_FAULT_UNOWNED (live, default off; =1 on): a guest thread's write fault on a page
+ 	// the GPU owns, by a plain store of the game's code (GuestLoad::t_store, decoded by the hybrid's
+-	// fault handler, at most 16 bytes within one tracker page), whose bytes are none the GPU owns.
++	// fault handler, at most 32 bytes within one tracker page), with no readback of its bytes under way.
+ 	// Protection is per 4 KiB page while m_gpu_modified_ranges is byte-exact, so a CPU field next to
+ 	// GPU-written bytes faults, drains the GPU (submit, wait, download) and releases the page, then
+ 	// the next GPU write takes it back: MLB writes such a page 2-3 times a frame and waited ~4 ms
+ 	// each time. Here the command processor checks, at a service-command boundary, that none of the
+-	// store's bytes is GPU-dirty, early-released, pending a backing publication or a side readback,
+-	// under an image, or reachable by an address-writing shader not known complete; then it writes
++	// store's bytes is early-released, pending a backing publication (side and eager readbacks register
++	// one for their exact bytes), under an image, or reachable by an address-writing shader not known
++	// complete; then it writes
+ 	// them to guest memory (the backing) and queues the same bytes into the buffer behind every
+ 	// GPU command recorded so far (an upload copy), and the handler skips the instruction. The page
+ 	// stays protected and GPU-owned. This is the order the drain gives the write (after all recorded
+ 	// GPU work), and the GPU's bytes are untouched: exact, without the wait. True on success
+ 	// (GuestLoad::t_store_served is set); anything else takes the normal path. Guest thread.
+ 	[[nodiscard]] bool TryWriteFaultUnowned(uint64_t fault_vaddr);
++	// What the normal path took for a write fault TryWriteFaultUnowned did not serve. Guest thread.
++	void NoteWriteFaultWait(uint64_t fault_vaddr, uint64_t ns);
++	// A replay's write (frameReplay.cpp) within one tracker page. When the GPU owns all of its bytes, it
++	// was this renderer's own readback when the frame was recorded, not the game's: guest memory only
++	// (with keep_gpu_bytes; without it the recorded values replace the GPU's as if the game wrote them).
++	// Any other write is the game's, also when it covers some GPU-owned bytes: `unowned` stores it as
++	// above, else it is left to the caller, as is a page the GPU does not own. GPU thread, between
++	// packets.
++	void ReplayStoreToGpuPage(uint64_t address, uint32_t size, const uint8_t* bytes, bool unowned,
++	                          bool keep_gpu_bytes);
+ 	// Publishes (waiting if necessary) every pending side readback overlapping the range. Any
+ 	// thread; never waits for the current recording. Required before other ownership changes.
+ 	// Returns how many of them were eager copies.
+@@ -915,7 +926,7 @@ private:
+ 	};
+ 	// KYTY_WRITE_FAULT_UNOWNED: the checks and the store on the command processor; 0 when served,
+ 	// else the refusal reason (WriteFaultUnownedReason).
+-	[[nodiscard]] int WriteFaultUnownedOnCp(const GuestLoad::Store& store);
++	[[nodiscard]] int WriteFaultUnownedOnCp(uint64_t address, uint32_t size, const uint8_t* bytes);
+ 	// The publication of an early release in merge mode (priority worker).
+ 	void PublishEarlyMerged(EarlyReleasedDownload& early, uint64_t buffer_address, const uint8_t* mapped,
+ 	                        uint64_t offset, std::span<const vk::BufferCopy> copies);
+diff --git a/src/graphics/host_gpu/renderer/cache/storeBudget.h b/src/graphics/host_gpu/renderer/cache/storeBudget.h
+new file mode 100644
+index 00000000..cccbc757
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/storeBudget.h
+@@ -0,0 +1,76 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_STOREBUDGET_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_STOREBUDGET_H_
++
++#include <algorithm>
++#include <cstdint>
++#include <mutex>
++#include <unordered_map>
++
++namespace Libs::Graphics {
++
++// KYTY_WRITE_FAULT_UNOWNED (FastballX): serve a store to a GPU-owned page, or wait for the GPU?
++//
++// A served store costs ~10 us and leaves the page protected, so the next one faults again. A wait costs
++// 50 us in the menu and 12 ms in a heavy match scene, and opens the page for every store after it. One
++// field written once a frame should be served; MLB also has a loop that fills whole pages 32 bytes at a
++// time (128 faults a page).
++//
++// So a page's stores are served until they cost as much as the last wait on that page did; then one
++// wait, which is measured in turn. That is never worse than twice the better choice. While whole bursts
++// that cost a lot are served, the remembered wait shrinks a little each time, so a page whose waits
++// became cheap is measured again after some seconds. Cheap bursts leave it alone: measuring would be a
++// 12 ms stall now and then to save microseconds.
++//
++// Any thread. No Vulkan: tests/StoreBudgetTests.cpp.
++class StoreBudget {
++public:
++	static constexpr uint64_t FirstWaitNs = 500'000;   // of a page never waited for
++	static constexpr uint64_t FaultNs     = 4'000;     // the exception around a served store
++	static constexpr uint64_t BurstGapNs  = 2'000'000; // stores further apart are separate bursts
++	static constexpr uint64_t DearNs      = 200'000;   // a burst worth measuring the wait again for
++	static constexpr size_t   MaxPages    = 4096;
++
++	// Whether a store to the page at `now` is to be served.
++	[[nodiscard]] bool Serve(uint64_t page, uint64_t now) {
++		std::lock_guard lock(m_mutex);
++		if (m_pages.size() >= MaxPages && !m_pages.contains(page)) {
++			m_pages.clear();
++		}
++		auto& p = m_pages[page];
++		if (now > p.last + BurstGapNs) { // another thread's store may be a little newer than `now`
++			if (p.spent > DearNs) {
++				p.wait -= p.wait / 256u;
++			}
++			p.spent = 0;
++		}
++		p.last = std::max(p.last, now);
++		return p.spent + FaultNs < p.wait;
++	}
++	void Served(uint64_t page, uint64_t ns, uint64_t now) {
++		std::lock_guard lock(m_mutex);
++		auto&           p = m_pages[page];
++		p.spent += ns + FaultNs;
++		p.last = std::max(p.last, now);
++	}
++	// The normal path took `ns` for the page.
++	void Waited(uint64_t page, uint64_t ns) {
++		std::lock_guard lock(m_mutex);
++		if (const auto it = m_pages.find(page); it != m_pages.end()) {
++			it->second.wait  = ns;
++			it->second.spent = 0;
++		}
++	}
++
++private:
++	struct Page {
++		uint64_t wait  = FirstWaitNs;
++		uint64_t spent = 0; // on the stores of this burst
++		uint64_t last  = 0;
++	};
++	std::mutex                         m_mutex;
++	std::unordered_map<uint64_t, Page> m_pages;
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_STOREBUDGET_H_
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.cpp b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+index 9cbf42e3..7abcb569 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+@@ -1414,6 +1414,15 @@ void RenderExecutor::EndDispatchHold(CommandBuffer& buffer, const char* why) {
+ 	t.jobs += s.held_jobs;
+ 	t.open_ns += NowNs() - DispatchGroup::g_hold_opened_ns;
+ 	t.ends[why]++;
++	if (DispatchGroup::HoldLogging(true)) [[unlikely]] {
++		std::printf("HoldLog: end by %s, %u jobs in %u levels%s:", why, s.held_jobs, s.levels,
++		            s.crossed_work ? "" : ", crossed only partial flushes");
++		for (const auto i: s.InOrder()) {
++			const auto& g = s.groups[i];
++			std::printf(" %u:%08x x%u", g.level, static_cast<uint32_t>(g.program->batched->shader_hash >> 32u), g.jobs);
++		}
++		std::printf("\n");
++	}
+ 	DispatchGroup::g_hold_opened_ns = 0;
+ 	DrawRun::NoteForeignActivity("dispatch hold");
+ 	const bool verify = s.run_mode == 2;
+@@ -2705,6 +2714,19 @@ void NoteRunEnd(const char* what) {
+ 	g_run_ends[what != nullptr ? what : "?"]++;
+ }
+ 
++bool HoldLogging(bool ended) {
++	static const uint64_t from = [] {
++		const char* value = std::getenv("KYTY_DISPATCH_HOLD_LOG");
++		return value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 0) : UINT64_MAX;
++	}();
++	static uint64_t holds = 0; // command-processor thread
++	if (from == UINT64_MAX) [[likely]] {
++		return false;
++	}
++	holds += ended ? 1u : 0u;
++	return holds > from && holds <= from + 400u;
++}
++
+ bool HoldDefersSubmit() {
+ 	return g_hold_opened_ns != 0 && NowNs() - g_hold_opened_ns < HoldSubmitDeferNs;
+ }
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.h b/src/graphics/host_gpu/renderer/dispatchGroup.h
+index 1293f8b3..f655d1ba 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.h
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.h
+@@ -83,6 +83,9 @@ void NoteRunEnd(const char* what);
+ // KYTY_DISPATCH_HOLD: a hold opened a short time ago; a submission that can wait should (it would
+ // end the hold). Command-processor thread.
+ [[nodiscard]] bool HoldDefersSubmit();
++// KYTY_DISPATCH_HOLD_LOG=<n> (diagnostic): after n holds, 400 of them print what ended them and what
++// they held ("HoldLog:"). `ended`: a hold ends now (counts it). Command-processor thread.
++[[nodiscard]] bool HoldLogging(bool ended = false);
+ 
+ } // namespace DispatchGroup
+ } // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 956d4e4a..4faa2c09 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -1020,6 +1020,12 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	const auto& program   = *input_info.stage.program;
+ 	const auto& resources = *input_info.stage.resources;
+ 	program_stats.Set(program, resources);
++	if (!use_prepared && DispatchGroup::HoldLogging()) [[unlikely]] {
++		std::printf("HoldLog: unprepared dispatch %016" PRIx64 " (%s, reason %d), groups %u %u %u\n", program.shader_hash,
++		            prepared == nullptr ? "never prepared" : "not valid",
++		            prepared == nullptr ? 0 : static_cast<int>(prepared->failure), thread_group_x, thread_group_y,
++		            thread_group_z);
++	}
+ 	// KYTY_DISPATCH_PROBE (diagnostic): ranges of chosen programs while an F12 capture runs.
+ 	ProbeDispatch(program, resources, thread_group_x, thread_group_y, thread_group_z);
+ 	if (g_leave_out_on && LeaveOutSlow(program.shader_hash)) [[unlikely]] {
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index 36d75f8e..62a9def4 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -225,6 +225,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
+ 		} else {
+ 			const PageManager::DeferUnprotectScope defer_unprotect;
+ 			m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size, true);
++			m_buffer_cache.NoteWriteFaultWait(fault_vaddr, FaultCost::NowNs() - start);
+ 			lap(FaultCost::Part::Buffer);
+ 			m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
+ 			lap(FaultCost::Part::Texture);
+diff --git a/src/loader/x64InstructionEmulator.cpp b/src/loader/x64InstructionEmulator.cpp
+index 8d4070e5..850992e3 100644
+--- a/src/loader/x64InstructionEmulator.cpp
++++ b/src/loader/x64InstructionEmulator.cpp
+@@ -432,9 +432,34 @@ struct Context {
+ 			ymm[index] = {};
+ 		}
+ 	}
++
++	// All 32 bytes of a YMM register. False when the saved context does not carry them.
++	[[nodiscard]] bool ReadYmm(uint8_t index, uint8_t* out) const {
++		if ((native->ContextFlags & CONTEXT_XSTATE) != CONTEXT_XSTATE) {
++			return false;
++		}
++		DWORD64 features = 0;
++		if (!GetXStateFeaturesMask(native, &features)) {
++			return false;
++		}
++		std::memcpy(out, Xmm(index), 16);
++		if ((features & XSTATE_MASK_AVX) == 0) {
++			std::memset(out + 16, 0, 16); // An absent AVX component holds zeroes.
++			return true;
++		}
++		DWORD       size = 0;
++		const auto* ymm  = static_cast<const M128A*>(LocateXStateFeature(native, XSTATE_AVX, &size));
++		if (ymm == nullptr || size < (index + 1u) * sizeof(M128A)) {
++			return false;
++		}
++		std::memcpy(out + 16, &ymm[index], 16);
++		return true;
++	}
+ #elif defined(__APPLE__)
+ 	ucontext_t* native;
+ 
++	[[nodiscard]] bool ReadYmm(uint8_t /*index*/, uint8_t* /*out*/) const { return false; }
++
+ 	[[nodiscard]] uint64_t Rip() const {
+ 		return static_cast<uint64_t>(native->uc_mcontext->__ss.__rip);
+ 	}
+@@ -485,6 +510,8 @@ struct Context {
+ #else
+ 	ucontext_t* native;
+ 
++	[[nodiscard]] bool ReadYmm(uint8_t /*index*/, uint8_t* /*out*/) const { return false; }
++
+ 	[[nodiscard]] uint64_t Rip() const {
+ 		return static_cast<uint64_t>(native->uc_mcontext.gregs[REG_RIP]);
+ 	}
+@@ -1133,8 +1160,14 @@ bool DecodeGuestStore(void* native_context, uint64_t fault_vaddr, GuestLoad::Sto
+ 	store.length    = instruction.length;
+ 	store.has_value = false;
+ 	// The written bytes (KYTY_WRITE_FAULT_UNOWNED performs the store itself): an immediate, the low
+-	// bytes of a general register, or of an XMM register (its high half for MOVHPS/MOVHPD).
+-	if (bytes <= 16) {
++	// bytes of a general register, or of an XMM register (its high half for MOVHPS/MOVHPD), or a YMM
++	// register.
++	if (bytes == 32) {
++		const auto index = ZydisRegisterGetId(source.reg.value);
++		store.has_value  = source.type == ZYDIS_OPERAND_TYPE_REGISTER &&
++		                  ZydisRegisterGetClass(source.reg.value) == ZYDIS_REGCLASS_YMM && index >= 0 &&
++		                  index < 16 && context.ReadYmm(static_cast<uint8_t>(index), store.value);
++	} else if (bytes <= 16) {
+ 		if (source.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+ 			const uint64_t value = source.imm.value.u;
+ 			if (bytes <= 8) {
+diff --git a/tests/AmdCpuEmulationTests.cpp b/tests/AmdCpuEmulationTests.cpp
+index 1ba3bd17..7006d68b 100644
+--- a/tests/AmdCpuEmulationTests.cpp
++++ b/tests/AmdCpuEmulationTests.cpp
+@@ -49,11 +49,24 @@ void Require(bool value, const char* text) {
+ 
+ std::atomic<int>  g_illegal_hits {0};
+ std::atomic<bool> g_skip_ud2 {false};
++// TestGuestStoresThroughException: the store of a write fault is decoded and stepped over.
++bool             g_store_armed = false;
++int              g_store_taken = 0;
++GuestLoad::Store g_store;
+ 
+ // The runtime path as runtimeLinker installs it. With g_skip_ud2 armed, a UD2 in front of an
+ // instruction the CPU supports stands in for that instruction's own #UD: the handler steps over the
+ // UD2 and emulates the next instruction in the real exception CONTEXT, which Windows then restores.
+ bool Handler(const ExceptionInfo& info) {
++	if (g_store_armed && info.type == ExceptionType::AccessViolation) {
++		if (!Loader::X64InstructionEmulator::DecodeGuestStore(info.native_context, info.access_violation_vaddr,
++		                                                      g_store)) {
++			return false;
++		}
++		g_store_taken++;
++		static_cast<PCONTEXT>(info.native_context)->Rip += g_store.length;
++		return true;
++	}
+ 	if (info.type != ExceptionType::IllegalInstruction) {
+ 		return false;
+ 	}
+@@ -840,6 +853,53 @@ void TestGuestLoads() {
+ 	std::printf("guest loads: decode/apply checks done\n");
+ }
+ 
++// Stores to a read-only page, taken by the real exception handler: the decoded bytes must be the ones
++// the instruction writes (KYTY_WRITE_FAULT_UNOWNED performs the store with them).
++void TestGuestStoresThroughException() {
++	auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY));
++	Require(page != nullptr, "allocate a read-only page");
++	struct Form {
++		const char*          name;
++		uint32_t             size;
++		std::vector<uint8_t> code; // rcx: destination, rdx: 32 source bytes
++	};
++	const Form forms[] = {
++	    {"vmovups [rcx], ymm4", 32, {0xc5, 0xfc, 0x10, 0x22, 0xc5, 0xfc, 0x11, 0x21, 0xc5, 0xf8, 0x77, 0xc3}},
++	    // The upper half cleared by a VEX.128 load: the store writes zeroes there.
++	    {"vmovups [rcx], ymm4 (upper half zero)",
++	     32,
++	     {0xc5, 0xf8, 0x10, 0x22, 0xc5, 0xfc, 0x11, 0x21, 0xc5, 0xf8, 0x77, 0xc3}},
++	    {"movups [rcx], xmm4", 16, {0x0f, 0x10, 0x22, 0x0f, 0x11, 0x21, 0xc3}},
++	    {"movss [rcx], xmm4", 4, {0x0f, 0x10, 0x22, 0xf3, 0x0f, 0x11, 0x21, 0xc3}},
++	    {"mov [rcx], rax", 8, {0x48, 0x8b, 0x02, 0x48, 0x89, 0x01, 0xc3}},
++	    {"mov dword [rcx], 0x3f800000", 4, {0xc7, 0x01, 0x00, 0x00, 0x80, 0x3f, 0xc3}},
++	};
++	CodePage     code(4096);
++	std::mt19937 random(7);
++	for (const auto& form: forms) {
++		auto* run = reinterpret_cast<void (*)(void*, const void*)>(code.Load(form.code));
++		for (int round = 0; round < 64; round++) {
++			alignas(32) uint8_t source[32];
++			for (auto& byte: source) {
++				byte = static_cast<uint8_t>(random());
++			}
++			alignas(32) uint8_t expected[32] {};
++			run(expected, source); // the instruction itself, on writable memory
++			g_store       = {};
++			g_store_taken = 0;
++			g_store_armed = true;
++			run(page + 64, source);
++			g_store_armed = false;
++			Check(g_store_taken == 1 && g_store.has_value && g_store.size == form.size &&
++			          g_store.address == reinterpret_cast<uint64_t>(page + 64) &&
++			          std::memcmp(g_store.value, expected, form.size) == 0,
++			      form.name);
++		}
++	}
++	VirtualFree(page, 0, MEM_RELEASE);
++	std::printf("guest stores through exceptions: decode checks done\n");
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -853,6 +913,7 @@ int main() {
+ 	TestReciprocalSquareRoot();
+ 	TestRedZone(sse4a);
+ 	TestGuestLoads();
++	TestGuestStoresThroughException();
+ 	if (g_failures != 0) {
+ 		std::fprintf(stderr, "AmdCpuEmulationTests: %d checks failed\n", g_failures);
+ 		return 1;
+diff --git a/tests/StoreBudgetTests.cpp b/tests/StoreBudgetTests.cpp
+new file mode 100644
+index 00000000..b25e540c
+--- /dev/null
++++ b/tests/StoreBudgetTests.cpp
+@@ -0,0 +1,131 @@
++// The choice between serving the stores to a GPU-owned page and waiting for the GPU (storeBudget.h),
++// against a model of a page that costs `serve` per served store and `wait` per wait, over many frames.
++#include "graphics/host_gpu/renderer/cache/storeBudget.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++
++using Libs::Graphics::StoreBudget;
++
++namespace {
++
++int g_checks = 0;
++
++#define CHECK(condition)                                                                            \
++	do {                                                                                            \
++		g_checks++;                                                                                 \
++		if (!(condition)) {                                                                         \
++			std::printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #condition);                      \
++			std::exit(1);                                                                           \
++		}                                                                                           \
++	} while (false)
++
++constexpr uint64_t Page  = 0x1492689000;
++constexpr uint64_t Frame = 16'700'000;
++constexpr uint64_t Serve = 10'000;
++
++struct Result {
++	uint64_t ns     = 0;
++	uint32_t served = 0;
++	uint32_t waits  = 0;
++};
++
++// One frame: `stores` stores in a row to a page the GPU owns when the frame begins.
++Result Run(StoreBudget& budget, uint64_t& now, uint32_t stores, uint64_t wait) {
++	Result     result;
++	const auto begin = now;
++	for (uint32_t i = 0; i < stores; i++) {
++		if (!budget.Serve(Page, now)) {
++			now += wait;
++			budget.Waited(Page, wait);
++			result.waits++;
++			break; // the page is open now
++		}
++		now += Serve;
++		budget.Served(Page, Serve, now);
++		now += StoreBudget::FaultNs;
++		result.served++;
++	}
++	result.ns = now - begin;
++	now       = std::max(begin + Frame, now + 2 * StoreBudget::BurstGapNs);
++	return result;
++}
++
++} // namespace
++
++int main() {
++	const uint64_t each = Serve + StoreBudget::FaultNs;
++	// Settled, every mix costs at most twice the better choice (and one store), or DearNs.
++	for (const uint32_t stores: {1u, 2u, 8u, 40u, 128u, 1024u}) {
++		for (const uint64_t wait: {20'000ull, 50'000ull, 400'000ull, 2'000'000ull, 12'000'000ull}) {
++			StoreBudget budget;
++			uint64_t    now = Frame;
++			for (int i = 0; i < 4; i++) {
++				(void)Run(budget, now, stores, wait);
++			}
++			uint64_t total = 0;
++			for (int i = 0; i < 400; i++) {
++				total += Run(budget, now, stores, wait).ns;
++			}
++			// A cheap burst is served even where a wait would be cheaper still (DearNs).
++			const auto best = std::max(std::min(stores * each, wait), StoreBudget::DearNs / 2);
++			if (total > 400 * (2 * best + each)) {
++				std::printf("%u stores, wait %llu ns: %llu ns a frame, best %llu\n", stores,
++				            static_cast<unsigned long long>(wait), static_cast<unsigned long long>(total / 400),
++				            static_cast<unsigned long long>(best));
++			}
++			CHECK(total <= 400 * (2 * best + each));
++		}
++	}
++	// One store a frame is served from the first on, and never waits when waits are long.
++	{
++		StoreBudget budget;
++		uint64_t    now = Frame;
++		for (int i = 0; i < 20'000; i++) {
++			const auto result = Run(budget, now, 1, 12'000'000);
++			CHECK(result.served == 1 && result.waits == 0);
++		}
++	}
++	// A page filled in 128 stores: waits in the menu, served whole when a wait takes 12 ms.
++	{
++		StoreBudget budget;
++		uint64_t    now = Frame;
++		(void)Run(budget, now, 128, 50'000);
++		auto result = Run(budget, now, 128, 50'000);
++		CHECK(result.waits == 1 && result.served <= 4);
++		// The scene gets heavy: the next wait is measured, then the stores are served.
++		(void)Run(budget, now, 128, 12'000'000);
++		for (int i = 0; i < 20; i++) {
++			result = Run(budget, now, 128, 12'000'000);
++			CHECK(result.waits == 0 && result.served == 128);
++		}
++		// Back in the menu: found out within ten seconds.
++		int frames = 0;
++		while (Run(budget, now, 128, 50'000).waits == 0) {
++			CHECK(++frames < 600);
++		}
++		result = Run(budget, now, 128, 50'000);
++		CHECK(result.waits == 1 && result.served <= 4);
++	}
++	// Two threads: a clock value read a little before the page's last store is no new burst.
++	{
++		StoreBudget budget;
++		uint64_t    now = Frame;
++		(void)budget.Serve(Page, now);
++		budget.Waited(Page, 100'000);
++		CHECK(budget.Serve(Page, now));
++		budget.Served(Page, 200'000, now + 200'000);
++		CHECK(!budget.Serve(Page, now + 150'000));
++	}
++	// Pages do not share a budget, and the table stays bounded.
++	{
++		StoreBudget budget;
++		budget.Waited(Page, 1); // never faulted: nothing to remember
++		for (uint64_t i = 0; i < 3 * StoreBudget::MaxPages; i++) {
++			CHECK(budget.Serve(i << 12u, Frame));
++		}
++	}
++	std::printf("StoreBudgetTests: %d checks, 0 failed\n", g_checks);
++	return 0;
++}

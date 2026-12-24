@@ -25,6 +25,26 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Game threads that wait for the GPU: check in a match what is left
+Status: Open
+Found: 2026-12-24, `cp-frames.csv` of the live captures of 2026-12-22 (`fault_handler_us`, summed over all threads)
+Issue: slow scenes had 12-59 ms a frame of page faults that wait for the GPU, with the CP idle 10-17 ms (one batter
+cap-20261222-121137: one 11.7 ms wait a frame, a write). Kyty 0051 serves plain stores without the wait. Reads still wait
+(cap-20261222-012813: 4-11 read faults a frame, up to 90 ms over all threads in its slow windows), and so do copies by
+the C library.
+Proposed fix: after a match with 0051, read "Kyty write-fault unowned" and `fault_handler_us` in an F12 capture. If reads
+are what is left, `KYTY_READ_FAULT_UNOWNED=1` with `ASTROHYBRID_GUEST_LOAD_FAULTS=1` serves reads of bytes the GPU does
+not own; reads of bytes it does own need their writer to run earlier.
+Expected gain: steadier frames in scenes where the game waits; not a lower GPU time.
+
+### One cloth hold in eight ends early
+Status: Open
+Found: 2026-12-24, `KYTY_DISPATCH_HOLD_LOG`, two batters (`rec-20261222-121106`)
+Issue: in about one frame of eight the hold that joins the characters' cloth ends with "scattered contents", so the two
+players' cloth runs as two sets of steps (~1 ms in that frame).
+Proposed fix: find the dispatch whose private copy is only partly written and let the hold keep it.
+Expected gain: ~0.1 ms on average, up to 1 ms in the frames it hits.
+
 ### Simulate each hair strand once and use it for the shadow map and the picture
 Status: Open (dropped 2026-12-22, reopened 2026-12-23)
 Found: 2026-12-22, close-up recordings `rec-20261222-121106` and `-121127`; live shader values 2026-12-23
@@ -188,6 +208,7 @@ Issue: `wait.ReadMemory` sums ~8 ms a frame over all threads (0.4 ms in the 60 f
 line has 23 faults a frame at 200 µs each in the handler (4.7 ms a frame), against 12 at 40 µs in the first gameplay
 minute. Unknown which threads and ranges. If the game's main thread waits there, it is tied to the GPU's pace
 and will hold the frame even after the GPU work drops under 16.7 ms.
+Update 2026-12-24: Kyty 0051 takes the write half of such waits (first entry above); measure again before more work here.
 Proposed fix: a run in this scene with `KYTY_FAULT_MAP=1` (ranges, threads) and `KYTY_READ_FAULT_DIAG` on the
 hottest page. Then the same choices as the "Gameplay spikes" entry: eager publication after the writer, or a
 cheaper writer.

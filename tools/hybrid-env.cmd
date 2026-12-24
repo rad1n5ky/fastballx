@@ -51,6 +51,15 @@ rem command-thread bound, so the GPU is always idle and the wide shot made about
 rem 11 ms of the command thread (profile-b-20261203-133716-702, CpGaps "flush"). Optional submits at
 rem most every 500 us; waits, flips and readbacks still submit at once.
 if not defined KYTY_SUBMIT_MIN_INTERVAL_US set "KYTY_SUBMIT_MIN_INTERVAL_US=500"
+rem Since 2026-12-24 the GPU is the limit of the close-ups instead, and every submit costs it time: the
+rem render pass ends and the hair starts over in small batches. While the GPU has two or more submits
+rem still to do, submits keep 2 ms apart and the game's ~54 command lists a frame are joined (Kyty 0051;
+rem replays: 18.2 to 17.2 ms, 20.4 to 18.7, wide shot 17.5 to 17.2).
+if not defined KYTY_SUBMIT_BUSY_US set "KYTY_SUBMIT_BUSY_US=2000"
+if not defined KYTY_SUBMIT_BUSY_DEPTH set "KYTY_SUBMIT_BUSY_DEPTH=2"
+rem Its other half: a game thread that writes next to bytes the GPU owns no longer waits for the GPU
+rem (12 ms a frame in a live close-up). Without this, the longer submits make that wait longer still.
+if not defined KYTY_WRITE_FAULT_UNOWNED set "KYTY_WRITE_FAULT_UNOWNED=1"
 rem Graphics slices end every 512 draws instead of 128 (fewer slice-end flushes; Astro Bot's setting).
 if not defined KYTY_GFX_SLICE_DRAWS set "KYTY_GFX_SLICE_DRAWS=512"
 rem Command thread at THREAD_PRIORITY_HIGHEST, draw-prep helpers at its priority with short spins, the

@@ -2,6 +2,48 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – Fewer submissions, and game threads no longer wait for the GPU (Kyty 0051)
+
+**Where it came from.** A look at the whole close-up frame (`docs/frame-analysis.md`, "The frame as a whole") found the
+GPU's shader cores mostly unused during character preparation, and ~54 submissions a frame. MLB sends ~54 command lists
+and Kyty submitted at the end of each. A submission ends the render pass, and the hair pieces it carries run as a batch of
+their own (~10 batches a frame) that lasts as long as its slowest piece.
+
+**First part** (`KYTY_SUBMIT_BUSY_US=2000`, `KYTY_SUBMIT_BUSY_DEPTH=2`). While the GPU still has two submissions to do,
+lists of the same frame are joined and submits keep 2 ms apart. Holding work until the GPU is idle is wrong: with 5 ms and
+a depth of 1 two batters got 2.4 ms *slower*.
+
+**What it uncovered.** One batter got 1.7 ms slower although the GPU had less to do. The replay's faults took 235 µs
+each: threads waiting for the GPU. The live capture of the same scene (cap-20261222-121137) has one such wait a frame,
+**11.7 ms** long, on a write. Kyty protects 4 KiB pages, so a game write next to bytes the GPU made must first get those
+bytes back, behind everything the GPU has queued. Longer submissions make that wait longer. Shared buffers solve it for
+small buffers, but in a match these pages lie in merged buffers of 1-60 MB, over the 256 KiB limit.
+
+**Second part** (`KYTY_WRITE_FAULT_UNOWNED=1`). The CP does the store itself, in guest memory and in the GPU's buffer
+behind everything recorded, and the game thread goes on after ~10 µs. Built and rejected on 2026-12-03, when the CP was
+several times slower and the worst page was not shared yet. What changed:
+
+- it is refused only when the store's own bytes are on their way back, not when anything on the page is;
+- 32-byte stores are decoded (two thirds of the refusals in the menu);
+- pages the GPU does not own no longer ask the CP (~15 faults a frame);
+- a store-by-store loop over whole pages (128 faults a page) took the menu's fault time from 0.45 to 3.5 ms a frame. Now
+  a page's stores are served only until they cost what its last wait did (`cache/storeBudget.h`): 0.44 ms again, 0.8 ms
+  in the final two-minute run (`hybrid-run-0051`, with other work on the PC at the same time).
+
+| settled frames, ms, 3 alternating rounds | before | after |
+|---|---:|---:|
+| one batter | 18.16 | 17.22 |
+| two batters | 20.38 | 18.68 |
+| wide shot | 17.46 | 17.17 |
+
+Pictures at passes 3 and 20 of the three recordings are the installed build's (`KYTY_REPLAY_GPU_BYTES=0`). Menu:
+60.0 fps, no errors.
+
+**The replay was wrong about waits.** Readbacks that finished while a frame was recorded were replayed as game writes,
+each with a wait of its own. Fixed (`docs/frame-replay.md`); numbers from before this entry include up to 5 ms a frame
+of such waits on both sides of a comparison. **Not proven yet: a match.** The game's own stores in a close-up were not
+seen on the new path, only the menu's.
+
 ## 2026-12-24 – The crowd: two attempts, neither kept
 
 Both ideas followed from the hair work, were built, gave the installed build's picture and were taken out again. Details

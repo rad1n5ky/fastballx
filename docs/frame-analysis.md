@@ -87,6 +87,27 @@ batter). These are ceilings: the part is missing from the picture. 60 fps needs 
 - Cloth, skinning and the hair simulation cannot be left out: what reads their results breaks or gets slower.
 - The skin shader runs about once per pixel, so its cost is its arithmetic, not hidden shading.
 
+### The frame as a whole (2026-12-24, after Kyty 0050)
+
+GPU busy time of two batters with whole kinds of work left out:
+
+| Left out | GPU busy |
+|---|---:|
+| nothing | 19.2 ms |
+| pixel shading | 13.7 ms |
+| all draws | 10.1-10.4 ms (~8 ms of it compute, the rest image uploads that only appear then) |
+| everything | 0.3 ms |
+
+- **Compute alone** (no draws): hair 4.0 ms, cloth 2.1, skinning 1.1. The longest chain of dispatches that truly depend
+  on each other takes ~1.4 ms.
+- **The shader cores are mostly idle during it.** Nsight: under 2 % of the warps in use for 19 % of the frame, under 10 %
+  for 43 %; waiting for idle takes a third of the time. Clock, memory, power and PCIe are not the limit.
+- **The next frame's preparation cannot run beside this frame's drawing** on the compute queue: nearly all it writes is
+  memory the previous frame still reads until 0.8-0.92 of its time, and the cloth's collision grids need small draws in
+  between, which that queue cannot do.
+- **Packing the preparation tighter** (list scheduling with real dependencies): ~1.4 ms at best, complex.
+- **Fewer submissions:** done, -0.9 to -1.7 ms (Kyty 0051, port notes).
+
 ## Measured and not worth building
 
 - **Image creation flags and the driver's bounds checks:** no effect on the RTX 3060 Ti (FINDINGS "Dropped").
