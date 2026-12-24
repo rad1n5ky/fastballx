@@ -2,6 +2,23 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – A CPU store over bytes the GPU made could be undone (Kyty 0052)
+
+**Seen:** flashes of brightness and darkness in the first match with 0051 (`profiles/run-20261224-061321`). Its log has
+what the menu never had: 0-3,834 stores per 10 s *over GPU-owned bytes*, served by `KYTY_WRITE_FAULT_UNOWNED`.
+
+**Wrong in the code, by reading it.** Such a store was not noted as the newest writer of its bytes. A readback ordered
+only behind the GPU's own, already submitted writer then copied the value from before the store and published it over the
+game's; a later upload of the page gave the old value to the GPU too. In a replay 3,534 of 3,858 such stores were behind a
+submitted writer. The store was also missing from the coherence log, which draws prepared ahead use to learn that memory
+they read has changed.
+
+**Fix.** The store is noted as a writer, ordered behind queued copies that still read the old bytes, and logged. The
+10 s line now counts "behind a submitted writer". Pictures at pass 3 of both close-ups equal the references.
+**In play:** the user's next session (about eight minutes, under RenderDoc, so slower than normal; `work/scratch/match-0052`)
+had more such stores than the bad one (up to 6,329 per 10 s, 4,375 behind a submitted writer) and no visible flash or other
+glitch. Still to confirm at normal speed.
+
 ## 2026-12-24 – Fewer submissions, and game threads no longer wait for the GPU (Kyty 0051)
 
 **Where it came from.** A look at the whole close-up frame (`docs/frame-analysis.md`, "The frame as a whole") found the

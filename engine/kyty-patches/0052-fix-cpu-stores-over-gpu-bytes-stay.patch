@@ -1,0 +1,59 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 67071219..7b6a2ed1 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -469,6 +469,7 @@ struct WriteFaultUnownedState {
+ 	StoreBudget           budget;
+ 	std::atomic<uint64_t> reasons[WriteReasonCount] {};
+ 	std::atomic<uint64_t> shared {0}; // served stores over bytes the GPU owns
++	std::atomic<uint64_t> submitted {0}; // of which: their GPU writer was already submitted
+ 	std::atomic<uint32_t> logged {0};
+ 	std::atomic<uint64_t> served_ns {0};
+ 	std::atomic<uint64_t> served_max_ns {0};
+@@ -498,11 +499,12 @@ void ReportWriteFaultUnowned() {
+ 		count[i] = state.reasons[i].exchange(0);
+ 	}
+ 	const auto served_ns = state.served_ns.exchange(0);
+-	std::printf("Kyty write-fault unowned %.0fs: served %" PRIu64 " (%" PRIu64 " over GPU-owned bytes; %.1f us avg, "
+-	            "%.1f us max); normal path: not a plain store %" PRIu64 ", page not GPU-owned %" PRIu64
++	std::printf("Kyty write-fault unowned %.0fs: served %" PRIu64 " (%" PRIu64 " over GPU-owned bytes, %" PRIu64
++	            " of them behind a submitted writer; %.1f us avg, %.1f us max); normal path: not a plain store %" PRIu64 ", page not GPU-owned %" PRIu64
+ 	            ", publication pending %" PRIu64 ", image %" PRIu64 ", unbounded writer %" PRIu64 ", other %" PRIu64
+ 	            ", burst %" PRIu64 "\n",
+ 	            static_cast<double>(now - last) / 1e9, count[WriteServed], state.shared.exchange(0),
++	            state.submitted.exchange(0),
+ 	            count[WriteServed] != 0 ? static_cast<double>(served_ns) / 1e3 / static_cast<double>(count[WriteServed])
+ 	                                    : 0.0,
+ 	            static_cast<double>(state.served_max_ns.exchange(0)) / 1e3, count[WriteNotPlain],
+@@ -3012,11 +3014,30 @@ int BufferCache::WriteFaultUnownedOnCp(uint64_t address, uint32_t size, const ui
+ 	// command, the buffer's copy. The other bytes of the page are left as they are. Bytes the GPU
+ 	// owns (true sharing) stay GPU-owned: the buffer now holds the CPU's value written after the
+ 	// GPU's, as the drain would order it, and a later download publishes that value to the guest.
+-	if (m_gpu_modified_ranges.Intersects(address, size)) {
++	// The store is then the newest writer of those bytes, noted as every GPU write is: a side or eager
++	// readback ordered only behind the GPU's own writer would copy the value from before the store and
++	// publish it over the CPU's (a page uploaded from that guest copy later gave the old value to the
++	// GPU as well: single frames with old lighting values).
++	const auto tick      = m_scheduler.CurrentTick();
++	bool       shared    = false;
++	bool       submitted = false;
++	m_gpu_modified_ranges.ForEachInRange(address, size, [&](uint64_t begin, uint64_t end) {
++		shared    = true;
++		submitted = submitted || m_write_ticks.MaxTick(begin, end - begin) < tick;
++		m_write_ticks.Note(begin, end - begin, tick);
++	});
++	if (shared) {
+ 		WriteFaultUnowned().shared.fetch_add(1, std::memory_order_relaxed);
+ 	}
++	if (submitted) {
++		WriteFaultUnowned().submitted.fetch_add(1, std::memory_order_relaxed);
++	}
+ 	ForgetKnownFills(address, size);
++	// As every command-processor write of guest memory: behind the queued copies that still read the
++	// old bytes, and known to the draws prepared from them (coherenceLog.h: after the bytes land).
++	StreamCopyDefer::NoteGpuOnlyWrite(address, size);
+ 	Libs::LibKernel::Memory::WriteBacking(address, bytes, size);
++	Coherence::NoteContentWrite(address, size, Coherence::Source::CpWrite);
+ 	std::array<vk::BufferCopy, 1> copies {vk::BufferCopy {staging_offset, buffer.Offset(address), size}};
+ 	auto&      command = m_scheduler.Current();
+ 	const auto source  = StageUploadDma(m_staging_buffer.Handle(), copies, nullptr, false);
