@@ -69,7 +69,8 @@ early. While capturing a frame costs ~1 ms more. The folder `run-hybrid/captures
 F10 (or `KYTY_FRAME_RECORD_AT=<s>` for smoke runs) writes the next `KYTY_FRAME_RECORD_FRAMES` (8) frames to
 `KYTY_FRAME_RECORD_DIR`. The player (`tools/replay.sh`) takes `KYTY_REPLAY_SECONDS`, `KYTY_REPLAY_LOOPS` and
 `KYTY_REPLAY_CSV`; `KYTY_REPLAY_OVERLAP=1` lets frames overlap as in the game (Kyty 0039); `KYTY_REPLAY_GPU_BYTES=0`
-for picture comparisons (Kyty 0051).
+for recordings from before 2026-12-25 whose GPU hangs or whose pictures are compared (Kyty 0051, 0065);
+`KYTY_REPLAY_REWIND=0` starts each pass with what the GPU wrote in the last one, as before Kyty 0065.
 
 ### Whole-run hitch profile
 
@@ -99,8 +100,14 @@ One capture from launch to exit (`KYTY_RUN_PROFILE_DIR`, else `<capture dir>/run
 | `KYTY_BUFFER_LOOKUP_STATS=1` (or `keys`) | Only in a diagnostics build (`KYTY_CP_DIAGNOSTICS=ON`, e.g. `tools/build_kyty_variant.cmd diag`): cost per V# binding by outcome and the other binding parts ("BufferLookup"); `keys` also counts distinct keys per frame and written ranges per recording (repeats) |
 | `KYTY_DISPATCH_HOLD_LOG=<n>` | After n dispatch holds, 400 of them are printed: what ended each and its jobs by step and program ("HoldLog", Kyty 0051) |
 | `KYTY_OP_MEM_TRACE=1` (`play-memtrace.cmd`) | An F12 capture also writes `op-memory.txt`, the guest memory every op of 3 frames in 120 touches (traced frames are slow). `tools/hold_sim.py` replays it through the dispatch hold's rules (what ends holds, dependent layers), `tools/op_reorder_sim.py` asks how far chosen programs' dispatches could be deferred |
+| `KYTY_GUEST_CALLERS=<file>` | Which game code sends the draws and dispatches (Kyty 0065): every 5 s the file is rewritten with kind, index count, calls and the return addresses (relative to the executable) of the calls since the last time. Costs time on the game's threads |
 
 ## After a device loss
+
+A draw with impossible counts is the first thing to rule out: `KYTY_INDIRECT_VALIDATE=2` prints indirect draws whose
+counts no real draw has, with the CPU's and the GPU's copy of the record, and leaves them out (Kyty 0065; it waits for the
+GPU at each, so a race may hide). `=1` prints the first 256 indirect draws. `KYTY_GPU_BREADCRUMBS=1` prints the operations
+the GPU had not finished.
 
 `run-hybrid/_device_fault.nv-gpudmp` holds the driver's dump (copy it before the next loss). It names the shader without
 any switch:

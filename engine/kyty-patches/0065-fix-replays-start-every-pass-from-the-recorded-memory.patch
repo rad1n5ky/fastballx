@@ -1,0 +1,828 @@
+diff --git a/src/graphics/guest_gpu/command_processor/commandProcessor.h b/src/graphics/guest_gpu/command_processor/commandProcessor.h
+index 538a408f..0862ce82 100644
+--- a/src/graphics/guest_gpu/command_processor/commandProcessor.h
++++ b/src/graphics/guest_gpu/command_processor/commandProcessor.h
+@@ -449,6 +449,7 @@ private:
+ 	// packet's (front state carried by the op).
+ 	[[nodiscard]] bool  TryDrawIndirectNative(DrawIndirectSource source);
+ 	void                ValidateIndirectSource(const DrawIndirectSource& source);
++	[[nodiscard]] bool  IndirectSourceSane(const DrawIndirectSource& source);
+ 	[[nodiscard]] uint32_t NumInstances();
+ 	// Draw-prep (drawPrep.h): the engine of the graphics processor, created on first use when
+ 	// KYTY_DRAW_PREP (or the S0 histogram) is enabled; null otherwise.
+diff --git a/src/graphics/guest_gpu/frameReplay.cpp b/src/graphics/guest_gpu/frameReplay.cpp
+index a3161907..3ef23c87 100644
+--- a/src/graphics/guest_gpu/frameReplay.cpp
++++ b/src/graphics/guest_gpu/frameReplay.cpp
+@@ -22,6 +22,7 @@
+ #include <string>
+ #include <thread>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ #include <xxhash.h>
+@@ -72,6 +73,10 @@ struct RunHeader {
+ };
+ // Every guest view of the page was write-protected: Kyty itself wrote it (a label, a readback).
+ constexpr uint32_t RunByRenderer = 1;
++// Recordings since 2026-12-25 know who wrote each run: Kyty's writes are noted as they happen, and bytes
++// that still hold what Kyty wrote are its own (RunPublished), all others the game's.
++constexpr uint32_t RunOriginKnown = 2;
++constexpr uint32_t RunPublished   = 4;
+ 
+ struct Region {
+ 	uint64_t vaddr;
+@@ -263,6 +268,58 @@ Recorder& GetRecorder() {
+ 	return recorder;
+ }
+ 
++// What Kyty itself wrote to guest memory since the last look, by the page's address in the backing.
++struct PublishedPage {
++	std::array<uint8_t, PageBytes>         data;
++	std::array<uint64_t, PageBytes / 64>   bytes {}; // one bit a byte: Kyty wrote it
++};
++using PublishedPages = std::unordered_map<uint64_t, std::unique_ptr<PublishedPage>>;
++std::mutex     g_published_mutex;
++PublishedPages g_published;
++
++void NotePublished(uint64_t vaddr, const void* data, uint64_t size) {
++	const auto* source = static_cast<const uint8_t*>(data);
++	while (size != 0) {
++		const auto offset = vaddr & (PageBytes - 1);
++		const auto part   = std::min<uint64_t>(size, PageBytes - offset);
++		if (const auto alias = reinterpret_cast<uint64_t>(Memory::GuestBackingAlias(vaddr, part)); alias != 0) {
++			std::lock_guard lock(g_published_mutex);
++			auto&           page = g_published[alias & ~(PageBytes - 1)];
++			if (page == nullptr) {
++				page = std::make_unique<PublishedPage>();
++			}
++			std::memcpy(page->data.data() + offset, source, part);
++			for (auto i = offset; i < offset + part; i++) {
++				page->bytes[i / 64] |= uint64_t {1} << (i % 64);
++			}
++		}
++		vaddr += part;
++		source += part;
++		size -= part;
++	}
++}
++
++PublishedPages TakePublished() {
++	std::lock_guard lock(g_published_mutex);
++	return std::exchange(g_published, {});
++}
++
++void StopNotes() {
++	Memory::SetBackingWriteNote(nullptr);
++	(void)TakePublished();
++}
++
++// The bytes of the word at `at` that differ from `before` are all Kyty's own and still as it wrote them.
++bool WordPublished(const PublishedPage& page, const uint8_t* now, const uint8_t* before, uint32_t at) {
++	for (uint32_t i = at; i < at + 8; i++) {
++		if (now[i] != before[i] &&
++		    ((page.bytes[i / 64] >> (i % 64) & 1u) == 0 || page.data[i] != now[i])) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ void WriteEvent(Recorder& r, EventHeader header, const void* payload = nullptr) {
+ 	r.failed |= std::fwrite(&header, sizeof(header), 1, r.events) != 1;
+ 	if (header.bytes != 0) {
+@@ -543,8 +600,9 @@ struct ChangedPage {
+ };
+ 
+ void Scan(Recorder& r, bool idle) {
+-	const auto               start  = NowNs();
+-	const auto               chunks = Chunks(r.regions);
++	const auto               start     = NowNs();
++	const auto               published = TakePublished();
++	const auto               chunks    = Chunks(r.regions);
+ 	std::mutex               changed_mutex;
+ 	std::vector<ChangedPage> changed;
+ 	Parallel(chunks.size(), [&](uint64_t i) {
+@@ -596,27 +654,40 @@ void Scan(Recorder& r, bool idle) {
+ 		bool       by_renderer = false;
+ 		const auto vaddr       = region.foreign != 0 ? region.vaddr + page.offset
+ 		                                             : WrittenView(r, region.vaddr + page.offset, by_renderer);
+-		// Changed 8-byte words, joined over gaps of up to 32 unchanged bytes.
++		const auto own = published.find(reinterpret_cast<uint64_t>(r.views[page.region]) + page.offset);
++		// Changed 8-byte words of one writer, joined over gaps of up to 32 unchanged bytes.
+ 		constexpr uint32_t Word = 8, Gap = 32;
+-		const auto*        now  = page.data->data.data();
++		const auto*        now       = page.data->data.data();
+ 		uint32_t           run_begin = UINT32_MAX, run_end = 0;
++		bool               run_published = false, page_published = false;
++		const auto         close = [&] {
++            if (run_begin != UINT32_MAX) {
++                add(vaddr + run_begin,
++				    RunOriginKnown | (by_renderer ? RunByRenderer : 0u) | (run_published ? RunPublished : 0u),
++				    now + run_begin, run_end - run_begin);
++                page_published |= run_published;
++            }
++            run_begin = UINT32_MAX;
++		};
+ 		for (uint32_t at = 0; at < PageBytes; at += Word) {
+ 			if (std::memcmp(now + at, before->data.data() + at, Word) == 0) {
+ 				continue;
+ 			}
+-			if (run_begin != UINT32_MAX && at - run_end > Gap) {
+-				add(vaddr + run_begin, by_renderer ? RunByRenderer : 0u, now + run_begin, run_end - run_begin);
+-				run_begin = UINT32_MAX;
++			const bool word_published =
++			    own != published.end() && WordPublished(*own->second, now, before->data.data(), at);
++			if (run_begin != UINT32_MAX && (at - run_end > Gap || word_published != run_published)) {
++				close();
+ 			}
+ 			if (run_begin == UINT32_MAX) {
+-				run_begin = at;
++				run_begin     = at;
++				run_published = word_published;
+ 			}
+ 			run_end = at + Word;
+ 		}
+ 		if (run_begin != UINT32_MAX) {
+-			add(vaddr + run_begin, by_renderer ? RunByRenderer : 0u, now + run_begin, run_end - run_begin);
++			close();
+ 			r.delta_pages++;
+-			r.renderer_pages += by_renderer ? 1 : 0;
++			r.renderer_pages += page_published ? 1 : 0;
+ 		}
+ 		known = std::move(page.data);
+ 	}
+@@ -685,6 +756,7 @@ void Fail(Recorder& r, const char* what) {
+ 	}
+ 	r.memory.Close();
+ 	r.state = State::Off;
++	StopNotes();
+ 	Detail::g_engaged.store(0, std::memory_order_relaxed);
+ }
+ 
+@@ -723,6 +795,7 @@ void Start(Recorder& r, GuestGpu& gpu) {
+ 		return Fail(r, "a mapping has no backing view");
+ 	}
+ 	std::vector<uint8_t> nonzero;
++	Memory::SetBackingWriteNote(NotePublished);
+ 	if (!r.memory.Create(r.dir + "memory.bin") || !r.memory.MakeSparse((total + ChunkBytes - 1) & ~(ChunkBytes - 1)) ||
+ 	    !WriteSnapshot(r, nonzero) || !WriteState(r, shaders, nonzero)) {
+ 		return Fail(r, "the memory snapshot could not be written");
+@@ -756,6 +829,7 @@ void Finish(Recorder& r) {
+ 	r.memory.Close();
+ 	r.state = State::Off;
+ 	r.latest.clear();
++	StopNotes();
+ 	Detail::g_engaged.store(0, std::memory_order_relaxed);
+ 	char text[1024];
+ 	std::snprintf(text, sizeof(text),
+@@ -918,10 +992,16 @@ void Apply(uint64_t vaddr, const uint8_t* data, uint64_t bytes, uint32_t flags,
+ // case when the guest wrote it and a draw of the same frame used the page afterwards (the upload protects
+ // it again). Written behind Kyty's back, such bytes never reached the GPU's copy: stretched models in the
+ // first match recording. So the bytes count as Kyty's own only where the GPU holds newer ones now.
++// With RunOriginKnown there is nothing to guess: what the game wrote always reaches the GPU, also over bytes
++// the GPU owns (the game reuses a block of its frame memory that a compute program wrote frames ago: sent to
++// guest memory only, an indirect draw kept a matrix as its index count and hung the GPU).
+ void ApplyRuns(GuestGpu& gpu, std::span<const Run> runs, ApplyStats& stats) {
++	const auto maybe_own = [](const Run& run) {
++		return (run.flags & ((run.flags & RunOriginKnown) != 0 ? RunPublished : RunByRenderer)) != 0;
++	};
+ 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+ 	for (const auto& run: runs) {
+-		if ((run.flags & RunByRenderer) != 0) {
++		if (maybe_own(run)) {
+ 			ranges.emplace_back(run.vaddr, run.bytes);
+ 		}
+ 	}
+@@ -937,29 +1017,36 @@ void ApplyRuns(GuestGpu& gpu, std::span<const Run> runs, ApplyStats& stats) {
+ 	// like the rest.
+ 	static const bool                     unowned   = EnvNumber("KYTY_WRITE_FAULT_UNOWNED", 0) != 0;
+ 	static const bool                     gpu_bytes = EnvNumber("KYTY_REPLAY_GPU_BYTES", 1) != 0;
+-	std::vector<GuestGpu::ReplayStoreRun> stores;
++	std::vector<GuestGpu::ReplayStoreRun> stores, game_stores; // the second: known to be the game's
+ 	size_t                                at = 0;
+ 	for (const auto& run: runs) {
+-		auto flags = run.flags;
+-		if ((flags & RunByRenderer) != 0 && owned[at++] == 0) {
+-			flags &= ~RunByRenderer;
+-			stats.by_guest++;
+-		} else if ((flags & RunByRenderer) != 0) {
+-			stats.gpu_owned++;
++		uint32_t flags = 0;
++		if (maybe_own(run)) {
++			if (owned[at++] != 0) {
++				flags = RunByRenderer;
++				stats.gpu_owned++;
++			} else {
++				stats.by_guest++;
++			}
+ 		}
+-		if ((gpu_bytes || unowned) && (flags & RunByRenderer) == 0) {
+-			stores.push_back({run.vaddr, run.bytes, run.data});
++		const bool game = (run.flags & (RunOriginKnown | RunPublished)) == RunOriginKnown;
++		if ((game ? unowned : gpu_bytes || unowned) && flags == 0) {
++			(game ? game_stores : stores).push_back({run.vaddr, run.bytes, run.data});
+ 			continue;
+ 		}
+ 		Apply(run.vaddr, run.data, run.bytes, flags, stats);
+ 	}
+-	if (!stores.empty()) {
+-		// The compare in Apply finds what this did in place.
+-		gpu.ReplayStores(stores, unowned, gpu_bytes);
+-		for (const auto& run: stores) {
+-			Apply(run.vaddr, run.data, run.bytes, 0, stats);
++	const auto store = [&](const std::vector<GuestGpu::ReplayStoreRun>& list, bool keep_gpu_bytes) {
++		if (!list.empty()) {
++			// The compare in Apply finds what this did in place.
++			gpu.ReplayStores(list, unowned, keep_gpu_bytes);
++			for (const auto& run: list) {
++				Apply(run.vaddr, run.data, run.bytes, 0, stats);
++			}
+ 		}
+-	}
++	};
++	store(stores, gpu_bytes);
++	store(game_stores, false);
+ }
+ 
+ bool Fatal(const char* what) {
+@@ -968,7 +1055,101 @@ bool Fatal(const char* what) {
+ 	return false;
+ }
+ 
+-bool LoadMemory(const std::string& dir, std::vector<ShaderRecord>& shaders, std::vector<Region>& missing) {
++// Puts back, between two passes, the pages the renderer itself wrote during one (the runs of the recording
++// hold only what changed in guest memory while it was made): the GPU's bytes and what was copied back of
++// them. A block of frame memory that a compute program wrote late in a pass otherwise still held those
++// bytes at the start of the next; the game had written the same values as before, which leaves no run, and
++// an indirect draw read a matrix as its index count and hung the GPU.
++// KYTY_REPLAY_REWIND=0: as before.
++class Rewinder {
++public:
++	bool Open(const std::string& path, std::vector<Region> regions) {
++		m_regions = std::move(regions);
++		for (const auto& region: m_regions) {
++			m_views.push_back(region.foreign != 0 ? 0 : reinterpret_cast<uint64_t>(ReadView(region)));
++		}
++		return m_memory.Open(path);
++	}
++	void Run(GuestGpu& gpu) {
++		const auto dropped = gpu.ReplayDropGpuBytes();
++		uint64_t   written = 0;
++		for (const auto page: dropped) {
++			written += Restore(page) ? 1 : 0;
++		}
++		std::unordered_map<uint64_t, uint64_t> notes;
++		{
++			std::lock_guard lock(s_mutex);
++			notes.swap(s_written);
++		}
++		for (const auto& [alias, page]: notes) {
++			// An image only the GPU holds keeps its page, like its picture.
++			const std::pair<uint64_t, uint64_t> range {page, PageBytes};
++			if (gpu.ReplayGpuOwned({&range, 1})[0] == 0) {
++				written += Restore(page) ? 1 : 0;
++			}
++		}
++		if (!m_reported) {
++			m_reported = true;
++			std::printf("FrameReplay: between passes %zu pages the GPU wrote and %zu Kyty wrote are put back (%" PRIu64
++			            " held other bytes)\n",
++			            dropped.size(), notes.size(), written);
++			std::fflush(stdout);
++		}
++		Memory::SetBackingWriteNote(Note); // Restore's own writes are none of the pass's
++	}
++	static void Note(uint64_t vaddr, const void* /*data*/, uint64_t size) {
++		for (auto page = vaddr & ~(PageBytes - 1); page < vaddr + size; page += PageBytes) {
++			if (const auto alias = reinterpret_cast<uint64_t>(Memory::GuestBackingAlias(page, PageBytes)); alias != 0) {
++				std::lock_guard lock(s_mutex);
++				s_written.emplace(alias, page);
++			}
++		}
++	}
++
++private:
++	// True: guest memory held something else. The caches take the page as written by the CPU in any case.
++	bool Restore(uint64_t page) {
++		const auto alias = reinterpret_cast<uint64_t>(Memory::GuestBackingAlias(page, PageBytes));
++		if (alias == 0) {
++			return false;
++		}
++		auto& original = m_pages[alias];
++		if (original == nullptr) {
++			original = std::make_unique<PageBytesCopy>();
++			for (size_t i = 0;; i++) {
++				if (i == m_regions.size()) {
++					original->data.fill(0);
++					break;
++				}
++				if (m_views[i] != 0 && alias >= m_views[i] && alias < m_views[i] + m_regions[i].size) {
++					if (!m_memory.ReadAt(m_regions[i].file_offset + (alias - m_views[i]), original->data.data(), PageBytes)) {
++						m_pages.erase(alias);
++						return false;
++					}
++					break;
++				}
++			}
++		}
++		const bool differs = std::memcmp(reinterpret_cast<const void*>(alias), original->data.data(), PageBytes) != 0;
++		Memory::SetBackingWriteNote(nullptr);
++		if (differs) {
++			(void)Memory::TryWriteBacking(page, original->data.data(), PageBytes);
++		}
++		Memory::InvalidateMemory(page, PageBytes);
++		return differs;
++	}
++
++	inline static std::mutex                             s_mutex;
++	inline static std::unordered_map<uint64_t, uint64_t> s_written; // backing address, guest address
++	File                                                 m_memory;
++	std::vector<Region>                                  m_regions;
++	std::vector<uint64_t>                                m_views;
++	std::unordered_map<uint64_t, std::unique_ptr<PageBytesCopy>> m_pages;
++	bool                                                 m_reported = false;
++};
++
++bool LoadMemory(const std::string& dir, std::vector<ShaderRecord>& shaders, std::vector<Region>& missing,
++                Rewinder& rewinder) {
+ 	std::FILE* file = std::fopen((dir + "state.bin").c_str(), "rb");
+ 	if (file == nullptr) {
+ 		return Fatal("state.bin is missing");
+@@ -1036,6 +1217,10 @@ bool LoadMemory(const std::string& dir, std::vector<ShaderRecord>& shaders, std:
+ 	if (!ok) {
+ 		return Fatal("memory.bin could not be read");
+ 	}
++	memory.Close();
++	if (!rewinder.Open(dir + "memory.bin", std::move(regions))) {
++		return Fatal("memory.bin could not be opened again");
++	}
+ 	for (const auto& shader: shaders) {
+ 		RegisterShader(shader);
+ 	}
+@@ -1052,9 +1237,14 @@ int Play(GuestGpu& gpu, const char* directory) {
+ 	std::string               dir   = std::string(directory) + "\\";
+ 	std::vector<ShaderRecord> shaders;
+ 	std::vector<Region>       missing;
+-	if (!LoadMemory(dir, shaders, missing)) {
++	Rewinder                  rewinder;
++	if (!LoadMemory(dir, shaders, missing, rewinder)) {
+ 		return 1;
+ 	}
++	const bool rewind = EnvNumber("KYTY_REPLAY_REWIND", 1) != 0;
++	if (rewind) {
++		Memory::SetBackingWriteNote(Rewinder::Note);
++	}
+ 	const auto left_out = [&missing](uint64_t address) {
+ 		return std::any_of(missing.begin(), missing.end(), [address](const Region& region) {
+ 			return address >= region.vaddr && address < region.vaddr + region.size;
+@@ -1183,6 +1373,9 @@ int Play(GuestGpu& gpu, const char* directory) {
+ 		};
+ 		if (loop != 0) {
+ 			settle(2'000'000);
++			if (rewind) {
++				rewinder.Run(gpu);
++			}
+ 			ApplyStats reset;
+ 			ApplyRuns(gpu, originals, reset);
+ 		}
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 2a27e554..4cba22df 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -175,6 +175,16 @@ static bool IndirectValidateEnabled() {
+ 	return enabled;
+ }
+ 
++// KYTY_INDIRECT_VALIDATE=2 (diagnostic): reads them too, but names only the draws whose counts no real draw
++// has (they hang the GPU), with both copies of their record, and leaves those out.
++static bool IndirectSanityEnabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_INDIRECT_VALIDATE");
++		return value != nullptr && std::strcmp(value, "2") == 0;
++	}();
++	return enabled;
++}
++
+ static uint64_t IndexElementSize(uint32_t index_type_and_size) {
+ 	switch (index_type_and_size) {
+ 		case 0: return 2;
+@@ -1738,6 +1748,14 @@ std::vector<uint8_t> GuestGpu::ReplayGpuOwned(std::span<const std::pair<uint64_t
+ 	return owned;
+ }
+ 
++std::vector<uint64_t> GuestGpu::ReplayDropGpuBytes() {
++	EXIT_IF(IsGpuThread());
++	(void)ReplayWaitIdle(2'000'000);
++	std::vector<uint64_t> pages;
++	SendCommandSync([&] { pages = m_renderer.GetBufferCache().ReplayDropGpuBytes(); });
++	return pages;
++}
++
+ void GuestGpu::ReplayStores(std::span<const ReplayStoreRun> runs, bool unowned, bool keep_gpu_bytes) {
+ 	EXIT_IF(IsGpuThread());
+ 	SendCommandSync([this, runs, unowned, keep_gpu_bytes] {
+@@ -2999,6 +3017,31 @@ uint32_t CommandProcessor::NumInstances() {
+ 	return m_num_instances;
+ }
+ 
++bool CommandProcessor::IndirectSourceSane(const DrawIndirectSource& source) {
++	if (!source.indexed || source.count_addr != 0) {
++		return true;
++	}
++	auto&          cache     = m_renderer.GetBufferCache();
++	const bool     dirty     = cache.HasGpuDirtyBytes(source.args_addr, 20);
++	const bool     publishes = cache.HasPendingBackingPublication(source.args_addr, 20);
++	uint32_t       guest[5]  = {};
++	(void)LibKernel::Memory::TryReadBacking(source.args_addr, guest, sizeof(guest));
++	const auto args = ReadGuestForCp<DrawIndexedIndirectArgs>(source.args_addr);
++	if (args.index_count_per_instance <= std::max(source.index_buffer_size, 1u << 20u) &&
++	    args.instance_count <= 1u << 16u) {
++		return true;
++	}
++	uint32_t gpu[5] = {};
++	std::memcpy(gpu, &args, sizeof(gpu));
++	std::printf("IndirectValidate: absurd draw left out: args=0x%016" PRIx64 " submit=%" PRIu64
++	            " | guest memory %08x %08x %08x %08x %08x | GPU %08x %08x %08x %08x %08x | GPU-owned %d, publication "
++	            "under way %d\n",
++	            source.args_addr, static_cast<uint64_t>(m_submit_id), guest[0], guest[1], guest[2], guest[3], guest[4], gpu[0], gpu[1], gpu[2],
++	            gpu[3], gpu[4], dirty ? 1 : 0, publishes ? 1 : 0);
++	std::fflush(stdout);
++	return false;
++}
++
+ void CommandProcessor::ValidateIndirectSource(const DrawIndirectSource& source) {
+ 	static std::atomic<uint32_t> log_count {0};
+ 	const auto log_enabled = [] { return log_count.fetch_add(1, std::memory_order_relaxed) < 256; };
+@@ -3007,9 +3050,14 @@ void CommandProcessor::ValidateIndirectSource(const DrawIndirectSource& source)
+ 		count = std::min(ReadGuestForCp<uint32_t>(source.count_addr), source.max_count);
+ 	}
+ 	if (log_enabled()) {
+-		LOGF("IndirectValidate: native %s draw args=0x%016" PRIx64 " stride=%u count=%u/%u\n",
+-		     source.indexed ? "indexed" : "auto", source.args_addr, source.stride, count,
+-		     source.max_count);
++		uint32_t first[5] = {};
++		if (count != 0) {
++			ReadGuestForCp(source.args_addr, source.indexed ? 20u : 16u, first);
++		}
++		std::printf("IndirectValidate: native %s draw args=0x%016" PRIx64 " stride=%u count=%u/%u first record "
++		            "%08x %08x %08x %08x %08x\n",
++		            source.indexed ? "indexed" : "auto", source.args_addr, source.stride, count,
++		            source.max_count, first[0], first[1], first[2], first[3], first[4]);
+ 	}
+ 	if (!source.indexed) {
+ 		return;
+@@ -3023,11 +3071,11 @@ void CommandProcessor::ValidateIndirectSource(const DrawIndirectSource& source)
+ 		    static_cast<uint64_t>(args.start_index_location) + args.index_count_per_instance;
+ 		if (args.instance_count != 0 && args.index_count_per_instance != 0 &&
+ 		    end > source.index_buffer_size && log_enabled()) {
+-			LOGF("IndirectValidate: record %u/%u args=0x%016" PRIx64 " indices [%u, +%u) exceed "
+-			     "INDEX_BUFFER_SIZE=%u (the CPU-read draw uses %u indices)\n",
+-			     i, count, record, args.start_index_location, args.index_count_per_instance,
+-			     source.index_buffer_size,
+-			     std::min(args.index_count_per_instance, source.index_buffer_size));
++			std::printf("IndirectValidate: record %u/%u args=0x%016" PRIx64 " indices [%u, +%u) exceed "
++			            "INDEX_BUFFER_SIZE=%u (the CPU-read draw uses %u indices), %u instances\n",
++			            i, count, record, args.start_index_location, args.index_count_per_instance,
++			            source.index_buffer_size,
++			            std::min(args.index_count_per_instance, source.index_buffer_size), args.instance_count);
+ 		}
+ 	}
+ }
+@@ -3078,6 +3126,9 @@ bool CommandProcessor::TryDrawIndirectNative(DrawIndirectSource source) {
+ 	                             .stride     = source.stride,
+ 	                             .max_count  = source.max_count,
+ 	                             .count_addr = source.count_addr};
++	if (IndirectSanityEnabled() && !IndirectSourceSane(source)) {
++		return true;
++	}
+ 	if (IndirectValidateEnabled()) {
+ 		ValidateIndirectSource(source);
+ 		uint32_t count = source.max_count;
+diff --git a/src/graphics/guest_gpu/graphicsRun.h b/src/graphics/guest_gpu/graphicsRun.h
+index 94d5e9b0..3684692b 100644
+--- a/src/graphics/guest_gpu/graphicsRun.h
++++ b/src/graphics/guest_gpu/graphicsRun.h
+@@ -68,6 +68,8 @@ public:
+ 		const uint8_t* data  = nullptr;
+ 	};
+ 	void ReplayStores(std::span<const ReplayStoreRun> runs, bool unowned, bool keep_gpu_bytes);
++	// BufferCache::ReplayDropGpuBytes, after everything submitted has finished.
++	[[nodiscard]] std::vector<uint64_t> ReplayDropGpuBytes();
+ 
+ 	[[nodiscard]] static bool IsGpuThread() noexcept;
+ 	// KYTY_COMMIT_WORKERS=1: a commit worker thread answers IsGpuThread while it commits a phase's
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index f4268d8c..d051ce3b 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -3217,6 +3217,25 @@ void BufferCache::ReplayStoreToGpuPage(uint64_t address, uint32_t size, const ui
+ 	}
+ }
+ 
++std::vector<uint64_t> BufferCache::ReplayDropGpuBytes() {
++	std::vector<uint64_t> pages;
++	m_gpu_modified_ranges.ForEach([&](uint64_t begin, uint64_t end) {
++		for (auto page = Common::AlignDown(begin, TRACKER_PAGE_SIZE); page < end; page += TRACKER_PAGE_SIZE) {
++			if (pages.empty() || pages.back() != page) {
++				pages.push_back(page);
++			}
++		}
++	});
++	std::erase_if(pages, [this](uint64_t page) {
++		return m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
++	});
++	for (const auto page: pages) {
++		DiscardRange(page, TRACKER_PAGE_SIZE);
++		ReleaseEmptiedPages(page, TRACKER_PAGE_SIZE);
++	}
++	return pages;
++}
++
+ int BufferCache::WriteFaultUnownedOnCp(uint64_t address, uint32_t size, const uint8_t* bytes) {
+ 	// GPU thread, at a service-command boundary: every GPU write recorded so far is in
+ 	// m_gpu_modified_ranges or a pending publication.
+@@ -3286,7 +3305,10 @@ int BufferCache::WriteFaultUnownedOnCp(uint64_t address, uint32_t size, const ui
+ 	// As every command-processor write of guest memory: behind the queued copies that still read the
+ 	// old bytes, and known to the draws prepared from them (coherenceLog.h: after the bytes land).
+ 	StreamCopyDefer::NoteGpuOnlyWrite(address, size);
+-	Libs::LibKernel::Memory::WriteBacking(address, bytes, size);
++	{
++		const Libs::LibKernel::Memory::GuestStoreScope guest_store; // frame recording: the game's bytes
++		Libs::LibKernel::Memory::WriteBacking(address, bytes, size);
++	}
+ 	Coherence::NoteContentWrite(address, size, Coherence::Source::CpWrite);
+ 	std::array<vk::BufferCopy, 1> copies {vk::BufferCopy {staging_offset, buffer.Offset(address), size}};
+ 	auto&      command = m_scheduler.Current();
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 0c3767ed..e62bef38 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -212,6 +212,10 @@ public:
+ 	// packets.
+ 	void ReplayStoreToGpuPage(uint64_t address, uint32_t size, const uint8_t* bytes, bool unowned,
+ 	                          bool keep_gpu_bytes);
++	// The end of a replay's pass: every page with bytes the GPU wrote gives them up (as for a discard) and is
++	// returned, for the caller to put the recorded bytes back. Pages under a GPU-written image keep theirs.
++	// GPU thread, nothing under way.
++	[[nodiscard]] std::vector<uint64_t> ReplayDropGpuBytes();
+ 	// Publishes (waiting if necessary) every pending side readback overlapping the range. Any
+ 	// thread; never waits for the current recording. Required before other ownership changes.
+ 	// Returns how many of them were eager copies.
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 428f6a12..ae51cd39 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -1131,11 +1131,30 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
+ 	return addr;
+ }
+ 
++static std::atomic<BackingWriteNote> g_backing_write_note {nullptr};
++static thread_local bool             t_guest_store = false;
++
++void SetBackingWriteNote(BackingWriteNote note) noexcept {
++	g_backing_write_note.store(note, std::memory_order_release);
++}
++
++GuestStoreScope::GuestStoreScope() noexcept {
++	t_guest_store = true;
++}
++
++GuestStoreScope::~GuestStoreScope() {
++	t_guest_store = false;
++}
++
+ bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
+ 	// KYTY_STREAM_COPY_DEFER: a pending recorder copy of these bytes runs first.
+ 	Graphics::StreamCopyDefer::NoteGuestWrite(vaddr, size);
+ 	const bool written = g_guest_address_space != nullptr &&
+ 	                     g_guest_address_space->TryWriteBacking(vaddr, data, size);
++	if (const auto note = g_backing_write_note.load(std::memory_order_acquire);
++	    note != nullptr && written && !t_guest_store) {
++		note(vaddr, data, size);
++	}
+ 	// KYTY_MIRROR: once more after the bytes landed, so a collection that compared the page
+ 	// between the notice above and the write cannot keep it valid.
+ 	Graphics::GuestMirrorHook::Invalidate(vaddr, size);
+diff --git a/src/kernel/memory.h b/src/kernel/memory.h
+index 82ab8667..00a5545d 100644
+--- a/src/kernel/memory.h
++++ b/src/kernel/memory.h
+@@ -54,6 +54,17 @@ struct ReplayBlock {
+ };
+ [[nodiscard]] std::vector<ReplayBlock> ReplayLayout();
+ [[nodiscard]] bool                     ReplayRestore(const ReplayBlock& block);
++// Frame recording: called after each write Kyty itself makes to guest memory (TryWriteBacking) while a
++// recording runs, else null. Any thread.
++using BackingWriteNote = void (*)(uint64_t vaddr, const void* data, uint64_t size);
++void SetBackingWriteNote(BackingWriteNote note) noexcept;
++// Inside this scope the thread's TryWriteBacking stands for a store of the guest's: not noted as Kyty's.
++class GuestStoreScope {
++public:
++	GuestStoreScope() noexcept;
++	~GuestStoreScope();
++	KYTY_CLASS_NO_COPY(GuestStoreScope);
++};
+ 
+ struct Lifecycle {
+ 	static constexpr const char* name       = "Memory";
+diff --git a/src/libs/agc.cpp b/src/libs/agc.cpp
+index 3fc0e03a..43e83171 100644
+--- a/src/libs/agc.cpp
++++ b/src/libs/agc.cpp
+@@ -26,6 +26,7 @@
+ #include "kernel/memory.h"
+ #include "kernel/pthread.h"
+ #include "libs/errno.h"
++#include "libs/guestCallers.h"
+ #include "libs/libs.h"
+ 
+ #include <algorithm>
+@@ -1932,6 +1933,7 @@ uint32_t* KYTY_SYSV_ABI AgcCbDispatch(CommandBuffer* buf, uint32_t thread_group_
+                                       uint32_t thread_group_y, uint32_t thread_group_z,
+                                       uint32_t modifier) {
+ 	PRINT_NAME();
++	KYTY_NOTE_GUEST_CALLER('c', 0)
+ 
+ 	if (buf == nullptr) {
+ 		return nullptr;
+@@ -2714,6 +2716,7 @@ static void write_agc_internal_data_packet(uint32_t* cmd, uint32_t tag) {
+ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndex(CommandBuffer* buf, uint32_t index_count,
+                                         const volatile void* index_addr, uint64_t modifier) {
+ 	PRINT_NAME();
++	KYTY_NOTE_GUEST_CALLER('i', index_count)
+ 
+ 	AgcTrace("\t index_count = 0x%" PRIx32 "\n"
+ 	     "\t index_addr  = 0x%016" PRIx64 "\n"
+@@ -2751,6 +2754,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexMultiInstanced(CommandBuffer* buf, uint32
+                                                       const volatile void* object_ids,
+                                                       uint32_t instance_count, uint64_t modifier) {
+ 	PRINT_NAME();
++	KYTY_NOTE_GUEST_CALLER('m', index_count)
+ 
+ 	AgcTrace("\t index_count    = 0x%" PRIx32 "\n"
+ 	     "\t index_addr     = 0x%016" PRIx64 "\n"
+@@ -2825,6 +2829,7 @@ int KYTY_SYSV_ABI AgcJumpPatchSetTarget_0300(uint32_t* cmd, uint64_t arg1,
+ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexAuto(CommandBuffer* buf, uint32_t index_count,
+                                             uint64_t modifier) {
+ 	PRINT_NAME();
++	KYTY_NOTE_GUEST_CALLER('a', index_count)
+ 
+ 	AgcTrace("\t index_count = 0x%" PRIx32 "\n"
+ 	     "\t modifier    = 0x%016" PRIx64 "\n",
+@@ -2852,6 +2857,7 @@ uint32_t KYTY_SYSV_ABI AgcDcbDrawIndexAutoGetSize() {
+ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexOffset(CommandBuffer* buf, uint32_t index_offset,
+                                               uint32_t index_count, uint64_t modifier) {
+ 	PRINT_NAME();
++	KYTY_NOTE_GUEST_CALLER('o', index_count)
+ 
+ 	AgcTrace("\t index_offset = 0x%" PRIx32 "\n"
+ 	     "\t index_count  = 0x%" PRIx32 "\n"
+@@ -2906,6 +2912,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetBaseIndirectArgs(CommandBuffer* buf, uint32_t s
+ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirect(CommandBuffer* buf, uint32_t data_offset_in_bytes,
+                                                 uint64_t modifier) {
+ 	PRINT_NAME();
++	KYTY_NOTE_GUEST_CALLER('x', 0)
+ 
+ 	AgcTrace("\t data_offset = 0x%" PRIx32 "\n"
+ 	     "\t modifier    = 0x%016" PRIx64 "\n",
+@@ -2933,6 +2940,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirect(CommandBuffer* buf, uint32_t dat
+ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndirect(CommandBuffer* buf, uint32_t data_offset_in_bytes,
+                                            uint64_t modifier) {
+ 	PRINT_NAME();
++	KYTY_NOTE_GUEST_CALLER('d', 0)
+ 
+ 	AgcTrace("\t data_offset = 0x%" PRIx32 "\n"
+ 	     "\t modifier    = 0x%016" PRIx64 "\n",
+@@ -3077,6 +3085,7 @@ uint32_t KYTY_SYSV_ABI AgcDcbDrawIndirectGetSize() {
+ uint32_t* KYTY_SYSV_ABI AgcDcbDispatchIndirect(CommandBuffer* buf, uint32_t data_offset_in_bytes,
+                                                uint32_t flags) {
+ 	PRINT_NAME();
++	KYTY_NOTE_GUEST_CALLER('y', 0)
+ 
+ 	AgcTrace("\t data_offset = 0x%" PRIx32 "\n"
+ 	         "\t flags       = 0x%08" PRIx32 "\n",
+diff --git a/src/libs/guestCallers.h b/src/libs/guestCallers.h
+new file mode 100644
+index 00000000..68de209d
+--- /dev/null
++++ b/src/libs/guestCallers.h
+@@ -0,0 +1,117 @@
++#ifndef EMULATOR_SRC_LIBS_GUESTCALLERS_H_
++#define EMULATOR_SRC_LIBS_GUESTCALLERS_H_
++
++// KYTY_GUEST_CALLERS=<file> (FastballX, measuring only; default off: one test of a flag a call): which guest
++// code builds the draws and dispatches. Every Agc draw or dispatch call notes its kind, its count (index or
++// vertex count; 0 for a dispatch) and the guest's return addresses, taken from the chain of frame pointers on
++// its own stack. The file is rewritten every 5 s: "kind,count,calls,rva0,rva1,..." with addresses relative to
++// the executable's image base, most frequent first.
++
++#include <cinttypes>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include <intrin.h>
++#include <windows.h>
++
++namespace Libs::Graphics::GuestCallers {
++
++inline const char* File() {
++	static const char* file = std::getenv("KYTY_GUEST_CALLERS");
++	return file;
++}
++
++struct Image {
++	uint64_t begin = 0;
++	uint64_t end   = 0;
++};
++
++inline const Image& Executable() {
++	static const Image image = [] {
++		const auto  base = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
++		const auto* dos  = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
++		const auto* nt   = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<uint64_t>(dos->e_lfanew));
++		return Image {base, base + nt->OptionalHeader.SizeOfImage};
++	}();
++	return image;
++}
++
++inline void Note(char kind, uint32_t count, const void* return_slot) {
++	constexpr size_t kFrames = 14;
++	const auto&      image   = Executable();
++	const auto       inside  = [&](uint64_t a) { return a > image.begin && a < image.end; };
++	const auto*      slot    = static_cast<const uint64_t*>(return_slot);
++
++	thread_local uint64_t stack_end = 0;
++	if (reinterpret_cast<uint64_t>(slot) >= stack_end || stack_end - reinterpret_cast<uint64_t>(slot) > (64u << 20u)) {
++		MEMORY_BASIC_INFORMATION info {};
++		VirtualQuery(slot, &info, sizeof(info));
++		stack_end = reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize;
++	}
++	std::vector<uint32_t> key {static_cast<uint32_t>(kind), count};
++	key.reserve(kFrames + 2);
++	key.push_back(static_cast<uint32_t>(slot[0] - image.begin));
++	// The first frame record above the return address: a saved frame pointer (further up, 16-byte aligned)
++	// followed by a return address into the executable. From there on the records are a list.
++	uint64_t frame = 0;
++	for (size_t i = 1; i < 512; i++) {
++		const auto at = reinterpret_cast<uint64_t>(slot + i);
++		if (at + 16 > stack_end) {
++			break;
++		}
++		if (slot[i] > at && slot[i] < stack_end && (slot[i] & 15u) == 0 && inside(slot[i + 1])) {
++			frame = at;
++			break;
++		}
++	}
++	while (frame != 0 && key.size() < kFrames + 2) {
++		const auto* record = reinterpret_cast<const uint64_t*>(frame);
++		if (!inside(record[1])) {
++			break;
++		}
++		key.push_back(static_cast<uint32_t>(record[1] - image.begin));
++		frame = record[0] > frame && record[0] + 16 <= stack_end && (record[0] & 7u) == 0 ? record[0] : 0;
++	}
++
++	static std::mutex                                mutex;
++	static std::map<std::vector<uint32_t>, uint64_t> calls;
++	static uint64_t                                  last = GetTickCount64();
++	std::scoped_lock                                 lock {mutex};
++	calls[std::move(key)]++;
++	if (GetTickCount64() - last < 5000) {
++		return;
++	}
++	last = GetTickCount64();
++	if (auto* out = std::fopen(File(), "w"); out != nullptr) {
++		std::multimap<uint64_t, const std::vector<uint32_t>*, std::greater<>> sorted;
++		for (const auto& [stack, n]: calls) {
++			sorted.emplace(n, &stack);
++		}
++		for (const auto& [n, stack]: sorted) {
++			std::fprintf(out, "%c,%" PRIu32 ",%" PRIu64, static_cast<char>((*stack)[0]), (*stack)[1], n);
++			for (size_t i = 2; i < stack->size(); i++) {
++				std::fprintf(out, ",%" PRIx32, (*stack)[i]);
++			}
++			std::fputc('\n', out);
++		}
++		std::fclose(out);
++	}
++	// Calls since the last file only: a scene's own numbers.
++	calls.clear();
++}
++
++} // namespace Libs::Graphics::GuestCallers
++
++// In an Agc builder, first: the return address slot of the builder itself.
++#define KYTY_NOTE_GUEST_CALLER(kind, count)                                                                             \
++	if (Libs::Graphics::GuestCallers::File() != nullptr) [[unlikely]] {                                                 \
++		Libs::Graphics::GuestCallers::Note(kind, count, _AddressOfReturnAddress());                                     \
++	}
++
++#endif // EMULATOR_SRC_LIBS_GUESTCALLERS_H_

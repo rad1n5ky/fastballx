@@ -2,6 +2,26 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – A recording that hung the GPU at every replay (Kyty 0065)
+
+`rec-20261225-022540` (wide view after a hit) hung the GPU a second into each replay. Breadcrumbs: an indexed indirect draw of
+`vs:9fc2976c`. Its record comes from the game's frame memory: the CPU writes {156 indices, 0 instances, 0, 0, 0}, a compute
+program adds the instance count, the draw follows. The GPU's copy held {`bee5cd52`, 40, ...}: a matrix another compute program
+had left in that block, with the count added on top, so 3.2 billion indices.
+
+Two mistakes of the player, none of the port:
+
+1. **It guessed who wrote a changed byte.** Bytes the GPU owns that changed counted as Kyty's readback and never reached the
+   GPU. Here the game had reused the block. The recorder now notes Kyty's own writes (`TryWriteBacking` is the only way they
+   take), so new recordings say it exactly.
+2. **What the GPU wrote stayed when the frames started again.** The game wrote the values the block held before, so the
+   recording had no change to replay, and from the second pass on the block held the end of the pass before. Every pass now
+   begins with the recorded memory.
+
+**Checked** (`wb/rewind.sh`, `wb/newfmt.sh`): impossible draws in 6 s 32 -> 0; 97 passes with every draw in, no hang; a
+recording in the new format plays with default switches; the two older recordings play as before, their settled frames within
+3 %. None of the ten optimisations made a difference when switched off (`wb/sane.sh`): the live game's path is not involved.
+
 ## 2026-12-25 – The first match profile without AnyDesk: what really limits the slow seconds
 
 `profiles/run-20261225-020156`: 13 minutes, AnyDesk disconnected from 1:00 to 12:50 (`other-programs.csv`,

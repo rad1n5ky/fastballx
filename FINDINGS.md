@@ -144,9 +144,23 @@ none proven: the shaders whose translation Kyty 0021 changed (`17052baf`, `f7c13
 The dumps do name it (2026-12-24, `docs/kyty-switches.md`, "After a device loss"): 075923 is a **vertex** shader of
 15,104 bytes, driver hash `3b56f8ac20084b8a`. So neither suspect above (both compute programs). The other device loss,
 2026-12-24, is a different one (an unmapped read in `94e6d46a`, `docs/port-notes.md`, Kyty 0053).
-Proposed fix: extend `KYTY_FIND_DRIVER_SHADER` to graphics pipelines, which gives the vertex program's name (if the
-driver still makes the same code for it), then read what its loop is fed with.
+Lead (2026-12-25): a hang with the same look (one vertex program, hundreds of waves) was an indirect draw whose record held a
+matrix instead of its counts (`docs/port-notes.md`, Kyty 0065). There the frame replay was at fault, not the port, and the
+program is not the same (11,264 bytes), but such a draw needs no loop in the shader.
+Proposed fix: at the next loss run with `KYTY_INDIRECT_VALIDATE=2` and `KYTY_GPU_BREADCRUMBS=1`, which name the draw. Else
+extend `KYTY_FIND_DRIVER_SHADER` to graphics pipelines, which gives the vertex program's name (if the driver still makes the
+same code for it).
 Expected gain: no frame time; removes the crash and the reason to run with slow settings.
+
+### The game dies seconds after a frame recording (F10) in a match
+Status: Open
+Found: 2026-12-25, both recordings made in a match that night: Windows reset the GPU 5.8 s (`hybrid-run-callers1`) and 3.2 s
+(`hybrid-run-autorec1`) after the last recorded frame, and the game was gone. Normal play is not touched: 13 minutes the same
+night without a recording, no loss.
+Issue: not the recorder alone: a recording in the menu (`hybrid-run-menurec2`, 30 s after it) and one made inside a replay of
+the same match (`wb/t-rr/rr2`, 200 passes after it) went on without a fault. Both lost runs also had `KYTY_GUEST_CALLERS` on.
+Proposed fix: `work/scratch/wb/livecrash.sh` (a match, one F10, no caller log, dump and breadcrumbs kept) names the draw.
+Expected gain: no frame time; recordings that do not end the match.
 
 ### Can Kyty detect the first CPU read of a GPU-written texture and copy it back on demand?
 Status: Open

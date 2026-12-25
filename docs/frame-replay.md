@@ -41,13 +41,17 @@ other GPU programs.
 - **Playing.** Guest addresses are host addresses, so the player starts itself again as a suspended process and
   reserves the recorded ranges before Windows can use them. It maps everything where it was, writes the changed bytes
   through the same mappings the game used (Kyty's page protection sees them, as in the game), submits the same
-  commands, and waits for the command thread and the GPU after each burst. After the last frame it puts the changed
-  bytes back and starts again. A changed page the recorder found write-protected is written like any other, unless the
-  GPU holds newer bytes there: a page the game wrote and a draw then used is protected again too. A changed run that
-  lies wholly in bytes the GPU owns was Kyty's own readback, whatever the page's protection said: it goes to guest
-  memory only (Kyty 0051; before, each made the player wait for the GPU, up to 5 ms a frame no game waited).
-  `KYTY_REPLAY_GPU_BYTES=0` writes it as before. **Compare pictures with 0:** the exposure the game carries from frame
-  to frame on the GPU then starts every pass from the recorded value, otherwise from the last pass, slightly different.
+  commands, and waits for the command thread and the GPU after each burst. After the last frame it puts back the
+  changed bytes and every page the GPU or Kyty itself wrote (Kyty 0065), and starts again: every pass begins with the
+  recorded memory. The first two frames of a pass upload it again (command thread 7 -> 11 ms; frames 3 to 7 within 3 %).
+  `KYTY_REPLAY_REWIND=0` leaves the GPU's bytes, as before: for timing, when the recording plays right that way.
+- **Who wrote a changed byte.** The recorder notes Kyty's own writes as they happen (Kyty 0065): bytes that still hold
+  what Kyty wrote are its readbacks and go to guest memory only, where the GPU holds newer ones; all others are the
+  game's and reach the GPU. **Recordings from before 2026-12-25 do not know it.** There a run that lies wholly in bytes
+  the GPU owns counts as a readback (Kyty 0051; written as the game's, each made the player wait for the GPU, up to 5 ms
+  a frame no game waited). That is wrong where the game reuses frame memory a compute program wrote: an indirect draw
+  keeps a matrix as its index count, and the GPU hangs. `KYTY_REPLAY_GPU_BYTES=0` takes them all as the game's: needed
+  for `rec-20261225-022540`, and to compare pictures with old recordings.
 - **Like a live game that the GPU limits.** `KYTY_REPLAY_OVERLAP=1` lets the GPU run one frame behind (Kyty 0039).
   Without it each frame waits for its GPU work, so the replay adds up what a live frame overlaps: the wide shot reads
   about 1.5 ms (5-6 fps) slower with any build. Numbers with and without it do not compare.
@@ -65,8 +69,10 @@ Not the game's frame rate:
 - The game's own threads do not run, so the command thread has the caches and cores to itself. In the menu its work is
   about 15-20 % cheaper than live. Compare replay with replay, never replay with a live capture.
 - The player waits for the GPU after every burst. How the CPU and the GPU overlap in the game is not reproduced.
-- What the GPU computed in the last frame is not undone when the frames start again, and refused images hold what the
+- Images the GPU drew in the last frame are not undone when the frames start again, and refused images hold what the
   guest memory held. Neither showed in the match recording; GPU time is only roughly right.
+- A replay that hangs the GPU: `KYTY_INDIRECT_VALIDATE=2` names indirect draws with impossible counts and leaves them
+  out; `KYTY_GPU_BREADCRUMBS=1` names the draw the GPU did not finish.
 - The first frames of every pass start with an empty GPU, so with `KYTY_REPLAY_OVERLAP=1` they show the CPU's time, not
   the GPU's. For a GPU change take the last three frames of each pass; the median over all frames once read 16.1 ms
   where the settled frames took 17.3.
