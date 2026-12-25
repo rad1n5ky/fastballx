@@ -64,17 +64,6 @@ Proposed fix: find which condition of `TextureBindingMemo::Record` refuses them,
 under which it can be kept.
 Expected gain: up to ~0.6 ms of command thread a frame in the wide shot, 0.1-0.2 ms in play.
 
-### Game threads that wait for the GPU: data the CPU really reads
-Status: Open (memory whose contents had ended is fixed by Kyty 0058 and 0059 and game patches; port notes)
-Found: 2026-12-24, `slow-faults.csv` of `profiles/run-20261224-164005` (a match with 0059): 8,567 waits, 23 s over all
-threads; 38,623 and 99 s with 0057
-Issue: jobs read half-float arrays (rva 0x186b695 and 0x186b6cb, about 17 of the 23 s; written by `cs:747e321321f41ae8`,
-`cs:89bdd959103d4835`, `cs:6aff9a78726acbd9`). (The main thread's read after each pitch, rva 0x17b76c4, is gone with the
-game patch `field_average_*`.)
-Proposed fix: the CPU really reads what the GPU wrote, so either the writer runs earlier or a game patch lets the reader
-use the last finished result.
-Expected gain: small now: at least one thread waits 1.2 ms in a frame of 24-60 ms, 0.3 ms in the others.
-
 ### One cloth hold in eight ends early
 Status: Open
 Found: 2026-12-24, `KYTY_DISPATCH_HOLD_LOG`, two batters (`rec-20261222-121106`)
@@ -471,6 +460,12 @@ re-preparation on a worker could replace the CP's.
 Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-prep work).
 
 ## Fixed
+
+### Game threads that wait for the GPU: data the CPU really reads
+Status: Fixed (2026-12-25, Kyty 0067, AnyPS5 0007, game patch `body_grid_*`; port notes). Waits on the bodies' collision grids:
+7.15 -> 0 ms a frame. The frame rate hardly changes (-0.2 ms, within the noise): the waits were on job threads
+Found: 2026-12-24, `slow-faults.csv` of `profiles/run-20261224-164005`: 8,567 waits, 23 s over all threads, about 17 of them on
+these grids (rva 0x186b695 and 0x186b6cb)
 
 ### A new render target uploads the old bytes of its memory
 Status: Fixed (2026-12-25, Kyty 0064, `KYTY_DEPTH_REUSE_DISCARD`; port notes). It was the older picture in a depth target's memory,

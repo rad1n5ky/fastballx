@@ -2,6 +2,43 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Jobs read the bodies' collision grids without waiting (Kyty 0067, AnyPS5 0007, game patch `body_grid_*`)
+
+**What waited.** Clothes collide with a grid of distances around each body: up to 80x80x64 half floats, 825 KB a figure, built
+by compute shaders every frame and read by up to 13 cloth jobs. On the PS5 there is no fence: a job reads the last grid the GPU
+finished. Here the grid lives in the GPU's own memory (it is far above the 256 KB limit for shared buffers), so a read waited
+for the newest one. In half of the slow seconds of `profiles/run-20261225-020156` a job waited ~7 ms of a frame.
+
+**What it does now.** The game says at the allocation that reads need no synchronisation (`madvise(..., MADV_NOSYNC)`). Kyty
+copies each finished grid at the end of a submission (152 KB on average) and puts it into the game's memory; reads of it no longer
+fault. A read gets the last finished grid, as on the console, usually 1.7-3 ms after its submission.
+
+**After a resize.** The player saw sleeves jump in a close-up of the first match. When a grid's size changes, the game leaves the
+cloth out for two frames and then trusts the grid. In the next match 7 of 76 resizes needed longer (median 22.9 ms, longest 85),
+so the cloth could read a grid of the old size. The GPU now writes the size behind the grid and the game's countdown waits for
+it. The player has seen no glitch since; that late grids caused the first one is likely, not proven.
+
+| Check | Result |
+|---|---|
+| Copies against what the real game read (`rec-20261222-121106`) | 405,280 of 405,280 bytes, 3,704 of 3,704 writes the same |
+| Waits on grids, match before / after | 7.15 / 0 ms a frame |
+| Frame time on - off, live, every 3 s (`work/scratch/gridab-match`, 113 comparisons) | mean -0.2 ms (-0.5 to +0.1), median -0.4 |
+| The same, slow stretches only (17 ms a frame and more, 76) | mean -0.2 ms (-0.6 to +0.2), median -0.5 |
+| Command thread / GPU on - off, whole match, means | -0.6 / 0.0 ms |
+| Whole matches with AnyDesk on, before / after | 57.5 / 57.3 fps |
+
+The comparisons are each 3 s slot against the mean of its two neighbours (`work/scratch/abfair.py`); neighbours share slots, so the
+true ranges are wider than these.
+
+**So the frame rate hardly changes:** the waits were on job threads, and the slow seconds are limited by the command thread or the
+GPU. No regression; a gain of up to half a millisecond is possible, not proven.
+
+**`tools/live_ab.py report --min-ms` was biased** and is corrected: it took the pairs whose *off* half was slow, so chance alone
+made *on* look faster (-1.0 ms for this match; -0.8 with pairs taken by the mean of both halves). The dispatch hold's result below
+also used such slots, but there 15 of 15 pairs were faster by about 4 ms.
+
+Player A/B: `tools/play-grid-ab.cmd`.
+
 ## 2026-12-25 – Which draws could the game leave out? (measured, no patch; Kyty 0066)
 
 Command thread of settled frames without a group of draws, `KYTY_SKIP_DRAWS`, medians of 3 alternating rounds (close-up: 2):

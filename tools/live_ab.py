@@ -213,19 +213,20 @@ def cmd_report(args):
               f"(min {min(walls):.2f}, max {max(walls):.2f}), cp ms/frame median {statistics.median(cps):.2f}"
               f"{gpu_text}")
     # Paired: each slot against the nearest slot of the reference state (the first state in the log,
-    # or --ref), so scene changes over the run cancel out. --min-ms keeps pairs whose reference slot
-    # took at least that long a frame (heavy scenes only).
+    # or --ref), so scene changes over the run cancel out. --min-ms keeps pairs that took at least that
+    # long a frame on average (heavy scenes only). Not the reference slot alone: choosing pairs because
+    # one half was slow makes the other half look faster by chance.
     ref = args.ref or (ordered[0][1] if ordered else None)
     refs = [x for x in ordered if x[1] == ref]
     if refs:
-        limit = f" (reference slots of {args.min_ms} ms/frame or more)" if args.min_ms else ""
+        limit = f" (pairs of {args.min_ms} ms/frame or more on average)" if args.min_ms else ""
         print(f"\npaired against {ref}{limit}:")
         diffs = {}
         for index, state, wall, cp, gpu in ordered:
             if state == ref:
                 continue
             near = min(refs, key=lambda x: abs(x[0] - index))
-            if near[2] < args.min_ms:
+            if (wall + near[2]) / 2 < args.min_ms:
                 continue
             diffs.setdefault(state, []).append((wall - near[2], cp - near[3],
                                                 gpu - near[4] if gpu is not None and near[4] is not None else None))

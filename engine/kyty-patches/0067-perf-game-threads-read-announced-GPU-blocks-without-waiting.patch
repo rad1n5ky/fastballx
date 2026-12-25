@@ -1,0 +1,1001 @@
+diff --git a/src/graphics/host_gpu/pageManager.cpp b/src/graphics/host_gpu/pageManager.cpp
+index dcffa2fa..3ae840ae 100644
+--- a/src/graphics/host_gpu/pageManager.cpp
++++ b/src/graphics/host_gpu/pageManager.cpp
+@@ -402,11 +402,21 @@ struct PageManager::Impl {
+ 		// KYTY_SHARED_BUFFERS (SetSharedPages): pages whose guest memory is itself the GPU buffer.
+ 		// They are never protected, whatever their watchers ask. Under `lock`.
+ 		std::bitset<REGION_PAGES> shared;
++		// KYTY_PUBLISHED_BLOCKS (SetReadablePages): pages the CPU reads although the GPU owns bytes on
++		// them. Under `lock`.
++		std::bitset<REGION_PAGES> readable;
+ 	};
+ 
+-	// The protection a page's watchers ask for, unless the page is shared. Caller holds `lock`.
++	// The protection a page's watchers ask for, unless the page is shared or readable. Caller holds
++	// `lock`.
+ 	[[nodiscard]] static Level Desired(const Region& region, size_t page) noexcept {
+-		return region.shared.test(page) ? Level::ReadWrite : ToLevel(region.pages[page].Perms());
++		if (region.shared.test(page)) {
++			return Level::ReadWrite;
++		}
++		const auto level = ToLevel(region.pages[page].Perms());
++		return level == Level::NoAccess && region.readable.test(page) && region.pages[page].image_readers == 0
++		           ? Level::Read
++		           : level;
+ 	}
+ 
+ 	static Region::AuditHashes& Audit(Region& region) {
+@@ -569,6 +579,9 @@ struct PageManager::Impl {
+ 		                            : nullptr;
+ 	}
+ 
++	// SetSharedPages / SetReadablePages: sets one flag of the pages, then their host protection.
++	void SetPageFlag(std::bitset<REGION_PAGES> Region::* flag, uint64_t vaddr, uint64_t size, bool value);
++
+ 	Region* GetOrCreateRegion(uint64_t vaddr) {
+ 		const auto index = vaddr / REGION_SIZE;
+ 		if (auto* region = regions[index].load(std::memory_order_acquire); region != nullptr) {
+@@ -1275,6 +1288,15 @@ void PageManager::ResyncHostProtection(uint64_t vaddr, uint64_t size) {
+ }
+ 
+ void PageManager::SetSharedPages(uint64_t vaddr, uint64_t size, bool shared) {
++	m_impl->SetPageFlag(&Impl::Region::shared, vaddr, size, shared);
++}
++
++void PageManager::SetReadablePages(uint64_t vaddr, uint64_t size, bool readable) {
++	m_impl->SetPageFlag(&Impl::Region::readable, vaddr, size, readable);
++}
++
++void PageManager::Impl::SetPageFlag(std::bitset<REGION_PAGES> Region::* flag, uint64_t vaddr, uint64_t size,
++                                    bool value) {
+ 	if (!GuestRange {vaddr, size}.Valid() || vaddr >= ADDRESS_SIZE) {
+ 		return;
+ 	}
+@@ -1285,16 +1307,16 @@ void PageManager::SetSharedPages(uint64_t vaddr, uint64_t size, bool shared) {
+ 		const auto region_base = Common::AlignDown(chunk_begin, REGION_SIZE);
+ 		const auto first       = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE);
+ 		const auto last        = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+-		auto*      region      = m_impl->GetOrCreateRegion(chunk_begin);
++		auto*      region      = GetOrCreateRegion(chunk_begin);
+ 		chunk_begin            = chunk_end;
+ 		{
+ 			SpinGuard host(region->host_lock, FaultCost::Split::HostLock);
+ 			SpinGuard counts(region->lock);
+ 			for (auto page = first; page < last; page++) {
+-				region->shared.set(page, shared);
++				(region->*flag).set(page, value);
+ 			}
+ 		}
+-		Impl::CountApplied(m_impl->ApplySpan(*region, region_base, first, last));
++		CountApplied(ApplySpan(*region, region_base, first, last));
+ 	}
+ }
+ 
+diff --git a/src/graphics/host_gpu/pageManager.h b/src/graphics/host_gpu/pageManager.h
+index 50e909f9..ad958e38 100644
+--- a/src/graphics/host_gpu/pageManager.h
++++ b/src/graphics/host_gpu/pageManager.h
+@@ -79,6 +79,11 @@ public:
+ 	// watchers' protection again. Watcher counts are kept either way.
+ 	void SetSharedPages(uint64_t vaddr, uint64_t size, bool shared);
+ 
++	// KYTY_PUBLISHED_BLOCKS (publishedBlocks.h): while readable, a page of [vaddr, vaddr + size) that a
++	// buffer's GPU bytes would close to every access is only write-protected. An image's read watch
++	// still closes it. Watcher counts are kept either way. Any thread.
++	void SetReadablePages(uint64_t vaddr, uint64_t size, bool readable);
++
+ 	// Deferred write protections (KYTY_DEFER_PROTECTS, default off; the idea of peepostarexx's
+ 	// DEFER_PROTECTS, re-implemented on the watcher counts). While a DeferProtectsScope is active on
+ 	// a thread, a new write watcher that makes pages read-only only updates the counts, under the
+diff --git a/src/graphics/host_gpu/publishedBlocks.h b/src/graphics/host_gpu/publishedBlocks.h
+new file mode 100644
+index 00000000..0018ad93
+--- /dev/null
++++ b/src/graphics/host_gpu/publishedBlocks.h
+@@ -0,0 +1,300 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_PUBLISHEDBLOCKS_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_PUBLISHEDBLOCKS_H_
++
++#include "graphics/host_gpu/regionDefinitions.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++namespace Libs::Graphics {
++
++// Blocks the GPU writes and the CPU reads without waiting (KYTY_PUBLISHED_BLOCKS).
++//
++// On the console such a read returns what memory holds at that moment: the last result the GPU
++// finished. Here the GPU writes its own copy, and a read of a page it owns waits for its newest write.
++// The game names these blocks with madvise(block, size, MADV_NOSYNC). The renderer then copies what
++// the GPU wrote to guest memory each time (BufferCache::IssuePublishedBlocks), and after a page's first
++// copy landed the page stays readable (PageManager::SetReadablePages): reads never fault, writes do.
++// The GPU keeps owning the bytes, so everything else (command processor reads, CPU writes, a buffer
++// that goes away) works as for any other page.
++//
++// Two things can put newer bytes on a page than a copy still under way holds: another readback of the
++// page, and a CPU write. Both call Supersede first; the copies recorded before then skip the page. A
++// block ends with Forget (the game freed it): no copy lands in it afterwards.
++//
++// Any thread, except NoteWrite, ForEachDirty and Record (GPU thread).
++class PublishedBlocks final {
++public:
++	static constexpr size_t MaxBlocks = 256;
++
++	class Block final {
++	public:
++		Block(uint64_t begin, uint64_t end)
++		    : m_begin(begin), m_end(end), m_superseded((end - begin) / TRACKER_PAGE_SIZE),
++		      m_readable((end - begin) / TRACKER_PAGE_SIZE) {}
++
++		[[nodiscard]] uint64_t Begin() const noexcept { return m_begin; }
++		[[nodiscard]] uint64_t End() const noexcept { return m_end; }
++
++	private:
++		friend class PublishedBlocks;
++
++		const uint64_t        m_begin;
++		const uint64_t        m_end;
++		std::mutex            m_mutex; // everything below but the dirty range
++		bool                  m_alive  = true;
++		uint64_t              m_copies = 0;  // copies recorded so far
++		std::vector<uint64_t> m_superseded;  // per page: copies up to this one hold older bytes
++		std::vector<bool>     m_readable;    // per page: a copy landed, reads do not fault
++		uint64_t              m_dirty_begin = 0; // GPU thread: written since the last copy
++		uint64_t              m_dirty_end   = 0;
++	};
++	using BlockPtr = std::shared_ptr<Block>;
++
++	struct Range {
++		uint64_t begin = 0;
++		uint64_t end   = 0;
++	};
++
++	PublishedBlocks()                                  = default;
++	PublishedBlocks(const PublishedBlocks&)            = delete;
++	PublishedBlocks& operator=(const PublishedBlocks&) = delete;
++
++	// False: no block lies in the range (two compares; the answer for nearly every caller).
++	[[nodiscard]] bool MayOverlap(uint64_t address, uint64_t size) const noexcept {
++		return address < m_high.load(std::memory_order_acquire) &&
++		       address + size > m_low.load(std::memory_order_acquire);
++	}
++	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size) const {
++		return MayOverlap(address, size) && !Find(address, size).empty();
++	}
++	[[nodiscard]] size_t Size() const {
++		std::lock_guard lock(m_mutex);
++		return m_blocks.size();
++	}
++
++	// The whole pages of [address, address + size) become a block. Blocks it meets end first, as with
++	// Forget. False: no whole page, or too many blocks.
++	template <typename Protect>
++	bool Announce(uint64_t address, uint64_t size, Protect&& protect) {
++		const auto begin = (address + TRACKER_PAGE_SIZE - 1) & ~(TRACKER_PAGE_SIZE - 1);
++		const auto end   = (address + size) & ~(TRACKER_PAGE_SIZE - 1);
++		if (address + size < address || begin >= end) {
++			return false;
++		}
++		Forget(begin, end - begin, protect);
++		std::lock_guard lock(m_mutex);
++		if (m_blocks.size() >= MaxBlocks) {
++			return false;
++		}
++		m_blocks.push_back(std::make_shared<Block>(begin, end));
++		UpdateBounds();
++		return true;
++	}
++
++	// Ends the blocks that meet the range; protect(begin, end) gives their pages the usual protection
++	// back. When this returns, no copy writes to them any more.
++	template <typename Protect>
++	size_t Forget(uint64_t address, uint64_t size, Protect&& protect) {
++		if (!MayOverlap(address, size)) {
++			return 0;
++		}
++		std::vector<BlockPtr> ended;
++		{
++			std::lock_guard lock(m_mutex);
++			std::erase_if(m_blocks, [&](const BlockPtr& block) {
++				if (!Meets(*block, address, size)) {
++					return false;
++				}
++				ended.push_back(block);
++				return true;
++			});
++			UpdateBounds();
++		}
++		for (const auto& block: ended) {
++			std::lock_guard lock(block->m_mutex);
++			block->m_alive = false;
++			protect(block->m_begin, block->m_end);
++		}
++		return ended.size();
++	}
++
++	// Newer bytes than any copy recorded so far holds are about to reach the range's pages.
++	void Supersede(uint64_t address, uint64_t size) {
++		if (size == 0 || !MayOverlap(address, size)) {
++			return;
++		}
++		for (const auto& block: Find(address, size)) {
++			std::lock_guard lock(block->m_mutex);
++			const auto      first = PageOf(*block, std::max(address, block->m_begin));
++			const auto      last  = PageOf(*block, std::min(address + size, block->m_end) - 1);
++			for (auto page = first; page <= last; ++page) {
++				block->m_superseded[page] = block->m_copies;
++			}
++		}
++	}
++
++	// The GPU writes [address, address + size).
++	void NoteWrite(uint64_t address, uint64_t size) {
++		if (size == 0 || !MayOverlap(address, size)) {
++			return;
++		}
++		for (const auto& block: Find(address, size)) {
++			const auto begin = std::max(address, block->m_begin);
++			const auto end   = std::min(address + size, block->m_end);
++			if (block->m_dirty_begin == block->m_dirty_end) {
++				block->m_dirty_begin = begin;
++				block->m_dirty_end   = end;
++			} else {
++				block->m_dirty_begin = std::min(block->m_dirty_begin, begin);
++				block->m_dirty_end   = std::max(block->m_dirty_end, end);
++			}
++		}
++	}
++
++	// copy(block, written range) for each block written since its last copy. True: a copy was recorded
++	// (or there is nothing to copy); false: not possible now, asked again next time.
++	template <typename Copy>
++	void ForEachDirty(Copy&& copy) {
++		if (m_high.load(std::memory_order_acquire) == 0) {
++			return;
++		}
++		for (const auto& block: Find(0, UINT64_MAX)) {
++			if (block->m_dirty_begin != block->m_dirty_end &&
++			    copy(block, Range {block->m_dirty_begin, block->m_dirty_end})) {
++				block->m_dirty_begin = block->m_dirty_end = 0;
++			}
++		}
++	}
++
++	// A copy of the block is being recorded: its number, for Land.
++	[[nodiscard]] static uint64_t Record(Block& block) {
++		std::lock_guard lock(block.m_mutex);
++		return ++block.m_copies;
++	}
++
++	struct Landed {
++		uint64_t bytes   = 0;
++		uint64_t skipped = 0; // bytes left out: guest memory has newer ones
++		uint64_t opened  = 0; // pages reads no longer fault on
++	};
++	// The GPU finished copy `number`, which holds `ranges` (sorted). write(address, size) puts bytes
++	// into guest memory; open(begin, end) makes pages readable, when `readable` allows it.
++	template <typename Write, typename Open>
++	static Landed Land(Block& block, uint64_t number, const std::vector<Range>& ranges, bool readable,
++	                   Write&& write, Open&& open) {
++		Landed          landed;
++		std::lock_guard lock(block.m_mutex);
++		if (!block.m_alive) {
++			return landed;
++		}
++		// Every byte first, then the pages: a page is opened only with all its bytes in place.
++		for (const auto& range: ranges) {
++			for (auto begin = range.begin; begin < range.end;) {
++				const auto first = PageOf(block, begin);
++				const bool skip  = block.m_superseded[first] >= number;
++				auto       page  = first + 1;
++				while (PageAddress(block, page) < range.end &&
++				       (block.m_superseded[page] >= number) == skip) {
++					++page;
++				}
++				const auto end = std::min(range.end, PageAddress(block, page));
++				if (skip) {
++					landed.skipped += end - begin;
++				} else {
++					write(begin, end - begin);
++					landed.bytes += end - begin;
++				}
++				begin = end;
++			}
++		}
++		if (!readable) {
++			return landed;
++		}
++		size_t run_begin = 0;
++		size_t run_end   = 0;
++		const auto flush = [&] {
++			if (run_begin != run_end) {
++				open(PageAddress(block, run_begin), PageAddress(block, run_end));
++				landed.opened += run_end - run_begin;
++			}
++		};
++		for (const auto& range: ranges) {
++			if (range.begin >= range.end) {
++				continue;
++			}
++			for (auto page = PageOf(block, range.begin); page <= PageOf(block, range.end - 1); ++page) {
++				if (block.m_readable[page] || block.m_superseded[page] >= number) {
++					continue;
++				}
++				block.m_readable[page] = true;
++				if (page != run_end || run_begin == run_end) {
++					flush();
++					run_begin = page;
++				}
++				run_end = page + 1;
++			}
++		}
++		flush();
++		return landed;
++	}
++
++	// Every page back to the usual protection; the blocks stay and open again with later copies.
++	template <typename Protect>
++	void CloseAll(Protect&& protect) {
++		for (const auto& block: Find(0, UINT64_MAX)) {
++			std::lock_guard lock(block->m_mutex);
++			if (block->m_alive) {
++				std::fill(block->m_readable.begin(), block->m_readable.end(), false);
++				protect(block->m_begin, block->m_end);
++			}
++		}
++	}
++
++private:
++	[[nodiscard]] static bool Meets(const Block& block, uint64_t address, uint64_t size) noexcept {
++		return block.m_begin < address + size && address < block.m_end;
++	}
++	[[nodiscard]] static size_t PageOf(const Block& block, uint64_t address) noexcept {
++		return static_cast<size_t>((address - block.m_begin) / TRACKER_PAGE_SIZE);
++	}
++	[[nodiscard]] static uint64_t PageAddress(const Block& block, size_t page) noexcept {
++		return block.m_begin + page * TRACKER_PAGE_SIZE;
++	}
++	[[nodiscard]] std::vector<BlockPtr> Find(uint64_t address, uint64_t size) const {
++		std::vector<BlockPtr> found;
++		std::lock_guard       lock(m_mutex);
++		for (const auto& block: m_blocks) {
++			if (Meets(*block, address, size)) {
++				found.push_back(block);
++			}
++		}
++		return found;
++	}
++	// Caller holds m_mutex.
++	void UpdateBounds() {
++		uint64_t low  = UINT64_MAX;
++		uint64_t high = 0;
++		for (const auto& block: m_blocks) {
++			low  = std::min(low, block->m_begin);
++			high = std::max(high, block->m_end);
++		}
++		m_low.store(low, std::memory_order_release);
++		m_high.store(high, std::memory_order_release);
++	}
++
++	mutable std::mutex    m_mutex; // the list; never held together with a block's
++	std::vector<BlockPtr> m_blocks;
++	// [first block, end of the last block); no address is inside when there is none.
++	std::atomic<uint64_t> m_low {UINT64_MAX};
++	std::atomic<uint64_t> m_high {0};
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_PUBLISHEDBLOCKS_H_
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index d051ce3b..987a62cf 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -514,6 +514,72 @@ void ReportWriteFaultUnowned() {
+ 	std::fflush(stdout);
+ }
+ 
++// KYTY_PUBLISHED_BLOCKS (BufferCache::AnnounceCpuReads, bufferCache.h). One "Kyty published blocks"
++// line every 10 s while the GPU writes such blocks.
++Live::Switch       g_published_blocks("KYTY_PUBLISHED_BLOCKS", Live::ParseDefaultOn);
++constexpr uint64_t PublishedMaxBytes     = 4 * 1024 * 1024;  // one block
++constexpr uint64_t PublishedStagingBytes = 32 * 1024 * 1024; // copies under way
++struct PublishedState {
++	std::atomic<uint64_t> announced {0};
++	std::atomic<uint64_t> forgotten {0};
++	std::atomic<uint64_t> copies {0};
++	std::atomic<uint64_t> bytes {0};
++	std::atomic<uint64_t> waits {0}; // submissions that wrote the block themselves: copied by a later one
++	std::atomic<uint64_t> full {0};  // the staging ring had no room: copied by a later submission
++	std::atomic<uint64_t> landed_bytes {0};
++	std::atomic<uint64_t> skipped_bytes {0}; // guest memory had newer bytes
++	std::atomic<uint64_t> opened {0};        // pages whose reads no longer fault
++	std::atomic<uint64_t> land_ns {0};       // recorded until in guest memory
++	uint64_t              report_ns = 0;     // GPU thread
++};
++PublishedState& Published() {
++	static PublishedState state;
++	return state;
++}
++
++// KYTY_PUBLISHED_BLOCKS_DUMP=<folder>: the first 64 copies of each block as <address>-<number>.bin, to
++// compare with the values a frame recording holds for the same memory.
++void DumpPublished(uint64_t number, uint64_t address, const uint8_t* data, uint64_t size) {
++	static const char* const folder = std::getenv("KYTY_PUBLISHED_BLOCKS_DUMP");
++	if (folder == nullptr || number > 64) {
++		return;
++	}
++	const auto name = fmt::format("{}/{:x}-{}.bin", folder, address, number);
++	if (auto* file = std::fopen(name.c_str(), "wb"); file != nullptr) {
++		(void)std::fwrite(data, 1, size, file);
++		std::fclose(file);
++	}
++}
++
++void ReportPublished(size_t blocks) {
++	auto&      state = Published();
++	const auto now   = ReadFaultDiag::NowNs();
++	if (state.report_ns == 0) {
++		state.report_ns = now;
++	}
++	if (now - state.report_ns < 10'000'000'000ull) {
++		return;
++	}
++	const auto seconds   = static_cast<double>(now - state.report_ns) / 1e9;
++	state.report_ns      = now;
++	const auto copies    = state.copies.exchange(0);
++	const auto announced = state.announced.exchange(0);
++	const auto forgotten = state.forgotten.exchange(0);
++	if (copies == 0 && announced == 0 && forgotten == 0) {
++		return;
++	}
++	std::printf("Kyty published blocks %.0fs: %zu blocks (%" PRIu64 " announced, %" PRIu64 " ended), %" PRIu64
++	            " copies, %.1f KiB and %.1f ms each until readable; %.1f MiB landed, %.1f MiB newer already, %" PRIu64
++	            " pages opened; %" PRIu64 " waited for their writers, %" PRIu64 " for room\n",
++	            seconds, blocks, announced, forgotten, copies,
++	            copies == 0 ? 0.0 : static_cast<double>(state.bytes.exchange(0)) / 1024.0 / static_cast<double>(copies),
++	            copies == 0 ? 0.0 : static_cast<double>(state.land_ns.exchange(0)) / 1e6 / static_cast<double>(copies),
++	            static_cast<double>(state.landed_bytes.exchange(0)) / (1u << 20u),
++	            static_cast<double>(state.skipped_bytes.exchange(0)) / (1u << 20u), state.opened.exchange(0),
++	            state.waits.exchange(0), state.full.exchange(0));
++	std::fflush(stdout);
++}
++
+ // KYTY_DISCARD (BufferCache::DiscardMemory, bufferCache.h). One "Kyty discard" line every 10 s while
+ // the game discards memory. =2: nothing is dropped; a CPU or command-processor read of GPU-written
+ // bytes the game had discarded, and nobody has written since, is counted and named instead.
+@@ -2112,6 +2178,23 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 		}
+ 	}
+ 	m_mirror = GuestMirror::Create(*this);
++	// KYTY_PUBLISHED_BLOCKS_TEST=address:size[,address:size...]: blocks announced from the start, for
++	// replays (a recording made without the game's announcements).
++	if (const auto* list = std::getenv("KYTY_PUBLISHED_BLOCKS_TEST"); list != nullptr) {
++		while (*list != '\0') {
++			char*      next    = nullptr;
++			const auto address = std::strtoull(list, &next, 0);
++			if (*next != ':') {
++				break;
++			}
++			const auto size = std::strtoull(next + 1, &next, 0);
++			AnnounceCpuReads(address, size);
++			list = *next == ',' ? next + 1 : next;
++			if (next[0] != ',' && next[0] != '\0') {
++				break;
++			}
++		}
++	}
+ 	if (!m_graphics.CanReportMemoryUsage()) {
+ 		return;
+ 	}
+@@ -2162,6 +2245,8 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool write_fau
+ 	if (m_mirror != nullptr) [[unlikely]] {
+ 		m_mirror->OnCpuWrite(vaddr, size);
+ 	}
++	// KYTY_PUBLISHED_BLOCKS: no copy recorded so far may land on what the CPU writes now.
++	m_published.Supersede(vaddr, size);
+ 	// KYTY_SHARED_BUFFERS: a shared buffer is the guest memory itself; a CPU write needs nothing
+ 	// (a fault taken just before the page was shared retries on the now writable page).
+ 	if (m_shared_count.load(std::memory_order_acquire) != 0 && IsShared(vaddr, size)) {
+@@ -3984,6 +4069,7 @@ void BufferCache::NoteBufferContentWrite(uint64_t vaddr, uint64_t size) {
+ 		m_write_tick_floor      = std::max(m_write_tick_floor, completed);
+ 		m_write_tick_prune_size = std::max<size_t>(1024, (m_write_ticks.MapSize() + m_write_ticks.Pending()) * 2);
+ 	}
++	m_published.NoteWrite(vaddr, size); // KYTY_PUBLISHED_BLOCKS
+ 	if (m_eager_enabled && !m_eager.Empty() && m_eager.NoteWrite(vaddr, size) &&
+ 	    m_eager_flush_budget != 0) {
+ 		// A page the command processor reads back: submit this recording once the writer is
+@@ -4292,6 +4378,9 @@ void BufferCache::NoteEagerRead(uint64_t vaddr, uint64_t size, bool gpu_thread_r
+ 	    !GuestRange {vaddr, size}.Valid()) {
+ 		return;
+ 	}
++	if (g_published_blocks.On() && m_published.Overlaps(vaddr, size)) {
++		return; // its bytes are copied anyway (IssuePublishedBlocks)
++	}
+ 	const auto frame = m_memory_tracker.Frame();
+ 	const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+ 	const auto last  = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+@@ -4314,6 +4403,7 @@ void BufferCache::IssueEagerReadbacks() {
+ 	}
+ 	// This submission is the early flush a recorded writer may have asked for.
+ 	m_eager_flush = false;
++	IssuePublishedBlocks();
+ 	if (m_eager.Empty()) {
+ 		return;
+ 	}
+@@ -4332,6 +4422,174 @@ void BufferCache::IssueEagerReadbacks() {
+ 	});
+ }
+ 
++void BufferCache::AnnounceCpuReads(uint64_t vaddr, uint64_t size) {
++	if (!GuestRange {vaddr, size}.Valid() || size > PublishedMaxBytes || !m_eager_enabled) {
++		return;
++	}
++	const auto close = [this](uint64_t begin, uint64_t end) {
++		m_memory_tracker.Pages().SetReadablePages(begin, end - begin, false);
++	};
++	if (m_published.Announce(vaddr, size, close)) {
++		Published().announced.fetch_add(1, std::memory_order_relaxed);
++	}
++}
++
++void BufferCache::ForgetCpuReads(uint64_t vaddr, uint64_t size) {
++	const auto ended = m_published.Forget(vaddr, size, [this](uint64_t begin, uint64_t end) {
++		m_memory_tracker.Pages().SetReadablePages(begin, end - begin, false);
++	});
++	if (ended != 0) {
++		Published().forgotten.fetch_add(ended, std::memory_order_relaxed);
++	}
++}
++
++void BufferCache::IssuePublishedBlocks() {
++	const bool on = g_published_blocks.On();
++	if (on != m_published_on) {
++		m_published_on = on;
++		if (!on) {
++			m_published.CloseAll([this](uint64_t begin, uint64_t end) {
++				m_memory_tracker.Pages().SetReadablePages(begin, end - begin, false);
++			});
++		}
++	}
++	if (!on) {
++		return;
++	}
++	const auto tick = m_scheduler.CurrentTick();
++	m_published.ForEachDirty([&](const PublishedBlocks::BlockPtr& block, PublishedBlocks::Range written) {
++		return IssuePublishedBlock(block, written, tick);
++	});
++	ReportPublished(m_published.Size());
++}
++
++bool BufferCache::IssuePublishedBlock(const PublishedBlocks::BlockPtr& block,
++                                      PublishedBlocks::Range written, uint64_t tick) {
++	SettlePrivate(written.begin, written.end - written.begin); // KYTY_DISPATCH_AHEAD
++	// The GPU-owned bytes among those written: bytes another readback has taken since are on their way
++	// to guest memory already.
++	std::vector<PublishedBlocks::Range> ranges;
++	uint64_t                            newest = m_write_tick_floor;
++	m_gpu_modified_ranges.ForEachInRange(
++	    written.begin, written.end - written.begin, [&](uint64_t begin, uint64_t end) {
++		    ranges.push_back({begin, end});
++		    newest = std::max(newest, m_write_ticks.MaxTick(begin, end - begin));
++	    });
++	if (ranges.empty()) {
++		return true;
++	}
++	// As for an eager copy: every writer must be in an earlier recording. It also keeps a block that
++	// several dispatches of this recording build from being copied half built.
++	auto& stats = Published();
++	if (newest >= tick) {
++		stats.waits.fetch_add(1, std::memory_order_relaxed);
++		return false;
++	}
++	struct Part {
++		BufferId                    buffer;
++		std::vector<vk::BufferCopy> copies;
++	};
++	const auto                          origin = Common::AlignDown(ranges.front().begin, 64);
++	std::vector<Part>                   parts;
++	std::vector<PublishedBlocks::Range> copied;
++	uint64_t                            bytes = 0;
++	for (const auto& range: ranges) {
++		for (auto begin = range.begin; begin < range.end;) {
++			const auto* owner = m_page_table.Find(begin >> PageTable::kPageBits);
++			if (owner == nullptr || !*owner || IsBufferInvalid(*owner)) {
++				begin = Common::AlignDown(begin, TRACKER_PAGE_SIZE) + TRACKER_PAGE_SIZE;
++				continue;
++			}
++			const auto& buffer = m_slot_buffers[*owner];
++			const auto  end    = std::min(range.end, buffer.CpuAddress() + buffer.Size());
++			if (parts.empty() || parts.back().buffer != *owner) {
++				parts.push_back({*owner, {}});
++			}
++			parts.back().copies.emplace_back(buffer.Offset(begin), begin - origin, end - begin);
++			copied.push_back({begin, end});
++			bytes += end - begin;
++			begin = end;
++		}
++	}
++	if (parts.empty()) {
++		return true;
++	}
++	if (m_published_staging == nullptr) {
++		m_published_staging = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
++		                                               vk::BufferUsageFlagBits::eTransferDst,
++		                                               PublishedStagingBytes);
++		EXIT_IF(m_published_staging->Mapped().empty());
++		SetVulkanObjectNameF(m_graphics.device, m_published_staging->Handle(),
++		                     "Kyty.PublishedBlockStaging");
++	}
++	// The ring: a copy that does not fit before its end starts over at its beginning.
++	const auto size = Common::AlignUp(copied.back().end - origin, 4096);
++	auto       base = m_published_head;
++	if (base % PublishedStagingBytes + size > PublishedStagingBytes) {
++		base = Common::AlignUp(base, PublishedStagingBytes);
++	}
++	if (base + size - m_published_tail.load(std::memory_order_acquire) > PublishedStagingBytes) {
++		stats.full.fetch_add(1, std::memory_order_relaxed);
++		return false;
++	}
++	m_published_head  = base + size;
++	const auto offset = base % PublishedStagingBytes;
++
++	auto& command = m_scheduler.Current();
++	command.EndRendering();
++	const auto        native = command.HelperSink();
++	vk::MemoryBarrier before {};
++	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
++	before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
++	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
++	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0,
++	                       nullptr);
++	for (auto& part: parts) {
++		for (auto& copy: part.copies) {
++			copy.dstOffset += offset;
++		}
++		native.copyBuffer(m_slot_buffers[part.buffer].Handle(), m_published_staging->Handle(),
++		                  static_cast<uint32_t>(part.copies.size()), part.copies.data());
++	}
++	vk::BufferMemoryBarrier after {};
++	after.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
++	after.dstAccessMask       = vk::AccessFlagBits::eHostRead;
++	after.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	after.buffer              = m_published_staging->Handle();
++	after.offset              = offset;
++	after.size                = size;
++	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {},
++	                       0, nullptr, 1, &after, 0, nullptr);
++
++	const auto number = PublishedBlocks::Record(*block);
++	stats.copies.fetch_add(1, std::memory_order_relaxed);
++	stats.bytes.fetch_add(bytes, std::memory_order_relaxed);
++	m_scheduler.DeferPriorityOperation([this, block, number, tick, origin, offset, size,
++	                                    ring_end = m_published_head, issued = ReadFaultDiag::NowNs(),
++	                                    copied = std::move(copied)] {
++		m_scheduler.GetMasterSemaphore().Wait(tick);
++		m_published_staging->Invalidate(offset, size);
++		const auto* staged = m_published_staging->Mapped().data() + offset;
++		DumpPublished(number, origin, staged, copied.back().end - origin);
++		const auto  landed = PublishedBlocks::Land(
++            *block, number, copied, g_published_blocks.On(),
++            [&](uint64_t begin, uint64_t count) {
++	            Libs::LibKernel::Memory::WriteBacking(begin, staged + (begin - origin), count);
++            },
++            [&](uint64_t begin, uint64_t end) {
++	            m_memory_tracker.Pages().SetReadablePages(begin, end - begin, true);
++            });
++		m_published_tail.store(ring_end, std::memory_order_release);
++		auto& totals = Published();
++		totals.landed_bytes.fetch_add(landed.bytes, std::memory_order_relaxed);
++		totals.skipped_bytes.fetch_add(landed.skipped, std::memory_order_relaxed);
++		totals.opened.fetch_add(landed.opened, std::memory_order_relaxed);
++		totals.land_ns.fetch_add(ReadFaultDiag::NowNs() - issued, std::memory_order_relaxed);
++	});
++	return true;
++}
++
+ EagerReadbackPages::IssueResult BufferCache::TryIssueEagerReadback(uint64_t page, uint64_t tick) {
+ 	SettlePrivate(page, TRACKER_PAGE_SIZE); // KYTY_DISPATCH_AHEAD
+ 	using Result = EagerReadbackPages::IssueResult;
+@@ -8699,6 +8957,7 @@ uint64_t BufferCache::BeginBackingPublication(std::span<const GuestRange> ranges
+ 	EXIT_IF(!GuestGpu::IsGpuThread() || ranges.empty());
+ 	for (const auto& range: ranges) {
+ 		EXIT_IF(!range.Valid());
++		m_published.Supersede(range.address, range.size); // this one holds newer bytes
+ 	}
+ 	std::lock_guard lock(m_backing_publication_mutex);
+ 	const auto token = ++m_next_backing_publication_token;
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index e62bef38..f56046fe 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -8,6 +8,7 @@
+ #include "common/slotVector.h"
+ #include "graphics/host_gpu/eagerReadbackPages.h"
+ #include "graphics/host_gpu/memoryTracker.h"
++#include "graphics/host_gpu/publishedBlocks.h"
+ #include "graphics/host_gpu/rangeSet.h"
+ #include "graphics/host_gpu/renderer/cache/bindingProbe.h"
+ #include "graphics/host_gpu/renderer/cache/faultManager.h"
+@@ -201,6 +202,13 @@ public:
+ 			m_discards.clear();
+ 		}
+ 	}
++	// KYTY_PUBLISHED_BLOCKS (live, default on; =0 off): the game reads what the GPU writes into
++	// [vaddr, vaddr + size) without waiting for it (madvise MADV_NOSYNC): the last finished result is
++	// what it wants. Each submission after a write of the block copies the written bytes, and the
++	// completion runner puts them into guest memory; from a page's first copy on, reads of it no longer
++	// fault (publishedBlocks.h). Until ForgetCpuReads: the memory was freed or unmapped. Any thread.
++	void AnnounceCpuReads(uint64_t vaddr, uint64_t size);
++	void ForgetCpuReads(uint64_t vaddr, uint64_t size);
+ 	[[nodiscard]] static bool DiscardEnabled() noexcept;
+ 	// whole_pages: the range starts and ends at a page (the game's batches, patch batch_pages_*).
+ 	static void               CountDiscardCall(bool gpu_owned, bool whole_pages) noexcept;
+@@ -1057,6 +1065,11 @@ private:
+ 	void NoteEagerRead(uint64_t vaddr, uint64_t size, bool gpu_thread_reader, bool is_write = false);
+ 	[[nodiscard]] EagerReadbackPages::IssueResult TryIssueEagerReadback(uint64_t page,
+ 	                                                                    uint64_t tick);
++	// KYTY_PUBLISHED_BLOCKS: copies what the blocks' writers recorded before this recording wrote, at
++	// the end of this one (IssueEagerReadbacks). False: not possible yet, asked again at the next.
++	void               IssuePublishedBlocks();
++	[[nodiscard]] bool IssuePublishedBlock(const PublishedBlocks::BlockPtr& block,
++	                                       PublishedBlocks::Range written, uint64_t tick);
+ 
+ 	struct BackingPublication {
+ 		uint64_t                token;
+@@ -1700,6 +1713,13 @@ private:
+ 	uint32_t           m_eager_flush_budget  = 0;
+ 	uint32_t           m_eager_flush_frame   = 0;
+ 	uint32_t           m_eager_flushes       = 0;
++	// KYTY_PUBLISHED_BLOCKS: the announced blocks, and the ring their copies pass through (GPU thread
++	// takes, the completion runner gives back, in the same order; created at the first copy).
++	PublishedBlocks         m_published;
++	bool                    m_published_on = true; // GPU thread: the switch as of the last submission
++	std::unique_ptr<Buffer> m_published_staging;
++	uint64_t                m_published_head = 0;
++	std::atomic<uint64_t>   m_published_tail {0};
+ 	// KYTY_MIRROR (guestMirror.h): last, so it is destroyed first (its windows use the binders
+ 	// below and the scheduler). Null when off.
+ 	friend class GuestMirror;
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index f74f80f1..d0687439 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -312,7 +312,14 @@ void RenderContext::AnnounceTexture(const TextureAhead::Words& words) {
+ 	}
+ }
+ 
++void RenderContext::AnnounceCpuReads(uint64_t vaddr, uint64_t size) {
++	if (IsMapped(vaddr, size)) {
++		m_buffer_cache.AnnounceCpuReads(vaddr, size);
++	}
++}
++
+ void RenderContext::DiscardMemory(uint64_t vaddr, uint64_t size) {
++	m_buffer_cache.ForgetCpuReads(vaddr, size);
+ 	if (TextureAhead::Enabled()) {
+ 		m_texture_cache.Ahead().NoteFreed(vaddr, size, m_texture_cache.Frame());
+ 	}
+@@ -399,6 +406,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
+ 			return;
+ 		}
+ 	}
++	m_buffer_cache.ForgetCpuReads(vaddr, size);
+ 	const auto unmap = [this, vaddr, size] {
+ 		if (m_command_scheduler.Active()) {
+ 			Profiler::ScopedGpuWaitReason wait_reason(Profiler::FrameWait::GpuWaitUnmap);
+diff --git a/src/graphics/host_gpu/renderer/renderContext.h b/src/graphics/host_gpu/renderer/renderContext.h
+index 94dfc591..1653d508 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.h
++++ b/src/graphics/host_gpu/renderer/renderContext.h
+@@ -158,6 +158,9 @@ public:
+ 	// The game no longer needs the contents of the range (BufferCache::DiscardMemory, KYTY_DISCARD).
+ 	// Any guest thread; nothing but a page-bit check when the GPU owns none of it.
+ 	void DiscardMemory(uint64_t vaddr, uint64_t size);
++	// The game reads what the GPU writes there without waiting for it (BufferCache::AnnounceCpuReads,
++	// KYTY_PUBLISHED_BLOCKS), until the range is discarded or unmapped. Any guest thread.
++	void AnnounceCpuReads(uint64_t vaddr, uint64_t size);
+ 	// The game loaded a texture (the words of its T#): built before its first draw when the command
+ 	// processor has time (KYTY_TEXTURE_AHEAD, textureAhead.h). Any guest thread.
+ 	void AnnounceTexture(const TextureAhead::Words& words);
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index ae51cd39..599b1e39 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -1874,15 +1874,20 @@ int KYTY_SYSV_ABI KernelMadvise(void* addr, size_t len, int advice) {
+ 	// FreeBSD's MADV_FREE: the contents are no longer needed. The kernel may drop whole pages; the
+ 	// renderer drops the GPU's bytes in exactly this range. MADV_WILLNEED of the 32 bytes of a texture
+ 	// descriptor: the texture will be sampled and its texels are in memory (KYTY_TEXTURE_AHEAD,
+-	// textureAhead.h). Every other advice is a hint without effect.
++	// textureAhead.h). MADV_NOSYNC: the program does not need the range synchronised; its reads take the
++	// last result the GPU finished instead of waiting for the newest (KYTY_PUBLISHED_BLOCKS). Every
++	// other advice is a hint without effect.
+ 	constexpr int    AdviceWillNeed      = 3;
+ 	constexpr int    AdviceFree          = 5;
++	constexpr int    AdviceNoSync        = 6;
+ 	constexpr size_t TextureDescriptorSize = 32;
+ 	if (g_gpu_resources == nullptr) {
+ 		return OK;
+ 	}
+ 	if (advice == AdviceFree && len != 0) {
+ 		g_gpu_resources->DiscardMemory(reinterpret_cast<uint64_t>(addr), len);
++	} else if (advice == AdviceNoSync && len != 0) {
++		g_gpu_resources->AnnounceCpuReads(reinterpret_cast<uint64_t>(addr), len);
+ 	} else if (advice == AdviceWillNeed && len == TextureDescriptorSize && addr != nullptr) {
+ 		std::array<uint32_t, 8> words;
+ 		std::memcpy(words.data(), addr, sizeof(words));
+diff --git a/tests/MemoryTrackerTests.cpp b/tests/MemoryTrackerTests.cpp
+index 6fd47552..3ec07afb 100644
+--- a/tests/MemoryTrackerTests.cpp
++++ b/tests/MemoryTrackerTests.cpp
+@@ -4,6 +4,7 @@
+ #include "graphics/host_gpu/faultCost.h"
+ #include "graphics/host_gpu/guestMirrorHook.h"
+ #include "graphics/host_gpu/memoryTracker.h"
++#include "graphics/host_gpu/publishedBlocks.h"
+ #include "graphics/host_gpu/rangeSet.h"
+ #include "graphics/host_gpu/writeTickMap.h"
+ 
+@@ -854,6 +855,145 @@ void TestEagerReadbackPages() {
+         "eager: freed memory forgot a page that is read");
+ }
+ 
++void TestPublishedBlocks() {
++  using Libs::Graphics::PublishedBlocks;
++  constexpr uint64_t page = TRACKER_PAGE_SIZE;
++  using Ranges = std::vector<PublishedBlocks::Range>;
++  Ranges closed, written, opened;
++  const auto protect = [&](uint64_t begin, uint64_t end) { closed.push_back({begin, end}); };
++  const auto write = [&](uint64_t begin, uint64_t size) { written.push_back({begin, begin + size}); };
++  const auto open = [&](uint64_t begin, uint64_t end) { opened.push_back({begin, end}); };
++  const auto is = [](const Ranges &have, const Ranges &want) {
++    return std::equal(have.begin(), have.end(), want.begin(), want.end(),
++                      [](const auto &a, const auto &b) { return a.begin == b.begin && a.end == b.end; });
++  };
++  const auto land = [&](PublishedBlocks::Block &block, uint64_t number, const Ranges &ranges,
++                        bool readable = true) {
++    written.clear();
++    opened.clear();
++    return PublishedBlocks::Land(block, number, ranges, readable, write, open);
++  };
++
++  PublishedBlocks blocks;
++  Check(!blocks.MayOverlap(0, UINT64_MAX) && !blocks.Announce(0x10010, page, protect) && blocks.Size() == 0,
++        "published: a range without a whole page became a block");
++  // Whole pages only.
++  Check(blocks.Announce(0x10800, 5 * page, protect) && blocks.Announce(0x40000, page, protect) &&
++            blocks.Size() == 2 && !blocks.Overlaps(0x10800, 0x800) && blocks.Overlaps(0x11000, 1) &&
++            blocks.Overlaps(0x14fff, 1) && !blocks.Overlaps(0x15000, page) && closed.empty(),
++        "published: a block does not cover exactly its whole pages");
++
++  // Written ranges add up until a copy takes them.
++  std::shared_ptr<PublishedBlocks::Block> block;
++  PublishedBlocks::Range dirty;
++  int asked = 0;
++  const auto take = [&](bool possible) {
++    asked = 0;
++    blocks.ForEachDirty([&](const PublishedBlocks::BlockPtr &entry, PublishedBlocks::Range range) {
++      asked++;
++      block = entry;
++      dirty = range;
++      return possible;
++    });
++  };
++  take(true);
++  Check(asked == 0, "published: a block nobody wrote was copied");
++  blocks.NoteWrite(0x10000, 0x1100);
++  blocks.NoteWrite(0x13000, 0x10);
++  blocks.NoteWrite(0x20000, page);
++  take(false);
++  Check(asked == 1 && dirty.begin == 0x11000 && dirty.end == 0x13010, "published: wrong written range");
++  take(true);
++  Check(asked == 1 && block->Begin() == 0x11000 && block->End() == 0x15000,
++        "published: a copy that was not possible was forgotten");
++  take(true);
++  Check(asked == 0, "published: a copied block was copied again");
++
++  // The first copy opens its pages, later ones only write.
++  const auto first = PublishedBlocks::Record(*block);
++  auto landed = land(*block, first, {{0x11000, 0x11100}, {0x12800, 0x13010}});
++  Check(is(written, {{0x11000, 0x11100}, {0x12800, 0x13010}}) && is(opened, {{0x11000, 0x14000}}) &&
++            landed.bytes == 0x910 && landed.opened == 3 && landed.skipped == 0,
++        "published: the first copy did not land and open its pages");
++  landed = land(*block, PublishedBlocks::Record(*block), {{0x11000, 0x15000}});
++  Check(is(written, {{0x11000, 0x15000}}) && is(opened, {{0x14000, 0x15000}}),
++        "published: a later copy opened an open page again");
++
++  // Newer bytes on a page: copies recorded before skip it, later ones do not.
++  const auto older = PublishedBlocks::Record(*block);
++  blocks.Supersede(0x12ff0, 0x20);
++  const auto newer = PublishedBlocks::Record(*block);
++  landed = land(*block, older, {{0x11000, 0x15000}});
++  Check(is(written, {{0x11000, 0x12000}, {0x14000, 0x15000}}) && landed.skipped == 2 * page,
++        "published: an old copy landed on newer bytes");
++  (void)land(*block, newer, {{0x11000, 0x15000}});
++  Check(is(written, {{0x11000, 0x15000}}), "published: a new copy was held back by an old write");
++
++  // Closed: pages open again only with a new copy, and not while the switch is off.
++  closed.clear();
++  blocks.CloseAll(protect);
++  Check(closed.size() == 2, "published: not every block was closed");
++  (void)land(*block, PublishedBlocks::Record(*block), {{0x11000, 0x12000}}, false);
++  Check(written.size() == 1 && opened.empty(), "published: a copy opened a page although it may not");
++  (void)land(*block, PublishedBlocks::Record(*block), {{0x11000, 0x12000}});
++  Check(is(opened, {{0x11000, 0x12000}}), "published: a closed page did not open again");
++
++  // Freed: the pages are closed and nothing lands any more. A new block starts from nothing.
++  closed.clear();
++  const auto late = PublishedBlocks::Record(*block);
++  Check(blocks.Forget(0x12000, 1, protect) == 1 && is(closed, {{0x11000, 0x15000}}) && blocks.Size() == 1,
++        "published: a freed block did not end");
++  landed = land(*block, late, {{0x11000, 0x15000}});
++  Check(written.empty() && opened.empty() && landed.bytes == 0, "published: a copy landed in freed memory");
++  closed.clear();
++  Check(blocks.Announce(0x40000, 2 * page, protect) && blocks.Size() == 1 && is(closed, {{0x40000, 0x41000}}),
++        "published: a new block did not replace the one it covers");
++  Check(blocks.Forget(0, UINT64_MAX, protect) == 1 && !blocks.MayOverlap(0, UINT64_MAX),
++        "published: an ended block still counts");
++}
++
++void TestReadablePages() {
++  TrackerHarness harness;
++  auto &tracker = harness.tracker;
++  auto &page_manager = harness.page_manager;
++  const auto page_size = page_manager.GetPageSize();
++  auto *memory = Allocate(page_manager, 3);
++  const auto address = reinterpret_cast<uint64_t>(memory);
++  auto *second = reinterpret_cast<void *>(address + page_size);
++  const auto gpu_write = [&] {
++    tracker.ForEachUploadRange(
++        address, page_size * 2, true, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
++  };
++
++  gpu_write();
++  Check(Protection(memory) == PAGE_NOACCESS && Protection(second) == PAGE_NOACCESS,
++        "readable: GPU-owned pages were not closed");
++  // Open for reads, still GPU-owned; writes still fault.
++  page_manager.SetReadablePages(address, page_size, true);
++  Check(Protection(memory) == PAGE_READONLY && Protection(second) == PAGE_NOACCESS &&
++            tracker.IsRegionGpuModified(address, page_size),
++        "readable: exactly the page asked for did not open for reads only");
++  // Released and written by the GPU again: read-write for the CPU, then open for reads at once.
++  tracker.UnmarkRegionAsGpuModified(address, page_size * 2);
++  tracker.MarkRegionAsCpuModified(address, page_size * 2);
++  Check(Protection(memory) == PAGE_READWRITE && Protection(second) == PAGE_READWRITE,
++        "readable: a page the CPU owns stayed protected");
++  gpu_write();
++  Check(Protection(memory) == PAGE_READONLY && Protection(second) == PAGE_NOACCESS,
++        "readable: a new GPU write closed the page");
++  // An image's read watch closes it all the same.
++  page_manager.WatchImageReads(address, page_size, true);
++  Check(Protection(memory) == PAGE_NOACCESS, "readable: an image's page stayed open");
++  page_manager.WatchImageReads(address, page_size, false);
++  Check(Protection(memory) == PAGE_READONLY, "readable: the page did not open after the image's watch");
++  page_manager.SetReadablePages(address, page_size, false);
++  Check(Protection(memory) == PAGE_NOACCESS, "readable: the page did not close");
++  tracker.UnmarkRegionAsGpuModified(address, page_size * 3);
++  tracker.MarkRegionAsCpuModified(address, page_size * 3);
++  tracker.UntrackMemory(address, page_size * 3);
++  Release(memory);
++}
++
+ void TestReadbackPendingUnmark() {
+   TrackerHarness harness;
+   auto &tracker = harness.tracker;
+@@ -3102,6 +3242,8 @@ int main(int argc, char **argv) {
+   TestWriteTickLogModel(512);
+   TestWriteTickLogModel(16384);
+   TestEagerReadbackPages();
++  TestPublishedBlocks();
++  TestReadablePages();
+   TestReadbackPendingUnmark();
+   TestRangeGpuOwned();
+   TestExactDirtyIntervalsSharingTrackerPage();

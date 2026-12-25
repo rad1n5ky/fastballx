@@ -543,6 +543,114 @@ expected    = "4885c9740f554889e5e8e219240085c078085dc3b80e000280c3e8e1e823008b0
 value       = "83fe03772156575089f0488b7cc7486a205e6a035ae8f6192400585f5e83fe030f84df7336fee9e27336fecccccc"
 description = "textures: stub, madvise(T#, 32, MADV_WILLNEED), then as before"
 
+# ---- A body's collision grid is announced as read without waiting ----
+#
+# Clothes and hair collide with a grid of distances around the body (half floats, up to 80x80x64 cells, one grid a
+# figure). Compute shaders build it every frame (0x16cd450) and up to 13 jobs of the cloth simulation read it
+# (0x185b250, from 0x16c99c0). On the PS5 a job takes what memory holds: the last grid the GPU finished. There is no
+# fence, and the game expects old grids: when the size changes it leaves the grid out for two frames and then restarts
+# the simulation (object +0xc3c, +0xc00). In the port the GPU has its own memory, so a read waited until the GPU had
+# finished the newest grid: in half of a match's slow seconds at least one job waited 7 ms of a frame
+# (profiles/run-20261225-020156).
+#
+# The game allocates the memory of a grid here, once a figure (825 KB, freed by 0x16cfbd0's counterpart 0x16cfde0
+# through the heap's free, which announces the end). So here it says that reads need no synchronisation, with the PS5's
+# own call for it, madvise(address, size, MADV_NOSYNC). The renderer then copies each finished grid to the game's memory
+# and lets the jobs read there (KYTY_PUBLISHED_BLOCKS).
+#
+# Site 1, the allocation: rdi = size, esi = 0x100 (alignment), edx = 0, ecx = 1.
+#   0x16cfca7  call 0x784ed0   ->   call 0x2430d50
+[[patch]]
+name        = "body_grid_advise_call"
+target      = "eboot.elf"
+va          = 0x16cfca7
+expected    = "e824520bff"
+value       = "e8a410d600"
+description = "body grids: the allocation goes through the madvise stub"
+
+# Site 2. The stub replaces another library wrapper that nothing calls or points to (0x2430d50, 86 bytes). It allocates
+# whole pages, so that no other block shares one with a grid (less than 8 KiB more a grid), at least 16 bytes more than
+# asked for (the tag below), and passes (block, size, 6 = MADV_NOSYNC) to madvise unless the heap had no memory. The
+# stack is 16-byte aligned at both calls.
+#   add rdi, 0x100f ; and rdi, -0x1000 ; mov esi, 0x1000 ; push rdi ; call 0x784ed0 ; pop rsi ; test rax, rax ; je out ;
+#   push rax ; mov rdi, rax ; mov edx, 6 ; call 0x2671e80 (import) ; pop rax ; out: ret ; int3 (to the wrapper's end)
+[[patch]]
+name        = "body_grid_advise_stub"
+target      = "eboot.elf"
+va          = 0x2430d50
+expected    = "554889e5534883ec18488b1da073bd004189c84889d14889f24889fe41b9f303000031ff488b03488945f0488d45e848890424e83810240085c075038b45e8488b0b483b4df075074883c4185b5dc3e86cd923000f0b"
+value       = "4881c70f1000004881e700f0ffffbe0010000057e8674135fe5e4885c0740f504889c7ba06000000e80311240058c3cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+description = "body grids: stub, whole pages and madvise(block, size, MADV_NOSYNC)"
+
+# ---- After a resize the cloth waits for the new grid, not for two frames ----
+#
+# When a grid's size changes (a camera cut), 0x16cd450 sets a countdown to 2 (object +0xc3c) and leaves the cloth
+# simulation out until it is 0; then the simulation starts again from the grid. That is how late the PS5's GPU can be. In
+# the port the first grid of the new size can be later: the simulation then read a grid of the old size with the new
+# one's layout, and sleeves jumped for a moment after a cut. So the GPU writes the size next to the grid, in the commands
+# that clear and build it, and the countdown stays at 1 until the CPU sees the size of the last build there. At most two
+# frames late nothing changes.
+# The tag: x | y << 8 | z << 16 (at most 80x80x64), at the first byte after the memory the game asked for (+0xc08 its
+# address, +0xc10 its size); the stub above allocates it.
+#
+# Site 1, in the function that prepares a grid's memory (0x1857910: rbx = grid = object + 0xc40, r12 = command buffer),
+# the call that fills the grid with its empty value when the size changed. The fill has its cache flush after it.
+#   0x1857a90  call 0x779b90 (command buffer, address, dwords, value)   ->   call 0x24303d0
+[[patch]]
+name        = "body_grid_tag_call"
+target      = "eboot.elf"
+va          = 0x1857a90
+expected    = "e8fb20f2fe"
+value       = "e83b89bd00"
+description = "body grids: the clear goes through the tag stub"
+
+# Site 2. The stub (two library wrappers that nothing calls or points to: 0x24303d0, 46 bytes, and 0x2430370, 35 bytes)
+# does the fill and, when 0x1857910 was called for these grids (it returns to 0x16cdaa7; others have no room for a tag),
+# a second one of one dword, the tag. The stack is 16-byte aligned at the calls; the second fill returns to the caller.
+#   push rax ; call 0x779b90 ; pop rax ; lea rax, [0x16cdaa7] ; cmp [rbp+8], rax ; jne out ; mov rsi, [rbx-0x38] ;
+#   add rsi, [rbx-0x30] ; mov edx, 1 ; mov rdi, r12 ; jmp 0x2430370 ; out: ret ; int3 (to the wrapper's end)
+[[patch]]
+name        = "body_grid_tag_stub"
+target      = "eboot.elf"
+va          = 0x24303d0
+expected    = "4885ff740f554889e5e8521a240085c078085dc3b80e000280c3e881e923008b088d810000028085c90f44c15dc3"
+value       = "50e8ba9734fe58488d05c9d629ff483945087515488b73c8480373d0ba010000004c89e7e977ffffffc3cccccccc"
+description = "body grids: stub, clear, then the address of the tag"
+
+#   mov ecx, [rbx+8] ; shl ecx, 8 ; or ecx, [rbx+4] ; shl ecx, 8 ; or ecx, [rbx] ; jmp 0x779b90 ; int3 (to the end)
+[[patch]]
+name        = "body_grid_tag_stub_2"
+target      = "eboot.elf"
+va          = 0x2430370
+expected    = "554889e5e8971a240085c078025dc3e8ece923008b088d810000028085c90f44c15dc3"
+value       = "8b4b08c1e1080b4b04c1e1080b0be90d9834fecccccccccccccccccccccccccccccccc"
+description = "body grids: stub, write the size behind the grid"
+
+# Site 3, the countdown in 0x16cd450 (r15 = object). The instructions after it lower eax by 1 and store it; at 0 they
+# ask for a restart of the simulation, which then runs in this same call.
+#   0x16cd9e7  mov eax, [r15+0xc3c]   ->   call 0x783a40 ; nop ; nop
+[[patch]]
+name        = "body_grid_countdown_call"
+target      = "eboot.elf"
+va          = 0x16cd9e7
+expected    = "418b873c0c0000"
+value       = "e854600bff9090"
+description = "body grids: the countdown after a resize through the stub"
+
+# Site 4. The stub (another wrapper that nothing calls or points to, 0x783a40, 92 bytes) returns the countdown, but 2
+# instead of 1 while the tag is not the size of the last build (object +0xc24, +0xc28, +0xc2c), so it stays at 1. rcx, rdx
+# and rsi hold nothing here. A read of the tag before the first grid arrived waits for it, as every read did before.
+#   lea rdx, [r15+0xc08] ; mov eax, [rdx+0x34] ; cmp eax, 1 ; jne out ; mov rcx, [rdx] ; test rcx, rcx ; je out ;
+#   add rcx, [rdx+8] ; mov esi, [rdx+0x24] ; shl esi, 8 ; or esi, [rdx+0x20] ; shl esi, 8 ; or esi, [rdx+0x1c] ;
+#   cmp [rcx], esi ; je out ; inc eax ; out: ret ; int3 (to the wrapper's end)
+[[patch]]
+name        = "body_grid_countdown_stub"
+target      = "eboot.elf"
+va          = 0x783a40
+expected    = "554889e54156534883ec104c8b35ae4688024889fb498b06488945e8e85fbbee014885db74164c8d45e0b9000001004889c64889da31ffe854c0ee0148891d150ff302498b06483b45e875094883c4105b415e5dc3e876acee010f0b"
+value       = "498d97080c00008b423483f8017521488b0a4885c9741948034a088b7224c1e6080b7220c1e6080b721c39317402ffc0c3cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+description = "body grids: stub, the countdown ends only when the resized grid has arrived"
+
 # ---- The average colour of the field's textures is measured until it is known ----
 #
 # The field (grass01, grass02, dirt, ...) is a list of 9-12 elements of 0x48 bytes (object +0x438..+0x440). For each the
