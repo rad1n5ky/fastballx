@@ -580,6 +580,15 @@ command-thread time a frame.
 
 ## Dropped
 
+### Textures finer than a 1080p picture needs
+Status: Dropped (2026-12-25)
+Found: 2026-12-25, while looking for work the game sizes for 4K (character detail was one: see "Fixed").
+Result: none of the game's 65-73 samplers has a mip bias, so textures already follow the size of the picture. A test build
+that moved every mipmapped sampler one step coarser, or capped anisotropy at 4 (only 4 samplers ask for 8), gained nothing:
+GPU 20.81 -> 20.72 / 21.25 ms (batter close-up), 10.65 -> 10.64 / 10.66 ms (after a hit), 3 alternating rounds
+(`work/scratch/wb/t-sampler`).
+Why dropped: there is nothing to win. The switch was removed again.
+
 ### Merge the 740 grass draws of the pitching view (game patch)
 Status: Dropped (2026-12-25)
 Found: 2026-12-25, demo match with a log of who sends each draw (`work/scratch/hybrid-run-callers1`): 71 % of all indexed draws in

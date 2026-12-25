@@ -54,7 +54,15 @@ def write_state(path, seq, pairs):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="ascii") as f:
         f.write(text)
-    os.replace(tmp, path)
+    # Windows refuses the replace while anyone has the file open: the game and game_value_ab.py read it all the time.
+    # Without another try the switching ended there and the rest of a match ran in one state (2026-12-25).
+    for _ in range(2000):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.001)
+    print(f"seq {seq}: {path} stayed in use, state not changed", flush=True)
 
 
 def balanced_schedule(states):

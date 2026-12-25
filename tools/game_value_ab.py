@@ -87,7 +87,10 @@ def main():
     args = parser.parse_args()
     if args.log:
         sys.stdout = open(args.log, "w", encoding="utf-8")
-    values = {k: float(v) for k, _, v in (x.partition("=") for x in args.value)}
+    # As the game holds them: 1.134 has no exact 32-bit form and would not be recognized when read back.
+    single = lambda x: struct.unpack("<f", struct.pack("<f", float(x)))[0]
+    values = {k: single(v) for k, _, v in (x.partition("=") for x in args.value)}
+    args.original = single(args.original)
     known = {args.original, *values.values()}
 
     game = None
