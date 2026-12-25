@@ -130,6 +130,7 @@ any switch:
 
 | Switch | What it does |
 |---|---|
+| `KYTY_PRESENT_WHEN_READY` (live, built-in default 1; `=0` off) | Kyty 0063 (`videoOut.cpp`): a finished picture is shown at once, but not sooner than 1/60 s after the one before. 0: it waits for the next step of a fixed 60 Hz clock, so a frame that takes 17 ms is shown for 33. Only without a frame cap and with `KYTY_GPU_PRESENT_MODE` unset (immediate) |
 | `KYTY_SHADER_STEP=1` | Kyty 0043, [shader-startup.md](shader-startup.md): the game waits at start behind "Compiling shaders" until the shaders and pipelines recorded by earlier runs are ready; all cores work on it. "Shader step". Goes on after `KYTY_SHADER_STEP_STALL_S` (60) without progress. When most of the driver cache belongs to older builds, leaves `<title>.refresh`, and the next start fills a new cache |
 | `KYTY_PIPELINE_JOURNAL_RETARGET=1` | A recorded pipeline whose shaders came out differently in this build is rebuilt with today's shaders and their layout (Kyty 0043). "Pipeline journal: replay" (built, with new code or layout, repeats) |
 | `KYTY_DISPATCH_GROUP_ASYNC=1` | Kyty 0043: a grouped shader variant nobody recorded yet is built in the background with its pipeline; its dispatches run one by one until then. 0: on the command thread (deterministic, for tests) |

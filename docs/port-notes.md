@@ -2,6 +2,47 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-24 – A frame of 17 ms was shown for 33: late pictures no longer wait for a 60 Hz clock (Kyty 0063)
+
+**Seen:** `profiles/run-20261224-182939`, 90-328 s (`work/scratch/gaphist.py`): the times between two pictures were 16.7 ms
+(12,913), 33.3 (603), 50 (23) and hardly anything else, although the frames themselves took 17-24 ms where it is heavy. The
+603 were finished 23 ms apart (median) and missed their turn by 3.7 ms.
+
+**Cause:** Kyty showed pictures only at the steps of a fixed 60 Hz clock of its own. It belongs to no display: the picture
+goes out without waiting for the monitor anyway. A picture that misses a step by 1 ms waited 15.7 more. The game does not
+know that clock (it imports no vblank function or event); it starts its next frame when a picture has been shown (waits on
+the flip event, 11.8 ms a frame), so it lost that time too.
+
+**Built:** `KYTY_PRESENT_WHEN_READY`: a finished picture is shown at once, but never sooner than 1/60 s after the one before,
+as a console does on a display with a variable refresh rate. The finished picture wakes the presenting thread (before, a
+frame cap polled every 0.5 ms). A game that asks for every 2nd refresh still gets it.
+
+**What it gives:** the last three matches' recorded times, shown by the new rule (`work/scratch/vrrsim.py`; a lower bound,
+the game would also have started its next frames earlier):
+
+| match | over 33 ms, clock | at once | change from frame to frame, clock | at once |
+|---|---:|---:|---:|---:|
+| 18:29 (0061) | 569 | 83 | 1.68 ms | 0.52 |
+| 17:51 (0060) | 138 | 45 | 1.19 ms | 0.63 |
+| 16:40 (0059) | 783 | 169 | 2.35 ms | 1.11 |
+
+**Checked** in the menu with 4 ms more command-thread work a frame (`KYTY_LIVE_TEST_CP_SPIN_US=4000`), alternating, 40 s each:
+
+| | clock | at once |
+|---|---:|---:|
+| fps | 57.5, 50.1, 51.9 | 58.0, 55.5, 51.4 |
+| pictures shown for over 33 ms | 93, 375, 299 | 0, 0, 0 |
+| 99th percentile, ms | 33.5, 33.7, 33.7 | 21.9, 23.2, 23.6 |
+| from the game's submission to the screen, ms | 31.0, 25.9, 24.7 | 21.9, 17.8, 16.5 |
+
+Without the extra work the menu runs at 60 fps either way. No cost elsewhere: replays with the window off the screen take
+17.38 and 17.42 ms (wide shot, six rounds), 18.24 and 18.23 ms (two batters, three rounds).
+
+**Note for reading old profiles:** a "33 ms gap" before this entry can be a 17 ms frame. A steady 20 ms scene now shows 20 ms
+per picture, so more pictures are over 18 ms and far fewer over 25. What is over 33 ms from here on is a real stall.
+
+**Open:** a match has to confirm it.
+
 ## 2026-12-24 – Textures were evicted with 1.3 GB of video memory free; known fills are searched (Kyty 0062)
 
 **Seen:** `profiles/run-20261224-182939`: single frames of 37-54 ms at cuts (220, 279, 291, 303 s; `work/scratch/late.py`) drew

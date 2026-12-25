@@ -26,7 +26,7 @@ F12 capture folder works too (20 s instead of the whole run). The report goes to
                      other programs, which ones (other-programs.csv)
 
 Hitch rule (the game's, perfCapture.cpp), on the game's frame time (pace.csv framesub_us, submission to
-submission; the presents are quantized by the 60 Hz vblank into 16.7/33.4 ms judder at a steady rate):
+submission; before Kyty 0063 the presents came in steps of a 60 Hz clock, 16.7/33.4 ms at a steady rate):
 frame >= max(1.4 x pace, pace + 8 ms), pace = mean of the previous 61 frame times, each clipped to 2.5 x
 their median; or frame >= --hitch-ms. A slow scene is not a hitch: the pace follows it within a second or
 two; section 7 is about those.
@@ -552,7 +552,7 @@ def whole_run(frames, hitches, stalls):
             f"{pct(game, 0.99):.1f}, max {max(game):.0f}; over 25 ms {sum(v > 25 for v in game)}, over 33 ms "
             f"{sum(v > 33.4 for v in game)}, over 50 ms {sum(v > 50 for v in game)}, over 100 ms {sum(v > 100 for v in game)}")
     say(f"   presented: median {statistics.median(shown):.1f} ms, p95 {pct(shown, 0.95):.1f}, p99 {pct(shown, 0.99):.1f} "
-        f"(steps of the 60 Hz vblank)")
+        f"(not under 16.7), over 25 ms {sum(v > 25 for v in shown)}, over 33 ms {sum(v > 33 for v in shown)}")
     say(f"   hitches: {len(hitches)} ({60 * len(hitches) / max(span, 1e-9):.1f} a minute), "
         f"{lost / 1000:.2f} s lost over the pace around them ({100 * lost / 1000 / max(span, 1e-9):.1f}% of the run)")
     if stalls:

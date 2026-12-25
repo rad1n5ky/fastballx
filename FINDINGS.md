@@ -536,6 +536,28 @@ command-thread time a frame.
 
 ## Dropped
 
+### Skip a draw's texture checks while no image changed anywhere
+Status: Dropped (2026-12-24)
+Found: 2026-12-24, 2,000-draw frames: each draw compares ~20 textures' change counters (~0.56 ms a frame in the match)
+Proposed fix: one global change count; a texture set used again while it stands still needs no check at all.
+Result: counted before building. Uses of a set since whose last use no image had changed: 0.1-0.4 %. Without a change of
+the kind that matters for finding the image (created, freed, written by the CPU): 4.5 % in the wide shot, 13-14 % in the
+close-ups, 1.7 % in the menu.
+Why dropped: something changes between nearly any two uses. A gain needs fewer or cheaper checks per texture, not a
+global answer.
+
+### Mark a texture as used once a frame instead of once a submission
+Status: Dropped (2026-12-24)
+Found: 2026-12-24, "touches" in the "ImageSets 10s" line: the clock behind "used last" moves ~47 times a frame
+Result: built as a switch. Marks 411,921 -> 382,118 and 224,670 -> 193,211 per 10 s; frames 17.44 -> 17.21 ms (wide shot)
+and 17.92 -> 18.00 ms (two batters), four alternating rounds; menu 55.6 against 55.4 fps.
+Why dropped: inside the spread. The submission tick moves as often and asks for most of the marks anyway. Code removed.
+
+### Other ways to keep our threads off the command thread's core
+Status: Dropped (2026-12-24)
+Result: `KYTY_CPU_RESERVE` off, `cp` and `cp+recorder` under equal load from other programs: 22.0-23.0 ms, no order. With
+the PC otherwise idle the command thread needs 12.6 ms with its own core and 14.3 without (one run each), so `cp` stays.
+
 ### Device-wide image flags and the driver's bounds checks
 Status: Dropped (2026-12-23)
 Found: 2026-12-23, `image.cpp` (`ImageCreateFlags`, `ImageUsageFlags`), `vulkanWindow.cpp`

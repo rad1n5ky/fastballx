@@ -1,0 +1,156 @@
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 93e266fb..f16a78e0 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -239,7 +239,10 @@ public:
+ 	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
+ 	void Complete(uint64_t request_id);
+ 	void WaitForSubmitSlot(VideoOutConfig& cfg);
+-	bool Flip(uint32_t micros);
++	// at_vblank: false between two vblanks (a port with a flip rate does not flip then).
++	bool Flip(uint32_t micros, bool at_vblank);
++	// Waits until a flip not seen ready by the last call finishes (true), or for the time given.
++	bool WaitReady(uint32_t micros);
+ 	void GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out);
+ 	void Wait(VideoOutConfig& cfg, int index);
+ 	bool IsPending(VideoOutConfig& cfg, int index);
+@@ -271,8 +274,10 @@ private:
+ 	std::list<Request>   m_requests;
+ 	std::list<Request>   m_cpu_requests;
+ 	std::list<Request>   m_cancelled_requests;
+-	bool                 m_processing      = false;
+-	uint64_t             m_next_request_id = 1;
++	bool                 m_processing       = false;
++	uint64_t             m_next_request_id  = 1;
++	uint64_t             m_completions      = 0; // requests that became Ready (WaitReady)
++	uint64_t             m_seen_completions = 0;
+ };
+ 
+ struct VideoOutDriver::Impl {
+@@ -881,6 +886,13 @@ void VideoOutDriver::Impl::VblankEnd() {
+ // <= 500 us) instead of only at a vblank. The timeline restarts when the switch turns on or the
+ // refresh rate changes. Independent of KYTY_PRESENT_PORT_UNLOCKED, which only changes FlipQueue::Flip.
+ static Live::Switch g_present_abs_vblank("KYTY_PRESENT_ABS_VBLANK", Live::ParseDefaultOff);
++// KYTY_PRESENT_WHEN_READY (FastballX; live switch, default on; only in PresentMode::Immediate and without
++// a frame-rate limit): a flip that is ready is shown at once, but never sooner than one refresh after the
++// flip before it, as on a console with a variable refresh rate. =0: flips wait for the virtual vblank, so
++// one that misses it by a millisecond is shown a whole refresh later (a 20 ms frame lasts 33 ms), and a
++// guest that starts its next frame at the flip event loses that time too. The vblank events and counts
++// keep their fixed clock. A port with a flip rate (every 2nd vblank and so on) still flips at vblanks.
++static Live::Switch g_present_when_ready("KYTY_PRESENT_WHEN_READY", Live::ParseDefaultOn);
+ // ASTROHYBRID_FPS_PACING (default on; =0 off): with a frame-rate limit, presents keep a fixed cadence
+ // (each due time is the previous due time plus the interval) instead of restarting the interval at
+ // every present, which let timer overshoots accumulate (30 FPS limit measured 29.76 FPS, uneven gaps).
+@@ -1073,19 +1085,20 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 	uint64_t abs_index   = 0;
+ 	uint32_t abs_refresh = 0;
+ 	uint32_t previous_limit = FRAME_LIMIT_DISABLED;
++	bool     previous_when_ready = false;
+ 	uint64_t next_flip = 0;
+ 
+ 	GameStep game_step;
+-	const auto flip = [&](uint32_t limit) {
++	const auto flip = [&](uint32_t limit, bool at_vblank) {
+ 		if (limit == 0) {
+-			const bool flipped = m_flip_queue.Flip(0);
++			const bool flipped = m_flip_queue.Flip(0, at_vblank);
+ 			if (flipped) {
+ 				UpdateGameStep(game_step, Common::Timer::QueryPerformanceCounter(), frequency, 0);
+ 			}
+ 			return flipped;
+ 		}
+ 		const auto now = Common::Timer::QueryPerformanceCounter();
+-		if (now < next_flip || !m_flip_queue.Flip(0)) {
++		if (now < next_flip || !m_flip_queue.Flip(0, at_vblank)) {
+ 			return false;
+ 		}
+ 		// Carry small timer overshoots forward without accumulating them. After a late frame,
+@@ -1115,11 +1128,19 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 			}
+ 		}
+ 		const bool limit_enabled = choice != FRAME_LIMIT_DISABLED;
++		// KYTY_PRESENT_WHEN_READY: no limit chosen, so the output's own refresh is the shortest interval.
++		const bool when_ready = !limit_enabled && g_present_when_ready.On() &&
++		                        Config::GetPresentMode() == Config::PresentMode::Immediate;
++		if (when_ready != previous_when_ready) {
++			previous_when_ready = when_ready;
++			next_flip           = 0;
++		}
+ 		const auto limit = limit_enabled ? (choice == FRAME_LIMIT_CUSTOM
+ 		                                        ? g_custom_frame_limit.load(std::memory_order_relaxed)
+ 		                                        : FRAME_LIMITS[choice])
++		                   : when_ready  ? std::max(Config::GetVblankFrequency(), 1u)
+ 		                                 : 0u;
+-		const bool absolute = g_present_abs_vblank.On() ||
++		const bool absolute = g_present_abs_vblank.On() || when_ready ||
+ 		                      (limit_enabled && Config::GetPresentMode() == Config::PresentMode::Immediate);
+ 		bool       behind      = false; // a vblank deadline was missed: may present a blank frame
+ 		uint64_t   frame_begin = 0;
+@@ -1152,7 +1173,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 				// Present each ready flip as it arrives; the guest's vblank events keep their clock.
+ 				while (!token.stop_requested() &&
+ 				       Common::Timer::QueryPerformanceCounter() < deadline) {
+-					if (flip(limit)) {
++					if (flip(limit, false)) {
+ 						continue;
+ 					}
+ 					const auto current = Common::Timer::QueryPerformanceCounter();
+@@ -1165,6 +1186,13 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 					}
+ 					const auto remaining_us =
+ 					    ((deadline - current) * 1000000u + frequency - 1) / frequency;
++					// The finished flip wakes the wait. Its timeout is in whole milliseconds and may
++					// overshoot, so the last part before the vblank polls.
++					if (remaining_us > 3000 &&
++					    m_flip_queue.WaitReady(static_cast<uint32_t>(
++					        std::min<uint64_t>(remaining_us - 2000, 1000000)))) {
++						continue;
++					}
+ 					Common::Thread::SleepMicro(
+ 					    static_cast<uint32_t>(std::clamp<uint64_t>(remaining_us, 1, 500)));
+ 				}
+@@ -1212,7 +1240,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 		}
+ 
+ 		VblankBegin();
+-		bool presented = flip(limit);
++		bool presented = flip(limit, true);
+ 		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
+ 			if (m_presenter.PresentLastFrame()) {
+ 				presented = true;
+@@ -1507,6 +1535,7 @@ void FlipQueue::Complete(uint64_t request_id) {
+ 			EXIT("completed GPU flip has no prepared recording, id=%" PRIu64 "\n", request_id);
+ 		}
+ 		request->state = RequestState::Ready;
++		m_completions++;
+ 		PaceLog::NoteReady(request_id);
+ 		m_submit_cond_var.Signal();
+ 		m_mutex.Unlock();
+@@ -1564,7 +1593,17 @@ bool FlipQueue::IsPending(VideoOutConfig& cfg, int index) {
+ // KYTY_PRESENT_UNLOCKED, which releases the renderer's lock while presenting.)
+ static Live::Switch g_present_unlocked("KYTY_PRESENT_PORT_UNLOCKED", Live::ParseDefaultOff);
+ 
+-bool FlipQueue::Flip(uint32_t micros) {
++bool FlipQueue::WaitReady(uint32_t micros) {
++	Common::LockGuard lock(m_mutex);
++	if (m_completions == m_seen_completions) {
++		m_submit_cond_var.WaitFor(&m_mutex, micros);
++	}
++	const bool completed = m_completions != m_seen_completions;
++	m_seen_completions   = m_completions;
++	return completed;
++}
++
++bool FlipQueue::Flip(uint32_t micros, bool at_vblank) {
+ 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
+ 
+ 	const uint64_t pace_tick = PaceLog::Enabled() ? PaceLog::NowNs() : 0;
+@@ -1626,7 +1665,7 @@ bool FlipQueue::Flip(uint32_t micros) {
+ 	for (size_t i = 0; i < count; i++) {
+ 		auto& r = requests[i];
+ 		if (r.id == group) {
+-			due &= IsFlipDueLocked(*r.cfg, r.generation);
++			due &= IsFlipDueLocked(*r.cfg, r.generation) && (at_vblank || r.cfg->flip_rate <= 0);
+ 			pace_vblank = r.cfg->vblank_status.count;
+ 		}
+ 		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&

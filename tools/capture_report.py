@@ -567,20 +567,22 @@ def verdict(folder, frames):
     """Which stage needs more than the display's frame. A stage over the budget makes frames
     alternate between one and two vblanks (a regular cadence of slow frames) without any spike."""
     kept = [f for f in frames if not f["excluded"]]
-    periods = [f["interval"] / f["vblanks"] for f in kept if f["vblanks"] > 0]
-    if not periods:
+    # Over all frames, not frame by frame: a picture shown when it is ready (KYTY_PRESENT_WHEN_READY) falls
+    # between two steps of the vblank clock, so one frame's count says little about its length.
+    vblanks = sum(f["vblanks"] for f in kept)
+    if vblanks <= 0:
         say("")
         say("10. verdict unavailable (no measured vblank period)")
         return
-    budget = statistics.median(periods)
+    budget = sum(f["interval"] for f in kept) / vblanks
     stages = []
     cp_rows = read_csv(folder / "cp-frames.csv")
     if cp_rows:
         busy = [(num(r, "wall_us") - num(r, "idle") - num(r, "blocked")) / 1000.0 for r in cp_rows]
         stages.append((statistics.median(busy), pct(busy, 0.9), "the command processor (busy time per CP frame)"))
-    gpu = [f["gpu_busy"] for f in kept if f["gpu_busy"] > 0 and f["vblanks"] == 1]
+    gpu = [f["gpu_busy"] for f in kept if f["gpu_busy"] > 0 and f["interval"] < 1.5 * budget]
     if gpu:
-        stages.append((statistics.median(gpu), pct(gpu, 0.9), "the GPU (busy time per one-vblank frame)"))
+        stages.append((statistics.median(gpu), pct(gpu, 0.9), "the GPU (busy time per frame under 1.5 vblanks)"))
     game = [f["game"] for f in kept if f["game"] is not None]
     say("")
     say("10. verdict")
