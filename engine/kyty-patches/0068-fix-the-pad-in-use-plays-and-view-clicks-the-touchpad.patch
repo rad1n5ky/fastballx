@@ -1,0 +1,316 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c8ba3ae..17178a7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1466,7 +1466,9 @@ if(BUILD_TESTING)
+ 	add_test(NAME unresolved_import_log COMMAND $<TARGET_FILE:unresolved_import_log_tests>)
+ 	add_test(NAME pad_haptics COMMAND $<TARGET_FILE:pad_haptics_tests>)
+ 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
++	add_test(NAME controller_pad_in_use COMMAND $<TARGET_FILE:controller_settings_tests> pad-in-use)
+ 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
++	add_test(NAME host_input_view_touchpad COMMAND $<TARGET_FILE:host_input_tests> view-touchpad)
+ 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
+ 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
+ 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
+diff --git a/src/graphics/presentation/window/hostInput.cpp b/src/graphics/presentation/window/hostInput.cpp
+index 80d64eea..7708b6c1 100644
+--- a/src/graphics/presentation/window/hostInput.cpp
++++ b/src/graphics/presentation/window/hostInput.cpp
+@@ -653,6 +653,20 @@ bool PadTiltIsToggle() {
+ 	return toggle;
+ }
+ 
++// KYTY_PAD_VIEW_TOUCHPAD=1 (default off): on a pad without a touchpad (Xbox above all), View/Back is
++// the touchpad's click instead of the default tilt. A keymap entry for the button wins.
++bool ViewClicksTouchPad(int id) {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_PAD_VIEW_TOUCHPAD");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	if (!enabled) {
++		return false;
++	}
++	auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
++	return pad != nullptr && SDL_GetNumGamepadTouchpads(pad) == 0;
++}
++
+ void ApplyPadControl(int id, std::size_t control, std::size_t source, bool down) {
+ 	if (control == INVALID_CONTROL) {
+ 		return;
+@@ -744,8 +758,12 @@ int PollGamepadTouchPad(uint64_t now_ms) {
+ 
+ void HostInputPadButton(int id, int button, bool down) {
+ 	const auto  source = InputMap::SourceFromButton(button);
+-	const auto& map    = GetInputMap();
+-	ApplyPadControl(id, map.PadControl(source), source, down);
++	auto        control = GetInputMap().PadControl(source);
++	if (button == SDL_GAMEPAD_BUTTON_BACK && control != INVALID_CONTROL && CONTROL_INFO[control].gyro &&
++	    ViewClicksTouchPad(id)) {
++		control = ControlFromName("TouchPad");
++	}
++	ApplyPadControl(id, control, source, down);
+ }
+ 
+ void HostInputPadTrigger(int id, bool left, int value) {
+diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
+index f35b729a..1d630194 100644
+--- a/src/libs/controller.cpp
++++ b/src/libs/controller.cpp
+@@ -1327,9 +1327,10 @@ static void RefreshPlayers() {
+ }
+ 
+ // ASTROHYBRID_PAD_PREFER (default unset: the first pad connected stays player 1, the only player
+-// the relay sends to the game): which pad plays. "auto": the pad last connected or pressed takes
+-// player 1; "ps", "xbox", "switch" or "generic": a pad of that family takes player 1 whenever one is
+-// connected, any other pad only while none is. Pads connected are logged to stderr, and a pad that
++// the relay sends to the game): which pad plays. "auto": the pad last connected or used (a button, or
++// a stick or trigger moved a good way) takes player 1; "ps", "xbox", "switch" or "generic": a pad of
++// that family takes player 1 whenever one is connected, any other pad only while none is. Pads
++// connected are logged to stderr, and a pad that
+ // is not a DualSense gives a short buzz when it takes player 1.
+ enum class PadFamily { PlayStation, Xbox, Switch, Generic };
+ 
+@@ -1455,6 +1456,13 @@ void PadPressed(int id) {
+ 	FollowPad(id, false);
+ }
+ 
++// Far enough from rest to be a hand on the pad: a worn stick rests up to a quarter of its way off centre.
++static bool IsDeliberate(Axis axis, int value) {
++	constexpr int half = 64;
++	return axis == Axis::TriggerLeft || axis == Axis::TriggerRight ? value >= half
++	                                                               : std::abs(value - 128) >= half;
++}
++
+ void Connect(int id) {
+ 	// KYTY_HOST_INPUT_ONLY=1: real pads are ignored; the host keyboard/mouse input drives player 1.
+ 	if (HostInputOnly() && id != HOST_INPUT_CONTROLLER_ID) {
+@@ -1499,6 +1507,9 @@ void SetButton(int id, uint32_t button, bool down) {
+ 
+ void SetAxis(int id, Axis axis, int value) {
+ 	Common::LockGuard lock(g_router_mutex);
++	if (IsDeliberate(axis, value)) {
++		FollowPad(id, false);
++	}
+ 	if (auto* player = PlayerForDevice(id)) {
+ 		player->Axis(id, axis, value);
+ 	}
+diff --git a/tests/ControllerSettingsTests.cpp b/tests/ControllerSettingsTests.cpp
+index 773551c8..9fada8bb 100644
+--- a/tests/ControllerSettingsTests.cpp
++++ b/tests/ControllerSettingsTests.cpp
+@@ -15,6 +15,15 @@ void Check(bool condition, const char* text) {
+ 	}
+ }
+ 
++// Through the C runtime, whose getenv the controller reads.
++void SetEnvironment(const char* name, const char* value) {
++#ifdef _WIN32
++	(void)_putenv_s(name, value);
++#else
++	(void)setenv(name, value, 1);
++#endif
++}
++
+ struct Rumble {
+ 	Uint16 large, small;
+ 	Uint32 duration;
+@@ -52,6 +61,9 @@ bool SendGamepadEffect(SDL_Gamepad*, const void* data, int size) {
+ 	effects.push_back(effect);
+ 	return true;
+ }
++bool GetBooleanProperty(SDL_PropertiesID, const char*, bool) {
++	return true; // every fake pad has an RGB light bar
++}
+ bool SetGamepadLED(SDL_Gamepad* pad, Uint8 r, Uint8 g, Uint8 b) {
+ 	pad_colors[reinterpret_cast<uintptr_t>(pad)] = {r, g, b};
+ 	return true;
+@@ -78,7 +90,9 @@ void Delay(Uint32) {}
+ #define SDL_SetGamepadSensorEnabled Fake::SetGamepadSensorEnabled
+ #define SDL_CloseGamepad            Fake::CloseGamepad
+ #define SDL_Delay                   Fake::Delay
++#define SDL_GetBooleanProperty      Fake::GetBooleanProperty
+ #include "libs/controller.cpp"
++#undef SDL_GetBooleanProperty
+ #undef SDL_GetTicks
+ #undef SDL_GetGamepadFromID
+ #undef SDL_GetGamepadType
+@@ -619,9 +633,55 @@ void TestTriggerEffectState() {
+ 	GetTriggerEffectState(state);
+ 	Check(state[0] == 7, "muting trigger effects changed the reported state");
+ }
++
++// ASTROHYBRID_PAD_PREFER=auto, in a process of its own (the switch is read once). An idle pad with a
++// worn stick is connected first, as a virtual pad of a remote desktop is; the pad in use still plays.
++void TestPadInUsePlays() {
++	Controller controller; // connects pad 1
++	const auto player_one = [] {
++		PadData data {};
++		Check(PadReadState(1, &data) == OK, "player one's pad read failed");
++		return data;
++	};
++	Connect(2);
++	Check(GetActiveControllerId() == 2, "the pad connected last does not play");
++	SetAxis(1, Axis::LeftX, 114);
++	SetAxis(1, Axis::LeftY, 128 + 40);
++	Check(GetActiveControllerId() == 2, "a stick resting off centre took player one");
++	PadPressed(1);
++	SetButton(1, PAD_BUTTON_CIRCLE, true);
++	Check(GetActiveControllerId() == 1 && player_one().buttons == PAD_BUTTON_CIRCLE,
++	      "the first press on the other pad did not reach the game");
++	SetButton(1, PAD_BUTTON_CIRCLE, false);
++	SetAxis(2, Axis::LeftX, 255);
++	Check(GetActiveControllerId() == 2 && player_one().left_stick_x == 255,
++	      "moving the other pad's stick did not take player one");
++	SetAxis(1, Axis::TriggerRight, 200);
++	Check(GetActiveControllerId() == 1 && player_one().analog_buttons_r2 == 200 &&
++	          player_one().left_stick_x == 128,
++	      "the other pad's trigger did not take player one, or kept the old pad's stick");
++	pad_rumble = {};
++	SetRumble(100, 50);
++	Check(pad_rumble[1].large == 100 * 257 && pad_rumble[1].small == 50 * 257 && pad_rumble[2].large == 0,
++	      "rumble did not follow the pad that plays");
++	SetButton(HOST_INPUT_CONTROLLER_ID, PAD_BUTTON_CROSS, true);
++	Check(GetActiveControllerId() == 1 && player_one().buttons == (PAD_BUTTON_CROSS | PAD_BUTTON_R2),
++	      "the keyboard no longer plays beside the pad");
++	SetButton(HOST_INPUT_CONTROLLER_ID, PAD_BUTTON_CROSS, false);
++	Disconnect(1);
++	PadPressed(2);
++	Check(GetActiveControllerId() == 2, "after the pad in use was unplugged, the other one does not play");
++}
+ } // namespace
+ 
+-int main() {
++int main(int argc, char** argv) {
++	if (argc > 1 && std::strcmp(argv[1], "pad-in-use") == 0) {
++		SetEnvironment("ASTROHYBRID_PAD_PREFER", "auto");
++		Config::Initialize();
++		TestPadInUsePlays();
++		Config::Shutdown();
++		return 0;
++	}
+ 	Config::Initialize();
+ 	TestPlayerUserIds();
+ 	TestPadPortOwnership();
+diff --git a/tests/HostInputTests.cpp b/tests/HostInputTests.cpp
+index 44b3c7b2..aa16a142 100644
+--- a/tests/HostInputTests.cpp
++++ b/tests/HostInputTests.cpp
+@@ -12,13 +12,29 @@ void Check(bool condition, const char* message) {
+ 	}
+ }
+ 
++// Through the C runtime, whose getenv the input code reads.
++void SetEnvironment(const char* name, const char* value) {
++#ifdef _WIN32
++	(void)_putenv_s(name, value);
++#else
++	(void)setenv(name, value, 1);
++#endif
++}
++
+ std::array<Sint16, 2> physical_stick {};
+ std::array<int, 2>    guest_stick {128, 128};
+ uint32_t             guest_buttons = 0;
+ bool                 guest_touch   = false;
++bool                 guest_click   = false;
++float                guest_click_x = 0.0f;
++bool                 guest_tilt    = false;
+ } // namespace
+ 
+ namespace Fake {
++int GetNumGamepadTouchpads(SDL_Gamepad* pad) {
++	// Pad 2 has a touchpad, pad 1 does not.
++	return reinterpret_cast<uintptr_t>(pad) == 2 ? 1 : 0;
++}
+ SDL_Gamepad* GetGamepadFromID(SDL_JoystickID id) {
+ 	return id == 1 || id == 2 ? reinterpret_cast<SDL_Gamepad*>(static_cast<uintptr_t>(id))
+ 	                          : nullptr;
+@@ -47,7 +63,9 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
+ #define SDL_HideCursor       Fake::HideCursor
+ #define SDL_ShowCursor       Fake::ShowCursor
+ #define SDL_GetMouseState    Fake::GetMouseState
++#define SDL_GetNumGamepadTouchpads Fake::GetNumGamepadTouchpads
+ #include "graphics/presentation/window/hostInput.cpp"
++#undef SDL_GetNumGamepadTouchpads
+ #undef SDL_GetGamepadFromID
+ #undef SDL_GetGamepadAxis
+ #undef SDL_GetTicks
+@@ -66,13 +84,20 @@ void SetAxis(int id, Axis axis, int value) {
+ 		guest_stick[axis == Axis::LeftY ? 1 : 0] = value;
+ 	}
+ }
+-void SetTouchPad(int id, int finger, bool down, float, float) {
++void SetTouchPad(int id, int finger, bool down, float x, float) {
+ 	if (id == 1 && finger == 1) {
+ 		guest_touch = down;
+ 	}
++	if (id == 1 && finger == 0) {
++		guest_click   = down;
++		guest_click_x = x;
++	}
+ }
+ void SetRightStick(int, int, int) {}
+ void ToggleGyroEmulation(int) {}
++void SetGyroEmulation(int, bool enabled) {
++	guest_tilt = enabled;
++}
+ void CycleSetting(Setting) {}
+ } // namespace Libs::Controller
+ 
+@@ -156,6 +181,38 @@ void TestTriggerLifecycleReset() {
+ 	Check(guest_buttons == PAD_BUTTON_CROSS, "shutdown retained a previous trigger press");
+ }
+ 
++// In a process of its own: the input map and the switch are read once.
++void TestViewClicksTouchPad() {
++	Inputs inputs;
++	HostInputPadButton(1, SDL_GAMEPAD_BUTTON_BACK, true);
++	Check(guest_buttons == PAD_BUTTON_TOUCH_PAD && guest_click && guest_click_x == 0.25f && !guest_tilt,
++	      "View on a pad without a touchpad did not click the touchpad as Backspace does");
++	HostInputPadButton(1, SDL_GAMEPAD_BUTTON_BACK, false);
++	Check(guest_buttons == 0 && !guest_click, "releasing View left the touchpad pressed");
++	HostInputPadButton(2, SDL_GAMEPAD_BUTTON_BACK, true);
++	Check(guest_tilt, "a pad with a touchpad lost its default for Back");
++	HostInputPadButton(2, SDL_GAMEPAD_BUTTON_BACK, false);
++	const std::array<std::pair<int, uint32_t>, 11> buttons = {{
++	    {SDL_GAMEPAD_BUTTON_SOUTH, PAD_BUTTON_CROSS},
++	    {SDL_GAMEPAD_BUTTON_EAST, PAD_BUTTON_CIRCLE},
++	    {SDL_GAMEPAD_BUTTON_WEST, PAD_BUTTON_SQUARE},
++	    {SDL_GAMEPAD_BUTTON_NORTH, PAD_BUTTON_TRIANGLE},
++	    {SDL_GAMEPAD_BUTTON_START, PAD_BUTTON_OPTIONS},
++	    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, PAD_BUTTON_L1},
++	    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PAD_BUTTON_R1},
++	    {SDL_GAMEPAD_BUTTON_LEFT_STICK, PAD_BUTTON_L3},
++	    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, PAD_BUTTON_R3},
++	    {SDL_GAMEPAD_BUTTON_DPAD_UP, PAD_BUTTON_UP},
++	    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, PAD_BUTTON_LEFT},
++	}};
++	for (const auto& [button, expected]: buttons) {
++		HostInputPadButton(1, button, true);
++		Check(guest_buttons == expected, "a pad button reached the game as another one");
++		HostInputPadButton(1, button, false);
++		Check(guest_buttons == 0, "a pad button stayed pressed");
++	}
++}
++
+ void TestDisabledMappingTabs() {
+ 	Config::ConfigOptions options;
+ 	const auto south = InputMap::SourceFromButton(SDL_GAMEPAD_BUTTON_SOUTH);
+@@ -190,9 +247,16 @@ void TestDisabledMappingTabs() {
+ }
+ } // namespace
+ 
+-int main() {
++int main(int argc, char** argv) {
+ 	Config::Initialize();
+ 	Config::ConfigOptions options;
++	if (argc > 1 && std::strcmp(argv[1], "view-touchpad") == 0) {
++		SetEnvironment("KYTY_PAD_VIEW_TOUCHPAD", "1");
++		Config::Load(options);
++		TestViewClicksTouchPad();
++		Config::Shutdown();
++		return 0;
++	}
+ 	options.keymap = {"Pad:Cross=LeftTrigger", "Pad:Circle=RightTrigger"};
+ 	Config::Load(options);
+ 	TestTouchPadStickHandoff();

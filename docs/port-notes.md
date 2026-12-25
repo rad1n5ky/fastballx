@@ -2,6 +2,21 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Xbox controllers work: the pad in use plays (Kyty 0068, AnyPS5 0008)
+
+**The cause.** The player's XInput pad did nothing at all. Windows had two: an idle virtual one (slot 0, one packet ever, sticks
+resting off centre) and the player's (slot 1), both on the virtual gamepad bus. Kyty made the first pad it saw player 1 for good, and
+only player 1 reaches the game. The mapping itself was always there (A = Cross, B = Circle, X = Square, Y = Triangle).
+
+**The change.** `ASTROHYBRID_PAD_PREFER=auto`: the pad last connected or used plays, now also on a stick or trigger moved half its
+way. View clicks the touchpad on pads without one (`KYTY_PAD_VIEW_TOUCHPAD=1`). The host module passes the game's rumble on (it never
+did, for any pad). The light bar and trigger effects are still not passed on. The game shows PlayStation button symbols.
+
+**Checked.** `controller_settings_tests [pad-in-use]`, `host_input_tests [view-touchpad]`. In the game (`work/scratch/xpad/run-auto`)
+with three pads, the player's and a virtual one of `tools/xpad_test.py` in use at the same time: what the game read
+(`APS5_PAD_RECORD`) holds all 16 buttons, both sticks and both triggers, and the menu's rumble reached the virtual pad. Not checked:
+a match, a pad over Bluetooth.
+
 ## 2026-12-25 – Characters have the detail of a 1080p picture, not of a 4K one (game patch `character_detail_1080p`)
 
 **The cause.** The game picks a character's detail level from its size on screen: level = -4 x log2(share of the picture) + offset

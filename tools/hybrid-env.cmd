@@ -25,6 +25,12 @@ rem the same as before (hybrid-run703; a 2 GB RenderDoc replay left open on the 
 rem Hair physics samples a 512x512 scalp map on the CPU to anchor the guides. Limit this readback to
 rem VK_FORMAT_R16G16B16A16_UINT (95, Kyty patch 0026) to skip unrelated render targets of this size.
 if not defined KYTY_READBACK_SIZES set "KYTY_READBACK_SIZES=256x512,512x512@95"
+rem Controllers (Kyty patch 0068). The game gets one pad, and Kyty gave it the first one Windows lists for good:
+rem an idle virtual pad (remote desktop, Steam) kept a real Xbox pad from doing anything. "auto": the pad last
+rem connected or used plays (also ps, xbox, switch, generic; 0 would be auto too, unset is the old behaviour).
+if not defined ASTROHYBRID_PAD_PREFER set "ASTROHYBRID_PAD_PREFER=auto"
+rem On a pad without a touchpad (Xbox), View clicks the touchpad.
+if not defined KYTY_PAD_VIEW_TOUCHPAD set "KYTY_PAD_VIEW_TOUCHPAD=1"
 rem Ctrl+F2 cycles a frame-rate cap (30, 35, ... 120 FPS, no limit) even when ASTROHYBRID_FPS_LIMIT
 rem is unset. A cap holds the game's flips to an even cadence; MLB steps its simulation by measured
 rem frame time (Fastball docs/frame-rate.md), so 30 FPS keeps normal game speed. Set

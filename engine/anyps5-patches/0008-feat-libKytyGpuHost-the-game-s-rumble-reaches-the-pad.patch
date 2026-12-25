@@ -1,0 +1,81 @@
+diff --git a/core/libs/prx/libKytyGpuHost/Export.cpp b/core/libs/prx/libKytyGpuHost/Export.cpp
+index cf49d69..71449b8 100644
+--- a/core/libs/prx/libKytyGpuHost/Export.cpp
++++ b/core/libs/prx/libKytyGpuHost/Export.cpp
+@@ -1,8 +1,9 @@
+ // Host side of APS5_GPU_ENGINE=kyty: the callbacks kyty_gpu.dll (Kyty's GPU stack, which replaces
+ // libSceAgc, libSceAgcDriver and libSceVideoOut) binds to reach AnyPS5. Layout and meaning follow
+-// KytyGpuHostCallbacks in Kyty's src/hybrid/kytyGpuApi.h, ABI 1.3: GPU event registration on the game's
++// KytyGpuHostCallbacks in Kyty's src/hybrid/kytyGpuApi.h, ABI 1.4: GPU event registration on the game's
+ // event queues and their delivery, guest range donation from the guest arena, the pad state Kyty's window
+-// reads, and the process exit when that window closes. It also stands in for the three functions AnyPS5's
++// reads, the rumble the game asks of that pad (its light bar and trigger effects are not passed on), and the
++// process exit when that window closes. It also stands in for the three functions AnyPS5's
+ // libSceSystemService imports from the replaced libSceAgcDriver (HDR status, the reported tone-map peak, and
+ // SDL_ShowMessageBox); the run layout forwards those exports here.
+ // After AstroHybrid's libAstroHybridHost (pcportastrobot, AnyPS5 patches 0021-0023).
+@@ -22,7 +23,7 @@
+ 
+ namespace {
+ 
+-constexpr std::uint32_t KytyGpuAbiVersion = (1u << 16u) | 3u;
++constexpr std::uint32_t KytyGpuAbiVersion = (1u << 16u) | 4u;
+ constexpr std::uint32_t EventEopInterrupt = 1;
+ constexpr std::uint32_t EventFlip = 2;
+ constexpr std::int16_t FilterGraphicsCore = -14;
+@@ -51,6 +52,21 @@ struct PadState {
+ 
+ static_assert(sizeof(PadState) == 28);
+ 
++struct PadOutput {
++    std::uint32_t sequence;
++    std::uint8_t vibrationLarge;
++    std::uint8_t vibrationSmall;
++    std::uint8_t audioVibrationLarge;
++    std::uint8_t audioVibrationSmall;
++    std::uint8_t lightBarValid;
++    std::uint8_t lightBar[3];
++    std::uint8_t triggerSet[2];
++    std::uint8_t reserved[2];
++    std::uint8_t triggerCommand[2][56];
++};
++
++static_assert(sizeof(PadOutput) == 128);
++
+ struct HostCallbacks {
+     std::uint32_t structSize;
+     std::uint32_t abiVersion;
+@@ -64,9 +80,10 @@ struct HostCallbacks {
+     int (*donateGuestRange)(void* user, std::uint64_t size, std::uint64_t* base);
+     void (*publishPad)(void* user, int port, const PadState* state);
+     void (*requestExit)(void* user, int code);
++    int (*fetchPadOutput)(void* user, int port, std::uint32_t* seen, PadOutput* out);
+ };
+ 
+-static_assert(sizeof(HostCallbacks) == 88);
++static_assert(sizeof(HostCallbacks) == 96);
+ 
+ struct Registration {
+     KernelEqueue eq;
+@@ -184,7 +201,20 @@ void RequestExit(void*, int code) {
+     LibcRequestExit_nid_postfix(code);
+ }
+ 
+-const HostCallbacks g_callbacks{sizeof(HostCallbacks), KytyGpuAbiVersion, nullptr, Log, AddGpuEvent, DeleteGpuEvent, DeliverEvent, nullptr, nullptr, DonateGuestRange, PublishPad, RequestExit};
++int FetchPadOutput(void*, int port, std::uint32_t* seen, PadOutput* out) {
++    if (seen == nullptr || out == nullptr) return 0;
++    PadOutputState state{};
++    if (!PadFetchOutputForPort_nid_postfix(port, seen, &state)) return 0;
++    *out = PadOutput{};
++    out->sequence = state.sequence;
++    out->vibrationLarge = state.vibrationLarge;
++    out->vibrationSmall = state.vibrationSmall;
++    out->audioVibrationLarge = state.audioVibrationLarge;
++    out->audioVibrationSmall = state.audioVibrationSmall;
++    return 1;
++}
++
++const HostCallbacks g_callbacks{sizeof(HostCallbacks), KytyGpuAbiVersion, nullptr, Log, AddGpuEvent, DeleteGpuEvent, DeliverEvent, nullptr, nullptr, DonateGuestRange, PublishPad, RequestExit, FetchPadOutput};
+ 
+ float g_reportedToneMapPeak = 0.0f;
+ 
