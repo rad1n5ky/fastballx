@@ -816,6 +816,27 @@ expected    = "000060c1"
 value       = "000020c1"
 description = "characters: detail level offset -14 -> -10, the detail per pixel of 4K at 1080p"
 
+# ---- Small characters: clothes are not pushed out of the body any more ----
+#
+# For every piece of clothing the game draws the body around it into a 256x512 map of distances (RadialDistanceMap_*) and
+# moves the cloth's points out of the body with it: a list of triangles by compute shader, a small render pass and
+# another compute shader, 3-4 times a character and frame. While that is on, the clothes also have a model 4 levels finer
+# (-4.0 at 0x31e291c). The game stops it at detail level 14 and fades it out over the 2 levels before (2.0 at 0x31e2918;
+# 0x1d63f03, 0x1d641ff, 0x1d65b2f are the only readers). A level is a quarter of a halving, so 10 is twice the
+# size on screen; the push is then below a pixel.
+#
+# Measured in a match that switched every 0.4 s (`work/scratch/smt/radrep.py`): GPU 9.45 -> 8.94 ms (168 pairs), command
+# thread -0.5 ms in frames over 10 ms and -1.1 to -1.7 over 13. 6 gives nothing more. 90 sets of pictures (shipped,
+# this, shipped, 0.1 s apart) differ less than the two shipped ones from each other.
+#   0x31e2914  float 14.0   ->   10.0
+[[patch]]
+name        = "clothes_push_limit"
+target      = "eboot.elf"
+va          = 0x31e2914
+expected    = "00006041"
+value       = "00002041"
+description = "clothes: no distance maps for characters from detail level 10 on, not 14"
+
 # ---- Spectators have the detail of a 1080p picture, not of a 4K one ----
 #
 # The crowd has five detail levels by distance (5/21/40/160 or 12/21/54/160 feet), all times the camera's zoom and times

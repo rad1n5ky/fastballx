@@ -25,16 +25,6 @@ Expected gain: <estimate, scene>
 
 ## Open
 
-### Clothes against the body: ~118 radial distance maps a frame in the wide view
-Status: Open
-Found: 2026-12-25, `work/scratch/wb/t-progstats`, `wb/t-radial` (replays, 3 rounds)
-Issue: for each piece of clothing the game lists triangles (`cs:f45b40c26feb4c20`), draws them into a 256x512 map (`vs:b48c8d3d`) and
-moves another mesh by it (`cs:05d38a22`); game names `RadialDistanceMap_*`. The first cannot be grouped (order matters).
-Ceiling: without them the command thread takes 0.6-0.7 ms less and the GPU 0.6-1.2; with the two programs that run as often
-(`f43d6273`, `c7075ac1`) 1.0-1.45 and 0.8-1.7. Clothes need them, so only a part can go.
-Proposed fix: the game fades part of this out by detail level (limit 14, 0x31e2914). Measure again first: game patch
-`character_detail_1080p` already gives small characters fewer parts.
-
 ### A scene's first lighting bake still stops the game for 330-440 ms
 Status: Open
 Found: 2026-12-25, 659.5 and 671.2 s of `profiles/run-20261225-020156` (`bakes.csv`, `first` = 0)
@@ -471,6 +461,12 @@ re-preparation on a worker could replace the CP's.
 Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-prep work).
 
 ## Fixed
+
+### Clothes against the body: ~118 radial distance maps a frame in the wide view
+Status: Fixed (2026-12-25, game patch `clothes_push_limit`; port notes). GPU 9.45 -> 8.94 ms, command thread -0.5 ms in frames over 10 ms
+Found: 2026-12-25, `work/scratch/wb/t-progstats`, `wb/t-radial` (replays, 3 rounds): for each piece of clothing the game lists triangles
+(`cs:f45b40c26feb4c20`), draws them into a 256x512 map (`vs:b48c8d3d`) and moves the cloth by it (`cs:05d38a22`)
+Left: characters nearer than level 10 (batter, catcher, umpire) keep them; a limit of 6 gave nothing measurable
 
 ### The stadium's lighting is baked again after every play: ~1 s at ~47 fps
 Status: Fixed (2026-12-25, game patches `bake_hour_near_*`; port notes). In a match 5 bakes for 35 moves of the clock, never more than

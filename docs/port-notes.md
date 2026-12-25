@@ -2,6 +2,20 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Small characters: clothes are not pushed out of the body any more (game patch `clothes_push_limit`)
+
+**What was slow.** The second after the ball is hit: the camera shows ~13 people of 50-60 pixels, a frame takes ~22 ms, and compute jobs cost
+the command thread ~8 ms instead of ~3 while pitching. A good part is clothes: the game draws the body around each piece into a map of
+distances and moves the cloth out of it, 3-4 times a character.
+
+**The change.** The game itself stops this at detail level 14 (0x31e2914), fading over the two levels before. The limit is now 10: twice the
+size on screen, where the push is below a pixel.
+
+**Measured** (`far/rad1`, `rad2`: one match that switched the limit every 0.4 s): GPU 9.45 -> 8.94 ms (168 pairs), command thread -0.5 ms in
+frames of 10-13 ms, -1.1 to -1.7 in heavier ones. A limit of 6, or none at all, gives no more. The picture: 90 sets of three 0.1 s apart
+(`smt/radshots.py`); with and without differ less than two pictures without. A match with it (`far/push1`): 59.5 fps, 95th / 99th
+percentile 16.9 / 19.9 ms with the frame recorder on; the seconds after a hit 20.3-20.6 ms a frame instead of 21.3-22.5.
+
 ## 2026-12-25 – Compiler profile of real play, counted in the compiler's own code (Kyty 0072)
 
 **What is slow now.** The command thread's time in a heavy frame is spread over ~7,000 instruction addresses, no line above 3 %. Loads are 22 %
