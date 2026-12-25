@@ -2,6 +2,30 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – An 89 ms frame at the first pitch: an old picture saved before it was cleared (Kyty 0064)
+
+**Seen:** `profiles/run-20261224-235843`, 89.52 s: one 89 ms frame of the command thread, four game threads blocked for 60 ms of
+it. 35,514 pages (139 MB) were protected in it, 29 ms went into one copy
+(`work/scratch/symstack.py`, `strs.py`: a depth target's lookup -> `FreeImage` -> `MaterializeOwnedBytes` ->
+`PrepareImageBytes`). 85 ms at 102.6 s of `run-20261224-175156` was the same.
+
+**Cause:** the game uses one block of memory (from `0x1388420000`) in turn for baked colour pictures and shadow maps. When a depth
+target took the block, the port first saved the older picture from its image into a buffer, "those bytes exist nowhere else", and
+before that uploaded what the CPU had last written there. The draw then cleared all of it. A console copies nothing.
+
+**Built:** (1) `KYTY_DEPTH_REUSE_DISCARD`: the lookup for a draw that expects to clear its depth leaves the older pictures alone.
+When the target is acquired and the clear covers it, it simply takes their bytes over; otherwise the copies are made there, as
+before. Any other lookup in between makes them first. (2) When a picture does have to be saved and its texels fill its memory (no
+padding, one level), the CPU's bytes under it are not uploaded first: the save replaces every one of them.
+`KYTY_ALIAS_LOG=1` names every save.
+
+**Checked:** finished pictures with the switch off and on are the same bit for bit (two recordings, `wb/alias3.sh`); 0
+mismatches of the "clear begins a new pass" check, now also made for these. Menu loading: an 8 MB save takes 0.6 ms instead of
+3.2. In a batter close-up 1,950 copies a second (256 KB each) are gone; its frame time stays the same within noise (18.2 and
+18.4 ms, five pairs), the command thread's 11.3 -> 11.0 ms.
+
+**Open:** a match has to show the first pitch without the long frame ("Kyty alias move" lines in its stdout.log).
+
 ## 2026-12-25 – Four stalled frames after every pitch: the game measured its grass again (game patch)
 
 **Seen:** `profiles/run-20261224-235843`: ~0.7 s after each cut to the pitch, 3-4 frames in a row take 33-38 ms (90.4, 97.4,

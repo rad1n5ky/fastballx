@@ -35,15 +35,6 @@ Proposed fix: at start, put a pipe with a large buffer behind the C runtime's st
 file; empty it before `EXIT` ends the process.
 Expected gain: a rare long stutter less.
 
-### A new render target uploads the old bytes of its memory
-Status: Open
-Found: 2026-12-24, 102.6 s of `profiles/run-20261224-175156` (`work/scratch/around.py`): one 85 ms frame, ~20 ms of it
-Issue: when a draw makes an image in memory the CPU wrote before, all of that memory is copied into it, also when it is a
-large target the GPU is about to overwrite. Which image it was is not known.
-Proposed fix: name the image (log creations with an upload over 16 MiB); if its memory was freed by the game since the CPU wrote
-it (`madvise(MADV_FREE)`), its contents are dead and need no copy.
-Expected gain: ~20 ms at a cut that makes such an image, seldom.
-
 ### ~200 textures loaded and drawn in the same frame, at each pitch
 Status: Open
 Found: 2026-12-24, 132.0, 154.1, 169.8, 178.5, 191.1 s of `profiles/run-20261224-175156` (`work/scratch/late.py`)
@@ -425,6 +416,9 @@ overwritten by their first draw. Substitution screen (player capture cap-2026120
 image uploads 88.9 -> 60.1 MB a frame (8 depth uploads, 28.8 MB, skipped), GPU busy median 30.95 -> 29.78 ms,
 emulator GPU segments 3.71 -> 2.94 ms; the frame stays at 33 ms (two vblanks: the GPU is still over 16.7 ms).
 Left there: the tiler round trip, 5 uploads (58 MB) and 3 downloads (50 MB) a frame, unchanged.
+Progress 2026-12-25 (`KYTY_ALIAS_LOG=1`): both batter close-ups do it too, once a frame: a 1920x1080 RGBA16F target owns 9 of its
+16.6 MB, saves them and is rebuilt whole ("rebuild-own"). In the match 3-4 GB in 10 s at 75-85 s and 205-215 s of
+`profiles/run-20261224-235843`.
 
 ### Substitution screen: fault handler time 0.8 to 3.5 ms a CP frame
 Status: Open
@@ -446,6 +440,12 @@ re-preparation on a worker could replace the CP's.
 Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-prep work).
 
 ## Fixed
+
+### A new render target uploads the old bytes of its memory
+Status: Fixed (2026-12-25, Kyty 0064, `KYTY_DEPTH_REUSE_DISCARD`; port notes). It was the older picture in a depth target's memory,
+saved before the clear; an 8 MB save now takes 0.6 ms instead of 3.2, and none is made under a cleared target. A match has to
+confirm the first pitch
+Found: 2026-12-24, 102.6 s of `profiles/run-20261224-175156` (85 ms) and 89.5 s of `run-20261224-235843` (89 ms)
 
 ### Every GPU write scans the list of known fills
 Status: Fixed (2026-12-24, Kyty 0062, `cache/knownFills.h`; port notes). Menu: 89 -> 1 us of command thread a frame

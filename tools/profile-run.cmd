@@ -33,6 +33,8 @@ rem Textures a draw had to create without an announcement (stdout.log).
 if not defined KYTY_TEXTURE_AHEAD_LOG set "KYTY_TEXTURE_AHEAD_LOG=1"
 rem New GPU buffers, and each of 16 MiB and more (stdout.log).
 if not defined KYTY_BUFFER_GROWTH_LOG set "KYTY_BUFFER_GROWTH_LOG=1"
+rem Pictures whose memory is reused and that are saved into buffers first (stdout.log).
+if not defined KYTY_ALIAS_LOG set "KYTY_ALIAS_LOG=1"
 rem The player's switches (hybrid-env.cmd keeps every value set above).
 call "%~dp0hybrid-env.cmd"
 set "ANYPS5_LOG_FILE=%profile%\anyps5.log"
