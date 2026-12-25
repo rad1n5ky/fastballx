@@ -2,6 +2,33 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Four stalled frames after every pitch: the game measured its grass again (game patch)
+
+**Seen:** `profiles/run-20261224-235843`: ~0.7 s after each cut to the pitch, 3-4 frames in a row take 33-38 ms (90.4, 97.4,
+108.2, 120.2, 127.4, 141.4, 174.1, 182.9, 203.6, 219.7 s; 33 of the 65 pictures over 33 ms). The command thread works 18-19 ms in
+them and the GPU 14: together the length of the frame. The two do not overlap there.
+
+**Cause:** the game's main thread submits, waits until the GPU has finished everything (DrawSync) and reads a value the GPU
+just computed (`mlb26.exe+0x17b76c4`, 5 ms more), then builds the rest of its frame. Known since 2026-12-11 (FINDINGS, "Gameplay
+spikes", results 1-7) as "a colour average after each pitch"; only its GPU time had been worked on. The code (0x22a21f0) shows
+what it is: the average colour of the **field's textures** (grass01, grass02, dirt, ...: 9-12 elements, up to 4096x4096 pixels), for
+the lighting, measured again in each of the four steps of the lighting bake after every pitch. The textures come from files and
+are set once.
+
+**The result never changes:** all elements hold the same bits in two recordings of one match
+(`work/scratch/fieldavg.py`), and the first measurement while the stadium loads gives the same bits as the recording of a match
+in it two days earlier (0.31148 0.11434 0.04238 0.99896; `work/scratch/grass/live.py` reads them in the running game).
+
+**Built:** game patch `field_average_*` (seven sites, `patches/01.018.000.toml`): an element that gave the same bits three times
+in a row is not measured again; with none to measure there is no submit and no wait. Everything the game does with the values
+still runs. Per match that leaves the two measurements while loading and one frame after the first pitch.
+
+**Checked** in the menu, whose stadium goes through the loading ones: two waits as before, the counts go 0 -> 1, the values are
+those of the recording. A copy of the program that skips from the start (`grass/skiptest.sh`): no wait, no wrong value, the
+menu runs.
+
+**Open:** a match has to show the frames after the second pitch without the stall, and the field's colours as before.
+
 ## 2026-12-24 – A frame of 17 ms was shown for 33: late pictures no longer wait for a 60 Hz clock (Kyty 0063)
 
 **Seen:** `profiles/run-20261224-182939`, 90-328 s (`work/scratch/gaphist.py`): the times between two pictures were 16.7 ms
@@ -41,7 +68,8 @@ Without the extra work the menu runs at 60 fps either way. No cost elsewhere: re
 **Note for reading old profiles:** a "33 ms gap" before this entry can be a 17 ms frame. A steady 20 ms scene now shows 20 ms
 per picture, so more pictures are over 18 ms and far fewer over 25. What is over 33 ms from here on is a real stall.
 
-**Open:** a match has to confirm it.
+**In a match** (`profiles/run-20261224-235843`, 60-221 s, against the 0061 match, both with AnyDesk compressing): pictures over
+33 ms 143 -> 24 a minute, over 25 ms 161 -> 72, change from frame to frame 1.68 -> 0.59 ms, 57.0 -> 57.8 fps.
 
 ## 2026-12-24 – Textures were evicted with 1.3 GB of video memory free; known fills are searched (Kyty 0062)
 
@@ -61,7 +89,8 @@ Known fills in the menu: 89 -> 1 µs of command thread a frame.
 **No slower** (alternating with the 0061 DLL): wide shot 17.44 ms (17.56; six rounds, AnyDesk idle), two batters 22.22 (22.41; three
 rounds, AnyDesk compressing).
 
-**Open:** a match has to show fewer textures "evicted before", and no stall with usage near the mark ("video memory X of Y MiB").
+**In a match** (`profiles/run-20261224-235843`): textures evicted and drawn again at most 19 and 4.4 MiB in 10 s (57-182 and
+38-261 MiB in the match before), usage up to 6,241 of 6,253 MiB, and no long stall from the collectors.
 
 ## 2026-12-24 – AnyDesk takes a fifth of the command thread's speed; profiles now record other programs
 

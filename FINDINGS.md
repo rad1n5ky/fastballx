@@ -69,8 +69,8 @@ Status: Open (memory whose contents had ended is fixed by Kyty 0058 and 0059 and
 Found: 2026-12-24, `slow-faults.csv` of `profiles/run-20261224-164005` (a match with 0059): 8,567 waits, 23 s over all
 threads; 38,623 and 99 s with 0057
 Issue: jobs read half-float arrays (rva 0x186b695 and 0x186b6cb, about 17 of the 23 s; written by `cs:747e321321f41ae8`,
-`cs:89bdd959103d4835`, `cs:6aff9a78726acbd9`), and the main thread reads the light average after each pitch (~4.6 ms each,
-rva 0x17b76c4).
+`cs:89bdd959103d4835`, `cs:6aff9a78726acbd9`). (The main thread's read after each pitch, rva 0x17b76c4, is gone with the
+game patch `field_average_*`.)
 Proposed fix: the CPU really reads what the GPU wrote, so either the writer runs earlier or a game patch lets the reader
 use the last finished result.
 Expected gain: small now: at least one thread waits 1.2 ms in a frame of 24-60 ms, 0.3 ms in the others.
@@ -369,6 +369,9 @@ In play (`profiles/run-20261224-091530`, the demo game; the run before was the f
 of command thread (2,083 draws, 14.4 ms of commits: twice a normal frame), then ~5 ms of this wait and ~7 ms of the
 game's own code, one after the other, because the game waits in the middle of its frame. Part of the commit time was
 image sets resolved again after every new texture (Kyty 0056, `docs/port-notes.md`).
+Result 8 (2026-12-25): the value is the average colour of the field's own textures, and it is the same bits every time. Game
+patch `field_average_*` stops measuring once it is known, so the submit, the wait and the read are gone after the first pitch
+(`docs/port-notes.md`). What stays open here are the half-float arrays (`+0x186b695`) and the 64-byte copies (`+0x2230150`).
 
 ### Compute chains with an image stay ungrouped (~1.5 ms of CP a frame in the wide shot)
 Status: Open

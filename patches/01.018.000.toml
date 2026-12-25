@@ -498,3 +498,98 @@ va          = 0x2430470
 expected    = "4885c9740f554889e5e8e219240085c078085dc3b80e000280c3e8e1e823008b088d810000028085c90f44c15dc3"
 value       = "83fe03772156575089f0488b7cc7486a205e6a035ae8f6192400585f5e83fe030f84df7336fee9e27336fecccccc"
 description = "textures: stub, madvise(T#, 32, MADV_WILLNEED), then as before"
+
+# ---- The average colour of the field's textures is measured until it is known ----
+#
+# The field (grass01, grass02, dirt, ...) is a list of 9-12 elements of 0x48 bytes (object +0x438..+0x440). For each the
+# lighting needs the average colour of its texture. Each step of the background lighting bake sends a message whose
+# handler, 0x22a21f0, measures them all again: one compute dispatch per texture (up to 4096x4096 pixels), a submit, a
+# DrawSync (the game waits until the GPU has finished everything), then the CPU reads the results (0x17a76a0). That is
+# four frames after every pitch. The game stops in the middle of each, so its own work, the command thread and the GPU
+# run one after the other: 33-38 ms a frame instead of 17 (profiles/run-20261224-235843, 90.4, 97.4, 108.2, 120.2 s ...).
+# A texture is set once in an element (0x17a6ff0, only where there was none), its pixels come from a file, and the
+# results are the same bits every time (two recordings of one match, all nine elements).
+#
+# So an element whose measurement gave the same bits three times in a row is not measured again. Its result stays where
+# it was (the GPU buffer's first 16 bytes and element +0x20), and all that the handler does with it still runs. When no
+# element is measured there is nothing to submit and to wait for. In a match: twice while the stadium loads, once after
+# the first pitch, then never. A texture that is still loading gives another result and is measured on.
+#
+# Element: +0x08 texture handle, +0x10 colour in use, +0x20 measured colour, +0x30 byte "no colour yet", +0x31..+0x33
+# unused (never read or written; now +0x31: how often the result was the same, up to 2), +0x34 GPU address, +0x44 kind.
+#
+# Site 1, the constructor 0x17a6f00: the unused bytes start at 0.
+#   0x17a6f77  mov dword [rbx+0x44], 0 ; mov byte [rbx+0x30], 1   ->   mov dword [rbx+0x30], 1 ; and dword [rbx+0x44], 0
+[[patch]]
+name        = "field_average_constructor"
+target      = "eboot.elf"
+va          = 0x17a6f77
+expected    = "c7434400000000c6433001"
+value       = "c743300100000083634400"
+description = "field colours: a new element's count starts at 0"
+
+# Site 2, the loop that records the dispatches (r12: element, rsi: texture, r15d: dispatches recorded). An element with
+# count 2 goes on with the next one and adds 0x10000 instead of 1, so r15d still says that the list has textures (the
+# reading loop has to run) and its low half how many dispatches there are.
+#   0x22a22d7  movzx eax, byte [rsi+0x22e]   ->   jmp 0x24304a0 ; nop ; nop
+[[patch]]
+name        = "field_average_measure_jump"
+target      = "eboot.elf"
+va          = 0x22a22d7
+expected    = "0fb6862e020000"
+value       = "e9c4e118009090"
+description = "field colours: known ones are not measured again"
+
+# The three stubs replace library wrappers that nothing calls or points to (int3 up to their ends: the relinker decodes
+# the code it leaves behind).
+#   cmp byte [r12+0x31], 2 ; jb measure ; add r15d, 0x10000 ; jmp 0x22a22b0 ;
+#   measure: movzx eax, byte [rsi+0x22e] ; jmp 0x22a22de
+[[patch]]
+name        = "field_average_measure_stub"
+target      = "eboot.elf"
+va          = 0x24304a0
+expected    = "4885ff740f554889e5e8c219240085c078085dc3b80e000280c3e8b1e823008b088d810000028085c90f44c15dc3"
+value       = "41807c243102720c4181c700000100e9fc1de7ff0fb6862e020000e91e1ee7ffcccccccccccccccccccccccccccc"
+description = "field colours: stub, skip an element whose result is known"
+
+# Site 3, after that loop: the submit (0x7699e0(2)) and the DrawSync (0x76a090), only with dispatches recorded.
+#   0x22a234a  mov edi, 2 ; call 0x7699e0 ; call 0x76a090   ->   call 0x2430510 ; nop (10 bytes)
+[[patch]]
+name        = "field_average_wait_call"
+target      = "eboot.elf"
+va          = 0x22a234a
+expected    = "bf02000000e88c764cfee8377d4cfe"
+value       = "e8c1e11800662e0f1f840000000000"
+description = "field colours: submit and wait through the stub"
+
+#   test r15w, r15w ; je out ; push rax ; mov edi, 2 ; call 0x7699e0 ; pop rax ; jmp 0x76a090 ; out: ret
+[[patch]]
+name        = "field_average_wait_stub"
+target      = "eboot.elf"
+va          = 0x2430510
+expected    = "554889e5e87719240085c078025dc3e84ce823008b088d810000028085c90f44c15dc3"
+value       = "664585ff741150bf02000000e8bf9433fe58e9699b33fec3cccccccccccccccccccccc"
+description = "field colours: stub, no submit and no wait without a dispatch"
+
+# Site 4, the reading loop: the read 0x17a76a0(element) through a stub that compares the measured colour before and
+# after it. The same bits and a texture: count + 1, up to 2. Else 0.
+#   0x22a23d0  call 0x17a76a0   ->   call 0x2430cf0
+[[patch]]
+name        = "field_average_read_call"
+target      = "eboot.elf"
+va          = 0x22a23d0
+expected    = "e8cb5250ff"
+value       = "e81be91800"
+description = "field colours: read through the stub"
+
+#   push rbx ; sub rsp, 16 ; mov rbx, rdi ; vmovups xmm0, [rdi+0x20] ; vmovaps [rsp], xmm0 ; call 0x17a76a0 ;
+#   vmovups xmm0, [rbx+0x20] ; vpcmpeqd xmm0, xmm0, [rsp] ; vmovmskps eax, xmm0 ; cmp eax, 15 ; jne new ;
+#   cmp qword [rbx+8], 0 ; je new ; cmp byte [rbx+0x31], 2 ; adc byte [rbx+0x31], 0 ; jmp out ;
+#   new: mov byte [rbx+0x31], 0 ; out: add rsp, 16 ; pop rbx ; ret
+[[patch]]
+name        = "field_average_read_stub"
+target      = "eboot.elf"
+va          = 0x2430cf0
+expected    = "554889e5534883ec18488b1d0074bd004189c889d14889f24889fe41b9fb03000031ff488b03488945f0488d45e848890424e88910240085c075038b45e8488b0b483b4df075074883c4185b5dc3e8cdd923000f0b"
+value       = "534883ec104889fbc5f8104720c5f8290424e8996937ffc5f8104320c5f9760424c5f850c083f80f751148837b0800740a807b310280533100eb04c64331004883c4105bc3cccccccccccccccccccccccccccccccc"
+description = "field colours: stub, count how often the result was the same"
