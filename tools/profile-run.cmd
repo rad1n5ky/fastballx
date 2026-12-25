@@ -40,6 +40,8 @@ call "%~dp0hybrid-env.cmd"
 set "ANYPS5_LOG_FILE=%profile%\anyps5.log"
 echo Run profile: "%profile%"
 echo Play as usual; F12 marks a stutter you just saw. Close the game to get the report.
+rem When the game bakes its stadium lighting and who asked (bakes.csv); ends with the game.
+start "" /b py -3 -I "%~dp0..\tools\bake_watch.py" "%profile%\bakes.csv" "%profile%\info.txt" 2>"%profile%\bake-watch.log"
 start "" /b /wait /%FASTBALLX_PRIORITY% "%~dp0mlb26.exe" >"%profile%\stdout.log" 2>"%profile%\stderr.log"
 set "game_status=%errorlevel%"
 

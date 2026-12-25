@@ -346,6 +346,50 @@ expected    = "e96dffffff"
 value       = "e9a6000000"
 description = "walk-up lighting: quick switch end through the props check"
 
+# Sites 7-8. The same freeze from the game's other requests (334 ms at 78.6 s of run-20261225-004341, 341 ms at a
+# half-inning change of run-20261224-182939: 53 submits and waits in one frame). Every request that has to start a
+# bake writes flags 0xef01, bit 9 included, whether it was forced or not; and a request without force that finds a
+# bake running sets bits 8 and 9, which finishes the rest of it in one frame. So the four callers that ask without
+# force (0xf120f5, 0x122e4ff, 0x14e6632, 0x14fe1f8 "Lineup intro.") froze the picture as the batter-up request did.
+# Now only a forced request (scene start, roof change, a time set by hand) blocks. Without force the bake runs one
+# step a frame, as after every play, and bit 8 switches the buffers when it ends; until then the lighting of the
+# earlier time stays on screen. A scene's first bake still runs at once (the runner sets bit 9 while +0x288 is 0).
+#
+# Site 7. The flags are written by a stub in the dead library wrapper 0x2430540 (48 bytes with its int3 padding, no
+# caller in the executable; 33 used). It keeps the CPU flags: the `jne` at 0x17ed3aa still tests the `test byte
+# [rbx+0xb9c], 1` at 0x17ed374. r14b is the force argument (0 or 1); eax is free (set again before any read on both
+# paths). It also stores the low half of the caller's return address ([rbp+8]; the wrapper 0x17ec030 tail-jumps
+# here) at 0x3c757f8, in the unused end of the data segment (it ends at 0x3c757f4, its page at 0x3c78000):
+# tools/bake_watch.py reads it in a profile run to name who started a bake.
+#   0x17ed3a0  mov dword [rbx+0xb9c], 0xef01   ->   call 0x2430540 ; nop
+#   0x2430540  movzx eax, r14b ; rorx eax, eax, 23 ; lea eax, [rax+0xed01] ; mov [rbx+0xb9c], eax ;
+#              mov rax, [rbp+8] ; mov [0x3c757f8], eax ; ret
+# Site 8. Only requests without force get here (0x17ed29e, a bake of the wanted time is running): bit 8 alone.
+#   0x17ed428  or byte [rbx+0xb9d], 3   ->   or byte [rbx+0xb9d], 1
+[[patch]]
+name        = "background_bake_flags_call"
+target      = "eboot.elf"
+va          = 0x17ed3a0
+expected    = "c7839c0b000001ef0000"
+value       = "e89b31c4000f1f440000"
+description = "lighting bake: flags written by the stub, blocking only when forced"
+
+[[patch]]
+name        = "background_bake_flags_stub"
+target      = "eboot.elf"
+va          = 0x2430540
+expected    = "554889e5e85719240085c078025dc3e81ce823008b088d810000028085c90f44c1"
+value       = "410fb6c6c4e37bf0c0178d8001ed000089839c0b0000488b4508890598528401c3"
+description = "lighting bake: stub, flags by force, notes the caller"
+
+[[patch]]
+name        = "background_bake_running"
+target      = "eboot.elf"
+va          = 0x17ed428
+expected    = "808b9d0b000003"
+value       = "808b9d0b000001"
+description = "lighting bake: a request during a running bake does not finish it in one frame"
+
 # ---- Freed heap blocks are announced to the renderer ----
 #
 # The game draws crowds and props from short-lived "instance batches": a block of its heap is allocated (0x784ed0 ->

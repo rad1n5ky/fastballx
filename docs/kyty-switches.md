@@ -80,7 +80,8 @@ One capture from launch to exit (`KYTY_RUN_PROFILE_DIR`, else `<capture dir>/run
   `KYTY_RUN_PROFILE_HITCH_MS` fixes a threshold.
 - **Files:** windows.csv lists the hitches, one baseline frame a second and the F12 marks (F12 marks the last 3 s instead
   of ending the capture). The thread sampler runs the whole run (5 ms) with an 8 s ring and writes only those windows'
-  samples; counters.csv has only those frames, counters-10s.csv 10 s sums.
+  samples; counters.csv has only those frames, counters-10s.csv 10 s sums. bakes.csv: every bake of the stadium's lighting,
+  blocking or in the background, and the game code that asked (`tools/bake_watch.py`, started by `profile-run.cmd`).
 - **Report:** `py -3 -I tools/run_report.py <folder or latest>`: hitches by cause and time lost, each hitch's stages, CP
   categories, counters, guest waits, busy threads and CP functions, the timeline, the steady cost.
 

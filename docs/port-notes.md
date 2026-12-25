@@ -2,6 +2,52 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – The first match profile without AnyDesk: what really limits the slow seconds
+
+`profiles/run-20261225-020156`: 13 minutes, AnyDesk disconnected from 1:00 to 12:50 (`other-programs.csv`,
+`work/scratch/anydesk_split.py`). The same pitching view (1,245 draws), command thread per frame:
+
+| | with AnyDesk (`run-20261225-004341`) | without | replay, game closed |
+|---|---:|---:|---:|
+| draws, ms (µs each) | 8.0 (6.4) | 5.3 (4.2) | 4.7 (3.8) |
+| dispatches, ms | 3.0 | 2.3 | 1.65 |
+| busy in all, ms | 13.3 | 11.4 | 8.6 |
+
+So most of the gap between a match and a replay in draws is AnyDesk; the game's own threads cost ~0.6 ms there. Command-thread
+times of matches profiled over AnyDesk are too high by about half.
+
+Slow seconds (< 56 fps) between 60 and 770 s, by what holds them (`work/scratch/slowclean.py`):
+
+| limited by | seconds | time lost |
+|---|---:|---:|
+| GPU (20-33 ms a frame, 1,000-1,480 draws) | 32 | 7.1 s |
+| command thread (mostly 1,300-2,070 draws) | 27 | 5.0 s |
+| single long frames | 19 | 3.1 s |
+
+## 2026-12-25 – A 334 ms freeze: the stadium's lighting baked in one frame (game patch `background_bake_*`)
+
+**Seen:** `profiles/run-20261225-004341`, 78.57 s: one game frame of 334 ms, 53 submits each with a wait for the GPU, 25,672 draws.
+The same at a half-inning change ("Lineup intro.", 291.4 s of `run-20261224-182939`, 341 ms).
+
+**Cause:** the lighting bake of the walk-up freeze (`walkup_light_*`), asked for from another place. Every request that has to
+start a bake wrote "all steps in one frame" into its flags, forced or not, and a request that found a bake running made it
+finish in one frame. Only the batter-up request had been patched.
+
+**Built:** three patches (`patches/01.018.000.toml`, sites 7-8): without force a bake runs one step a frame, as after every play.
+Forced requests and a scene's first bake still run at once. The stub also notes who asked;
+`tools/bake_watch.py`, started by `profile-run.cmd` only, writes every bake to `bakes.csv` of the profile.
+
+**Checked:** the game loads, reaches the menu and plays a match (`hybrid-run-bake1`). All three unforced requests there were a
+scene's first bake, so the game ran them at once as before.
+A burst of forced bakes (0x21aa62f, ~10 s, one or more a frame) comes before the match starts (252-262 s) and the pictures keep coming at 60 fps (median 16.7, p95 18.1 ms).
+
+**In a match** (`profiles/run-20261225-020156`, 13 minutes, `bakes.csv`): the case came up at 276.4 s (asked from 0x14fe1fd) and
+506.2 s (0x14f2d1a). Both bakes ran one step at a time over 0.9-1.3 s; worst picture 24 ms, and 64 ms at the second, which is a
+cut. Before: 334 and 341 ms in one frame.
+
+**Left:** a scene's first bake still runs at once, as the game wants it: 438 ms at 659.5 s (0x21ebdbf) and 329 ms at 671.2 s
+(0x1510570).
+
 ## 2026-12-25 – An 89 ms frame at the first pitch: an old picture saved before it was cleared (Kyty 0064)
 
 **Seen:** `profiles/run-20261224-235843`, 89.52 s: one 89 ms frame of the command thread, four game threads blocked for 60 ms of
@@ -24,7 +70,11 @@ mismatches of the "clear begins a new pass" check, now also made for these. Menu
 3.2. In a batter close-up 1,950 copies a second (256 KB each) are gone; its frame time stays the same within noise (18.2 and
 18.4 ms, five pairs), the command thread's 11.3 -> 11.0 ms.
 
-**Open:** a match has to show the first pitch without the long frame ("Kyty alias move" lines in its stdout.log).
+**Match** (`profiles/run-20261225-004341`, exhibition, compared with `run-20261224-235843`): the same case came up again (a
+75.8 MiB D16 4096x12288 shadow map replaced by an 8192x8192 one at the first pitch), its save now takes 1.45 ms, and 150-1,300 MB
+of older pictures every 10 s are no longer copied. With the grass patch below: pictures over 33 ms 24.2 -> 17.2 a minute,
+over 25 ms 71.6 -> 55.6, 57.8 -> 57.7 fps (90-186 s). The picture is the same with the switch off and on in a demo match
+(`hybrid-run-light1`, 33 pictures).
 
 ## 2026-12-25 – Four stalled frames after every pitch: the game measured its grass again (game patch)
 
@@ -51,7 +101,8 @@ still runs. Per match that leaves the two measurements while loading and one fra
 those of the recording. A copy of the program that skips from the start (`grass/skiptest.sh`): no wait, no wrong value, the
 menu runs.
 
-**Open:** a match has to show the frames after the second pitch without the stall, and the field's colours as before.
+**Match** (`profiles/run-20261225-004341`): the field was measured three times (51.2 and 52.0 s while loading, 78.9 s with a
+lighting bake) and never after a later pitch; the four stalled frames are gone. The player: the field's colours look right.
 
 ## 2026-12-24 – A frame of 17 ms was shown for 33: late pictures no longer wait for a 60 Hz clock (Kyty 0063)
 
@@ -2443,7 +2494,7 @@ The runner pitch is now GPU-bound. In its 17.5 ms of GPU time:
 - `cs:0x6aff9a78`: 1.36 ms over 41 dispatches, plus 0.57 ms shared with `af6fd298`/`260eda6e`.
 - `cs:0x17052baf`: 1.0 ms.
 - Kyty's own work between guest ops (`segment.emulator`): 2.1 ms.
-- The crowd draws (`vs:fbe3d141`, 740 a frame): 1.4 ms.
+- The 3D grass (`vs:fbe3d141`, 740 draws a frame; called the crowd until 2026-12-25): 1.4 ms.
 
 The wide shot is command-thread-bound. It has 1,946 draw commits and 1,664 dispatches a frame, against 1,706 commits at 14:08.
 Its CP frame splits as: commit 13.3 ms, dispatch rebind 3.5 ms, other dispatch work 5.4 ms.

@@ -25,6 +25,15 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### A scene's first lighting bake still stops the game for 330-440 ms
+Status: Open
+Found: 2026-12-25, 659.5 and 671.2 s of `profiles/run-20261225-020156` (`bakes.csv`, `first` = 0)
+Issue: after a scene is reset the game bakes the stadium's lighting in one frame (438 ms, asked from 0x21ebdbf; 329 ms, from
+0x1510570). Later bakes run step by step since game patch `background_bake_*`.
+Proposed fix: find out whether the picture shows the stadium at that moment. If the old lighting is still there, let this bake
+run in steps too; if it is not, make the bake itself cheaper (53 submits, each with a wait for the GPU).
+Expected gain: one or two long stalls a match.
+
 ### A log line can stop the command thread for as long as the disk needs
 Status: Open
 Found: 2026-12-24, 78.6 s of `work/scratch/prof-mab-2-new` (menu; `work/scratch/logio.py`): one 282 ms frame, 268 of them in a
@@ -159,8 +168,8 @@ Found: 2026-12-15, player run profile `run-hybrid/profiles/run-20261215-204107`,
 Issue: GPU busy 17.8 ms a frame median, idle 0.5 ms, never starved; command processor 14.9 ms. Game frame 18.5 ms,
 54 fps. On 2026-12-05 the same scene measured 16.3-17.1 ms (cap-20261205-191256, 59 fps), so ~1 ms of GPU work is
 new or grew. The known GPU costs there (2026-12-05): `cs:0x6aff9a78` 1.4-1.9 ms (the runner doubles its dispatches),
-`cs:0x17052baf` ~1.0 ms, Kyty's own work between guest ops (`segment.emulator`) 2.1 ms, the crowd's
-`vs:fbe3d141` 1.4 ms. New in this run: 10.6 MB a frame of texture uploads from buffer-written memory
+`cs:0x17052baf` ~1.0 ms, Kyty's own work between guest ops (`segment.emulator`) 2.1 ms, the 3D grass
+(`vs:fbe3d141`) 1.4 ms. New in this run: 10.6 MB a frame of texture uploads from buffer-written memory
 (`TextureUploadBytesBuffer`; 6.2 MB in the 60 fps stretch before).
 Proposed fix: an F12 capture of this scene with the normal launcher (GPU ops on) and `tools/capture_report.py`
 section 9 against cap-20261205-163714 / -191256: which passes and shaders grew. Then go after the largest: the
@@ -193,7 +202,7 @@ dispatches (`dispatch.group` is not counted as a guest dispatch by the pass stam
 Dispatcher-loop shader fixed 2026-12-16 (`docs/port-notes.md`, "fs 0xf75e82d8 ran through the dispatcher loop"):
 `KYTY_CFG_CLONE_EXITS=1` in `hybrid-env.cmd`; that pass's two draws ~0.75 ms a frame here (menu ~1.0 -> ~0.02 ms,
 menu GPU busy 11.05 -> 9.08 ms). Runner scene not re-measured with it yet. Left: `6aff9a78` ~1.1 ms (47
-dispatches), `af6fd298` ~1.0 ms (16 dispatches), `vs:7cb55c88|ps:cf88ed5a` ~0.76 ms, the crowd `fbe3d141` ~0.74
+dispatches), `af6fd298` ~1.0 ms (16 dispatches), `vs:7cb55c88|ps:cf88ed5a` ~0.76 ms, the 3D grass `fbe3d141` ~0.74
 ms (740 draws), `17052baf` ~0.46 ms, `ps:a3f42e83` ~0.38 ms (op-stamped, per frame). Nsight on the menu: the
 remaining heavy shaders wait mostly on memory (long scoreboard 30-74 %).
 Re-measured 2026-12-16 with clone exits (player F12 cap-20261216-012354, a heavier stretch: 6aff9a78 76 dispatches
@@ -419,6 +428,14 @@ Left there: the tiler round trip, 5 uploads (58 MB) and 3 downloads (50 MB) a fr
 Progress 2026-12-25 (`KYTY_ALIAS_LOG=1`): both batter close-ups do it too, once a frame: a 1920x1080 RGBA16F target owns 9 of its
 16.6 MB, saves them and is rebuilt whole ("rebuild-own"). In the match 3-4 GB in 10 s at 75-85 s and 205-215 s of
 `profiles/run-20261224-235843`.
+Traced 2026-12-25 (`work/scratch/wb/t-own2`, two-batter recording): the hair and cloth compute passes write scratch over the block, then
+three full-screen targets in it (RGBA16F at `0x1388c90000`, R16F at `0x1388420000` and `0x13888a0000`) are reloaded, each for a
+non-indexed 3- or 6-vertex pass without depth whose scissor covers the target. **Not worth it for close-ups:** 0.24 ms of GPU a
+frame with a stamp after every operation, and skipping all three gives nothing (`wb/ceil3.sh`, four pairs: 20.32 off, 20.45 ms
+on, runs 0.6 apart; the command thread is the limit there). Still open only for the substitution screen, where the GPU is
+the limit and 108 MB move a frame; no recording of it exists (F10 there first, then the same ceiling test). A proper rule needs proof
+that the draw covers the target: a vertex shader that reads no memory places the same vertices every time, so one occlusion query
+per shader, viewport and vertex count would do, with no blending, all channels written and no pixel discard.
 
 ### Substitution screen: fault handler time 0.8 to 3.5 ms a CP frame
 Status: Open
@@ -443,8 +460,8 @@ Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-p
 
 ### A new render target uploads the old bytes of its memory
 Status: Fixed (2026-12-25, Kyty 0064, `KYTY_DEPTH_REUSE_DISCARD`; port notes). It was the older picture in a depth target's memory,
-saved before the clear; an 8 MB save now takes 0.6 ms instead of 3.2, and none is made under a cleared target. A match has to
-confirm the first pitch
+saved before the clear; an 8 MB save now takes 0.6 ms instead of 3.2, and none is made under a cleared target. Match
+`profiles/run-20261225-004341`: the first pitch's 75.8 MiB save takes 1.45 ms, the 89 ms frame is gone
 Found: 2026-12-24, 102.6 s of `profiles/run-20261224-175156` (85 ms) and 89.5 s of `run-20261224-235843` (89 ms)
 
 ### Every GPU write scans the list of known fills
@@ -538,6 +555,16 @@ The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.3
 command-thread time a frame.
 
 ## Dropped
+
+### Merge the 740 grass draws of the pitching view (game patch)
+Status: Dropped (2026-12-25)
+Found: 2026-12-25, demo match with a log of who sends each draw (`work/scratch/hybrid-run-callers1`): 71 % of all indexed draws in
+the pitching view are the game's 3D grass, one draw per tile, at most 900 (0x219dc10 -> 0x219de40 -> 0x21a45c0). Older notes
+called this program (`vs:fbe3d141`) the crowd.
+Result: leaving all of them out (`KYTY_LEAVE_OUT`, `rec-20261225-014905`) saves 0.6 ms of draw commits and about 1.7 ms of
+command thread in all.
+Why dropped: that view already runs at 60 fps with ~5 ms to spare, the slow seconds are elsewhere, and merging would save only
+a part of it. Each tile has its own matrix and constants, so it would also need another vertex shader.
 
 ### Skip a draw's texture checks while no image changed anywhere
 Status: Dropped (2026-12-24)
