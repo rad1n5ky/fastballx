@@ -2,6 +2,32 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Half the slow frames came from sharing: the command thread had the core Windows gives to everybody else (Kyty 0071)
+
+**What was slow.** In `profiles/run-20261225-150039` a draw costs the command thread 3.8 µs when the other half of its core is quiet and
+5.3 µs when that half is half busy. In the slow frames that is ~4.4 of 18 ms, more than any kind of draw or dispatch (fit over
+595 recorded command lists, `work/scratch/smt/fit.py`).
+
+**The cause.** `KYTY_CPU_RESERVE=cp` keeps the game's own threads off that core, not other programs or Windows itself. And the core was
+chosen by Windows' ranking, the best first (class 4 of 0-4). Windows puts light work on the best core too: with the game closed,
+logical processor 2 had 3,958 thread switches and 3,740 interrupts a second, 4, 5, 8 and 9 had 300-540. We reserved the busiest core.
+
+**The change.** The lowest ranked core among the fast kind (never core 0). On this PC core 8-9 instead of 2-3. The ranking is about the
+last few MHz of boost; all cores run the command thread equally fast (2026-12-23 entry below).
+
+**Measured** in one match, the core switched every 2 s (`work/scratch/far/core1`, `smt/cab.py`; Parsec running):
+
+| | core 2-3 | core 8-9 |
+|---|---:|---:|
+| other half busy | 35 % | 16 % |
+| command thread, ms a frame (95 pairs inside one shot, lower in 81) | 11.27 | 10.45 |
+| the same, views with 12-16 ms of work | 13.37 | 12.22 |
+| frames over 18.5 ms / over 22 ms | 6.0 / 1.9 % | 2.8 / 0.7 % |
+| 95th / 99th percentile frame, ms | 19.0 / 24.2 | 17.8 / 20.8 |
+
+**The measuring was part of the load.** `hybrid_smoke.sh` and `auto_match.py` started `tasklist`, `powershell`, `grep` and `python` every second
+of a match. They now start next to nothing once play is on; matches measured before are a little worse than the port.
+
 ## 2026-12-25 – Plays got slower with every runner: the dirt they kick up was uploaded before the GPU wrote it (Kyty 0070, AnyPS5 0009, game patch `prop_instances_advise_*`)
 
 **What was slow.** In the player's match (`profiles/run-20261225-150039`) the command thread is the limit in most slow frames left. Two

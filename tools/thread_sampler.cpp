@@ -406,7 +406,7 @@ int main(int argc, char** argv) {
                 const auto cpu = ThreadCpu(state.handle);
                 state.active = cpu - state.checkCpu >= 500000;  // 50 ms in 100 ns units
                 state.checkCpu = cpu;
-                if (commandCore == 0 && state.description == L"Thread_Gpu") {
+                if (state.description == L"Thread_Gpu") {  // each second: KYTY_CPU_RESERVE_CORE is live
                     GROUP_AFFINITY sets[4] = {};
                     USHORT count = 0;
                     if (GetThreadSelectedCpuSetMasks(state.handle, sets, 4, &count) && count > 0) commandCore = sets[0].Mask;

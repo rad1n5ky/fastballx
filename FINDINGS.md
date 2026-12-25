@@ -290,8 +290,9 @@ cost grows with depth, so today's 32 slots probably pay part of it too. Not prof
 earlier are colder in cache when the CP reads them, the slot array's stride, or the draw-prep threads competing
 with the CP for its core or L3 while they run further ahead.
 Proposed fix: CP sampler (`KYTY_CP_SAMPLER`) on 32 against 256 slots in the menu to find which reads grew; then
-either a smaller default window (16, if the lead it loses costs nothing) or a slot layout the CP reads warm
-(prefetch the next slot while committing the current one).
+either a smaller default window (16, if the lead it loses costs nothing) or a slot layout the CP reads warm.
+Tried 2026-12-25: fetching the next slots, their lists and their buffer lookups early, on and off inside one replay of the wide
+shot: 16.8 ms of CP without, 17.1-17.4 with. So reading the slots (19 KB each) is not what is slow; code removed.
 Expected gain: unknown until profiled; if 32 slots carry a share of the 256-slot cost, a few tenths of a ms of CP
 time a frame in the wide shot.
 

@@ -8,6 +8,10 @@ Ends when the game does, after --limit seconds, or (exit code 1) when an expecte
 The route is that of refs/show26-pc/tools/prewarm26.py.
 """
 import argparse
+import contextlib
+import ctypes
+import importlib.util
+import io
 import pathlib
 import re
 import subprocess
@@ -15,7 +19,9 @@ import sys
 import time
 
 ENTER = re.compile(rb"uiEngine: Entering screen: \[.*?->(.*?) \((\d+)\)\]")
-PAD = "C:/fbx/engine/anyps5/tools/pad_input.py"
+spec = importlib.util.spec_from_file_location("pad_input", "C:/fbx/engine/anyps5/tools/pad_input.py")
+pad_input = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pad_input)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("log")
@@ -30,9 +36,21 @@ offset = 0
 rest = b""
 
 
+# No other program is started while the match runs: each would run on the command thread's core for a moment.
+kernel32 = ctypes.WinDLL("kernel32")
+kernel32.OpenProcess.restype = ctypes.c_void_p
+kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+game = None  # its process handle, once it was seen
+
+
 def running():
-    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq mlb26.exe", "/NH"], capture_output=True, text=True).stdout
-    return "mlb26" in out
+    global game
+    if game is None:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq mlb26.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+        if m := re.search(r'"mlb26\.exe","(\d+)"', out):
+            game = kernel32.OpenProcess(0x100000, False, int(m[1]))  # SYNCHRONIZE
+        return game is not None
+    return kernel32.WaitForSingleObject(game, 0) == 0x102  # WAIT_TIMEOUT: still running
 
 
 def say(text):
@@ -56,7 +74,8 @@ def poll():
 
 
 def press(button, ms):
-    subprocess.run([sys.executable, "-I", PAD, arg.pad, button, "--hold-ms", str(ms)], check=True, stdout=subprocess.DEVNULL)
+    with contextlib.redirect_stdout(io.StringIO()):
+        pad_input.main([arg.pad, button, "--hold-ms", str(ms)])
 
 
 def wait(seconds):

@@ -1,0 +1,295 @@
+diff --git a/src/common/cpuPlacement.cpp b/src/common/cpuPlacement.cpp
+index 32e24a10..c93e930b 100644
+--- a/src/common/cpuPlacement.cpp
++++ b/src/common/cpuPlacement.cpp
+@@ -1,6 +1,7 @@
+ #include "common/cpuPlacement.h"
+ 
+ #include "common/hangTrace.h"
++#include "common/liveSwitch.h"
+ #include "common/profiler.h"
+ 
+ #include <algorithm>
+@@ -71,6 +72,7 @@ CpuLayout ComputeCpuLayout(const std::vector<CpuSetInfo>& sets, CpuReserveMode m
+ 		int                            index      = 0;
+ 		uint8_t                        cache      = 0;
+ 		uint8_t                        preference = 0;
++		uint8_t                        efficiency = 0;
+ 		bool                           whole      = true; // every logical processor allowed
+ 		bool                           has_zero   = false;
+ 		std::vector<const CpuSetInfo*> processors;
+@@ -86,6 +88,7 @@ CpuLayout ComputeCpuLayout(const std::vector<CpuSetInfo>& sets, CpuReserveMode m
+ 		core.index      = set.core;
+ 		core.cache      = set.cache;
+ 		core.preference = std::max(core.preference, set.scheduling_class);
++		core.efficiency = std::max(core.efficiency, set.efficiency_class);
+ 		core.whole      = core.whole && set.allowed;
+ 		core.has_zero   = core.has_zero || set.logical == 0;
+ 		core.processors.push_back(&set);
+@@ -174,11 +177,14 @@ CpuLayout ComputeCpuLayout(const std::vector<CpuSetInfo>& sets, CpuReserveMode m
+ 		}
+ 	}
+ 	std::sort(candidates.begin(), candidates.end(), [](const Core* a, const Core* b) {
++		if (a->efficiency != b->efficiency) {
++			return a->efficiency > b->efficiency; // the fast kind of core first
++		}
+ 		if (a->has_zero != b->has_zero) {
+ 			return !a->has_zero; // the core of processor 0 (interrupts) last
+ 		}
+ 		if (a->preference != b->preference) {
+-			return a->preference > b->preference;
++			return a->preference < b->preference; // where Windows puts other programs last
+ 		}
+ 		return a->index < b->index;
+ 	});
+@@ -599,6 +605,7 @@ std::vector<CpuSetInfo> ReadCpuSets(uint64_t& affinity, const std::vector<ULONG>
+ 			set.core             = cpu.CoreIndex;
+ 			set.cache            = cpu.LastLevelCacheIndex;
+ 			set.scheduling_class = cpu.SchedulingClass;
++			set.efficiency_class = cpu.EfficiencyClass;
+ 			const bool ours      = cpu.Allocated == 0 || cpu.AllocatedToTargetProcess != 0;
+ 			const bool in_constraint =
+ 			    restriction != 0
+@@ -738,9 +745,14 @@ void PublishTopology(const std::vector<CpuSetInfo>& sets) {
+ 	g_topology_ready.store(true, std::memory_order_release);
+ }
+ 
++void ForcedCpLogicalChanged(int64_t, int64_t);
++// Live: another core takes over at the next guest flip.
++Live::Switch g_forced_cp("KYTY_CPU_RESERVE_CORE", [](const char* value) -> int64_t {
++	return value != nullptr && *value != '\0' ? std::strtoll(value, nullptr, 10) : -1;
++}, ForcedCpLogicalChanged);
++
+ int ForcedCpLogical() {
+-	const auto* value = EnvValue("KYTY_CPU_RESERVE_CORE");
+-	return value != nullptr ? static_cast<int>(std::strtol(value, nullptr, 10)) : -1;
++	return static_cast<int>(g_forced_cp.Get());
+ }
+ 
+ #if defined(_WIN32)
+@@ -1008,6 +1020,14 @@ void ApplyLayoutLocked(State& state, const char* why, bool log = true, bool keep
+ 	}
+ }
+ 
++void ForcedCpLogicalChanged(int64_t, int64_t) {
++	auto&           state = GetState();
++	std::lock_guard lock(state.mutex);
++	if (state.initialized) {
++		ApplyLayoutLocked(state, "KYTY_CPU_RESERVE_CORE", false);
++	}
++}
++
+ // Once a second: the layout against the process mask (and, with KYTY_CPU_RESERVE_REASSERT, the
+ // process default CPU sets); every 5 s: the hard-affinity scan.
+ void StartMonitor() {
+diff --git a/src/common/cpuPlacement.h b/src/common/cpuPlacement.h
+index e1a65051..f2d04703 100644
+--- a/src/common/cpuPlacement.h
++++ b/src/common/cpuPlacement.h
+@@ -30,9 +30,12 @@
+ // - The allowed processors are read at runtime: the process affinity mask (Process Lasso pins
+ //   Astro Bot to 0-15, the V-cache CCD) and any process default CPU sets.
+ // - Only whole cores, every logical processor allowed, are reserved. They are chosen in the last
+-//   level cache that holds most allowed processors, by SchedulingClass (the CPPC preference),
+-//   avoiding the core of logical processor 0 (interrupts). KYTY_CPU_RESERVE_CORE=<logical
+-//   processor> picks the CP's core instead.
++//   level cache that holds most allowed processors: the lowest SchedulingClass (the CPPC preference)
++//   among the fast kind of cores, avoiding the core of logical processor 0 (interrupts). Windows puts
++//   the work of other programs and the system on the cores it prefers most, and nothing keeps those off a
++//   reserved core: on a Ryzen 5 5600X in a match the other half of the CP's core was busy 35 % of the time
++//   on the most preferred core and 16 % on the least (command thread 11.27 -> 10.45 ms a frame).
++//   KYTY_CPU_RESERVE_CORE=<logical processor> (live) picks the CP's core instead.
+ // - Reservation is skipped (and logged) when fewer than 6 logical processors would remain.
+ // - A monitor thread re-applies the layout when the process affinity changes (Process Lasso sets it
+ //   after the process has started), checking once a second.
+@@ -102,6 +105,7 @@ struct CpuSetInfo {
+ 	uint8_t  core             = 0; // CoreIndex: shared by SMT siblings
+ 	uint8_t  cache            = 0; // LastLevelCacheIndex
+ 	uint8_t  scheduling_class = 0; // higher = preferred (CPPC)
++	uint8_t  efficiency_class = 0; // higher = the faster kind of core (0 for all when there is one kind)
+ 	bool     allowed          = false;
+ };
+ 
+diff --git a/tests/CpuPlacementTests.cpp b/tests/CpuPlacementTests.cpp
+index d6f09861..36b69d6a 100644
+--- a/tests/CpuPlacementTests.cpp
++++ b/tests/CpuPlacementTests.cpp
+@@ -102,48 +102,48 @@ void TestLayouts() {
+ 	}
+ 	{
+ 		const auto layout = ComputeCpuLayout(lasso, CpuReserveMode::Cp, -1);
+-		Check(layout.reserved && layout.cp_core == 2 && layout.cp_mask == 0xC,
+-		      "Lasso mask: CP on logical 2-3 (preference 7)");
+-		Check(layout.recorder_mask == 0 && layout.general_mask == (0xFFFFu & ~0xCu),
++		Check(layout.reserved && layout.cp_core == 12 && layout.cp_mask == 0x3000,
++		      "Lasso mask: CP on logical 12-13 (preference 0: other programs' last choice)");
++		Check(layout.recorder_mask == 0 && layout.general_mask == (0xFFFFu & ~0x3000u),
+ 		      "Lasso mask: the other 14 processors are general");
+-		Check(layout.cp_ids == std::vector<uint32_t> {258, 259} && layout.general_ids.size() == 14,
++		Check(layout.cp_ids == std::vector<uint32_t> {268, 269} && layout.general_ids.size() == 14,
+ 		      "Lasso mask: CPU set ids");
+-		Check(Common::ReservedIdealProcessor(layout.cp_mask) == 2 &&
++		Check(Common::ReservedIdealProcessor(layout.cp_mask) == 12 &&
+ 		          Common::ReservedIdealProcessor(0x8) == 3 && Common::ReservedIdealProcessor(0) == -1,
+ 		      "a reserved thread prefers its core's first logical processor");
+ 	}
+ 	{
+ 		const auto layout = ComputeCpuLayout(lasso, CpuReserveMode::CpRecorder, -1);
+-		Check(layout.reserved && layout.cp_mask == 0xC && layout.recorder_core == 10 &&
+-		          layout.recorder_mask == 0xC00 &&
+-		          layout.recorder_ids == std::vector<uint32_t> {266, 267},
+-		      "cp+recorder: recorder on logical 10-11 (preference 5; core 0 comes last)");
+-		Check(layout.general_mask == (0xFFFFu & ~0xC0Cu) && layout.general_ids.size() == 12,
++		Check(layout.reserved && layout.cp_mask == 0x3000 && layout.recorder_core == 14 &&
++		          layout.recorder_mask == 0xC000 &&
++		          layout.recorder_ids == std::vector<uint32_t> {270, 271},
++		      "cp+recorder: recorder on logical 14-15 (preference 1)");
++		Check(layout.general_mask == 0xFFFu && layout.general_ids.size() == 12,
+ 		      "cp+recorder: 12 general processors");
+ 	}
+ 	{
+ 		// Before Process Lasso's mask: both caches hold 16, the lower index (V-cache) wins.
+ 		const auto layout = ComputeCpuLayout(MachineTable(0xFFFFFFFF), CpuReserveMode::Cp, -1);
+-		Check(layout.reserved && layout.cp_mask == 0xC && Count(layout.general_mask) == 30,
+-		      "full mask: CP on logical 2-3, 30 general processors");
++		Check(layout.reserved && layout.cp_mask == 0x3000 && Count(layout.general_mask) == 30,
++		      "full mask: CP on logical 12-13, 30 general processors");
+ 	}
+ 	{
+ 		const auto layout = ComputeCpuLayout(lasso, CpuReserveMode::Cp, 9);
+ 		Check(layout.reserved && layout.cp_core == 8 && layout.cp_mask == 0x300,
+ 		      "KYTY_CPU_RESERVE_CORE=9: core 8");
+ 		const auto both = ComputeCpuLayout(lasso, CpuReserveMode::CpRecorder, 9);
+-		Check(both.reserved && both.cp_mask == 0x300 && both.recorder_mask == 0xC,
++		Check(both.reserved && both.cp_mask == 0x300 && both.recorder_mask == 0x3000,
+ 		      "forced CP core: the recorder gets the best other core");
+ 	}
+ 	{
+-		// Logical 3 not allowed: core 2 is partial, neither chosen nor forceable.
+-		const auto partial = MachineTable(0xFFFFull & ~0x8ull);
++		// Logical 13 not allowed: core 12 is partial, neither chosen nor forceable.
++		const auto partial = MachineTable(0xFFFFull & ~0x2000ull);
+ 		const auto layout  = ComputeCpuLayout(partial, CpuReserveMode::Cp, -1);
+-		Check(layout.reserved && layout.cp_core == 10 && layout.cp_mask == 0xC00,
+-		      "partial core 2: CP on core 10");
+-		Check((layout.general_mask & 0x8) == 0 && (layout.general_mask & 0x4) != 0,
+-		      "partial core 2: logical 2 general, 3 unused");
+-		const auto forced = ComputeCpuLayout(partial, CpuReserveMode::Cp, 2);
++		Check(layout.reserved && layout.cp_core == 14 && layout.cp_mask == 0xC000,
++		      "partial core 12: CP on core 14");
++		Check((layout.general_mask & 0x2000) == 0 && (layout.general_mask & 0x1000) != 0,
++		      "partial core 12: logical 12 general, 13 unused");
++		const auto forced = ComputeCpuLayout(partial, CpuReserveMode::Cp, 12);
+ 		Check(!forced.reserved && forced.description.find("KYTY_CPU_RESERVE_CORE") != std::string::npos,
+ 		      "forcing a partial core reserves nothing");
+ 		const auto missing = ComputeCpuLayout(partial, CpuReserveMode::Cp, 40);
+@@ -164,19 +164,30 @@ void TestLayouts() {
+ 	}
+ 	{
+ 		// Two caches: 6 allowed processors in cache 0, 10 in cache 16. The CP goes to cache 16, on
+-		// its best core (18 and 22 tie at 14: the lower index).
++		// its quietest core.
+ 		const auto layout =
+ 		    ComputeCpuLayout(MachineTable(0xFC00ull | 0x3FF0000ull), CpuReserveMode::Cp, -1);
+-		Check(layout.reserved && layout.cp_core == 18 && layout.cp_mask == 0xC0000,
+-		      "largest cache: CP on logical 18-19");
++		Check(layout.reserved && layout.cp_core == 24 && layout.cp_mask == 0x3000000,
++		      "largest cache: CP on logical 24-25");
+ 		Check(Count(layout.general_mask) == 14, "largest cache: every other allowed processor");
+ 	}
+ 	{
+ 		// The core of logical processor 0 comes last, whatever its preference.
+ 		auto sets                = MachineTable(0xFFFF);
+-		sets[0].scheduling_class = 15;
+-		sets[1].scheduling_class = 15;
+-		Check(ComputeCpuLayout(sets, CpuReserveMode::Cp, -1).cp_core == 2, "core 0 comes last");
++		sets[0].scheduling_class = 0;
++		sets[1].scheduling_class = 0;
++		Check(ComputeCpuLayout(sets, CpuReserveMode::Cp, -1).cp_core == 12, "core 0 comes last");
++		// Without a preference (all equal): the lowest index that is not core 0.
++		for (auto& set: sets) {
++			set.scheduling_class = 0;
++		}
++		Check(ComputeCpuLayout(sets, CpuReserveMode::Cp, -1).cp_core == 2, "no preference: core 2");
++		// Two kinds of cores: never a slow one, however quiet.
++		for (auto& set: sets) {
++			set.efficiency_class = set.logical < 8 ? 1 : 0;
++			set.scheduling_class = set.logical < 8 ? 5 : 0;
++		}
++		Check(ComputeCpuLayout(sets, CpuReserveMode::Cp, -1).cp_core == 2, "fast cores first");
+ 	}
+ 	{
+ 		Check(!ComputeCpuLayout(MachineTable(0), CpuReserveMode::Cp, -1).reserved,
+@@ -201,7 +212,7 @@ void TestLayouts() {
+ 		      "scaled explicit allowed logical honored");
+ 		Check(!ComputeCpuLayout(six, CpuReserveMode::Cp, 1, 6, 0, true).reserved,
+ 		      "scaled disallowed explicit logical rejected");
+-		Check(ComputeCpuLayout(lasso, CpuReserveMode::Cp, -1, 6, 0, true).cp_mask == 0xC,
++		Check(ComputeCpuLayout(lasso, CpuReserveMode::Cp, -1, 6, 0, true).cp_mask == 0x3000,
+ 		      "eight cores retain existing whole-core policy");
+ 	}
+ 	std::puts("CpuPlacementTests: layouts ok");
+@@ -251,12 +262,12 @@ void TestVCache() {
+ 		const auto decision = DecideVCachePlacement(VCacheMode::Auto, topology, false, false);
+ 		Check(decision.engage, "7950X3D, no external rule: applies");
+ 		const auto cp = ComputeVCacheLayout(full, CpuReserveMode::Cp, -1, topology);
+-		Check(cp.vcache && cp.reserved && cp.cp_mask == 0xC && cp.general_mask == (0xFFFFu & ~0xCu) &&
++		Check(cp.vcache && cp.reserved && cp.cp_mask == 0x3000 && cp.general_mask == (0xFFFFu & ~0x3000u) &&
+ 		          cp.cold_mask == 0xFFFF0000ull && cp.cold_ids.size() == 16 &&
+ 		          cp.general_ids.size() == 14,
+-		      "7950X3D cp: CP on 2-3, hot 0-1,4-15, cold 16-31");
++		      "7950X3D cp: CP on 12-13, hot 0-11,14-15, cold 16-31");
+ 		const auto both = ComputeVCacheLayout(full, CpuReserveMode::CpRecorder, -1, topology);
+-		Check(both.vcache && both.cp_mask == 0xC && both.recorder_mask == 0xC00 &&
++		Check(both.vcache && both.cp_mask == 0x3000 && both.recorder_mask == 0xC000 &&
+ 		          (both.general_mask & 0xFFFF0000ull) == 0 && Count(both.general_mask) == 12,
+ 		      "7950X3D cp+recorder: both reserved cores on the V-cache CCD");
+ 		const auto off = ComputeVCacheLayout(full, CpuReserveMode::Off, -1, topology);
+@@ -278,7 +289,7 @@ void TestVCache() {
+ 		// lower index: unchanged.
+ 		Check(ComputeCpuLayout(full, CpuReserveMode::Cp, -1, Common::kMinGeneralProcessors,
+ 		                       topology.vcache_mask)
+-		              .cp_mask == 0xC,
++		              .cp_mask == 0x3000,
+ 		      "7950X3D legacy tie: CCD0");
+ 	}
+ 	{
+@@ -287,20 +298,19 @@ void TestVCache() {
+ 		Check(topology.dual && topology.vcache_mask == 0xFFFF0000ull && topology.other_mask == 0xFFFF,
+ 		      "reversed 7950X3D: CCD1 is the V-cache CCD (by size, not index)");
+ 		const auto cp = ComputeVCacheLayout(full, CpuReserveMode::Cp, -1, topology);
+-		// Cores 18 and 22 tie at preference 14: the lower index.
+-		Check(cp.vcache && cp.cp_mask == 0xC0000ull &&
+-		          cp.general_mask == (0xFFFF0000ull & ~0xC0000ull) && cp.cold_mask == 0xFFFF,
+-		      "reversed 7950X3D: CP on 18-19, hot 16-31, cold 0-15");
++		Check(cp.vcache && cp.cp_mask == 0x30000000ull &&
++		          cp.general_mask == (0xFFFF0000ull & ~0x30000000ull) && cp.cold_mask == 0xFFFF,
++		      "reversed 7950X3D: CP on 28-29, hot 16-31, cold 0-15");
+ 		const auto tie = ComputeCpuLayout(full, CpuReserveMode::Cp, -1, Common::kMinGeneralProcessors,
+ 		                                  topology.vcache_mask);
+-		Check(tie.reserved && tie.cp_mask == 0xC0000ull,
++		Check(tie.reserved && tie.cp_mask == 0x30000000ull,
+ 		      "reversed 7950X3D legacy tie: the V-cache CCD, not the lower index");
+-		Check(ComputeCpuLayout(full, CpuReserveMode::Cp, -1).cp_mask == 0xC,
++		Check(ComputeCpuLayout(full, CpuReserveMode::Cp, -1).cp_mask == 0x3000,
+ 		      "no preference: the lower index as before");
+ 		// Most allowed processors still decide before the tie-break.
+ 		Check(ComputeCpuLayout(MachineTable(0xFFFF), CpuReserveMode::Cp, -1,
+ 		                       Common::kMinGeneralProcessors, topology.vcache_mask)
+-		              .cp_mask == 0xC,
++		              .cp_mask == 0x3000,
+ 		      "reversed, mask 0-15: the CP stays in the allowed cache");
+ 	}
+ 	{
+@@ -387,9 +397,9 @@ void TestVCache() {
+ 
+ void TestAffinityAndModes() {
+ 	const auto layout = Common::ComputeCpuLayout(MachineTable(0xFFFF), CpuReserveMode::Cp, -1);
+-	Check(Common::GeneralPoolAffinity(0x4, layout) == layout.general_mask,
++	Check(Common::GeneralPoolAffinity(0x1000, layout) == layout.general_mask,
+ 	      "a hard affinity confined to the CP's core gets every general processor");
+-	Check(Common::GeneralPoolAffinity(0x14, layout) == 0x14,
++	Check(Common::GeneralPoolAffinity(0x1010, layout) == 0x1010,
+ 	      "a hard affinity that meets the general processors is kept");
+ 	Check(Common::GeneralPoolAffinity(0x4, CpuLayout {}) == 0x4, "nothing reserved: kept");
+ 	bool valid = false;

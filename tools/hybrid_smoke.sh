@@ -48,6 +48,8 @@ while :; do
   fi
   pid=$(tasklist //FI "IMAGENAME eq mlb26.exe" //FO CSV //NH 2>/dev/null | grep -i mlb26 | cut -d'"' -f4)
   [ -z "$pid" ] && { echo "game exited at ${now}s"; break; }
+  # While the measured part runs, a look every 5 s and no more: each program started here takes time from the game's core.
+  if [ -n "$gameplay" ] && [ -z "$STACKS_AT" ]; then sleep 4; continue; fi
   if [ $((now % 5)) -eq 0 ]; then
     cpu=$(powershell -NoProfile -Command "(Get-Process -Id $pid).CPU" 2>/dev/null | tr -d '\r')
     echo "t=${now}s anyps5=$(wc -l < logs/anyps5.log) stderr=$(wc -l < logs/stderr.log) stdout=$(wc -l < logs/stdout.log) cpu_s=${cpu}" >> "$D/timeline.txt"
