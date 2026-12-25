@@ -575,10 +575,32 @@ Status: Dropped (2026-12-25)
 Found: 2026-12-25, demo match with a log of who sends each draw (`work/scratch/hybrid-run-callers1`): 71 % of all indexed draws in
 the pitching view are the game's 3D grass, one draw per tile, at most 900 (0x219dc10 -> 0x219de40 -> 0x21a45c0). Older notes
 called this program (`vs:fbe3d141`) the crowd.
-Result: leaving all of them out (`KYTY_LEAVE_OUT`, `rec-20261225-014905`) saves 0.6 ms of draw commits and about 1.7 ms of
-command thread in all.
+Result: with none of them sent (`KYTY_SKIP_DRAWS`, `rec-20261225-014905`, 3 alternating rounds) the command thread needs 5.0
+instead of 6.9 ms and 2.1 ms less in draws. `KYTY_LEAVE_OUT` drops a draw late and had said 0.6 ms of draw commits.
 Why dropped: that view already runs at 60 fps with ~5 ms to spare, the slow seconds are elsewhere, and merging would save only
 a part of it. Each tile has its own matrix and constants, so it would also need another vertex shader.
+
+### Raise the game's own size limit for small meshes (game patch)
+Status: Dropped (2026-12-25)
+Found: 2026-12-25, the game skips scene meshes smaller on screen than 0.0005 (about half a pixel; 0x21d6fc1 sets it, 0x21d7f7b
+tests it), and the view after a hit (`rec-20261225-022540`) has 250 draws a frame that leave nothing and 311 that leave next to
+nothing. Never sending them (`KYTY_SKIP_DRAWS`) saves 1.3 ms of 13.8 for the empty ones, 3.3 ms for both; 0.3 and 0.8 ms of 6.9
+in the pitching view; 0.7 ms of 13.7 in the batter close-up for either.
+Result: matched mesh by mesh (`work/scratch/prc/stadium.py`). The stadium is one model of 679 pieces, 450 of them drawn, 160 of
+those empty. The empty ones are not small: median size 0.78, the visible ones 0.51. They are long rings of seats and structure
+that go around the camera or stand behind others.
+Why dropped: no limit separates the two. The small draws are mostly parts of players.
+
+### Leave out draws that show little: small player parts, shadows of the people in the bullpen (game patch)
+Status: Dropped (2026-12-25)
+Found: 2026-12-25, `rec-20261225-022540`: of 1,694 indexed draws a frame about 470 go to the shadow map, ~147 of them for the
+low-detail figures (bullpen, one outfielder); 311 draws of the picture cover 64 samples or fewer.
+Result: finished pictures (1280x720) with and without them (`work/scratch/wb/shpics.sh`); two full pictures differ in 56 pixels
+by at most 5 levels. Without the empty draws: 136 pixels, at most 5, so nothing. Without the figures' shadows: 388 pixels by
+more than 8 (they get brighter). Without the small draws too: 3,028 pixels by more than 8; runners lose faces and arms.
+Why dropped: only the empty draws can go unseen, 1.3 ms at most in that view. A closer off-screen test in the game would catch
+109 of the ~250 (~0.5 ms, by share), the rest needs a test for what is hidden, which shows objects late when the view moves.
+The shadow draws of one figure cannot be joined either: each part counts its vertices from its own start and has its own constants.
 
 ### Skip a draw's texture checks while no image changed anywhere
 Status: Dropped (2026-12-24)

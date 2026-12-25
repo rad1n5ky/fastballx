@@ -1,0 +1,132 @@
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 4cba22df..59375077 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -722,6 +722,9 @@ static bool DoneBounded() {
+ 
+ void GuestGpu::Done() {
+ 	DoneNow();
++	if (g_draw_list_on) [[unlikely]] {
++		DrawListFrameEnd();
++	}
+ 	if (FrameReplay::Engaged()) [[unlikely]] {
+ 		FrameReplay::OnFrameEnd(*this);
+ 	}
+@@ -2881,6 +2884,10 @@ static void AttachDrawRegisters(Op& op, Args args, DrawPrep::Engine* engine,
+ }
+ 
+ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
++	if (g_draw_list_on && m_front_mode != FrontMode::Prefetch &&
++	    DrawListSlow(reinterpret_cast<uint64_t>(args.index_addr), args.index_count, args.instance_count)) [[unlikely]] {
++		return;
++	}
+ 	CpSeq::DrawIndexOp op;
+ 	op.index_addr                 = reinterpret_cast<uint64_t>(args.index_addr);
+ 	op.index_count                = args.index_count;
+diff --git a/src/graphics/host_gpu/renderer/dispatchProbe.cpp b/src/graphics/host_gpu/renderer/dispatchProbe.cpp
+index cd6b6dbc..c5341ed9 100644
+--- a/src/graphics/host_gpu/renderer/dispatchProbe.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchProbe.cpp
+@@ -5,12 +5,14 @@
+ #include "graphics/shader/recompiler/ir/ShaderIR.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cinttypes>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ #ifdef _WIN32
+@@ -113,7 +115,66 @@ bool LeaveOutSlow(uint64_t shader_hash) {
+ 	return std::ranges::find(LeftOutShaders(), shader_hash) != LeftOutShaders().end();
+ }
+ 
+-const bool g_cull_all_on = std::getenv("KYTY_CULL_ALL") != nullptr;
++const bool g_draw_list_on = std::getenv("KYTY_DRAW_LIST") != nullptr || std::getenv("KYTY_SKIP_DRAWS") != nullptr;
++
++static std::atomic<uint32_t> g_draw_list_frame {0};
++
++void DrawListFrameEnd() noexcept {
++	g_draw_list_frame.fetch_add(1, std::memory_order_relaxed);
++}
++
++bool DrawListSlow(uint64_t index_address, uint32_t index_count, uint32_t instances) {
++	struct List {
++		uint32_t                              frames = 8;
++		std::FILE*                            out    = nullptr;
++		std::unordered_map<uint32_t, std::vector<bool>> skip; // by frame of the pass
++		uint32_t                              frame   = 0;
++		uint32_t                              ordinal = 0;
++		List() {
++			if (const auto* value = std::getenv("KYTY_REPLAY_PASS_FRAMES"); value != nullptr) {
++				frames = std::max(1u, static_cast<uint32_t>(std::strtoul(value, nullptr, 10)));
++			}
++			if (const auto* path = std::getenv("KYTY_DRAW_LIST"); path != nullptr) {
++				out = std::fopen(path, "w");
++			}
++			size_t count = 0;
++			if (const auto* path = std::getenv("KYTY_SKIP_DRAWS"); path != nullptr) {
++				if (auto* file = std::fopen(path, "r"); file != nullptr) {
++					uint32_t frame_of = 0, at = 0;
++					while (std::fscanf(file, "%" SCNu32 ",%" SCNu32, &frame_of, &at) == 2) {
++						auto& list = skip[frame_of];
++						if (list.size() <= at) {
++							list.resize(at + 1u);
++						}
++						count += list[at] ? 0 : 1;
++						list[at] = true;
++					}
++					std::fclose(file);
++				}
++			}
++			std::printf("Kyty draw list: %zu draws a pass are dropped\n", count);
++			std::fflush(stdout);
++		}
++	};
++	static List list; // command-processor thread
++	if (const auto frame = g_draw_list_frame.load(std::memory_order_relaxed); frame != list.frame) {
++		if (list.out != nullptr && frame >= list.frames * 2u) {
++			std::fclose(list.out);
++			list.out = nullptr;
++		}
++		list.frame   = frame;
++		list.ordinal = 0;
++	}
++	const auto ordinal = list.ordinal++;
++	const auto frame   = list.frame % list.frames;
++	if (list.out != nullptr && list.frame >= list.frames) {
++		std::fprintf(list.out, "%u,%u,%" PRIx64 ",%u,%u\n", frame, ordinal, index_address, index_count, instances);
++	}
++	const auto it = list.skip.find(frame);
++	return it != list.skip.end() && ordinal < it->second.size() && it->second[ordinal];
++}
++
++const bool g_cull_all_on =std::getenv("KYTY_CULL_ALL") != nullptr;
+ 
+ bool CullAllSlow(uint64_t shader_hash) {
+ 	static const std::vector<uint64_t> list = HashList("KYTY_CULL_ALL");
+diff --git a/src/graphics/host_gpu/renderer/dispatchProbe.h b/src/graphics/host_gpu/renderer/dispatchProbe.h
+index 3f7b4dc6..688df6c0 100644
+--- a/src/graphics/host_gpu/renderer/dispatchProbe.h
++++ b/src/graphics/host_gpu/renderer/dispatchProbe.h
+@@ -38,6 +38,15 @@ void ProbeOpSlow(const char* name, bool run_pending, bool morph_pending, bool ab
+ extern const bool g_leave_out_on;
+ [[nodiscard]] bool LeaveOutSlow(uint64_t shader_hash);
+ 
++// For replays (docs/frame-replay.md), where frame n of every pass holds the same draws:
++// KYTY_DRAW_LIST=<file> writes the indexed draws of the second pass: "frame,ordinal,index address,index
++// count,instances"; KYTY_SKIP_DRAWS=<file> ("frame,ordinal" lines) drops those draws of every pass as the
++// command processor meets them, before anything is prepared for them: what a frame gains when the game does
++// not send them (its register packets are still read). KYTY_REPLAY_PASS_FRAMES: frames a pass (8).
++extern const bool g_draw_list_on;
++[[nodiscard]] bool DrawListSlow(uint64_t index_address, uint32_t index_count, uint32_t instances);
++void               DrawListFrameEnd() noexcept; // GuestGpu::Done
++
+ // KYTY_CULL_ALL=<hex hash>,... (FastballX, measuring only, the picture is wrong): the draws with those
+ // (first stage) vertex programs run them, and the device then discards every triangle (both faces
+ // culled). What is left of their cost is the vertex program's; what the frame gains, the triangles'.

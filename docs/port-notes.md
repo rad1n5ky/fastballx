@@ -2,6 +2,28 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Which draws could the game leave out? (measured, no patch; Kyty 0066)
+
+Command thread of settled frames without a group of draws, `KYTY_SKIP_DRAWS`, medians of 3 alternating rounds (close-up: 2):
+
+| View (recording) | all draws | without empty | without empty and small | without the grass |
+|---|---:|---:|---:|---:|
+| after a hit (`-022540`) | 13.80 ms | -1.34 | -3.30 | |
+| pitching (`-014905`) | 6.92 ms | -0.33 | -0.76 | -1.92 |
+| batter close-up (`rec-20261222-121106`) | 13.67 ms | -0.69 | -0.72 | |
+
+Empty: no sample passes. Small: 64 samples or fewer. Only the empty ones leave the picture as it is; without the small ones
+runners lose faces and arms. No rule of the game tells the empty ones apart: see FINDINGS, "Dropped", for the size limit and
+the shadow draws.
+
+**The view after a hit, 1,694 indexed draws:** about 470 into the shadow map, 480 of the stadium (one model of 679 pieces,
+one program), 490 of players in the picture. The people in the bullpen are ~11 draws each, and as many again for their shadow.
+
+**The game's scene data** (runtime addresses, `work/scratch/prc/stadium.py`): scene at `[0x3fe2510]`, its table at +0x138: 64 bytes
+a mesh (box, centre, radius, mesh at +0x30). Mesh: model +0x88, first piece +0xa8 and count +0xac, size on screen +0xf0. Model:
+geometry +0x138. Geometry: pieces +0x60, their table +0x68 (16 bytes each, second word a record: index count and first index at the
+16-bit offset in +0x2c), first drawable +0x1c8 (index buffer at +8: count +8, address +0x10).
+
 ## 2026-12-25 – A recording that hung the GPU at every replay (Kyty 0065)
 
 `rec-20261225-022540` (wide view after a hit) hung the GPU a second into each replay. Breadcrumbs: an indexed indirect draw of
