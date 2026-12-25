@@ -25,6 +25,16 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Clothes against the body: ~118 radial distance maps a frame in the wide view
+Status: Open
+Found: 2026-12-25, `work/scratch/wb/t-progstats`, `wb/t-radial` (replays, 3 rounds)
+Issue: for each piece of clothing the game lists triangles (`cs:f45b40c26feb4c20`), draws them into a 256x512 map (`vs:b48c8d3d`) and
+moves another mesh by it (`cs:05d38a22`); game names `RadialDistanceMap_*`. The first cannot be grouped (order matters).
+Ceiling: without them the command thread takes 0.6-0.7 ms less and the GPU 0.6-1.2; with the two programs that run as often
+(`f43d6273`, `c7075ac1`) 1.0-1.45 and 0.8-1.7. Clothes need them, so only a part can go.
+Proposed fix: the game fades part of this out by detail level (limit 14, 0x31e2914). Measure again first: game patch
+`character_detail_1080p` already gives small characters fewer parts.
+
 ### A scene's first lighting bake still stops the game for 330-440 ms
 Status: Open
 Found: 2026-12-25, 659.5 and 671.2 s of `profiles/run-20261225-020156` (`bakes.csv`, `first` = 0)
@@ -460,6 +470,11 @@ re-preparation on a worker could replace the CP's.
 Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-prep work).
 
 ## Fixed
+
+### Characters have the detail the PS5 picks for a 4K picture
+Status: Fixed (2026-12-25, game patch `character_detail_1080p`; port notes). Match: frame -0.65 ms on average, GPU -0.4 to -0.5 ms,
+lower at 19 of 22 switches; 105 sets of pictures and the player show no difference
+Found: 2026-12-25, eboot 0x16764c0: the detail level comes from the share of the picture and does not know the resolution
 
 ### Game threads that wait for the GPU: data the CPU really reads
 Status: Fixed (2026-12-25, Kyty 0067, AnyPS5 0007, game patch `body_grid_*`; port notes). Waits on the bodies' collision grids:

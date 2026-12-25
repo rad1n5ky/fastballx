@@ -651,6 +651,27 @@ expected    = "554889e54156534883ec104c8b35ae4688024889fb498b06488945e8e85fbbee0
 value       = "498d97080c00008b423483f8017521488b0a4885c9741948034a088b7224c1e6080b7220c1e6080b721c39317402ffc0c3cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 description = "body grids: stub, the countdown ends only when the resized grid has arrived"
 
+# ---- Characters have the detail of a 1080p picture, not of a 4K one ----
+#
+# The game picks a character's detail level from its size on screen, the smallest value over all cameras (0x16764c0, called
+# by 0x1e28350): level = -4 * log2(size) + offset. The size is a share of the picture, so the level does not know the
+# resolution: at the 1080p of the render size patches above a character has as much detail as in a picture with twice the
+# pixels each way. Halving the size is 4 levels, so an offset 4 higher gives the detail per pixel of the PS5's 4K picture.
+# The offset is one float in the data. The game changes it itself on other platforms (0x1e1c7e0: -9.5 when the platform
+# byte 0x31bee58 is 10-12; the PS5 is 3 or 4), so every reader copes with a higher one. With a larger render size it should
+# go back towards -14 (2160p).
+#
+# Measured: GPU 0.4-0.5 ms and frame 0.65 ms less in a match, menu 83 draws and 1.1 ms of command thread less a frame.
+# 105 sets of pictures of a match (shipped, this, shipped, 0.1 s apart) and the player show no difference.
+#   0x31bef98  float -14.0   ->   -10.0
+[[patch]]
+name        = "character_detail_1080p"
+target      = "eboot.elf"
+va          = 0x31bef98
+expected    = "000060c1"
+value       = "000020c1"
+description = "characters: detail level offset -14 -> -10, the detail per pixel of 4K at 1080p"
+
 # ---- The average colour of the field's textures is measured until it is known ----
 #
 # The field (grass01, grass02, dirt, ...) is a list of 9-12 elements of 0x48 bytes (object +0x438..+0x440). For each the

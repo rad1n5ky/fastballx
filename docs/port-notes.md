@@ -2,6 +2,36 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Characters have the detail of a 1080p picture, not of a 4K one (game patch `character_detail_1080p`)
+
+**The cause.** The game picks a character's detail level from its size on screen: level = -4 x log2(share of the picture) + offset
+(0x16764c0, called by 0x1e28350; offset 0x31bef98, -14 on the PS5). The resolution is not in it. We render 1080p, so a character has
+the parts, triangles, morphs and cloth work of a picture with twice the pixels each way.
+
+**The change.** Offset -10: halving the size is 4 levels, so this is the PS5's detail per pixel at 4K. One number in the data, nothing
+to compute. The game itself uses -9.5 on other platforms (0x1e1c7e0).
+
+| Offset, menu (`work/scratch/lod-sweep-051214`) | draws | command thread | GPU |
+|---:|---:|---:|---:|
+| -18 | 1,298 | 18.7 ms | 8.1 ms |
+| -14 (PS5) | 1,204 | 16.3 | 7.4 |
+| **-10** | 1,121 | 15.2 | 6.9 |
+| -6 | 1,002 | 12.0 | 6.0 |
+
+**In a match** (`lodab-match`, switched every 4 s; half a second before against after 22 switches): GPU -0.4 to -0.5 ms, lower at 19;
+frame -0.65 ms on average, lower at 16. At moments without a switch: nothing. The draws change within a few frames of the write.
+
+**The picture.** 105 sets of a match, shipped / this / shipped 0.1 s apart (`work/scratch/lodshots.py`; window 1280x720): no difference
+found in the pitching view, the portrait, close-ups, fielders and a wide shot, and the player saw none while it switched. It is still
+less than what the PS5 draws: not compared in a full-screen 1080p window.
+
+With the coarsest models everywhere (+20) the menu has 960 draws, so -6 is close to all there is to gain.
+
+**Trap.** `Live:` lines and `pace.csv`/`cp-frames.csv` count from moments 3.1-3.6 s apart. Joined by time, on and off change places
+in a test with 4 s slots: join them by CP flip number (`work/scratch/livebase.py`).
+
+Tools: `tools/game_value_ab.py` switches a number of the running game with a live A/B; `tools/play-lod-ab.cmd` uses it for this one.
+
 ## 2026-12-25 – Jobs read the bodies' collision grids without waiting (Kyty 0067, AnyPS5 0007, game patch `body_grid_*`)
 
 **What waited.** Clothes collide with a grid of distances around each body: up to 80x80x64 half floats, 825 KB a figure, built
