@@ -2,6 +2,30 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Close-ups dropped to ~43 fps in play, but never in the replay: hair went back to the slow way (Kyty 0069)
+
+**What the player saw.** A close-up in play loses 10-20 fps; the same picture made with the replay camera does not.
+
+**The cause.** "Dispatch ahead" (Kyty 0035) builds hair before the draws. It judged itself by how many pieces only draws needed: with
+more than half of 256 needed elsewhere too, it left the program alone for 16,384 dispatches and then proved it again. A frame copies
+back about the same few pieces however much hair it shows, so views with little hair failed: the pitching view, 30 dispatches a frame.
+That rest then lasted many seconds and went on into the next close-up, 160 dispatches a frame, all built in place with 29 interruptions
+of the drawing. In the replay the camera stays in one kind of view and the program is never left alone.
+In the match `profiles/run-20261225-143910` it was off for 25 s. Its close-up (163-165 s) ran at 23.4 ms a frame with hair 5.6 of the
+GPU's 23 ms, and at 17.3 ms from the frame in which the program was trusted again. 20 of the 32 logs with gameplay since
+December 24 have it.
+
+**The change.** What was proved stays proved and is not left alone for copies. A scene that cannot use it (inputs written too late) is
+left alone for 60 frames, not 16,384 dispatches.
+
+| GPU busy, ms a frame (replay, 3 alternating rounds, `work/scratch/far/h3`) | ahead | in place |
+|---|---:|---:|
+| Two batters close up (`rec-20261222-121106`) | 19.1 | 28.8 |
+| Pitching view (`rec-20261225-014905`) | 8.9 | 11.6 |
+
+So leaving it alone never paid, not even in the view that caused it. Checked: `dispatch_ahead_tests` (new case: a quiet view, then a
+busy one); verify mode on three recordings, 55,000 results compared, no difference (`far/h4`). A match with it is still to come.
+
 ## 2026-12-25 – Xbox controllers work: the pad in use plays (Kyty 0068, AnyPS5 0008)
 
 **The cause.** The player's XInput pad did nothing at all. Windows had two: an idle virtual one (slot 0, one packet ever, sticks

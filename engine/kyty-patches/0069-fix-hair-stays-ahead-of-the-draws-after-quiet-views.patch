@@ -1,0 +1,260 @@
+diff --git a/src/graphics/host_gpu/renderer/dispatchAhead.cpp b/src/graphics/host_gpu/renderer/dispatchAhead.cpp
+index 0a7c051a..d5798f38 100644
+--- a/src/graphics/host_gpu/renderer/dispatchAhead.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchAhead.cpp
+@@ -251,7 +251,7 @@ struct DispatchAheadState {
+ 		for (uint32_t i = 0; i < piece.programs; i++) {
+ 			auto&      policy = records[piece.program[i]]->policy;
+ 			const auto before = policy.state;
+-			policy.Outcome(only_draws);
++			policy.Outcome(only_draws, report_flip);
+ 			Announce(policy, before);
+ 		}
+ 	}
+@@ -278,7 +278,7 @@ struct DispatchAheadState {
+ 		for (const auto& [record, equal]: done) {
+ 			auto&      policy = records[record]->policy;
+ 			const auto before = policy.state;
+-			policy.Checked(equal || KeepWrong());
++			policy.Checked(equal || KeepWrong(), report_flip);
+ 			totals.mismatches += equal ? 0u : 1u;
+ 			Announce(policy, before);
+ 		}
+@@ -355,7 +355,7 @@ bool DispatchAheadState::Report() {
+ 		}
+ 		std::printf("  0x%016" PRIx64 ": %" PRIu64 " ahead, %" PRIu64 " both ways%s; pieces %u for draws only, %u not%s%s\n",
+ 		            record->policy.hash, record->ahead, record->both, why.c_str(), record->policy.good,
+-		            record->policy.bad, record->policy.idle != 0 ? "; resting" : "",
++		            record->policy.bad, record->policy.Idle(report_flip) ? "; resting" : "",
+ 		            record->policy.split_rest != 0 ? "; no submissions for it" : "");
+ 		record->ahead = record->both = 0;
+ 		record->refused              = {};
+@@ -438,7 +438,7 @@ RenderExecutor::AheadKind RenderExecutor::ConsiderDispatchAhead(const ShaderComp
+ 		record.run_in_place = false;
+ 		return kind;
+ 	};
+-	if (policy.Idle()) {
++	if (policy.Idle(flip)) {
+ 		return start(AheadKind::None);
+ 	}
+ 	switch (policy.state) {
+@@ -603,7 +603,7 @@ bool RenderExecutor::RecordDispatchAhead(AheadKind kind, const ShaderComputeInpu
+ 		s.records[record]->refused[static_cast<size_t>(why)]++;
+ 		auto&      policy = s.records[record]->policy;
+ 		const auto before = policy.state;
+-		policy.Refused();
++		policy.Refused(s.report_flip);
+ 		DispatchAheadState::Announce(policy, before);
+ 		return in_place();
+ 	};
+diff --git a/src/graphics/host_gpu/renderer/dispatchAhead.h b/src/graphics/host_gpu/renderer/dispatchAhead.h
+index 8ddcf2ad..8a633d95 100644
+--- a/src/graphics/host_gpu/renderer/dispatchAhead.h
++++ b/src/graphics/host_gpu/renderer/dispatchAhead.h
+@@ -287,6 +287,8 @@ struct Program {
+ 	static constexpr uint32_t WatchHits   = 8;    // overwrites that make a candidate
+ 	static constexpr uint32_t WatchLimit  = 2048; // dispatches watched for them
+ 	static constexpr uint32_t RestLimit   = 16384;
++	static constexpr uint64_t RefusedRest = 60;   // frames
++	static constexpr uint64_t FailedRest  = 240;  // frames, doubled each time
+ 	static constexpr uint32_t ProveChecks = 32;   // compared dispatches before it is trusted
+ 	static constexpr uint32_t ProveReads  = 16;   // of them read by a draw
+ 	static constexpr uint32_t ProveLimit  = 512;
+@@ -307,20 +309,17 @@ struct Program {
+ 	uint32_t started = 0, checks = 0, mismatches = 0, refused = 0;
+ 	// Outcomes: a piece a draw read before it was overwritten; one something else needed.
+ 	uint32_t good = 0, bad = 0;
+-	// Its inputs change too late to go ahead here (another scene may differ): dispatches left alone.
+-	uint32_t idle = 0, went = 0, failures = 0;
++	// Its inputs change too late to go ahead here (another scene may differ), or it failed the checks:
++	// left alone until this frame. Frames, not dispatches: a pitching view with 30 of them a frame left
++	// a rest of many seconds to the close-up after it, which has 160.
++	uint64_t idle_until = 0;
++	uint32_t went = 0, failures = 0;
+ 	// Submissions made for it: runs that went ahead since the last one, poor ones in a row, runs until
+ 	// the next try.
+ 	uint32_t yield = SplitYield, poor = 0, split_rest = 0;
+ 
+-	// A dispatch of a resting program: left alone.
+-	bool Idle() {
+-		if (idle == 0) {
+-			return false;
+-		}
+-		idle--;
+-		return true;
+-	}
++	// Its dispatches in frame `now` are left alone.
++	[[nodiscard]] bool Idle(uint64_t now) const { return now < idle_until; }
+ 	// A run could go ahead if the recording were submitted first: is that worth it?
+ 	bool MaySplit() {
+ 		if (split_rest != 0) {
+@@ -368,54 +367,52 @@ struct Program {
+ 		}
+ 	}
+ 	// A comparison finished.
+-	void Checked(bool equal) {
++	void Checked(bool equal, uint64_t now) {
+ 		if (!equal) {
+ 			mismatches++;
+ 			state = State::No;
+ 			return;
+ 		}
+ 		checks++;
+-		Judge();
++		Judge(now);
+ 	}
+ 	// A dispatch could not go ahead (its inputs change too late). Mostly so: not worth the checks for
+ 	// a while.
+-	void Refused() {
++	void Refused(uint64_t now) {
+ 		refused++;
+ 		if (state != State::No && refused >= RefusedLimit) {
+ 			if (refused > went) {
+-				idle = RestLimit;
++				idle_until = now + RefusedRest;
+ 			}
+ 			failures = refused > went ? failures : 0;
+ 			refused = went = 0;
+ 		}
+ 	}
+ 	// A piece is gone: read by draws only (good) or needed by something else.
+-	void Outcome(bool only_draws) {
++	void Outcome(bool only_draws, uint64_t now) {
+ 		(only_draws ? good : bad)++;
+-		Judge();
++		Judge(now);
+ 	}
+-	void Judge() {
++	void Judge(uint64_t now) {
+ 		if (state == State::Prove) {
+ 			if (checks >= ProveChecks && good >= ProveReads && bad * 2u <= good) {
+ 				state = State::Trust;
+ 				good = bad = 0;
+ 			} else if (started >= ProveLimit || (started >= ProveUnread && good == 0)) {
+-				Fail();
++				Fail(now);
+ 			}
+ 		} else if (state == State::Trust && good + bad >= Window) {
+-			// Copying a piece back costs much less than the two flushes it saved: while most pieces are
+-			// for draws only, going ahead pays. (A player's match had about one in five copied back.)
+-			if (bad > good) {
+-				Fail();
+-			} else {
+-				failures = 0;
+-			}
++			// What was proved stays proved. Copying a piece back costs much less than the two flushes it
++			// saved, and a frame copies back about the same few pieces however much hair it shows. Their
++			// share says little: a view with little hair had more of them than others, the program was
++			// left alone, and the close-up after it built 160 dispatches in place (5 ms of GPU time).
++			failures = 0;
+ 			good = bad = 0;
+ 		}
+ 	}
+ 	// Right results, but other work than draws needs them: left alone, longer each time.
+-	void Fail() {
+-		idle    = RestLimit << failures;
++	void Fail(uint64_t now) {
++		idle_until = now + (FailedRest << failures);
+ 		started = checks = good = bad = 0;
+ 		failures                      = std::min(failures + 1u, 4u);
+ 		state                         = State::Prove;
+diff --git a/tests/DispatchAheadTests.cpp b/tests/DispatchAheadTests.cpp
+index 2d40ce50..e9f15cc6 100644
+--- a/tests/DispatchAheadTests.cpp
++++ b/tests/DispatchAheadTests.cpp
+@@ -154,60 +154,68 @@ void TestProgram() {
+ 		p.Watch(0, 100 + i, 600, 2000 + i);
+ 	}
+ 	CHECK(p.state == Program::State::Prove);
+-	auto good = p;
++	constexpr uint64_t now  = 700; // the frame all of it happens in
++	auto               good = p;
+ 	for (uint32_t i = 0; i < Program::ProveChecks; i++) {
+-		good.Outcome(true);
++		good.Outcome(true, now);
+ 		CHECK(good.state == Program::State::Prove);
+-		good.Checked(true);
++		good.Checked(true, now);
+ 	}
+ 	CHECK(good.state == Program::State::Trust);
+ 	auto wrong = p;
+-	wrong.Checked(true);
+-	wrong.Checked(false);
++	wrong.Checked(true, now);
++	wrong.Checked(false, now);
+ 	CHECK(wrong.state == Program::State::No);
+ 	auto unread = p;
+ 	unread.started = Program::ProveLimit;
+ 	for (uint32_t i = 0; i < Program::ProveChecks; i++) {
+-		unread.Outcome(false);
+-		unread.Checked(true);
++		unread.Outcome(false, now);
++		unread.Checked(true, now);
+ 	}
+-	CHECK(unread.state == Program::State::Prove && unread.idle == Program::RestLimit);
+-	// Checked again and again, and no draw reads it: it stops early.
++	CHECK(unread.state == Program::State::Prove && unread.Idle(now) &&
++	      unread.Idle(now + Program::FailedRest - 1u) && !unread.Idle(now + Program::FailedRest));
++	// Checked again and again, and no draw reads it: it stops early, for longer each time.
+ 	auto never = p;
+ 	for (uint32_t i = 0; i < Program::ProveUnread; i++) {
+-		CHECK(never.idle == 0);
++		CHECK(!never.Idle(now));
+ 		never.started++;
+-		never.Checked(true);
++		never.Checked(true, now);
+ 	}
+-	CHECK(never.state == Program::State::Prove && never.idle == Program::RestLimit);
++	CHECK(never.state == Program::State::Prove && never.idle_until == now + Program::FailedRest);
++	const auto later = never.idle_until;
++	for (uint32_t i = 0; i < Program::ProveUnread; i++) {
++		CHECK(!never.Idle(later));
++		never.started++;
++		never.Checked(true, later);
++	}
++	CHECK(never.idle_until == later + 2u * Program::FailedRest);
+ 	// A third of the pieces is needed elsewhere too: it stays ahead, and gets there in the first place.
+ 	auto mixed = p;
+ 	for (uint32_t i = 0; i < 4 * Program::Window; i++) {
+ 		mixed.started += mixed.state == Program::State::Prove ? 1u : 0u;
+-		mixed.Outcome(i % 3 != 0);
+-		mixed.Checked(true);
++		mixed.Outcome(i % 3 != 0, now);
++		mixed.Checked(true, now);
+ 	}
+-	CHECK(mixed.state == Program::State::Trust && mixed.idle == 0);
+-	for (uint32_t i = 0; i < Program::Window; i++) {
+-		good.Outcome(i % 4 == 0);
++	CHECK(mixed.state == Program::State::Trust && !mixed.Idle(now));
++	// A scene with little of its work, most of it copied back: what was proved stays, and the next
++	// scene finds it ready.
++	for (uint32_t i = 0; i < 20 * Program::Window; i++) {
++		good.Outcome(i % 8 == 0, now + i);
++		CHECK(good.state == Program::State::Trust && !good.Idle(now + i));
+ 	}
+-	CHECK(good.state == Program::State::Prove && good.idle == Program::RestLimit);
+ 	auto late = p;
+ 	for (uint32_t i = 0; i < Program::RefusedLimit; i++) {
+-		CHECK(late.idle == 0);
+-		late.Refused();
++		CHECK(!late.Idle(now));
++		late.Refused(now);
+ 	}
+-	// It rests, then goes on where it was.
++	// It rests for some frames, however many dispatches they have, then goes on where it was.
+ 	CHECK(late.state == Program::State::Prove);
+-	for (uint32_t i = 0; i < Program::RestLimit; i++) {
+-		CHECK(late.Idle());
+-	}
+-	CHECK(!late.Idle());
++	CHECK(late.Idle(now) && late.Idle(now + Program::RefusedRest - 1u) && !late.Idle(now + Program::RefusedRest));
+ 	for (uint32_t i = 0; i < Program::RefusedLimit; i++) {
+ 		late.WentAhead(true);
+-		late.Refused();
++		late.Refused(now + Program::RefusedRest);
+ 	}
+-	CHECK(late.idle == 0);
++	CHECK(!late.Idle(now + Program::RefusedRest));
+ 
+ 	// Submissions for a program: while each lets enough runs go ahead.
+ 	Program split;

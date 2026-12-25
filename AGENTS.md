@@ -9,7 +9,8 @@ Dynasty are out of scope.
 
 **Current path: the Kyty hybrid** (section below). AnyPS5 runs the game's code and system libraries; KytyPS5 int21's GPU
 stack, built as `kyty_gpu.dll`, answers libSceAgc, libSceAgcDriver and libSceVideoOut. The menu runs at 60 fps; heavy
-match scenes do not yet, and that is the open problem. AnyPS5's own GPU path (`run/`) is kept, not developed.
+match scenes do not yet, and that is the open problem. AnyPS5's own GPU path is no longer developed (its
+run folder `run/` was deleted on 2026-12-25).
 
 | Read | For |
 |---|---|
@@ -54,10 +55,9 @@ Packages server, settings; `docs/frame-rate.md` for the engine's frame); its add
 
 - **No game files in git or in a release:** no eboot, modules, unwrapped ELFs, relinked executables, shaders, assets,
   saves, keys or anything built from them. The release is a setup that builds on the player's PC.
-- **The dump is read-only.** `PPSA30630/` is never modified, moved or copied whole (290 GB). `run/app0` and
-  `run-hybrid/app0` are real folders (the relinker writes converted modules into them) holding small copies plus
-  junctions to the big data folders. Never delete recursively inside them: a recursive delete can follow a junction
-  into the dump. Remove a junction with `rmdir` on the link alone.
+- **The dump is read-only.** `PPSA30630/` is never modified, moved or copied whole (290 GB). `run-hybrid/app0`
+  is a real folder (the relinker writes converted modules into it) holding small copies plus junctions to the big data
+  folders. Never delete recursively inside it: a recursive delete can follow a junction into the dump. Remove a junction with `rmdir` on the link alone.
 - Use `PPSA30630/PPSA30630-app/eboot.bin`. **Never** the one in `backport (4.xx to 11.xx)/` (patched for older
   firmware). `fakelib/` and `ampr_emu.index` are backport artifacts, not game files: ignore them.
 - Never contact Sony, MLB or the dev patch server in `BOOT/PATCHCONFIG.JSON`. The port is an offline console.
@@ -79,7 +79,7 @@ Tracked: `engine/` (without checkouts), `patches/`, `tools/`, `docs/` and the ro
 | `tools/` | Our scripts; `tools/data/expected-<version>.json` holds input hashes |
 | `docs/` | Notes and designs; `recon-report.md` has the binary's facts, tagged [C]/[I]/[H] |
 | `run-hybrid/` | The hybrid's run folder: `mlb26.exe`, `app0/`, `libs/`, launchers and switches, `logs/`, `captures/`, `profiles/` |
-| `run/`, `build/` | AnyPS5's own run folder and build tree |
+| `build/` | AnyPS5's build tree (the hybrid's `libs/` are hard links into it; its relinker makes `mlb26.exe`) |
 | `work/` | Unwrapped ELFs, analysis output, `scratch/`, `recordings/`; Kyty's build tree `kyty-build/` and the built `kyty_gpu.dll` in `kyty-gpu/` |
 | `toolchain/` | WinLibs GCC 15.2.0 r7 (`mingw64/`), Ninja 1.13.2 |
 
@@ -116,9 +116,10 @@ before any memory or GPU work), **larp** (Xbox Series layer on D3D12; `docs/comm
   is only the Store alias), Git for Windows with Bash. Smart App Control is off.
 - Everything builds through the junction `C:\fbx` → this folder, to stay under Windows' path-length limit.
 - `tools/build_engine.sh [configure|build|libs|all]` builds AnyPS5 into `build/` (tests off).
-- `run/` only: `tools/make_run.py` lays it out, `tools/relink.sh` checks the game hashes, relinks `work/elf/eboot.elf`
-  with `work/elf/sce_module/libc.prx` and re-links `run/libs`. `PS5/SCE_MODULE` is not converted: the game loads
-  JobManager and NpCppWebApi through `sceSysmoduleLoadModule`, which AnyPS5's own libraries answer.
+- `PS5/SCE_MODULE` is not converted: the game loads JobManager and NpCppWebApi through `sceSysmoduleLoadModule`, which
+  AnyPS5's own libraries answer.
+- AnyPS5 with its own GPU path (only to check something without Kyty): `tools/relink.sh` checks the game hashes and
+  makes `run/` again (`tools/make_run.py`).
 - Switches: `ANYPS5_LOG_FILE=<path>`, `APS5_LOG_SYNC=1` for ordered logs, `--trace-imports` at relink time; full list in
   `refs/AnyPS5/docs/`.
 
