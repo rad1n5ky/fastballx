@@ -2,6 +2,21 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – The stadium's lighting is baked every 3 game minutes, not after every play (game patches `bake_hour_near_*`)
+
+**What was slow.** Of 34 recorded frames over 14 ms of command thread in a match (`work/scratch/far/rest1`), 17 drew the stadium and its people once
+more into small textures, up to 640 draws: the lighting bake after every play, ~1 s at ~47 fps.
+
+**The cause.** After a play the game's clock moves 17.5 s (up to 2 minutes at a new batter or half-inning), and the game bakes unless a lighting
+buffer was baked for exactly that hour.
+
+**The change.** A buffer baked for an hour less than 0.05 away counts: 3 minutes, 0.75 degrees of sun. The sun and its shadows use the baked
+hour too, so they stay together. A new scene (no finished bake yet) compares exactly, as before.
+
+**Measured** (`far/bake1`, 412 s of play, `bakes.csv` with the hours and the clock): the clock moved 35 times, 5 bakes, each when the
+distance passed 3 minutes. 59.7 fps on average, 95th / 99th percentile 17.0 / 18.7 ms, 1.1 % of frames over 18.5 ms and 0.4 % over 22.
+Matches of the day before it, played the same way: 2.3-6.8 % and 0.8-2.7 %.
+
 ## 2026-12-25 – Half the slow frames came from sharing: the command thread had the core Windows gives to everybody else (Kyty 0071)
 
 **What was slow.** In `profiles/run-20261225-150039` a draw costs the command thread 3.8 µs when the other half of its core is quiet and

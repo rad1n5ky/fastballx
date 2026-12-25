@@ -25,19 +25,6 @@ Expected gain: <estimate, scene>
 
 ## Open
 
-### The stadium's lighting is baked again after every play: ~1 s at ~47 fps
-Status: Open
-Found: 2026-12-25, `profiles/run-20261225-041441`, `-035736`, `-020156` (`bakes.csv` against `cp-frames.csv`; `work/scratch/wb/bakeshare.py`,
-`steps.py`, `pitchprof.py`)
-Issue: after a play the game's clock moves ~17 s and the lighting is baked for the new time, one step a frame for ~60 frames (the freeze
-of the forced bake is fixed, this is the rest). The frames with a step draw the whole stadium once more: +734 draws, +6.7 ms of command
-thread (511 frames with, 549 without, same seconds), 60 -> ~47 fps with the same picture. 19-26 % of all frames over 18.5 ms.
-Proposed fix (game patch): the game compares the hour a buffer was baked for with the clock for equality (request 0x17ed160 at 0x17ed26e and
-0x17ed28d; background bakes 0x17ed440 and 0x17ed510 at 0x17ed4a7/0x17ed4bb and 0x17ed58e/0x17ed5a2; hours at +0x101050 + 4 * buffer,
-one hour = 3600 clock units). Let a difference under ~3 minutes (0.75 degrees of sun) count as equal, but only while the scene has a finished
-bake (+0x288 != 0), so a new stadium still bakes. A step's draws are also the same number for every direction: they are not culled.
-Expected gain: about 9 of 10 bakes, so most of those frames.
-
 ### Clothes against the body: ~118 radial distance maps a frame in the wide view
 Status: Open
 Found: 2026-12-25, `work/scratch/wb/t-progstats`, `wb/t-radial` (replays, 3 rounds)
@@ -484,6 +471,13 @@ re-preparation on a worker could replace the CP's.
 Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-prep work).
 
 ## Fixed
+
+### The stadium's lighting is baked again after every play: ~1 s at ~47 fps
+Status: Fixed (2026-12-25, game patches `bake_hour_near_*`; port notes). In a match 5 bakes for 35 moves of the clock, never more than
+3 minutes behind; frames over 18.5 ms 1.1 %
+Found: 2026-12-25, `profiles/run-20261225-041441`, `-035736`, `-020156` (`work/scratch/wb/bakeshare.py`, `steps.py`, `pitchprof.py`): the frames
+with a step draw the whole stadium once more, +734 draws, +6.7 ms of command thread. 19-26 % of all frames over 18.5 ms
+Left: a step's draws are the same number for every direction, they are not culled
 
 ### Spectators have the detail of a 4K picture (game patch)
 Status: Fixed (2026-12-25, game patch `crowd_detail_follows_picture`; port notes). Crowd draws 2.02 -> 1.37 ms where they take over

@@ -8,6 +8,8 @@ it. One line per change of the lighting manager's state:
   first     manager +0x288: 0 while the scene has no finished bake (the game then blocks by itself)
   buffer    manager +0xb98, the lighting buffer in use
   asker     ELF address after the call of the last request that started a bake (patches/01.018.000.toml, site 7)
+  hour0/1   manager +0x101050, the hour each lighting buffer was (or is being) baked for
+  clock     the hour of the game's clock
 """
 import ctypes
 import struct
@@ -19,6 +21,7 @@ STUB_VA = 0x2430540
 STUB = bytes.fromhex("410fb6c6c4e37bf0c0178d8001ed0000")
 MANAGER_VA = 0x39956F0
 NOTE_VA = 0x3C757F8
+CLOCK_VA = 0x38D67E8  # seconds of the day
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 psapi = ctypes.WinDLL("psapi", use_last_error=True)
@@ -94,7 +97,7 @@ def main():
     origin = None
     last = None
     with open(sys.argv[1], "w", encoding="utf-8", newline="\n") as out:
-        out.write("t_us,flags,step,first,buffer,asker\n")
+        out.write("t_us,flags,step,first,buffer,asker,hour0,hour1,clock\n")
         out.flush()
         while k32.WaitForSingleObject(handle, 5) != 0:
             pointer = read(handle, delta + MANAGER_VA, 8)
@@ -106,13 +109,15 @@ def main():
             buffer, flags = struct.unpack_from("<II", state, 0xB98)
             now = (flags, struct.unpack_from("<I", state, 0x10)[0], struct.unpack_from("<I", state, 0x288)[0], buffer,
                    (note - delta) & 0xFFFFFFFF if note else 0)
-            if now == last:
+            hours = struct.unpack("<ff", read(handle, manager + 0x101050, 8) or bytes(8))
+            clock = struct.unpack("<f", read(handle, delta + CLOCK_VA, 4) or bytes(4))[0]
+            if (now, hours, clock) == last:
                 continue
-            last = now
+            last = (now, hours, clock)
             if origin is None and len(sys.argv) > 2:
                 origin = origin_ns(sys.argv[2])
             t = (time.perf_counter_ns() - (origin or started)) // 1000
-            out.write("%d,%#x,%d,%d,%d,%#x\n" % ((t,) + now))
+            out.write("%d,%#x,%d,%d,%d,%#x,%.5f,%.5f,%.5f\n" % ((t,) + now + hours + (clock / 3600,)))
             out.flush()
 
 

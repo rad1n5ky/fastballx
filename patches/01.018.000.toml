@@ -390,6 +390,112 @@ expected    = "808b9d0b000003"
 value       = "808b9d0b000001"
 description = "lighting bake: a request during a running bake does not finish it in one frame"
 
+# Sites 9-19. After every play the game's clock moves some seconds and the whole stadium was baked again for the new
+# time: ~60 frames that draw it once more, people included (up to 640 draws, +6 ms of command thread, 60 -> ~47 fps).
+# The game keeps the hour each of its two lighting buffers was baked for (+0x101050 + 4 * buffer) and asks for a bake
+# unless one of them is exactly the wanted hour. Now a buffer also counts when it is less than 0.05 hours away: 3 minutes,
+# 0.75 degrees of sun. The game draws sun and shadows for the baked hour too (0x1685d38), so they go together as before,
+# in steps of 3 minutes instead of one after each play. While the scene has no finished bake (+0x288 is 0) the hours must
+# be equal as before: a new stadium always bakes.
+#
+# All ten comparisons go to a stub in the dead library function 0x2430f60 (208 bytes, nothing calls or points to it; 100
+# used): the request 0x17ed160 (xmm0 against [rbp-0x28], [rbp-0x24]) and the background bakes 0x17ed440 (xmm1), 0x17ed510
+# (xmm0) and their two inlined copies in 0x17f5xxx (xmm0). They compare as "vucomiss" did: ZF set and PF clear for equal,
+# which is what the jne/jp/jnp behind each reads. xmm5-xmm7 are free there: every path goes on to a return or writes only
+# xmm0-xmm2.
+#   0x2430f60  a: vsubss xmm5, xmm0, [rbp-0x28] ; jmp core        b: ... [rbp-0x24]        c: xmm1 - [rbx+rcx*4+0x101050]
+#              d: xmm1 - [rbx+rax*4+0x101050]    e: xmm0 - [rbx+rcx*4+0x101050]    f: xmm0 - [rbx+rax*4+0x101050]
+#        core: vxorps xmm6, xmm6, xmm6 ; vsubss xmm7, xmm6, xmm5 ; vmaxss xmm5, xmm5, xmm7        (the distance)
+#              cmp dword [rbx+0x288], 0 ; je 1f ; vmovss xmm6, [rip: 0.05]
+#           1: vmaxss xmm5, xmm5, xmm6 ; vucomiss xmm5, xmm6 ; ret
+[[patch]]
+name        = "bake_hour_near_stub"
+target      = "eboot.elf"
+va          = 0x2430f60
+expected    = "31c04885ff0f84c2000000554889e54157415653504889d34989f64989ffe85dffffff833db67d7c0100740c488d3d357e7c01e8e83c0200488b05b17b7c014885c0752048833dac7b7c0100751648833daa7b7c0100750c4c89f84c893d8e7b7c01eb27"
+value       = "c5fa5c6dd8eb31c5fa5c6ddceb2ac5f25cac8b50101000eb1fc5f25cac8350101000eb14c5fa5cac8b50101000eb09c5fa5cac8350101000c5c857f6c5ca5cfdc5d25fef83bb88020000007408c5fa10350b000000c5d25feec5f82eeec36690cdcc4c3d"
+description = "lighting bake: stub, a baked hour less than 3 minutes away counts as equal"
+
+[[patch]]
+name        = "bake_hour_near_request_1"
+target      = "eboot.elf"
+va          = 0x17ed26e
+expected    = "c5f82e45d8"
+value       = "e8ed3cc400"
+description = "lighting bake: request, the buffer in use is near enough"
+
+[[patch]]
+name        = "bake_hour_near_request_2"
+target      = "eboot.elf"
+va          = 0x17ed28d
+expected    = "c5f82e45dc"
+value       = "e8d53cc400"
+description = "lighting bake: request, the spare buffer is near enough"
+
+[[patch]]
+name        = "bake_hour_near_background_a1"
+target      = "eboot.elf"
+va          = 0x17ed4a7
+expected    = "c5f82e8c8b50101000"
+value       = "e8c23ac4000f1f4000"
+description = "lighting bake: background bake at an hour, the buffer in use is near enough"
+
+[[patch]]
+name        = "bake_hour_near_background_a2"
+target      = "eboot.elf"
+va          = 0x17ed4bb
+expected    = "c5f82e8c8350101000"
+value       = "e8b93ac4000f1f4000"
+description = "lighting bake: background bake at an hour, the spare buffer is near enough"
+
+[[patch]]
+name        = "bake_hour_near_background_b1"
+target      = "eboot.elf"
+va          = 0x17ed58e
+expected    = "c5f82e848b50101000"
+value       = "e8f139c4000f1f4000"
+description = "lighting bake: background bake for the clock, the buffer in use is near enough"
+
+[[patch]]
+name        = "bake_hour_near_background_b2"
+target      = "eboot.elf"
+va          = 0x17ed5a2
+expected    = "c5f82e848350101000"
+value       = "e8e839c4000f1f4000"
+description = "lighting bake: background bake for the clock, the spare buffer is near enough"
+
+[[patch]]
+name        = "bake_hour_near_inlined_a1"
+target      = "eboot.elf"
+va          = 0x17f572d
+expected    = "c5f82e848b50101000"
+value       = "e852b8c3000f1f4000"
+description = "lighting bake: first inlined copy, the buffer in use is near enough"
+
+[[patch]]
+name        = "bake_hour_near_inlined_a2"
+target      = "eboot.elf"
+va          = 0x17f5741
+expected    = "c5f82e848350101000"
+value       = "e849b8c3000f1f4000"
+description = "lighting bake: first inlined copy, the spare buffer is near enough"
+
+[[patch]]
+name        = "bake_hour_near_inlined_b1"
+target      = "eboot.elf"
+va          = 0x17f5b32
+expected    = "c5f82e848b50101000"
+value       = "e84db4c3000f1f4000"
+description = "lighting bake: second inlined copy, the buffer in use is near enough"
+
+[[patch]]
+name        = "bake_hour_near_inlined_b2"
+target      = "eboot.elf"
+va          = 0x17f5b46
+expected    = "c5f82e848350101000"
+value       = "e844b4c3000f1f4000"
+description = "lighting bake: second inlined copy, the spare buffer is near enough"
+
 # ---- Freed heap blocks are announced to the renderer ----
 #
 # The game draws crowds and props from short-lived "instance batches": a block of its heap is allocated (0x784ed0 ->
