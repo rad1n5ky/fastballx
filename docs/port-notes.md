@@ -2,6 +2,19 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Compute programs share groups again after a clash (Kyty 0073)
+
+**What was wrong.** Jobs of several characters run in the same GPU steps while a dispatch hold is open. A program whose job ended a hold
+was then taken out of it for the rest of the session (`Program::early`). One clash is enough, so the longer a match ran the fewer
+programs shared steps. A replay of a few seconds never showed it: a difference between playing and replaying.
+
+**The change.** The program is out for 250 ms (`KYTY_DISPATCH_HOLD_RETRY_MS`), twice as long each time it clashes right after coming back,
+at most 64 times as long (`DispatchHold::KeptOut`, unit test `TestKeptOut`).
+
+**Measured.** The seconds after a hit in a replay (`rec-20261225-192834`), against every program out: GPU 12.83 / 13.0 ms, command thread
+13.53 / 13.59 ms. The right behaviour, but a small gain; it is not what makes live scenes slower than their replays. A whole
+unattended match with it (`far/hs1`): 59.6 fps, 95th / 99th percentile 16.9 / 19.6 ms, no error.
+
 ## 2026-12-25 – Small characters: clothes are not pushed out of the body any more (game patch `clothes_push_limit`)
 
 **What was slow.** The second after the ball is hit: the camera shows ~13 people of 50-60 pixels, a frame takes ~22 ms, and compute jobs cost

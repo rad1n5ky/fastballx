@@ -1,0 +1,162 @@
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.cpp b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+index 7abcb569..742fb787 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+@@ -93,6 +93,13 @@ Live::Switch g_hold("KYTY_DISPATCH_HOLD", [](const char* value) -> int64_t {
+ // memory allows (AppendDispatchGroup). Off: to its program's first group after what it meets, however
+ // late that one runs, else after everything held.
+ Live::Switch g_hold_levels("KYTY_DISPATCH_HOLD_LEVELS", Live::ParseDefaultOn);
++// KYTY_DISPATCH_HOLD_RETRY_MS (live, default 250; dispatchHold.h, KeptOut): how long a program whose job
++// ended a hold it had joined freely is recorded at once, before it may join freely again. 0: for good, as
++// before (after some minutes of a match no program shared groups any more, a replay's few seconds never
++// showed it). -1: every program is out from the start, what a long match had come to (for comparison).
++Live::Switch g_hold_retry("KYTY_DISPATCH_HOLD_RETRY_MS", [](const char* value) -> int64_t {
++	return value != nullptr && value[0] != '\0' ? std::strtoll(value, nullptr, 10) : 250;
++});
+ int64_t g_hold_opened_ns = 0; // when the open hold opened (0: none), command-processor thread
+ } // namespace
+ 
+@@ -214,6 +221,7 @@ struct HoldTotals {
+ 	uint64_t snapshots = 0, snapshot_bytes = 0, fresh = 0, fresh_bytes = 0, full = 0; // private memory
+ 	uint64_t copied_back = 0, copied_back_bytes = 0;
+ 	uint64_t carried     = 0; // submissions a hold stayed open across (HoldBusyScope)
++	uint64_t kept_out    = 0; // jobs recorded at once although a hold was open (Program::KeptOut)
+ 	int64_t  open_ns     = 0;
+ 	std::map<std::string, uint64_t> ends;
+ 	std::map<std::pair<uint64_t, uint64_t>, uint64_t> clashes; // (program, held program it met)
+@@ -240,11 +248,11 @@ void PrintHoldTotals() {
+ 	std::printf("Kyty dispatch hold 10s: %" PRIu64 " holds (%" PRIu64 " crossed only partial flushes), %.1f jobs in %.1f"
+ 	            " groups behind %.1f barriers and %.3f ms each; %" PRIu64 " snapshots (%.1f MB), %" PRIu64
+ 	            " fresh (%.1f MB), %" PRIu64 " without room, %" PRIu64 " copied back (%.1f MB); %" PRIu64
+-	            " submissions crossed; ended by:",
++	            " submissions crossed; %" PRIu64 " jobs kept out; ended by:",
+ 	            t.holds, t.single, each(t.jobs), each(t.groups), each(t.barriers),
+ 	            each(static_cast<uint64_t>(t.open_ns)) / 1e6, t.snapshots,
+ 	            static_cast<double>(t.snapshot_bytes) / 1048576.0, t.fresh, static_cast<double>(t.fresh_bytes) / 1048576.0,
+-	            t.full, t.copied_back, static_cast<double>(t.copied_back_bytes) / 1048576.0, t.carried);
++	            t.full, t.copied_back, static_cast<double>(t.copied_back_bytes) / 1048576.0, t.carried, t.kept_out);
+ 	for (const auto& [why, count]: t.ends) {
+ 		std::printf(" %s %" PRIu64 ",", why.c_str(), count);
+ 	}
+@@ -271,7 +279,7 @@ void PrintHoldTotals() {
+ 	}
+ 	std::fflush(stdout);
+ 	t.holds = t.single = t.jobs = t.groups = t.barriers = t.snapshots = t.snapshot_bytes = t.fresh = t.fresh_bytes = 0;
+-	t.full = t.copied_back = t.copied_back_bytes = t.carried = t.verify_holds = t.verify_skipped = 0;
++	t.full = t.copied_back = t.copied_back_bytes = t.carried = t.kept_out = t.verify_holds = t.verify_skipped = 0;
+ 	t.open_ns = 0;
+ 	t.ends.clear();
+ 	t.clashes.clear();
+@@ -843,9 +851,13 @@ struct DispatchGroupState {
+ 		uint32_t                      chain      = 0;
+ 		bool                          chained    = false;
+ 		// While a hold is open a job joins it when it has to (its memory meets the held jobs'), and also
+-		// when it does not, to share a group. A job of the second kind once ended a hold because later
+-		// work needed it: `early`, such jobs are recorded at once from then on.
+-		bool                          early      = false;
++		// when it does not, to share a group. When a job of the second kind ends a hold because later work
++		// needed it, such jobs are recorded at once for a while (KYTY_DISPATCH_HOLD_RETRY_MS).
++		DispatchHold::KeptOut         out;
++		[[nodiscard]] bool            KeptOut() const {
++			const auto retry = DispatchGroup::g_hold_retry.Get();
++			return retry < 0 || (retry == 0 ? out.wait != 0 : out.Now(DispatchGroup::g_hold_opened_ns));
++		}
+ 	};
+ 	// Verify: a job's written range as it was before the job's normal dispatch (in the ring).
+ 	struct VerifyPre {
+@@ -873,7 +885,7 @@ struct DispatchGroupState {
+ 		std::vector<uint32_t>  srt_at;  // jobs x 2: first dword in `srt`, dword count
+ 		std::vector<uint64_t>  address; // jobs x buffers
+ 		std::vector<uint64_t>  size;    // jobs x buffers
+-		std::vector<uint8_t>   free;    // jobs: joined a hold without meeting its memory (Program::early)
++		std::vector<uint8_t>   free;    // jobs: joined a hold without meeting its memory (Program::out)
+ 		std::vector<uint64_t>  low;    // buffers: the windows
+ 		std::vector<uint64_t>  high;
+ 		std::vector<std::vector<GuestRange>> written; // buffers: the jobs' written spans
+@@ -1308,8 +1320,11 @@ bool RenderExecutor::HoldMeets(CommandBuffer& buffer, std::span<const GroupHazar
+ 			for (uint32_t j = 0; j < g.jobs; j++) {
+ 				if (meet(j)) {
+ 					held = g.program->batched->shader_hash;
+-					// Nothing made this job wait for the held ones: next time it is recorded at once.
+-					g.program->early |= g.free[j] != 0;
++					if (g.free[j] != 0) {
++						// Nothing made this job wait for the held ones: it is recorded at once for a while.
++						const auto first = std::max<int64_t>(DispatchGroup::g_hold_retry.Get(), 1) * 1'000'000;
++						g.program->out.Clashed(DispatchGroup::g_hold_opened_ns, first);
++					}
+ 				}
+ 			}
+ 		}
+@@ -1814,8 +1829,8 @@ bool RenderExecutor::AppendDispatchGroup(CommandBuffer& buffer, const ShaderComp
+ 	// before the next character).
+ 	const bool joins_free = m_hold_open && !HoldTouches(input);
+ 	const bool must_join  = m_hold_open && !joins_free;
+-	if (joins_free && entry.early) {
+-		t.counting++;
++	if (joins_free && entry.KeptOut()) {
++		g_hold_totals.kept_out++;
+ 		return false;
+ 	}
+ 	if (entry.status == Status::Counting) {
+diff --git a/src/graphics/host_gpu/renderer/dispatchHold.h b/src/graphics/host_gpu/renderer/dispatchHold.h
+index 1fdf77c5..9c461965 100644
+--- a/src/graphics/host_gpu/renderer/dispatchHold.h
++++ b/src/graphics/host_gpu/renderer/dispatchHold.h
+@@ -174,6 +174,25 @@ struct Learned {
+ 	}
+ };
+ 
++// A job that joins a hold without having to (to share a group) can end it: later work needs what the
++// job wrote. Its program's jobs are then recorded at once, for a while: whether they clash depends on
++// the scene, and one clash in a match must not keep the program out for good. A program that clashes
++// again soon after it was let back in waits twice as long, up to 64 times the first wait.
++struct KeptOut {
++	int64_t until = 0;
++	int64_t wait  = 0;
++
++	[[nodiscard]] bool Now(int64_t now) const { return now < until; }
++	void               Clashed(int64_t now, int64_t first_wait) {
++		if (Now(now)) {
++			return;
++		}
++		const bool soon = wait != 0 && now - until < wait;
++		wait            = soon ? std::min(wait * 2, first_wait * 64) : first_wait;
++		until           = now + wait;
++	}
++};
++
+ // A larger target is not worth the copy to guest memory at the hold's end.
+ constexpr uint64_t MaxFresh = uint64_t {1} << 20u;
+ 
+diff --git a/tests/DispatchHoldTests.cpp b/tests/DispatchHoldTests.cpp
+index 6a28ae20..98b92f29 100644
+--- a/tests/DispatchHoldTests.cpp
++++ b/tests/DispatchHoldTests.cpp
+@@ -373,9 +373,27 @@ void TestRing() {
+ 	CHECK(ring.Allocate(2000, 256, 5) == UINT64_MAX);
+ }
+ 
++void TestKeptOut() {
++	DispatchHold::KeptOut out;
++	CHECK(!out.Now(1000));
++	out.Clashed(1000, 100);
++	CHECK(out.Now(1099) && !out.Now(1100));
++	out.Clashed(1050, 100); // already out: no change
++	CHECK(!out.Now(1100));
++	out.Clashed(1101, 100); // again at once: twice as long
++	CHECK(out.Now(1300) && !out.Now(1301));
++	out.Clashed(1600, 100); // later than it was out: from the start
++	CHECK(out.Now(1699) && !out.Now(1700));
++	for (int64_t now = 1700; now < 100000; now++) {
++		out.Clashed(now, 100);
++	}
++	CHECK(out.wait == 6400);
++}
++
+ } // namespace
+ 
+ int main() {
++	TestKeptOut();
+ 	TestRing();
+ 	TestCharacters();
+ 	TestStaggered();
