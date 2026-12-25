@@ -42,6 +42,17 @@ less than what the PS5 draws: not compared in a full-screen 1080p window.
 
 With the coarsest models everywhere (+20) the menu has 960 draws, so -6 is close to all there is to gain.
 
+**The hair follows it too** (found afterwards). 0x1dfc250 takes the same level: hair level = (level + 3) / 2.5 - 3.5, points per curve
+piece = 1.414^(6 - hair level) between 3 and 20 (0x16d8b80), share of the strands kept = 1.574^(3.25 - hair level) between 0.1 and 1.
+Four levels are 1.6 hair levels: by the formula the 6-7 points of `rec-20261222-121106` become 3-4.
+
+**A second match** (`detail-match2`: PS5, shipped, shipped with a coarser crowd in turn; 4 s each): GPU -0.6 ms at 13
+switches (-1.15 .. -0.15), -0.7 ms in 90 s of held views, where the frame goes from 18.4 to 17.8 ms. The hair is no bigger gain than
+that. The crowd gives nothing (FINDINGS, "Dropped").
+
+**Nothing else is sized for 4K:** the game sees 1920x1080 everywhere (0x31bef9c), its blur (0x167c800) uses its 1080p setting,
+no texture sampler has a mip bias, and the 4K render targets left cost 0.2-0.35 ms a frame.
+
 **Trap.** `Live:` lines and `pace.csv`/`cp-frames.csv` count from moments 3.1-3.6 s apart. Joined by time, on and off change places
 in a test with 4 s slots: join them by CP flip number (`work/scratch/livebase.py`).
 

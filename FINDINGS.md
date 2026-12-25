@@ -580,6 +580,15 @@ command-thread time a frame.
 
 ## Dropped
 
+### Coarser spectators at 1080p (game patch)
+Status: Dropped (2026-12-25)
+Found: 2026-12-25, eboot 0x214a0b0: the crowd has five detail levels by distance (12/21/54/160 or, when the camera shot asks for it,
+5/21/40/160) x zoom x min(1.35, picture width / 1920). At 4K a spectator covers twice the pixels but keeps a fine model only 1.35
+times farther out, so 1080p gets 1.5 times the detail per pixel. The crowd's close-up draws are 5.5 M triangles.
+Result: a match that switched every 4 s, distances x 0.675 (0x3b0b3c8 = 1.134, the game's own unused setting;
+`tools/play-detail-ab.cmd`, `work/scratch/detail-match2`): GPU 0.0 ms at 20 switches (-0.24 .. +0.25), nothing in held close-ups.
+Why dropped: no gain. Wide shots already draw the coarse models.
+
 ### Textures finer than a 1080p picture needs
 Status: Dropped (2026-12-25)
 Found: 2026-12-25, while looking for work the game sizes for 4K (character detail was one: see "Fixed").
