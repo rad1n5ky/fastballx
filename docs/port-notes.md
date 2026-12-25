@@ -2,6 +2,24 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Compiler profile of real play, counted in the compiler's own code (Kyty 0072)
+
+**What is slow now.** The command thread's time in a heavy frame is spread over ~7,000 instruction addresses, no line above 3 %. Loads are 22 %
+of the instructions, but 63 % of the samples stop right behind one (`work/scratch/smt/loads.py`; per source line `lines.py`): it waits
+for the level 2 and 3 caches. Larger memory pages do not help (FINDINGS "Dropped"), nor do hot/cold splitting or a higher
+link-time level (13.67 / 13.36 / 13.27 ms, inside the noise of the first).
+
+**The change.** The profile was from 2026-12-23 (~30 patches old), trained on replays and the menu. `tools/train_kyty_pgo.sh` now plays the
+five recordings and one unattended match, and `KYTY_PGO_IR` counts in the compiler's intermediate code (after its first
+inlining, `-fprofile-generate`) instead of in the source's blocks.
+
+**Measured** (alternating replays, command thread a frame, `work/scratch/smt/pgo1`, final build `fin`):
+
+| | Old profile | New, source counts | New, compiler counts | Final build, old / new |
+|---|---:|---:|---:|---:|
+| Wide shot | 14.04 ms | 13.84 | **13.21** | 13.98 / 13.13 |
+| Batter with crowd | 7.93 ms | 7.45 | **7.26** | 7.70 / 7.56 |
+
 ## 2026-12-25 – The stadium's lighting is baked every 3 game minutes, not after every play (game patches `bake_hour_near_*`)
 
 **What was slow.** Of 34 recorded frames over 14 ms of command thread in a match (`work/scratch/far/rest1`), 17 drew the stadium and its people once

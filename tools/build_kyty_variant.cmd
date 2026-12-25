@@ -5,9 +5,9 @@ rem   (cmd splits batch arguments at "=", so the CMake options come through that
 rem   tree work\kyty-build-<name>, DLL in work\kyty-gpu-<name>. Same base options as build_kyty.cmd.
 rem Variants in use:
 rem   opt     -DKYTY_MARCH=x86-64-v3 -DKYTY_EMULATOR_IPO=ON
-rem   pgogen  the same + -DKYTY_PGO_GENERATE=ON (instrumented; run with KYTY_PGO_FILE=<file.profraw>)
-rem   pgo     the same as opt + -DKYTY_PGO_USE=<file.profdata>
-rem   prof    the release options (opt + -DKYTY_PGO_USE=C:/fbx/work/pgo/kyty.profdata) + -DKYTY_DEBUG_LINES=ON:
+rem   pgogen  the same + -DKYTY_PGO_GENERATE=ON -DKYTY_PGO_IR=ON (instrumented; run with KYTY_PGO_FILE=<file.profraw>)
+rem   pgo     the same as opt + -DKYTY_PGO_USE=<file.profdata> -DKYTY_PGO_IR=ON
+rem   prof    the release options (pgo with C:/fbx/work/pgo/kyty.profdata) + -DKYTY_DEBUG_LINES=ON:
 rem           line tables, so CP samplers and F12 captures name internal and inlined functions (the release
 rem           PDB has public symbols only and credits them to a neighbour). Copy its kyty_gpu.dll/.pdb into
 rem           run-hybrid for a profiling run; py -3 -I tools/make_run_hybrid.py puts the release DLL back.

@@ -146,7 +146,7 @@ Needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program Files\LLVM`, 
 - A recompiler change invalidates Kyty's program cache: the first start after it recompiles every shader.
 - `tools/build_kyty_variant.cmd` builds variants in their own trees for A/B runs.
 - **Speed profile (PGO).** The build is x86-64-v3 + LTO, plus PGO with `work/pgo/kyty.profdata` when it exists.
-  `bash tools/train_kyty_pgo.sh` makes the profile from the recordings in `work/recordings/` and one game run to the menu
+  `bash tools/train_kyty_pgo.sh` makes the profile from the recordings in `work/recordings/` and one unattended match
   (no player needed), then `configure` again. Retrain only after a batch of larger command-thread changes, when a new
   kind of heavy scene was recorded, or before a release: a retrain after one change gave nothing measurable, and a stale
   profile is safe.

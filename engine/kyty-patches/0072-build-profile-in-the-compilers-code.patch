@@ -1,0 +1,36 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 17178a7f..6b86a226 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -245,6 +245,9 @@ add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty
+ # CMAKE_CXX_FLAGS, so the codegen version (program cache key, src/codegen_version.cmake) stays.
+ option(KYTY_PGO_GENERATE "Instrumented build for profile-guided optimization (clang)" OFF)
+ set(KYTY_PGO_USE "" CACHE FILEPATH "llvm-profdata output to optimize with (clang; empty: none)")
++# Counts taken after the first inlining (-fprofile-generate) instead of in the source's own blocks. Both steps need the
++# same value.
++option(KYTY_PGO_IR "Profile the compiler's intermediate code instead of the source" OFF)
+ if(KYTY_PGO_GENERATE OR KYTY_PGO_USE)
+ 	if(NOT CLANG)
+ 		message(FATAL_ERROR "KYTY_PGO_GENERATE/KYTY_PGO_USE need clang or clang-cl")
+@@ -260,7 +263,7 @@ if((KYTY_PGO_GENERATE OR KYTY_PGO_USE) AND KYTY_CLANG_CL AND NOT CMAKE_SOURCE_DI
+ 	                "the profile and lose it. Configure with -S ${KYTY_PGO_SOURCE_DIR}, a junction to this checkout.")
+ endif()
+ if(KYTY_PGO_GENERATE)
+-	add_compile_options(-fprofile-instr-generate)
++	add_compile_options($<IF:$<BOOL:${KYTY_PGO_IR}>,-fprofile-generate,-fprofile-instr-generate>)
+ 	add_compile_definitions(KYTY_PGO_GENERATE=1)
+ 	if(KYTY_CLANG_CL)
+ 		# lld-link is called directly, so the profile runtime has to be named.
+@@ -280,7 +283,11 @@ elseif(KYTY_PGO_USE)
+ 		message(FATAL_ERROR "KYTY_PGO_USE: ${KYTY_PGO_USE} does not exist")
+ 	endif()
+ 	# No warnings for sources without profile data (launcher, tests) or per function.
+-	add_compile_options("-fprofile-instr-use=${KYTY_PGO_USE}" -Wno-profile-instr-unprofiled -Wno-backend-plugin)
++	if(KYTY_PGO_IR)
++		add_compile_options("-fprofile-use=${KYTY_PGO_USE}" -Wno-profile-instr-unprofiled -Wno-backend-plugin)
++	else()
++		add_compile_options("-fprofile-instr-use=${KYTY_PGO_USE}" -Wno-profile-instr-unprofiled -Wno-backend-plugin)
++	endif()
+ 	message(STATUS "PGO: optimizing with ${KYTY_PGO_USE}")
+ endif()
+ 

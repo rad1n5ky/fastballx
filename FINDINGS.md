@@ -596,6 +596,15 @@ command-thread time a frame.
 
 ## Dropped
 
+### Kyty's memory in 64 KB pages (own allocator for kyty_gpu.dll)
+Status: Dropped (2026-12-25)
+Found: 2026-12-25, samples of the command thread in a match (`work/scratch/smt/loads.py`, `lines.py`): loads are 22 % of the instructions near
+them, but 63 % of the samples stop right behind one, spread over ~100 source lines (buffer memo, image records, tables).
+Result: `MEM_64K_PAGES` needs no privilege, and a chain of reads over 32 MB gets faster (8.5 -> 4.7 ns, `pg.cpp`). With all of the
+DLL's `operator new` memory (527 MB) in such pages the command thread is as fast as before: wide shot 13.21 -> 13.11 ms, batter 7.15 ->
+7.39 (3 alternating rounds, `work/scratch/smt/heapab`; code kept in `work/scratch/smt/pageheap/`).
+Why dropped: no gain. So the reads wait for the level 2 and 3 caches, not for page tables: only fewer or denser reads help.
+
 ### Textures finer than a 1080p picture needs
 Status: Dropped (2026-12-25)
 Found: 2026-12-25, while looking for work the game sizes for 4K (character detail was one: see "Fixed").
