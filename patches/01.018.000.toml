@@ -672,6 +672,30 @@ expected    = "000060c1"
 value       = "000020c1"
 description = "characters: detail level offset -14 -> -10, the detail per pixel of 4K at 1080p"
 
+# ---- Spectators have the detail of a 1080p picture, not of a 4K one ----
+#
+# The crowd has five detail levels by distance (5/21/40/160 or 12/21/54/160 feet), all times the camera's zoom and times
+# min(1.35, picture width / 1920) (0x214a0b0). So at 4K, with twice the pixels each way, a spectator keeps a fine model only
+# 1.35 times farther out than at 1080p: at 1080p they have 1.5 times the detail per pixel of the PS5's picture. The third
+# level has ~7,000 triangles a person, the fourth ~700. With a long lens (batter close-ups, zoom 8.6) the third level reaches
+# to 464 feet, which is the whole stand behind the plate: 13.2 million triangles for spectators 150 pixels high.
+#
+# The factor becomes min(1.35, 1.35 * width / 3840): the PS5's own value at 4K, 0.675 at 1080p, and right for every size in
+# between. The levels then change at the same height in pixels as in the PS5's picture. Same length, only constants of the
+# game.
+#
+# Measured in a match that switched every second: crowd draws 2.02 -> 1.37 ms of GPU time where they take over 1.5 ms (24 of
+# 24 neighbouring pairs), the pitching view unchanged. Pictures of three shots look the same.
+#   vmovss xmm0, [rbx+0x340] ; vdivss xmm0, xmm0, [1920.0] ; vmovss xmm1, [1.35] ; vminss xmm0, xmm1, xmm0   ->
+#   vmovss xmm1, [1.35] ; vmulss xmm0, xmm1, [rbx+0x340] ; vdivss xmm0, xmm0, [3840.0] ; vminss xmm0, xmm1, xmm0
+[[patch]]
+name        = "crowd_detail_follows_picture"
+target      = "eboot.elf"
+va          = 0x214a2de
+expected    = "c5fa108340030000c5fa5e058e7cb900c5fa100d6a79b900c5f25dc0"
+value       = "c5fa100d7a79b900c5f2598340030000c5fa5e050265b900c5f25dc0"
+description = "crowd: detail distances follow the picture's width up to 4K"
+
 # ---- The average colour of the field's textures is measured until it is known ----
 #
 # The field (grass01, grass02, dirt, ...) is a list of 9-12 elements of 0x48 bytes (object +0x438..+0x440). For each the

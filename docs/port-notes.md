@@ -24,7 +24,23 @@ left alone for 60 frames, not 16,384 dispatches.
 | Pitching view (`rec-20261225-014905`) | 8.9 | 11.6 |
 
 So leaving it alone never paid, not even in the view that caused it. Checked: `dispatch_ahead_tests` (new case: a quiet view, then a
-busy one); verify mode on three recordings, 55,000 results compared, no difference (`far/h4`). A match with it is still to come.
+busy one); verify mode on three recordings, 55,000 results compared, no difference (`far/h4`). Exhibition match
+`profiles/run-20261225-150039`, 490 s of play: never left alone, 59.4 fps on average, 2.4 % of the frames over 18.5 ms (other matches,
+other scenes: 7-18 %), 99th percentile 21.6 ms.
+
+## 2026-12-25 – Spectators have the detail of a 1080p picture (game patch `crowd_detail_follows_picture`)
+
+**The cause.** The crowd's five detail levels go by distance x zoom x min(1.35, width / 1920) (0x214a0b0). At 4K the pixels double each
+way and the distances grow by 1.35, so at 1080p spectators have 1.5 times the PS5's detail per pixel. From the third to the fourth
+level the triangles drop ten times (~7,000 to ~700 a person). With the long lens of a batter close-up (zoom 8.6) the third level reaches
+to 464 feet: 13.2 million triangles, 4 of 16.5 ms of GPU time, for people 150 pixels high (`rec-20261225-141122`).
+
+**The change.** min(1.35, 1.35 x width / 3840): unchanged at 4K, 0.675 at 1080p. The same 28 bytes, no new code.
+
+**Measured.** With every spectator one level down (the ceiling) that draw takes 1.06 instead of 4.30 ms. In the match above the setting
+switched every second (`run-hybrid/play-crowd-ab.cmd`); the crowd's own draws, stamped once a second (`work/scratch/far/crowdpass.py`): 2.02 -> 1.37 ms
+where they take over 1.5 ms, lower in 24 of 24 neighbouring pairs; pitching view 1.00 -> 1.00. Pictures of three shots with the crowd in
+focus look the same. The whole frame's GPU time is no measure here: hair or a loaded texture changes it by more within a second.
 
 ## 2026-12-25 – Xbox controllers work: the pad in use plays (Kyty 0068, AnyPS5 0008)
 

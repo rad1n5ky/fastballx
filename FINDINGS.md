@@ -484,6 +484,14 @@ Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-p
 
 ## Fixed
 
+### Spectators have the detail of a 4K picture (game patch)
+Status: Fixed (2026-12-25, game patch `crowd_detail_follows_picture`; port notes). Crowd draws 2.02 -> 1.37 ms where they take over
+1.5 ms (24 of 24 neighbouring pairs of a match that switched every second), nothing in the pitching view
+Found: 2026-12-25, eboot 0x214a0b0: detail distances x zoom x min(1.35, picture width / 1920), so 1080p gets 1.5 times the PS5's detail
+per pixel. With a long lens the third level (~7,000 triangles a person, the fourth has ~700) reaches the whole stand
+Note: dropped earlier the same day for "no gain". That match compared the GPU's whole frame time over 20 switches, mostly in views
+that draw the coarse models anyway. Compare the draws a change touches, in the views where they are large.
+
 ### Characters have the detail the PS5 picks for a 4K picture
 Status: Fixed (2026-12-25, game patch `character_detail_1080p`; port notes). Match: frame -0.65 ms on average, GPU -0.4 to -0.5 ms,
 lower at 19 of 22 switches; 105 sets of pictures and the player show no difference
@@ -592,15 +600,6 @@ The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.3
 command-thread time a frame.
 
 ## Dropped
-
-### Coarser spectators at 1080p (game patch)
-Status: Dropped (2026-12-25)
-Found: 2026-12-25, eboot 0x214a0b0: the crowd has five detail levels by distance (12/21/54/160 or, when the camera shot asks for it,
-5/21/40/160) x zoom x min(1.35, picture width / 1920). At 4K a spectator covers twice the pixels but keeps a fine model only 1.35
-times farther out, so 1080p gets 1.5 times the detail per pixel. The crowd's close-up draws are 5.5 M triangles.
-Result: a match that switched every 4 s, distances x 0.675 (0x3b0b3c8 = 1.134, the game's own unused setting;
-`tools/play-detail-ab.cmd`, `work/scratch/detail-match2`): GPU 0.0 ms at 20 switches (-0.24 .. +0.25), nothing in held close-ups.
-Why dropped: no gain. Wide shots already draw the coarse models.
 
 ### Textures finer than a 1080p picture needs
 Status: Dropped (2026-12-25)
