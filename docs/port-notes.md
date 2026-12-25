@@ -2,6 +2,32 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Plays got slower with every runner: the dirt they kick up was uploaded before the GPU wrote it (Kyty 0070, AnyPS5 0009, game patch `prop_instances_advise_*`)
+
+**What was slow.** In the player's match (`profiles/run-20261225-150039`) the command thread is the limit in most slow frames left. Two
+moments with the same 1,300 draws: 9.8 ms and 18.4 ms of command thread. Of the difference, 3.6 ms was one thing, compute programs copying
+CPU-written memory into their own output buffers, with ~250 page protections a frame (30 normally).
+
+**What it is.** `cs:aa749a84`, the game's `PropVATCompute`: dirt and grass kicked up by running players. Each clump is a prop with 2,071 pieces;
+every frame the GPU writes the matrices of the visible ones into a new 132 KiB block of the game's heap. After a play up to 50 of them
+run at once. That is why the drops come during and after plays, and why they were hardly in any recording (8 at most).
+
+**Why it cost us.** The heap hands out blocks the CPU had before, so their pages count as CPU-written and each program uploaded 132 KiB first.
+Our own discard (Kyty 0058) made it worse: when the CPU writes one freed block, all freed pages within 1 MiB go back to the CPU, these
+blocks too. On the PS5 none of this exists, memory is shared.
+
+**The fix.** The game says at the allocation that the block is empty and only the GPU uses it next: `madvise(MADV_FREE)`, then
+`madvise(MADV_DONTNEED)`. Kyty gives the pages to the GPU as they are and leaves them out of that release (`BufferCache::HandToGpu`,
+`KYTY_GPU_BLOCKS`, live). Most blocks then stay the GPU's from frame to frame and cost nothing.
+
+**Evidence** (`work/scratch/far/vat2`, `vat4`). Checks only, one match: 53,415 uploads had exactly the bytes of the hand-over, 0 differed, so
+the game never writes there. On and off in turns of 2 s, a 10 minute match: in all 37 pairs of turns with at least 0.45 ms of these
+uploads they fell, from 0.5-2.6 ms of command thread a frame to 0.04-0.6 (heaviest play 2.58 -> 0.30). 68 % of the blocks were
+the GPU's already.
+
+**Matches without a player.** Both ran with `tools/auto_match.sh` (new): AnyPS5 takes presses from a file (`APS5_PAD_INPUT_FILE`), and the script
+goes from the title screen into an exhibition match in two minutes and plays it.
+
 ## 2026-12-25 – Close-ups dropped to ~43 fps in play, but never in the replay: hair went back to the slow way (Kyty 0069)
 
 **What the player saw.** A close-up in play loses 10-20 fps; the same picture made with the replay camera does not.

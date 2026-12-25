@@ -159,8 +159,12 @@ Needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program Files\LLVM`, 
   seconds after the main menu and copies the logs.
 - Start every smoke or game run itself as the background task (Bash `run_in_background`) and wait for its completion
   notification. Never launch a separate command to wait on it (`sleep`, polling its output file, a wait loop).
-- **Gameplay needs the user at the keyboard:** they start the tutorial pitch from the menu (`ATT_SCREEN: Gameplay_ready`
-  in the log). `GAMEPLAY_FOR=70` (instead of `AFTER_MENU`) waits for gameplay and stops 70 s after it starts.
+- **A match without the player:** `bash tools/auto_match.sh work/scratch/<name> <seconds> APS5_PLAYGO_UNLISTED_CHUNKS=0,1
+  [VAR=value]` starts the full game, goes through the menu into an exhibition match (~2 minutes), plays it by pressing
+  cross and stops it that long after gameplay began. Views differ from run to run: compare two settings inside one match
+  with a live switch (`tools/live_ab.py run`, 2 s each). Not while the user plays or wants the PC.
+- When the user plays instead: `GAMEPLAY_FOR=70` (instead of `AFTER_MENU`) with `hybrid_smoke.sh` waits for gameplay
+  (`ATT_SCREEN: Gameplay_ready` in the log) and stops 70 s after it starts.
 - **Summary:** pass `KYTY_PACE_LOG=C:/fbx/run-hybrid/logs/pace.csv`, copy it into the run folder, then
   `py -3 -I tools/run_summary.py work/scratch/hybrid-runN --last 60`.
 

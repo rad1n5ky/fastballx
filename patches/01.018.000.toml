@@ -473,6 +473,44 @@ expected    = "4885ff0f94c04d85c0410f94c24108c2b80e0002807520554889e5e8201a24008
 value       = "488b45084c8d05f555daff4c29c0483dc001000073134881c7ff0f00004881e700f0ffffbe00100000e9a24a35fe"
 description = "instance batches: stub, whole pages for the buffers of an instance batch"
 
+# ---- The instances of animated props are handed to the GPU ----
+#
+# 0x221fdc0 draws one animated prop (shader PropVATCompute, "vertex animation texture"): every frame it makes a batch for
+# all its instances (64 bytes each, 2,071 of them = 132 KiB), starts a compute program that writes the visible ones and
+# draws those. Its call of 0x21d5a00 is the only one of five with cl = 1, a batch the GPU fills: the CPU writes the
+# 16-byte and the 20-byte buffer, never the instances. The heap gives it blocks the CPU had before. That costs nothing
+# on the PS5. In the port the pages were the CPU's, so each program first uploaded 132 KiB of dead bytes and took the
+# pages away again: 50 props in a play = 6.6 MB and 3 ms of the command thread a frame.
+# So the game says it right after making the batch: madvise(instances, size, MADV_FREE), the contents are dead, then
+# madvise(instances, size, MADV_DONTNEED), the CPU will not use them soon. The port gives the pages to the GPU as they
+# are. Both are advice: nothing changes for the game.
+#
+# Site 1. r12 is the prop ([r12+0xdc8] its instance count), r15 the place 0x221fdc0 keeps the new batch in; after the
+# call the code loads rax from [r15] again and uses no other register the call could change.
+#   0x221fef0  call 0x21d5a00   ->   call 0x2430b30
+[[patch]]
+name        = "prop_instances_advise_call"
+target      = "eboot.elf"
+va          = 0x221fef0
+expected    = "e80b5bfbff"
+value       = "e83b0c2100"
+description = "animated props: the batch the GPU fills is made through the madvise stub"
+
+# Site 2. The stub replaces another library wrapper that nothing calls or points to (0x2430b30, 96 bytes with its
+# padding, a wrapper of the import called at 0x2672420). The instances' buffer descriptor is at batch+0x1c (48 address
+# bits); the size is rounded up to whole pages as in batch_pages_stub. The stack is 16-byte aligned at the calls.
+#   push rbp ; push rbx ; push rax ; call 0x21d5a00 ; mov rax, [r15] ; movzx ecx, word [rax+0x20] ;
+#   mov edi, [rax+0x1c] ; shl rcx, 32 ; or rdi, rcx ; mov rbx, rdi ; mov esi, [r12+0xdc8] ; shl esi, 6 ;
+#   add esi, 0xfff ; and esi, -0x1000 ; mov ebp, esi ; push 5 ; pop rdx ; call 0x2671e80 (madvise) ; mov rdi, rbx ;
+#   mov esi, ebp ; push 4 ; pop rdx ; call 0x2671e80 ; pop rax ; pop rbx ; pop rbp ; ret
+[[patch]]
+name        = "prop_instances_advise_stub"
+target      = "eboot.elf"
+va          = 0x2430b30
+expected    = "4885ff744b554889e5415741564155415453504889cb4989d64189f74989fce81cf4ffff4c89e74989c5e831f4ffff89c64c89ef4489fa4c89f14989d84883c4085b415c415d415e415f5de9a018"
+value       = "555350e8c84edaff498b070fb748208b781c48c1e1204809cf4889fb418bb424c80d0000c1e60681c6ff0f000081e600f0ffff89f56a055ae8131324004889df89ee6a045ae806132400585b5dc3"
+description = "animated props: stub, make the batch, then MADV_FREE and MADV_DONTNEED for its instances"
+
 # ---- The frame's memory is announced as empty when the game starts over in it ----
 #
 # The game keeps the short-lived data of a frame in linear memory areas: 0x12b10 hands out the next piece, and at the

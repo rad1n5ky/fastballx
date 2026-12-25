@@ -1,0 +1,387 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 987a62cf..4c6cfca9 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -632,6 +632,47 @@ void ReportDiscards() {
+ 	std::fflush(stdout);
+ }
+ 
++// KYTY_GPU_BLOCKS (BufferCache::HandToGpu, bufferCache.h). One "Kyty GPU blocks" line every 10 s while
++// the game hands blocks over. =2: nothing changes hands; the bytes a written binding uploads from such
++// a block are compared with those it held at the hand-over.
++Live::Switch g_gpu_blocks("KYTY_GPU_BLOCKS", [](const char* value) -> int64_t {
++	return value == nullptr ? 1 : static_cast<int64_t>(std::strtol(value, nullptr, 10));
++});
++struct GpuBlockState {
++	std::atomic<uint64_t> blocks {0};    // blocks handed over
++	std::atomic<uint64_t> kept {0};      // of which: every page was the GPU's already
++	std::atomic<uint64_t> bytes {0};     // CPU-dirty bytes that were not uploaded
++	std::atomic<uint64_t> returned {0};  // CPU accesses that took pages back
++	std::atomic<uint64_t> equal {0};     // =2: uploads of the bytes of the hand-over
++	std::atomic<uint64_t> different {0}; // =2: uploads of other bytes
++	uint32_t              logged = 0;
++	uint64_t              report_ns = 0;
++};
++GpuBlockState& GpuBlocks() {
++	static GpuBlockState state;
++	return state;
++}
++
++void ReportGpuBlocks() { // GPU thread
++	auto&      state = GpuBlocks();
++	const auto now   = ReadFaultDiag::NowNs();
++	if (state.report_ns == 0) {
++		state.report_ns = now;
++	}
++	if (now - state.report_ns < 10'000'000'000ull) {
++		return;
++	}
++	const auto seconds = static_cast<double>(now - state.report_ns) / 1e9;
++	state.report_ns    = now;
++	std::printf("Kyty GPU blocks%s %.0fs: %" PRIu64 " handed over, %" PRIu64
++	            " were the GPU's already, %.1f MiB of old bytes not uploaded, %" PRIu64
++	            " taken back by the CPU; uploads checked: %" PRIu64 " equal, %" PRIu64 " different\n",
++	            g_gpu_blocks.Get() == 2 ? " (checks only)" : "", seconds, state.blocks.exchange(0),
++	            state.kept.exchange(0), static_cast<double>(state.bytes.exchange(0)) / (1u << 20u),
++	            state.returned.exchange(0), state.equal.load(), state.different.load());
++	std::fflush(stdout);
++}
++
+ struct ReadFaultUnownedState {
+ 	std::atomic<uint64_t> served {0};
+ 	std::atomic<uint64_t> served_ns {0};
+@@ -3018,15 +3059,100 @@ void BufferCache::RunDiscards() {
+ 		std::lock_guard lock(m_discard_mutex);
+ 		m_discards_running.swap(m_discards);
+ 	}
+-	for (const auto& range: m_discards_running) {
++	uint32_t hands = 0;
++	for (const auto& entry: m_discards_running) {
+ 		// Again for a copy issued between the free and this command.
+-		DropEagerCopies(range.address, range.size);
+-		DiscardRange(range.address, range.size);
++		DropEagerCopies(entry.range.address, entry.range.size);
++		if (entry.to_gpu) {
++			TakeForGpu(entry);
++			hands++;
++		} else {
++			DiscardRange(entry.range.address, entry.range.size);
++		}
++	}
++	if (hands != 0) {
++		m_hands_queued.fetch_sub(hands, std::memory_order_acq_rel);
+ 	}
+ 	Discards().cp_ns.fetch_add(ReadFaultDiag::NowNs() - start, std::memory_order_relaxed);
+ 	ReportDiscards();
+ }
+ 
++bool BufferCache::HandToGpuEnabled() noexcept {
++	return g_gpu_blocks.Get() != 0 && g_discard.Get() == 1;
++}
++
++uint64_t BufferCache::HandCheckHash(uint64_t vaddr, uint64_t size) {
++	if (g_gpu_blocks.Get() != 2) {
++		return 0;
++	}
++	const auto* bytes = LibKernel::Memory::GuestBackingAlias(vaddr, size);
++	return bytes == nullptr ? 0 : XXH3_64bits(bytes, static_cast<size_t>(size));
++}
++
++void BufferCache::TakeForGpu(const QueuedDiscard& entry) {
++	const auto [vaddr, size] = entry.range;
++	auto& state              = GpuBlocks();
++	state.blocks.fetch_add(1, std::memory_order_relaxed);
++	if (entry.hash != 0) { // =2: nothing changes
++		if (m_hand_checks.size() > 4096) {
++			m_hand_checks.clear();
++		}
++		m_hand_checks[vaddr] = {size, entry.hash, m_memory_tracker.Frame()};
++		ReportGpuBlocks();
++		return;
++	}
++	DiscardRange(vaddr, size);
++	if (const auto next = m_buffers.upper_bound(vaddr);
++	    next == m_buffers.begin() ||
++	    std::prev(next)->first + m_slot_buffers[std::prev(next)->second].Size() < vaddr + size) {
++		ReportGpuBlocks();
++		return; // no buffer holds all of it yet: its first use uploads it
++	}
++	m_handed.Add(vaddr, size);
++	m_emptied.Add(vaddr, size);
++	if (m_memory_tracker.IsRangeGpuOwned(vaddr, size)) {
++		state.kept.fetch_add(1, std::memory_order_relaxed);
++		ReportGpuBlocks();
++		return;
++	}
++	// As a written upload that copies nothing: the CPU-dirty pages become the GPU's.
++	uint64_t taken = 0;
++	m_memory_tracker.ForEachUploadRange(
++	    vaddr, size, true, [&](uint64_t, uint64_t bytes) noexcept { taken += bytes; }, []() noexcept {},
++	    true);
++	CleanVerdict::Invalidate(vaddr, size, Coherence::Source::TrackerGpuMark);
++	EraseHotShadows(vaddr, size);
++	ForgetKnownFills(vaddr, size);
++	state.bytes.fetch_add(taken, std::memory_order_relaxed);
++	ReportGpuBlocks();
++}
++
++void BufferCache::CheckHandedUpload(uint64_t vaddr, uint64_t size) {
++	const auto it = m_hand_checks.find(vaddr);
++	if (it == m_hand_checks.end()) {
++		return;
++	}
++	const auto check = it->second;
++	m_hand_checks.erase(it);
++	// The game hands a block over in the frame that writes it. A block of another size, or one from
++	// frames ago whose pages were the GPU's already (nothing to upload then), has had other owners since.
++	const auto age = m_memory_tracker.Frame() - check.frame;
++	if (Common::AlignUp(size, TRACKER_PAGE_SIZE) != check.size || age > 2) {
++		return;
++	}
++	auto&       state = GpuBlocks();
++	const auto* bytes = LibKernel::Memory::GuestBackingAlias(vaddr, check.size);
++	const bool  equal =
++	    bytes != nullptr && XXH3_64bits(bytes, static_cast<size_t>(check.size)) == check.hash;
++	(equal ? state.equal : state.different).fetch_add(1, std::memory_order_relaxed);
++	if (!equal && state.logged++ < 32) {
++		std::printf("Kyty GPU blocks check: 0x%" PRIx64 " +0x%" PRIx64
++		            " was handed to the GPU, and the CPU wrote it before the GPU did (%u frames later)\n",
++		            vaddr, size, age);
++		std::fflush(stdout);
++	}
++}
++
+ void BufferCache::DiscardRange(uint64_t vaddr, uint64_t size) {
+ 	SettlePrivate(vaddr, size); // KYTY_DISPATCH_AHEAD
+ 	if (g_discard.Get() == 1) {
+@@ -3116,7 +3242,31 @@ bool BufferCache::ReleaseEmptiedForFault(uint64_t vaddr, uint64_t size) {
+ 	// emptied pages around the fault instead of one per page.
+ 	constexpr uint64_t Around = 1024 * 1024;
+ 	const auto         begin  = Common::AlignDown(vaddr, Around);
+-	ReleaseEmptiedPages(begin, Common::AlignUp(vaddr + size, Around) - begin);
++	const auto         end    = Common::AlignUp(vaddr + size, Around);
++	// KYTY_GPU_BLOCKS: a block of the GPU's nearby stays the GPU's. One the CPU touches itself changes
++	// hands, 64 KiB at a time.
++	std::vector<GuestRange> handed;
++	if (HandToGpuEnabled() && m_handed.Intersects(begin, end - begin)) {
++		if (m_handed.Intersects(vaddr, size)) {
++			constexpr uint64_t Part  = 64 * 1024;
++			const auto         first = Common::AlignDown(vaddr, Part);
++			m_handed.Subtract(first, Common::AlignUp(vaddr + size, Part) - first);
++			GpuBlocks().returned.fetch_add(1, std::memory_order_relaxed);
++		}
++		m_handed.ForEachInRange(begin, end - begin, [&](uint64_t first, uint64_t last) {
++			handed.push_back({first, last - first});
++		});
++	}
++	auto cursor = begin;
++	for (const auto& range: handed) {
++		if (range.address > cursor) {
++			ReleaseEmptiedPages(cursor, range.address - cursor);
++		}
++		cursor = range.End();
++	}
++	if (end > cursor) {
++		ReleaseEmptiedPages(cursor, end - cursor);
++	}
+ 	return !m_memory_tracker.IsRegionGpuModified(vaddr, size);
+ }
+ 
+@@ -5249,6 +5399,9 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+ 			                                         : buffer.CpuAddress() + copies.front().dstOffset,
+ 			                          0, static_cast<uint32_t>(copies.size()), 0, total_size, size);
+ 		}
++		if (is_written && !m_hand_checks.empty()) [[unlikely]] { // KYTY_GPU_BLOCKS=2
++			CheckHandedUpload(vaddr, size);
++		}
+ 		auto& command = m_scheduler.Current();
+ 		if (UploadBatchEnabled() && !late_source) {
+ 			// One barrier pair per flush for all queued uploads instead of one per upload. Inside
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index f56046fe..27141c1d 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -31,6 +31,7 @@
+ #include <optional>
+ #include <span>
+ #include <thread>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -194,13 +195,25 @@ public:
+ 	template <typename Send>
+ 	void DiscardMemory(uint64_t vaddr, uint64_t size, Send&& send) {
+ 		DropEagerCopies(vaddr, size);
+-		std::lock_guard lock(m_discard_mutex);
+-		m_discards.push_back({vaddr, size});
+-		// One command for everything queued until it runs. Sent under the lock: a thread that finds
+-		// the queue not empty relies on a command that is already posted.
+-		if (m_discards.size() == 1 && !send([this] { RunDiscards(); })) {
+-			m_discards.clear();
+-		}
++		QueueDiscard({{vaddr, size}}, send);
++	}
++	// KYTY_GPU_BLOCKS (live, default on; =0 off; =2 checks only): the contents of the whole pages
++	// [vaddr, vaddr + size) are dead and the program will not touch them soon (madvise MADV_FREE, then
++	// MADV_DONTNEED): the GPU writes them next. A block the CPU had before is CPU-dirty, so the GPU's
++	// first write would upload its old bytes, take the pages from the CPU in two steps, and the next
++	// free block the CPU writes nearby would give them back (ReleaseEmptiedForFault). Here the pages
++	// become the GPU's at once, with nothing uploaded, and keep out of that release until the CPU
++	// touches them itself; a block that goes round among the GPU's own uses costs nothing at all.
++	// Queued with the discards, so frees and hand-overs of a block keep their order. Any thread.
++	template <typename Send>
++	void HandToGpu(uint64_t vaddr, uint64_t size, Send&& send) {
++		DropEagerCopies(vaddr, size);
++		QueueDiscard({{vaddr, size}, true, HandCheckHash(vaddr, size)}, send);
++	}
++	[[nodiscard]] static bool HandToGpuEnabled() noexcept;
++	// A hand-over is queued: a free must be queued behind it, whoever owns the pages now.
++	[[nodiscard]] bool HandQueued() const noexcept {
++		return m_hands_queued.load(std::memory_order_acquire) != 0;
+ 	}
+ 	// KYTY_PUBLISHED_BLOCKS (live, default on; =0 off): the game reads what the GPU writes into
+ 	// [vaddr, vaddr + size) without waiting for it (madvise MADV_NOSYNC): the last finished result is
+@@ -1038,6 +1051,33 @@ private:
+ 	void RunDiscards();
+ 	void DiscardRange(uint64_t vaddr, uint64_t size);
+ 	void TestDiscards();
++	// KYTY_GPU_BLOCKS. TakeForGpu, GPU thread: a queued hand-over. HandCheckHash (=2, else 0): the
++	// digest of the block's bytes at the hand-over; CheckHandedUpload compares it with the bytes a
++	// written binding is about to upload: they differ if the CPU wrote the block after all.
++	struct QueuedDiscard {
++		GuestRange range;
++		bool       to_gpu = false;
++		uint64_t   hash   = 0;
++	};
++	template <typename Send>
++	void QueueDiscard(const QueuedDiscard& entry, Send& send) {
++		std::lock_guard lock(m_discard_mutex);
++		m_discards.push_back(entry);
++		if (entry.to_gpu) {
++			m_hands_queued.fetch_add(1, std::memory_order_acq_rel);
++		}
++		// One command for everything queued until it runs. Sent under the lock: a thread that finds
++		// the queue not empty relies on a command that is already posted.
++		if (m_discards.size() == 1 && !send([this] { RunDiscards(); })) {
++			m_discards.clear();
++			if (entry.to_gpu) {
++				m_hands_queued.fetch_sub(1, std::memory_order_acq_rel);
++			}
++		}
++	}
++	void                          TakeForGpu(const QueuedDiscard& entry);
++	[[nodiscard]] static uint64_t HandCheckHash(uint64_t vaddr, uint64_t size);
++	void                          CheckHandedUpload(uint64_t vaddr, uint64_t size);
+ 	// Takes GPU ownership from the pages of [vaddr, vaddr + size) that a discard left without any
+ 	// GPU-written byte, unless a copy of GPU bytes to guest memory is still on its way for them.
+ 	void ReleaseEmptiedPages(uint64_t vaddr, uint64_t size);
+@@ -1118,9 +1158,19 @@ private:
+ 	// may still be listed: a release looks at its bytes). m_discard_check (=2): discarded bytes the GPU
+ 	// has not written again.
+ 	std::mutex                                        m_discard_mutex;
+-	std::vector<GuestRange>                           m_discards;
+-	std::vector<GuestRange>                           m_discards_running;
++	std::vector<QueuedDiscard>                        m_discards;
++	std::vector<QueuedDiscard>                        m_discards_running;
++	std::atomic<uint32_t>                             m_hands_queued {0};
+ 	RangeSet                                          m_emptied;
++	// KYTY_GPU_BLOCKS, GPU thread: pages handed to the GPU that no CPU access took back since. Only a
++	// hint (which emptied pages a nearby fault leaves alone); may list pages of other owners.
++	RangeSet                                          m_handed;
++	struct HandCheck { // =2
++		uint64_t size  = 0;
++		uint64_t hash  = 0;
++		uint32_t frame = 0;
++	};
++	std::unordered_map<uint64_t, HandCheck>           m_hand_checks;
+ 	RangeSet                                          m_discard_check;
+ 	std::jthread                                      m_test_dropper; // KYTY_TEST_DISCARD only
+ 	uint64_t                                         m_unregister_epoch = 0;
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index d0687439..3a524ebd 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -328,7 +328,7 @@ void RenderContext::DiscardMemory(uint64_t vaddr, uint64_t size) {
+ 	}
+ 	const bool gpu_owned = m_buffer_cache.IsRegionGpuModifiedRelaxed(vaddr, size);
+ 	BufferCache::CountDiscardCall(gpu_owned, ((vaddr | size) & (TRACKER_PAGE_SIZE - 1)) == 0);
+-	if (!gpu_owned || !IsMapped(vaddr, size)) {
++	if ((!gpu_owned && !m_buffer_cache.HandQueued()) || !IsMapped(vaddr, size)) {
+ 		return;
+ 	}
+ 	std::shared_lock lock(m_gpu_notify_mutex);
+@@ -340,6 +340,24 @@ void RenderContext::DiscardMemory(uint64_t vaddr, uint64_t size) {
+ 	});
+ }
+ 
++void RenderContext::HandToGpu(uint64_t vaddr, uint64_t size) {
++	if (!BufferCache::HandToGpuEnabled() || !GuestRange {vaddr, size}.Valid()) {
++		return;
++	}
++	const auto begin = Common::AlignUp(vaddr, TRACKER_PAGE_SIZE);
++	const auto end   = Common::AlignDown(vaddr + size, TRACKER_PAGE_SIZE);
++	if (begin >= end || !IsMapped(begin, end - begin)) {
++		return;
++	}
++	std::shared_lock lock(m_gpu_notify_mutex);
++	if (m_gpu_notify == nullptr) {
++		return;
++	}
++	m_buffer_cache.HandToGpu(begin, end - begin, [this](Common::UniqueFunction<void>&& command) {
++		return m_gpu_notify->TrySendCommand(std::move(command));
++	});
++}
++
+ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
+ 	if (!GuestRange {vaddr, size}.Valid()) {
+ 		return false;
+diff --git a/src/graphics/host_gpu/renderer/renderContext.h b/src/graphics/host_gpu/renderer/renderContext.h
+index 1653d508..2e84c85f 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.h
++++ b/src/graphics/host_gpu/renderer/renderContext.h
+@@ -158,6 +158,9 @@ public:
+ 	// The game no longer needs the contents of the range (BufferCache::DiscardMemory, KYTY_DISCARD).
+ 	// Any guest thread; nothing but a page-bit check when the GPU owns none of it.
+ 	void DiscardMemory(uint64_t vaddr, uint64_t size);
++	// The contents of the range are dead and only the GPU uses it next (BufferCache::HandToGpu,
++	// KYTY_GPU_BLOCKS). Any guest thread.
++	void HandToGpu(uint64_t vaddr, uint64_t size);
+ 	// The game reads what the GPU writes there without waiting for it (BufferCache::AnnounceCpuReads,
+ 	// KYTY_PUBLISHED_BLOCKS), until the range is discarded or unmapped. Any guest thread.
+ 	void AnnounceCpuReads(uint64_t vaddr, uint64_t size);
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 599b1e39..0ce87a1b 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -1875,17 +1875,28 @@ int KYTY_SYSV_ABI KernelMadvise(void* addr, size_t len, int advice) {
+ 	// renderer drops the GPU's bytes in exactly this range. MADV_WILLNEED of the 32 bytes of a texture
+ 	// descriptor: the texture will be sampled and its texels are in memory (KYTY_TEXTURE_AHEAD,
+ 	// textureAhead.h). MADV_NOSYNC: the program does not need the range synchronised; its reads take the
+-	// last result the GPU finished instead of waiting for the newest (KYTY_PUBLISHED_BLOCKS). Every
+-	// other advice is a hint without effect.
++	// last result the GPU finished instead of waiting for the newest (KYTY_PUBLISHED_BLOCKS).
++	// MADV_DONTNEED: the program will not access the range soon. Right after MADV_FREE of the same range
++	// it is a block without contents that only the GPU uses next (KYTY_GPU_BLOCKS,
++	// BufferCache::HandToGpu); alone it keeps the contents and is a hint without effect, as is every
++	// other advice.
+ 	constexpr int    AdviceWillNeed      = 3;
++	constexpr int    AdviceDontNeed      = 4;
+ 	constexpr int    AdviceFree          = 5;
+ 	constexpr int    AdviceNoSync        = 6;
+ 	constexpr size_t TextureDescriptorSize = 32;
+ 	if (g_gpu_resources == nullptr) {
+ 		return OK;
+ 	}
++	static thread_local void*  t_freed_addr = nullptr; // this thread's last advice, if MADV_FREE
++	static thread_local size_t t_freed_len  = 0;
++	const bool just_freed = len != 0 && t_freed_addr == addr && t_freed_len == len;
++	t_freed_addr          = advice == AdviceFree ? addr : nullptr;
++	t_freed_len           = advice == AdviceFree ? len : 0;
+ 	if (advice == AdviceFree && len != 0) {
+ 		g_gpu_resources->DiscardMemory(reinterpret_cast<uint64_t>(addr), len);
++	} else if (advice == AdviceDontNeed && just_freed) {
++		g_gpu_resources->HandToGpu(reinterpret_cast<uint64_t>(addr), len);
+ 	} else if (advice == AdviceNoSync && len != 0) {
+ 		g_gpu_resources->AnnounceCpuReads(reinterpret_cast<uint64_t>(addr), len);
+ 	} else if (advice == AdviceWillNeed && len == TextureDescriptorSize && addr != nullptr) {

@@ -1,0 +1,21 @@
+diff --git a/core/libs/prx/libkernel/DirectMemory/PosixMemory.cpp b/core/libs/prx/libkernel/DirectMemory/PosixMemory.cpp
+index 17bb625b18..6e6f1d8fda 100644
+--- a/core/libs/prx/libkernel/DirectMemory/PosixMemory.cpp
++++ b/core/libs/prx/libkernel/DirectMemory/PosixMemory.cpp
+@@ -51,6 +51,7 @@ constexpr unsigned GuestAlignedSuper = 1u << GuestAlignmentShift;
+ constexpr int GuestSyncAsync = 0x1;
+ constexpr int GuestSyncInvalidate = 0x2;
+ constexpr int GuestAdviceWillNeed = 3;
++constexpr int GuestAdviceDontNeed = 4;
+ constexpr int GuestAdviceFree = 5;
+ constexpr int GuestAdviceNoSync = 6;
+ constexpr int GuestAdviceCore = 9;
+@@ -417,7 +418,7 @@ int APS5_VABI madvise_nid_postfix(void* address, std::size_t length, int advice)
+         SetError(GuestInvalid);
+         return -1;
+     }
+-    if (advice == GuestAdviceFree || advice == GuestAdviceWillNeed || advice == GuestAdviceNoSync) AdviseGpuEngine(address, length, advice);
++    if (advice >= GuestAdviceWillNeed && advice <= GuestAdviceNoSync) AdviseGpuEngine(address, length, advice);
+     return 0;
+ }
+ 
