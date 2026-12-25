@@ -20,9 +20,11 @@ Slow seconds (< 56 fps) between 60 and 770 s, by what holds them (`work/scratch/
 
 | limited by | seconds | time lost |
 |---|---:|---:|
-| GPU (20-33 ms a frame, 1,000-1,480 draws) | 32 | 7.1 s |
-| command thread (mostly 1,300-2,070 draws) | 27 | 5.0 s |
+| GPU (mean 16-25 ms a frame, 950-1,620 draws) | 33 | 7.1 s |
+| command thread (mostly 1,300-2,090 draws) | 27 | 5.1 s |
 | single long frames | 19 | 3.1 s |
+
+`pace.csv` books the GPU time of two frames on one picture and none on the next: use means of `gpu_busy_us`, not medians.
 
 ## 2026-12-25 – A 334 ms freeze: the stadium's lighting baked in one frame (game patch `background_bake_*`)
 
