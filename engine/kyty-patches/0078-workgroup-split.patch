@@ -1,0 +1,2246 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6b86a226..cc3dc66a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -851,6 +851,14 @@ add_executable(spirv_constant_base_tests EXCLUDE_FROM_ALL
+ target_link_libraries(spirv_constant_base_tests spirv-tools)
+ target_include_directories(spirv_constant_base_tests PRIVATE ${inc_headers})
+ 
++# KYTY_WORKGROUP_SPLIT: large workgroups run as smaller ones (graphics/host_gpu/spirvWorkgroupSplit.h).
++add_executable(spirv_workgroup_split_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/SpirvWorkgroupSplitTests.cpp"
++	"${KYTY_SOURCE_DIR}/graphics/host_gpu/spirvWorkgroupSplit.cpp"
++)
++target_link_libraries(spirv_workgroup_split_tests spirv-tools)
++target_include_directories(spirv_workgroup_split_tests PRIVATE ${inc_headers})
++
+ add_executable(spirv_cache_salt_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SpirvCacheSaltTests.cpp")
+ target_link_libraries(spirv_cache_salt_tests spirv-tools)
+ target_include_directories(spirv_cache_salt_tests PRIVATE ${inc_headers})
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 60d2f852..dc99be7f 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -45,6 +45,7 @@
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/host_gpu/spirvConstantBase.h"
++#include "graphics/host_gpu/spirvWorkgroupSplit.h"
+ #include "graphics/shader/recompiler/CodegenFingerprint.h"
+ #include "graphics/shader/recompiler/CodegenOptions.h"
+ #include "graphics/shader/recompiler/ShaderRecompiler.h"
+@@ -1593,6 +1594,8 @@ struct PipelineCache::Permutation {
+ 		bool                  keeps_samples      = false;
+ 		int32_t               attribute_location = -1;
+ 		uint64_t              ns                 = 0;
++		uint32_t              groups_x           = 0; // GetWorkgroupSplit
++		std::string           note;
+ 	};
+ 	struct HiddenVertexVariant {
+ 		bool                            made = false;
+@@ -1604,6 +1607,16 @@ struct PipelineCache::Permutation {
+ 	    hidden_vertex {};
+ 	// KYTY_STRIP_MESH: a vertex program's mesh programs, by StripMeshKind (likewise).
+ 	mutable std::array<HiddenVertexVariant, StripMeshKind::Count> strip_mesh {};
++	// KYTY_WORKGROUP_SPLIT: the program with smaller workgroups (command thread; GetWorkgroupSplit).
++	struct WorkgroupSplitVariant {
++		enum class State : uint8_t { Unknown, Making, Building, Ready, None };
++		State                                          state = State::Unknown;
++		std::shared_future<MadeVariant>                making;
++		std::shared_future<PipelineCache::AheadResult> building;
++		ShaderProgram                                  program;
++		PipelineCache::SplitPipeline                   pipeline;
++	};
++	mutable WorkgroupSplitVariant workgroup_split;
+ };
+ 
+ bool DrawPrep::RefreshBatchStage(const PipelineCache::StagePrep& stage, const HW::ComputeShaderInfo& cs,
+@@ -2091,6 +2104,8 @@ struct PipelineCache::ProgramCache {
+ 			own_words = {emitted.spirv, emitted.spirv_plain};
+ 		} else if (!stored && StripMeshEnabled() && options.stage == ShaderType::Vertex) {
+ 			own_words[0] = emitted.spirv;
++		} else if (!stored && options.stage == ShaderType::Compute && SpirvWorkgroupSplit::MaySplit(emitted.spirv)) {
++			own_words[0] = emitted.spirv; // KYTY_WORKGROUP_SPLIT
+ 		}
+ 		// KYTY_SPIRV_OVERRIDE=<dir> (diagnostic): a program's SPIR-V from <dir>/<guest hash>.spv, to try
+ 		// an edit by hand (tools/spvtool.cpp) without a build. The program cache keeps the emitted one.
+@@ -4012,6 +4027,9 @@ struct PipelineCache::ProgramCache {
+ 				for (const auto& variant: permutation.strip_mesh) {
+ 					if (variant.program) g_shader_modules.Destroy(device, variant.program.module);
+ 				}
++				if (permutation.workgroup_split.program) {
++					g_shader_modules.Destroy(device, permutation.workgroup_split.program.module);
++				}
+ 			});
+ 		}
+ 		for (const auto& [permutation, entry]: batched) {
+@@ -6476,6 +6494,7 @@ PipelineCache::~PipelineCache() {
+ 	StopBackgroundPipelines();
+ 	StopShaderPrecompile();
+ 	if (m_rt != nullptr) m_rt->Shutdown();
++	for (const auto& build: m_split_builds) build.wait();
+ 	m_program_cache->StopBackgroundChecks();
+ 	if (m_prefetch != nullptr) m_prefetch->Stop();
+ 	if (m_variants != nullptr) m_variants->Stop();
+@@ -7773,6 +7792,95 @@ ShaderProgram PipelineCache::GetStripMeshProgram(const StagePrep& prep, StripMes
+ 	return variant.program;
+ }
+ 
++PipelineCache::SplitPipeline PipelineCache::GetWorkgroupSplit(const StagePrep&              prep,
++                                                              const ShaderComputeInputInfo& input_info,
++                                                              const Pipeline&               plain) {
++	if (prep.permutation == nullptr) return {};
++	const auto& permutation = *prep.permutation;
++	auto&       variant     = permutation.workgroup_split;
++	using State             = Permutation::WorkgroupSplitVariant::State;
++	const auto ready        = [](const auto& future) {
++		return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
++	};
++	switch (variant.state) {
++		case State::Ready: return variant.pipeline;
++		case State::None: return {};
++		case State::Unknown: {
++			const uint32_t threads = std::max(input_info.threads_num[0], 1u) * std::max(input_info.threads_num[1], 1u) *
++			                         std::max(input_info.threads_num[2], 1u);
++			if (threads < SpirvWorkgroupSplit::MinThreads || input_info.host_subgroup_size != 32u) {
++				variant.state = State::None;
++				return {};
++			}
++			const auto&                 device = m_graphics.GetPhysicalDeviceProperties().limits;
++			SpirvWorkgroupSplit::Limits limits;
++			limits.subgroup         = input_info.host_subgroup_size;
++			limits.max_invocations  = device.maxComputeWorkGroupInvocations;
++			limits.max_shared_bytes = device.maxComputeSharedMemorySize;
++			limits.max_size_x       = device.maxComputeWorkGroupSize[0];
++			limits.max_size_y       = device.maxComputeWorkGroupSize[1];
++			limits.guest_threads    = threads;
++			// A wave64 program with a thread for each lane of a workgroup of several waves was proven
++			// lane-local (KYTY_LANE_LOCAL); of a wave32 program nobody asked.
++			if (input_info.stage.program->wave_size != 64u) limits.max_chunks = 1;
++			variant.making = MakeProgramVariant(
++			    permutation, 0, "workgroup split", m_graphics.device, m_graphics.maintenance8_enabled,
++			    [limits](std::span<const uint32_t> words, Permutation::MadeVariant& made) {
++				    auto split    = SpirvWorkgroupSplit::Split(words, limits);
++				    made.spirv    = std::move(split.spirv);
++				    made.groups_x = split.groups_x;
++				    made.note     = !split.refused.empty() ? split.refused
++				                    : split.chunks == 1
++				                        ? fmt::format("{} for one", split.groups_x)
++				                        : fmt::format("{} for one, loop of {} instructions in {} chunks, {} sums",
++				                                      split.groups_x, split.loop_instructions, split.chunks, split.sums);
++			    });
++			variant.state = State::Making;
++			return {};
++		}
++		case State::Making: {
++			if (!ready(variant.making)) return {};
++			const auto  making = std::exchange(variant.making, {});
++			const auto& made   = making.get();
++			PipelineCacheLog("Workgroup split: shader 0x{:016x} {}: {} ({} us in the background)",
++			                 permutation.program.shader_hash, made.spirv.empty() ? "stays whole" : "split", made.note,
++			                 made.ns / 1000);
++			if (made.spirv.empty()) {
++				variant.state = State::None;
++				return {};
++			}
++			g_shader_modules.Add(made.module, made.spirv);
++			const auto id = m_program_cache->next_shader_id.fetch_add(1, std::memory_order_relaxed) + 1u;
++			GpuOpProfiler::RegisterShader(id, ProgramCache::ProgramStageName(permutation.program.stage),
++			                              permutation.program.shader_hash);
++			variant.program           = {.id = id, .module = made.module};
++			variant.pipeline.groups_x = made.groups_x;
++			auto info                 = input_info;
++			info.stage.resources      = &NoPrewarmResources();
++			variant.building          = std::async(std::launch::async, [this, id, info, module = made.module] {
++                                   return BuildComputePipelineAhead(id, info, module);
++                               }).share();
++			m_split_builds.push_back(variant.building);
++			variant.state = State::Building;
++			return {};
++		}
++		case State::Building: {
++			if (!ready(variant.building)) return {};
++			variant.state = State::None;
++			if (variant.building.get() != AheadResult::Built) return {};
++			Common::LockGuard lock(m_mutex);
++			const auto        found = m_compute_pipelines.find(variant.program.id);
++			// Interned layouts: the same bindings have the same one.
++			if (found == m_compute_pipelines.end() || found->second->pipeline_layout != plain.pipeline_layout) return {};
++			found->second->prewarmed  = false;
++			variant.pipeline.pipeline = found->second.get();
++			variant.state             = State::Ready;
++			return variant.pipeline;
++		}
++	}
++	return {};
++}
++
+ // Pipeline: temporary acceptance of EXEC_ON_NOOP with the depth test enabled (first 16 draws).
+ static void NoteExecOnNoop(const RenderDepthInfo& depth, const ShaderPixelInputInfo* ps_input_info) {
+ 	if (ps_input_info != nullptr && depth.depth_test_enable && ps_input_info->ps_execute_on_noop) {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 42a08238..162b6088 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -19,6 +19,7 @@
+ #include <cstddef>
+ #include <filesystem>
+ #include <functional>
++#include <future>
+ #include <memory>
+ #include <span>
+ #include <type_traits>
+@@ -228,6 +229,16 @@ public:
+ 	// KYTY_STRIP_MESH: the mesh program for the prepared vertex program, as above (empty: the draw
+ 	// runs its vertex program).
+ 	[[nodiscard]] ShaderProgram GetStripMeshProgram(const StagePrep& prep, StripMeshKind kind);
++	// KYTY_WORKGROUP_SPLIT (spirvWorkgroupSplit.h): the prepared compute program with smaller workgroups,
++	// and how many of them in x one guest workgroup is. Its program and pipeline are made on other threads
++	// from the first request on; null until then and when it cannot have one. `plain`: the program's own
++	// pipeline (the same layout). Command thread only.
++	struct SplitPipeline {
++		const Pipeline* pipeline = nullptr;
++		uint32_t        groups_x = 1;
++	};
++	[[nodiscard]] SplitPipeline GetWorkgroupSplit(const StagePrep& prep, const ShaderComputeInputInfo& input_info,
++	                                              const Pipeline& plain);
+ 
+ 	GraphicsPrograms
+ 	GetGraphicsPrograms(const HW::VertexShaderInfo& vertex_regs,
+@@ -550,6 +561,8 @@ private:
+ 	// `info.stage` names the program; nothing is read from its resources.
+ 	enum class AheadResult : uint8_t { Built, Present, Failed };
+ 	AheadResult BuildComputePipelineAhead(uint64_t id, const ShaderComputeInputInfo& info, vk::ShaderModule module);
++	// KYTY_WORKGROUP_SPLIT: builds under way or done, waited for before the pipelines go (command thread).
++	std::vector<std::shared_future<AheadResult>> m_split_builds;
+ 	// Background builds of batched variants (KYTY_DISPATCH_GROUP_ASYNC); null when off.
+ 	struct BatchedBuilder;
+ 	std::unique_ptr<BatchedBuilder> m_batched_builder;
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index d68a2d67..35b7c55a 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -72,6 +72,11 @@ namespace Libs::Graphics {
+ static std::atomic<uint64_t> g_overlap_direct {0}, g_overlap_pairs {0}, g_overlap_taken {0},
+     g_overlap_indirect {0}, g_overlap_empty_indirect {0};
+ static Live::Switch g_skip_empty_indirect("KYTY_SKIP_EMPTY_INDIRECT", Live::ParseDefaultOn);
++// KYTY_WORKGROUP_SPLIT (default 64, live): direct dispatches of up to this many large workgroups run
++// smaller ones, spread over the whole GPU (spirvWorkgroupSplit.h). More workgroups fill it anyway. 0: off.
++static Live::Switch g_workgroup_split("KYTY_WORKGROUP_SPLIT", [](const char* value) -> int64_t {
++	return value == nullptr ? 64 : static_cast<int64_t>(std::min<unsigned long long>(std::strtoull(value, nullptr, 10), 4096));
++});
+ static std::atomic<int64_t> g_overlap_last_print_ns {0};
+ 
+ static void PrintDispatchOverlap(bool enabled) {
+@@ -1390,8 +1395,16 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 			     static_cast<int32_t>(r.LodBias()));
+ 		}
+ 	}
+-	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+ 	constexpr uint32_t DispatchInitiatorOrderedAppendEnable = 1u << 3u;
++	PipelineCache::SplitPipeline split;
++	if (const auto most = static_cast<uint64_t>(g_workgroup_split.Get());
++	    most != 0 && uint64_t {thread_group_x} * thread_group_y * thread_group_z <= most && !use_thread_dimensions &&
++	    !async_compute && !input_info.lds_storage && (mode & DispatchInitiatorOrderedAppendEnable) == 0 &&
++	    program.bindings.dispatch_thread_dword == ShaderRecompiler::IR::PushData::NoStart) {
++		split = m_context.GetPipelineCache().GetWorkgroupSplit(m_compute_prep, input_info, pipeline);
++	}
++	buffer.BindPipeline(vk::PipelineBindPoint::eCompute,
++	                    split.pipeline != nullptr ? split.pipeline->pipeline : pipeline.pipeline);
+ 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
+ 	                               std::max(input_info.threads_num[1], 1u) *
+ 	                               std::max(input_info.threads_num[2], 1u);
+@@ -1415,7 +1428,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 			}
+ 		}
+ 	} else {
+-		buffer.Sink().dispatch(thread_group_x, thread_group_y, thread_group_z);
++		buffer.Sink().dispatch(thread_group_x * (split.pipeline != nullptr ? split.groups_x : 1u), thread_group_y,
++		                       thread_group_z);
+ 	}
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+ 
+diff --git a/src/graphics/host_gpu/spirvWorkgroupSplit.cpp b/src/graphics/host_gpu/spirvWorkgroupSplit.cpp
+new file mode 100644
+index 00000000..536d0c99
+--- /dev/null
++++ b/src/graphics/host_gpu/spirvWorkgroupSplit.cpp
+@@ -0,0 +1,1125 @@
++#include "graphics/host_gpu/spirvWorkgroupSplit.h"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cstddef>
++#include <initializer_list>
++#include <optional>
++#include <spirv-tools/libspirv.h>
++#include <spirv/unified1/GLSL.std.450.h>
++#include <spirv/unified1/spirv.hpp>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++
++namespace Libs::Graphics::SpirvWorkgroupSplit {
++
++namespace {
++
++constexpr uint32_t None        = UINT32_MAX;
++constexpr uint32_t HeaderWords = 5;
++
++using Words = std::vector<uint32_t>;
++
++struct Inst {
++	uint32_t offset = 0; // in words
++	uint16_t count  = 0;
++	uint16_t op     = 0;
++	uint32_t type   = 0;
++	uint32_t result = 0;
++	uint32_t ids    = 0; // the ids it reads: Module::operands[ids, ids + id_count), without its type
++	uint32_t id_count = 0;
++	uint32_t block    = None;
++};
++
++struct Block {
++	uint32_t              label = 0;    // id
++	uint32_t              first = 0;    // OpLabel
++	uint32_t              last  = 0;    // the terminator
++	std::vector<uint32_t> next;         // block numbers
++	uint32_t              merge = None; // of an OpLoopMerge
++};
++
++struct Module {
++	std::span<const uint32_t>          words;
++	std::vector<Inst>                  insts;
++	std::vector<uint32_t>              operands;
++	std::vector<uint16_t>              places; // of each, in its instruction's words
++	std::vector<uint32_t>              def;  // instruction of an id
++	std::vector<std::vector<uint32_t>> uses; // instructions reading an id, without annotations
++	std::vector<Block>                 blocks;
++	std::unordered_map<uint32_t, uint32_t> block_of; // label -> block
++	std::unordered_map<uint32_t, uint32_t> builtins; // variable -> spv::BuiltIn
++	uint32_t                           version = 0;
++	uint32_t                           bound   = 0;
++
++	[[nodiscard]] const uint32_t* At(const Inst& inst) const { return &words[inst.offset]; }
++	[[nodiscard]] const uint32_t* At(uint32_t inst) const { return &words[insts[inst].offset]; }
++	[[nodiscard]] const Inst*     Def(uint32_t id) const {
++		return id < def.size() && def[id] != None ? &insts[def[id]] : nullptr;
++	}
++	[[nodiscard]] std::span<const uint32_t> Ids(const Inst& inst) const {
++		return {operands.data() + inst.ids, inst.id_count};
++	}
++	[[nodiscard]] std::optional<uint32_t> Constant(uint32_t id) const {
++		const auto* inst = Def(id);
++		if (inst == nullptr) return std::nullopt;
++		if (inst->op == spv::OpConstantNull) return 0;
++		if (inst->op != spv::OpConstant || inst->count != 4) return std::nullopt;
++		return At(*inst)[3];
++	}
++};
++
++spv_result_t TakeHeader(void* user, spv_endianness_t, uint32_t, uint32_t version, uint32_t, uint32_t bound,
++                        uint32_t) {
++	auto& module   = *static_cast<Module*>(user);
++	module.version = version;
++	module.bound   = bound;
++	module.def.assign(bound, None);
++	module.uses.assign(bound, {});
++	return SPV_SUCCESS;
++}
++
++spv_result_t TakeInstruction(void* user, const spv_parsed_instruction_t* parsed) {
++	auto& module = *static_cast<Module*>(user);
++	Inst  inst;
++	inst.offset = module.insts.empty() ? HeaderWords : module.insts.back().offset + module.insts.back().count;
++	inst.count  = parsed->num_words;
++	inst.op     = parsed->opcode;
++	inst.type   = parsed->type_id;
++	inst.result = parsed->result_id;
++	inst.ids    = static_cast<uint32_t>(module.operands.size());
++	const auto number = static_cast<uint32_t>(module.insts.size());
++	const bool counts = inst.op != spv::OpName && inst.op != spv::OpDecorate && inst.op != spv::OpEntryPoint &&
++	                    inst.op != spv::OpExecutionMode;
++	for (uint16_t i = 0; i < parsed->num_operands; i++) {
++		const auto& operand = parsed->operands[i];
++		if (operand.type != SPV_OPERAND_TYPE_ID && operand.type != SPV_OPERAND_TYPE_SCOPE_ID &&
++		    operand.type != SPV_OPERAND_TYPE_MEMORY_SEMANTICS_ID) {
++			continue;
++		}
++		const auto id = parsed->words[operand.offset];
++		module.operands.push_back(id);
++		module.places.push_back(operand.offset);
++		if (counts && id < module.uses.size() &&
++		    (module.uses[id].empty() || module.uses[id].back() != number)) {
++			module.uses[id].push_back(number);
++		}
++	}
++	inst.id_count = static_cast<uint32_t>(module.operands.size()) - inst.ids;
++	if (inst.result != 0 && inst.result < module.def.size()) module.def[inst.result] = number;
++	if (inst.op == spv::OpDecorate && parsed->words[2] == spv::DecorationBuiltIn) {
++		module.builtins[parsed->words[1]] = parsed->words[3];
++	}
++	module.insts.push_back(inst);
++	return SPV_SUCCESS;
++}
++
++bool IsTerminator(uint32_t op) {
++	switch (op) {
++		case spv::OpBranch:
++		case spv::OpBranchConditional:
++		case spv::OpSwitch:
++		case spv::OpReturn:
++		case spv::OpUnreachable: return true;
++		default: return false;
++	}
++}
++
++// Computes its result from its operands, or reads memory; no more.
++bool OnlyComputes(uint32_t op) {
++	if ((op >= spv::OpConvertFToU && op <= spv::OpBitcast) || // conversions
++	    (op >= spv::OpSNegate && op <= spv::OpSMulExtended) || // arithmetic
++	    (op >= spv::OpAny && op <= spv::OpFUnordGreaterThanEqual) ||
++	    (op >= spv::OpShiftRightLogical && op <= spv::OpBitCount) ||
++	    (op >= spv::OpVectorExtractDynamic && op <= spv::OpTranspose)) {
++		return true;
++	}
++	switch (op) {
++		case spv::OpNop:
++		case spv::OpLine:
++		case spv::OpNoLine:
++		case spv::OpUndef:
++		case spv::OpExtInst:
++		case spv::OpLoad:
++		case spv::OpAccessChain:
++		case spv::OpInBoundsAccessChain:
++		case spv::OpArrayLength:
++		case spv::OpPhi:
++		case spv::OpCopyLogical:
++		case spv::OpSampledImage:
++		case spv::OpImageSampleExplicitLod:
++		case spv::OpImageSampleDrefExplicitLod:
++		case spv::OpImageFetch:
++		case spv::OpImageGather:
++		case spv::OpImageDrefGather:
++		case spv::OpImageRead:
++		case spv::OpImage:
++		case spv::OpImageQuerySizeLod:
++		case spv::OpImageQuerySize:
++		case spv::OpImageQueryLevels:
++		case spv::OpImageQuerySamples:
++		case spv::OpMemoryBarrier:
++		case spv::OpGroupNonUniformBallot:
++		case spv::OpSelectionMerge:
++		case spv::OpLoopMerge:
++		case spv::OpLabel: return true;
++		default: return false;
++	}
++}
++
++void Emit(Words& out, spv::Op op, std::initializer_list<uint32_t> operands) {
++	out.push_back((static_cast<uint32_t>(operands.size() + 1u) << 16u) | static_cast<uint32_t>(op));
++	out.insert(out.end(), operands);
++}
++
++class Splitter {
++public:
++	Splitter(std::span<const uint32_t> words, const Limits& limits): m_limits(limits) { m.words = words; }
++
++	Result Run() {
++		Result result;
++		if (!Parse() || !CheckProgram() || !ChooseWorkgroup()) {
++			result.refused = m_refused;
++			return result;
++		}
++		const bool shares = CheckLanes() && CheckBallots() && FindLoop() && CheckEffects() && CheckCarried() &&
++		                    CheckShared() && ChooseChunks();
++		if (!shares) {
++			result.refused = m_refused;
++			if (!CheckCut()) {
++				result.refused += "; " + m_refused;
++				return result;
++			}
++			result.refused.clear();
++			m_chunks = 1;
++			m_sums.clear();
++		}
++		result.spirv             = Rewrite();
++		result.groups_x          = m_groups_x;
++		result.chunks            = m_chunks;
++		result.sums              = static_cast<uint32_t>(m_sums.size());
++		result.loop_instructions = m_loop_instructions;
++		result.guest_threads     = m_threads;
++		return result;
++	}
++
++private:
++	bool Refuse(std::string why) {
++		m_refused = std::move(why);
++		return false;
++	}
++
++	bool Parse() {
++		auto*      context = spvContextCreate(SPV_ENV_UNIVERSAL_1_6);
++		const auto parsed =
++		    spvBinaryParse(context, &m, m.words.data(), m.words.size(), TakeHeader, TakeInstruction, nullptr);
++		spvContextDestroy(context);
++		if (parsed != SPV_SUCCESS) return Refuse("not a module");
++		uint32_t functions = 0;
++		for (uint32_t i = 0; i < m.insts.size(); i++) {
++			auto&       inst = m.insts[i];
++			const auto* w    = m.At(inst);
++			switch (inst.op) {
++				case spv::OpEntryPoint:
++					if (m_entry_point != None || w[1] != spv::ExecutionModelGLCompute) return Refuse("no compute program");
++					m_entry_point = i;
++					break;
++				case spv::OpExecutionMode:
++					if (w[2] != spv::ExecutionModeLocalSize) break;
++					m_local_size_at = i;
++					m_local_size    = {w[3], w[4], w[5]};
++					break;
++				case spv::OpExecutionModeId: return Refuse("local size by id");
++				case spv::OpTypeInt:
++					if (w[2] == 32 && w[3] == 0) m_u32 = inst.result;
++					break;
++				case spv::OpTypeFloat:
++					if (w[2] == 32) m_f32 = inst.result;
++					break;
++				case spv::OpTypeBool: m_bool = inst.result; break;
++				case spv::OpExtInstImport:
++					if (std::string_view(reinterpret_cast<const char*>(w + 2)) == "GLSL.std.450") m_glsl = inst.result;
++					break;
++				case spv::OpFunction:
++					functions++;
++					m_function = i;
++					break;
++				case spv::OpLabel:
++					m.block_of[inst.result] = static_cast<uint32_t>(m.blocks.size());
++					m.blocks.emplace_back().label = inst.result;
++					m.blocks.back().first         = i;
++					break;
++				default: break;
++			}
++			if (functions != 0 && !m.blocks.empty() && inst.op != spv::OpFunctionEnd) {
++				inst.block                = static_cast<uint32_t>(m.blocks.size()) - 1u;
++				m.blocks[inst.block].last = i;
++			}
++		}
++		if (functions != 1 || m_entry_point == None || m_local_size_at == None || m_u32 == 0 || m_bool == 0) {
++			return Refuse("more than one function, or no local size");
++		}
++		for (auto& block: m.blocks) {
++			const auto& last = m.insts[block.last];
++			const auto* w    = m.At(last);
++			if (!IsTerminator(last.op)) return Refuse("a block ends in " + std::to_string(last.op));
++			const auto to = [&](uint32_t label) {
++				const auto next = m.block_of.at(label);
++				if (std::ranges::find(block.next, next) == block.next.end()) block.next.push_back(next);
++			};
++			if (last.op == spv::OpBranch) to(w[1]);
++			if (last.op == spv::OpBranchConditional) {
++				to(w[2]);
++				to(w[3]);
++			}
++			if (last.op == spv::OpSwitch) {
++				to(w[2]);
++				// The selectors are 32 bits wide here (anything else is refused with the types above).
++				for (uint32_t i = 3; i + 1 < last.count; i += 2) {
++					if (!m.block_of.contains(w[i + 1])) return Refuse("a wide switch");
++					to(w[i + 1]);
++				}
++			}
++			if (block.last > block.first && m.insts[block.last - 1].op == spv::OpLoopMerge) {
++				block.merge = m.block_of.at(m.At(block.last - 1)[1]);
++			}
++		}
++		m_threads = m_local_size[0] * m_local_size[1] * m_local_size[2];
++		return true;
++	}
++
++	// The blocks reached from `from` without entering `without`.
++	[[nodiscard]] std::vector<bool> Reach(uint32_t from, uint32_t without) const {
++		std::vector<bool>     reached(m.blocks.size(), false);
++		std::vector<uint32_t> open;
++		if (from != without) {
++			reached[from] = true;
++			open.push_back(from);
++		}
++		while (!open.empty()) {
++			const auto block = open.back();
++			open.pop_back();
++			for (const auto next: m.blocks[block].next) {
++				if (next != without && !reached[next]) {
++					reached[next] = true;
++					open.push_back(next);
++				}
++			}
++		}
++		return reached;
++	}
++
++	// Which thread an input variable tells, and that the rest of the program can be told another.
++	bool CheckProgram() {
++		for (const auto& [id, builtin]: m.builtins) {
++			const auto* var = m.Def(id);
++			if (var == nullptr || var->op != spv::OpVariable) return Refuse("a builtin that is no variable");
++		}
++		for (uint32_t id = 0; id < m.def.size(); id++) {
++			const auto* var = m.Def(id);
++			if (var == nullptr || var->op != spv::OpVariable || m.At(*var)[3] != spv::StorageClassInput) continue;
++			const auto builtin = m.builtins.find(id);
++			const auto kind    = builtin != m.builtins.end() ? builtin->second : UINT32_MAX;
++			if (kind == spv::BuiltInWorkgroupId) m_workgroup_id = id;
++			if (kind == spv::BuiltInLocalInvocationId) m_local_id = id;
++			if (kind == spv::BuiltInWorkgroupId || kind == spv::BuiltInLocalInvocationId) {
++				for (const auto use: m.uses[id]) {
++					const auto& inst = m.insts[use];
++					if (inst.op == spv::OpLoad) continue;
++					if (inst.op != spv::OpAccessChain || inst.count != 5 || !m.Constant(m.At(inst)[4]) ||
++					    *m.Constant(m.At(inst)[4]) > 2 || !OnlyLoads(inst.result)) {
++						return Refuse("a thread's number is read in another way");
++					}
++				}
++			} else if (kind == spv::BuiltInLocalInvocationIndex) {
++				if (!OnlyLoads(id)) return Refuse("a thread's number is read in another way");
++			} else if (!m.uses[id].empty()) {
++				return Refuse("reads builtin " + std::to_string(kind));
++			}
++		}
++		if (m_workgroup_id == 0 || m_local_id == 0) return Refuse("no workgroup or thread number");
++		return true;
++	}
++
++	bool ChooseWorkgroup() {
++		m_lanes = m_limits.subgroup;
++		if (m_lanes == 0 || m_threads == 0 || m_threads % m_lanes != 0 || m_lanes > m_limits.max_size_x) {
++			return Refuse("a workgroup of " + std::to_string(m_threads) + " threads");
++		}
++		m_groups_x = m_threads / m_lanes;
++		return true;
++	}
++
++	bool CheckLanes() {
++		if (m_limits.guest_threads == 0 || m_threads == m_limits.guest_threads) return true;
++		return Refuse(std::to_string(m_threads) + " threads for " + std::to_string(m_limits.guest_threads));
++	}
++
++	// Whether the threads of different subgroups never meet.
++	bool CheckCut() {
++		if (m_groups_x < 2) return Refuse("one subgroup");
++		for (const auto& inst: m.insts) {
++			if (inst.op == spv::OpVariable && m.At(inst)[3] == spv::StorageClassWorkgroup) return Refuse("shared memory");
++			if (inst.block == None || OnlyComputes(inst.op) || IsTerminator(inst.op) || inst.op == spv::OpVariable ||
++			    inst.op == spv::OpStore || inst.op == spv::OpImageWrite) {
++				continue;
++			}
++			return Refuse("instruction " + std::to_string(inst.op));
++		}
++		return true;
++	}
++
++	// "Does any thread take this branch" and nothing else.
++	bool CheckBallots() {
++		for (const auto& inst: m.insts) {
++			if (inst.op != spv::OpGroupNonUniformBallot) continue;
++			std::vector<uint32_t> open {inst.result};
++			while (!open.empty()) {
++				const auto id = open.back();
++				open.pop_back();
++				for (const auto use: m.uses[id]) {
++					const auto& user = m.insts[use];
++					switch (user.op) {
++						case spv::OpCompositeExtract:
++						case spv::OpBitwiseOr:
++						case spv::OpIEqual:
++						case spv::OpINotEqual:
++						case spv::OpLogicalNot: open.push_back(user.result); break;
++						case spv::OpBranchConditional: break;
++						default: return Refuse("a ballot is more than a branch");
++					}
++				}
++			}
++		}
++		return true;
++	}
++
++	[[nodiscard]] bool OnlyLoads(uint32_t pointer) const {
++		return std::ranges::all_of(m.uses[pointer], [&](uint32_t use) { return m.insts[use].op == spv::OpLoad; });
++	}
++
++	[[nodiscard]] bool InLoop(const Inst& inst) const { return inst.block != None && m_in_loop[inst.block]; }
++	[[nodiscard]] bool InLoop(uint32_t id) const {
++		const auto* inst = m.Def(id);
++		return inst != nullptr && InLoop(*inst);
++	}
++
++	bool FindLoop() {
++		uint32_t best = 0;
++		for (uint32_t header = 0; header < m.blocks.size(); header++) {
++			const auto merge = m.blocks[header].merge;
++			if (merge == None) continue;
++			const auto inside = Reach(header, merge);
++			uint32_t   size   = 0;
++			for (uint32_t b = 0; b < m.blocks.size(); b++) {
++				if (inside[b]) size += m.blocks[b].last - m.blocks[b].first + 1u;
++			}
++			if (size <= best) continue;
++			if (Reach(merge, None)[header]) continue; // inside another loop
++			best      = size;
++			m_header  = header;
++			m_merge   = merge;
++			m_in_loop = inside;
++		}
++		m_loop_instructions = best;
++		if (best < m_limits.min_loop_instructions) return Refuse("no long loop");
++		m_after = Reach(m_merge, None);
++		// Every thread runs it, once.
++		const auto around = Reach(0, m_header);
++		for (uint32_t b = 0; b < m.blocks.size(); b++) {
++			const auto& last = m.insts[m.blocks[b].last];
++			if ((around[b] || m_in_loop[b]) && last.op != spv::OpBranch && last.op != spv::OpBranchConditional &&
++			    last.op != spv::OpSwitch) {
++				return Refuse("a thread can end before the loop does");
++			}
++			if (around[b] && m_after[b]) return Refuse("a thread can pass the loop by");
++			if (m_after[b] && std::ranges::find(m.blocks[b].next, m_merge) != m.blocks[b].next.end()) {
++				return Refuse("the loop's end is another loop's start");
++			}
++		}
++		// It ends in one place, before anything else in the pass.
++		uint32_t exit = None;
++		for (uint32_t b = 0; b < m.blocks.size(); b++) {
++			if (!m_in_loop[b] || std::ranges::find(m.blocks[b].next, m_merge) == m.blocks[b].next.end()) continue;
++			if (exit != None) return Refuse("the loop has more than one end");
++			exit = b;
++		}
++		if (exit == None) return Refuse("the loop has no end");
++		uint32_t at = m_header;
++		while (at != exit && m.blocks[at].next.size() == 1) at = m.blocks[at].next[0];
++		if (at != exit || m.insts[m.blocks[exit].last].op != spv::OpBranchConditional) {
++			return Refuse("the loop can end inside a pass");
++		}
++		if (m.insts[m.blocks[m_merge].first + 1].op == spv::OpPhi) return Refuse("values join at the loop's end");
++		return FindCounter(exit);
++	}
++
++	// while (counter < limit)
++	bool FindCounter(uint32_t exit) {
++		const auto* branch = m.At(m.blocks[exit].last);
++		if (branch[2] == branch[3]) return Refuse("the loop's end is no choice");
++		bool        stays = m.block_of.at(branch[2]) != m_merge; // the condition that goes on
++		const auto* test  = m.Def(branch[1]);
++		while (test != nullptr && test->op == spv::OpLogicalNot) {
++			stays = !stays;
++			test  = m.Def(m.At(*test)[3]);
++		}
++		if (test == nullptr || test->count != 5) return Refuse("the loop's condition is no comparison");
++		uint32_t counter = m.At(*test)[3];
++		uint32_t limit   = m.At(*test)[4];
++		switch (test->op) {
++			case spv::OpSLessThan:
++			case spv::OpULessThan:
++				if (!stays) return Refuse("the loop's condition is the other way round");
++				break;
++			case spv::OpSGreaterThanEqual:
++			case spv::OpUGreaterThanEqual:
++				if (stays) return Refuse("the loop's condition is the other way round");
++				break;
++			case spv::OpSGreaterThan:
++			case spv::OpUGreaterThan:
++				if (!stays) return Refuse("the loop's condition is the other way round");
++				std::swap(counter, limit);
++				break;
++			case spv::OpSLessThanEqual:
++			case spv::OpULessThanEqual:
++				if (stays) return Refuse("the loop's condition is the other way round");
++				std::swap(counter, limit);
++				break;
++			default: return Refuse("the loop's condition is comparison " + std::to_string(test->op));
++		}
++		if (InLoop(limit)) return Refuse("the loop's length changes in it");
++		const auto* phi = m.Def(counter);
++		if (phi == nullptr || phi->op != spv::OpPhi || phi->block != m_header || phi->type != m_u32) {
++			return Refuse("the loop's counter is no register");
++		}
++		m_counter              = counter;
++		const auto [init, back] = Incoming(*phi);
++		const auto* step       = m.Def(back);
++		if (init == 0 || back == 0 || !m.Constant(init) || step == nullptr || step->op != spv::OpIAdd) {
++			return Refuse("the loop's counter does not count from a constant");
++		}
++		const auto* w = m.At(*step);
++		const auto  a = w[3] == counter ? m.Constant(w[4]) : w[4] == counter ? m.Constant(w[3]) : std::nullopt;
++		if (!a || *a != 1u) return Refuse("the loop's counter does not go up by one");
++		m_counter_from = *m.Constant(init);
++		m_step         = m.def[back];
++		for (const auto use: m.uses[back]) {
++			if (m.insts[use].result != counter) return Refuse("the next pass's number is used in this one");
++		}
++		return true;
++	}
++
++	// A header phi's value before the loop and after a pass (0: more than one of either).
++	[[nodiscard]] std::pair<uint32_t, uint32_t> Incoming(const Inst& phi) const {
++		uint32_t    init = 0, back = 0, inits = 0, backs = 0;
++		const auto* w = m.At(phi);
++		for (uint32_t i = 3; i + 1 < phi.count; i += 2) {
++			if (m_in_loop[m.block_of.at(w[i + 1])]) {
++				back = w[i];
++				backs++;
++			} else {
++				init = w[i];
++				inits++;
++			}
++		}
++		return {inits == 1 ? init : 0, backs == 1 ? back : 0};
++	}
++
++	// Nothing before the loop's end is seen by anybody else.
++	bool CheckEffects() {
++		for (const auto& inst: m.insts) {
++			if (inst.block == None || OnlyComputes(inst.op) || IsTerminator(inst.op) || inst.op == spv::OpVariable) {
++				continue;
++			}
++			if (inst.op == spv::OpStore) {
++				const auto kind = StorageOf(m.At(inst)[1]);
++				if (InLoop(inst)) return Refuse("a pass stores something");
++				if (kind == spv::StorageClassWorkgroup || kind == spv::StorageClassFunction ||
++				    kind == spv::StorageClassPrivate || m_after[inst.block]) {
++					continue;
++				}
++				return Refuse("something is written before the loop");
++			}
++			if (inst.op == spv::OpImageWrite && m_after[inst.block]) continue;
++			return Refuse("instruction " + std::to_string(inst.op));
++		}
++		return true;
++	}
++
++	[[nodiscard]] uint32_t StorageOf(uint32_t pointer) const {
++		const auto* inst = m.Def(pointer);
++		const auto* type = inst != nullptr ? m.Def(inst->type) : nullptr;
++		return type != nullptr && type->op == spv::OpTypePointer ? m.At(*type)[2] : UINT32_MAX;
++	}
++
++	// The value of a bool that is the same in every pass, given the flags in m_flags.
++	std::optional<bool> Known(uint32_t id, uint32_t depth = 0) {
++		const auto* inst = m.Def(id);
++		if (inst == nullptr || depth > 64) return std::nullopt;
++		if (inst->op == spv::OpConstantTrue) return true;
++		if (inst->op == spv::OpConstantFalse) return false;
++		if (inst->type != m_bool) return std::nullopt;
++		if (const auto flag = m_flags.find(id); flag != m_flags.end()) return flag->second;
++		if (const auto known = m_known.find(id); known != m_known.end()) return known->second;
++		m_known[id]                = std::nullopt; // while it is worked out (a cycle)
++		const auto*         w      = m.At(*inst);
++		std::optional<bool> value;
++		switch (inst->op) {
++			case spv::OpCopyObject: value = Known(w[3], depth + 1); break;
++			case spv::OpLogicalNot:
++				value = Known(w[3], depth + 1);
++				if (value) value = !*value;
++				break;
++			case spv::OpLogicalAnd:
++			case spv::OpLogicalOr: {
++				const bool decides = inst->op == spv::OpLogicalOr;
++				const auto a = Known(w[3], depth + 1), b = Known(w[4], depth + 1);
++				if ((a && *a == decides) || (b && *b == decides)) {
++					value = decides;
++				} else if (a && b) {
++					value = !decides;
++				}
++				break;
++			}
++			case spv::OpSelect: {
++				const auto a = Known(w[4], depth + 1), b = Known(w[5], depth + 1);
++				if (const auto c = Known(w[3], depth + 1); c) {
++					value = *c ? a : b;
++				} else if (a && b && *a == *b) {
++					value = a;
++				}
++				break;
++			}
++			case spv::OpPhi: {
++				value = Known(w[3], depth + 1);
++				for (uint32_t i = 5; value && i + 1 < inst->count; i += 2) {
++					const auto other = Known(w[i], depth + 1);
++					if (!other || *other != *value) value = std::nullopt;
++				}
++				break;
++			}
++			default: break;
++		}
++		return m_known[id] = value;
++	}
++
++	// Of a select whose condition is known in the loop: the value it gives (0: not known).
++	uint32_t Chosen(const Inst& select) {
++		const auto* w     = m.At(select);
++		const auto  known = Known(w[3]);
++		return !known ? 0u : *known ? w[4] : w[5];
++	}
++
++	// What a pass hands to the next one.
++	bool CheckCarried() {
++		std::vector<uint32_t> phis;
++		for (auto i = m.blocks[m_header].first + 1u; m.insts[i].op == spv::OpPhi; i++) phis.push_back(i);
++		// Flags that never change: assume it of all that start as a constant, drop those a pass changes.
++		for (const auto i: phis) {
++			const auto& phi  = m.insts[i];
++			const auto  init = Incoming(phi).first;
++			const auto* from = m.Def(init);
++			if (phi.type == m_bool && from != nullptr &&
++			    (from->op == spv::OpConstantTrue || from->op == spv::OpConstantFalse)) {
++				m_flags[phi.result] = from->op == spv::OpConstantTrue;
++			}
++		}
++		for (bool changed = true; changed;) {
++			changed = false;
++			m_known.clear();
++			for (auto flag = m_flags.begin(); flag != m_flags.end();) {
++				const auto value = Known(Incoming(*m.Def(flag->first)).second);
++				if (value && *value == flag->second) {
++					++flag;
++				} else {
++					flag    = m_flags.erase(flag);
++					changed = true;
++				}
++			}
++		}
++		// What the passes and the rest of the program read.
++		std::unordered_set<uint32_t> live;
++		std::vector<uint32_t>        open;
++		const auto                   mark = [&](uint32_t id) {
++			if (InLoop(id) && !Known(id) && live.insert(id).second) open.push_back(id);
++		};
++		for (const auto& inst: m.insts) {
++			if (inst.block == None) continue;
++			if (InLoop(inst)) {
++				if (inst.op == spv::OpBranchConditional || inst.op == spv::OpSwitch) mark(m.At(inst)[1]);
++				continue;
++			}
++			for (const auto id: m.Ids(inst)) {
++				if (!InLoop(id)) continue;
++				const auto* def = m.Def(id);
++				if (def->op == spv::OpLabel) continue; // a phi's or a merge's block
++				if (def->op != spv::OpPhi || def->block != m_header) {
++					return Refuse("a value of the last pass is used after the loop");
++				}
++				if (id == m_counter) return Refuse("the loop's counter is used after it");
++				mark(id);
++			}
++		}
++		while (!open.empty()) {
++			const auto& inst = *m.Def(open.back());
++			open.pop_back();
++			if (inst.op == spv::OpPhi && inst.block == m_header) {
++				if (Incoming(inst).second == 0) return Refuse("a value comes from two ends of a pass");
++				mark(Incoming(inst).second);
++				continue;
++			}
++			if (inst.op == spv::OpSelect) {
++				if (const auto chosen = Chosen(inst); chosen != 0) {
++					mark(chosen);
++					continue;
++				}
++			}
++			for (const auto id: m.Ids(inst)) mark(id);
++		}
++		for (const auto i: phis) {
++			const auto& phi = m.insts[i];
++			if (!live.contains(phi.result) || phi.result == m_counter) continue;
++			if (!IsSum(phi, live)) return false;
++			m_sums.push_back(phi.result);
++		}
++		if (m_sums.empty()) return Refuse("the loop adds nothing up");
++		return true;
++	}
++
++	// Whether passes only ever add to `phi`'s value, and nothing in the loop reads it otherwise.
++	bool IsSum(const Inst& phi, const std::unordered_set<uint32_t>& live) {
++		const auto [init, back] = Incoming(phi);
++		if ((phi.type != m_u32 && phi.type != m_f32) || m.Constant(init) != 0u) {
++			return Refuse("a value carried from pass to pass is no sum from zero");
++		}
++		std::unordered_set<uint32_t> partial {phi.result};
++		std::vector<uint32_t>        open {phi.result};
++		while (!open.empty()) {
++			const auto id = open.back();
++			open.pop_back();
++			for (const auto use: m.uses[id]) {
++				const auto& user = m.insts[use];
++				if (!InLoop(user) || user.result == phi.result) continue;
++				if (user.result != 0 && !live.contains(user.result)) continue; // nobody reads it
++				switch (user.op) {
++					case spv::OpSelect:
++						if (const auto chosen = Chosen(user); chosen != 0 && chosen != id) continue;
++						break;
++					case spv::OpBitcast:
++					case spv::OpCopyObject:
++					case spv::OpFAdd:
++					case spv::OpFSub:
++					case spv::OpExtInst: break;
++					case spv::OpPhi:
++						if (user.block != m_header) break;
++						[[fallthrough]];
++					default: return Refuse("a sum is read inside the loop (instruction " + std::to_string(user.op) + ")");
++				}
++				if (partial.insert(user.result).second) open.push_back(user.result);
++			}
++		}
++		const auto in = [&](uint32_t id) { return partial.contains(id); };
++		if (!in(back) || back == phi.result) return Refuse("a value carried from pass to pass starts anew");
++		for (const auto id: partial) {
++			if (id == phi.result) continue;
++			const auto& inst = *m.Def(id);
++			const auto* w    = m.At(inst);
++			bool        adds = false;
++			switch (inst.op) {
++				case spv::OpBitcast: adds = inst.type == m_u32 || inst.type == m_f32; break;
++				case spv::OpCopyObject: adds = true; break;
++				case spv::OpFAdd: adds = inst.type == m_f32 && in(w[3]) != in(w[4]); break;
++				case spv::OpFSub: adds = inst.type == m_f32 && in(w[3]) && !in(w[4]); break;
++				case spv::OpExtInst:
++					adds = inst.type == m_f32 && w[3] == m_glsl && w[4] == GLSLstd450Fma && !in(w[5]) && !in(w[6]) &&
++					       in(w[7]);
++					break;
++				case spv::OpSelect:
++					adds = !in(w[3]) && (Chosen(inst) != 0 ? in(Chosen(inst)) : in(w[4]) && in(w[5]));
++					break;
++				case spv::OpPhi:
++					adds = true;
++					for (uint32_t i = 3; i + 1 < inst.count; i += 2) adds = adds && in(w[i]);
++					break;
++				default: break;
++			}
++			if (!adds) return Refuse("a value carried from pass to pass is no sum");
++		}
++		return true;
++	}
++
++	// An index that only depends on the thread, for every thread of the guest workgroup (empty: not known).
++	const std::vector<uint32_t>& PerThread(uint32_t id) {
++		if (const auto known = m_per_thread.find(id); known != m_per_thread.end()) return known->second;
++		m_per_thread[id]       = {}; // a cycle
++		const auto*           inst = m.Def(id);
++		std::vector<uint32_t> values;
++		if (inst != nullptr) {
++			const auto* w = m.At(*inst);
++			if (const auto constant = m.Constant(id); constant && inst->type == m_u32) {
++				values.assign(m_threads, *constant);
++			} else if (inst->op == spv::OpLoad) {
++				values = ThreadNumber(w[3]);
++			} else if (inst->op == spv::OpCopyObject || inst->op == spv::OpBitcast) {
++				values = PerThread(w[3]);
++			} else if (inst->type == m_u32 && (inst->count == 5 || inst->count == 6)) {
++				std::array<std::vector<uint32_t>, 3> args;
++				for (uint32_t i = 3; i < inst->count; i++) {
++					args[i - 3] = PerThread(w[i]);
++					if (args[i - 3].empty()) return m_per_thread[id];
++				}
++				if (args[2].empty()) args[2].assign(m_threads, 0);
++				values.resize(m_threads);
++				for (uint32_t t = 0; t < m_threads; t++) {
++					const auto a = args[0][t], b = args[1][t], c = args[2][t];
++					const auto field = c >= 32 ? UINT32_MAX : (1u << c) - 1u;
++					switch (inst->op) {
++						case spv::OpIAdd: values[t] = a + b; break;
++						case spv::OpISub: values[t] = a - b; break;
++						case spv::OpIMul: values[t] = a * b; break;
++						case spv::OpBitwiseAnd: values[t] = a & b; break;
++						case spv::OpBitwiseOr: values[t] = a | b; break;
++						case spv::OpBitwiseXor: values[t] = a ^ b; break;
++						case spv::OpShiftLeftLogical: values[t] = b < 32 ? a << b : 0; break;
++						case spv::OpShiftRightLogical: values[t] = b < 32 ? a >> b : 0; break;
++						case spv::OpBitFieldUExtract: values[t] = b < 32 ? (a >> b) & field : 0; break;
++						default: return m_per_thread[id];
++					}
++				}
++			}
++		}
++		return m_per_thread[id] = std::move(values);
++	}
++
++	// What a load of a thread-number variable gives.
++	[[nodiscard]] std::vector<uint32_t> ThreadNumber(uint32_t pointer) const {
++		std::vector<uint32_t> values;
++		const auto*           chain    = m.Def(pointer);
++		const bool            indexed  = chain != nullptr && chain->op == spv::OpAccessChain;
++		const auto            variable = indexed ? m.At(*chain)[3] : pointer;
++		const auto            builtin  = m.builtins.find(variable);
++		if (builtin == m.builtins.end()) return values;
++		if (builtin->second == spv::BuiltInLocalInvocationIndex && !indexed) {
++			values.resize(m_threads);
++			for (uint32_t t = 0; t < m_threads; t++) values[t] = t;
++		} else if (builtin->second == spv::BuiltInLocalInvocationId && indexed) {
++			const auto component = *m.Constant(m.At(*chain)[4]);
++			values.resize(m_threads);
++			for (uint32_t t = 0; t < m_threads; t++) {
++				const std::array<uint32_t, 3> at {t % m_local_size[0], t / m_local_size[0] % m_local_size[1],
++				                                  t / (m_local_size[0] * m_local_size[1])};
++				values[t] = at[component];
++			}
++		}
++		return values;
++	}
++
++	// Shared memory: every element belongs to one thread, and is stored once before the loop. The chunks
++	// of a thread then store the same value there.
++	bool CheckShared() {
++		for (const auto& var: m.insts) {
++			if (var.op != spv::OpVariable || m.At(var)[3] != spv::StorageClassWorkgroup) continue;
++			const auto* pointer = m.Def(var.type);
++			const auto* array   = pointer != nullptr ? m.Def(m.At(*pointer)[3]) : nullptr;
++			if (array == nullptr || array->op != spv::OpTypeArray || m.At(*array)[2] != m_u32 ||
++			    !m.Constant(m.At(*array)[3])) {
++				return Refuse("shared memory of another type");
++			}
++			const auto length = *m.Constant(m.At(*array)[3]);
++			m_shared_bytes += uint64_t {length} * 4u;
++			std::vector<uint32_t> owner(length, None);
++			std::vector<uint32_t> stored(length, None);
++			for (const bool stores: {true, false}) {
++				for (const auto use: m.uses[var.result]) {
++					const auto& chain = m.insts[use];
++					if (chain.op != spv::OpAccessChain || chain.count != 5) return Refuse("shared memory used as a whole");
++					const auto& index = PerThread(m.At(chain)[4]);
++					if (index.empty()) return Refuse("a shared memory index depends on more than the thread");
++					for (const auto access: m.uses[chain.result]) {
++						const auto& inst = m.insts[access];
++						if (inst.op != spv::OpLoad && inst.op != spv::OpStore) return Refuse("a shared memory pointer goes on");
++						if ((inst.op == spv::OpStore) != stores) continue;
++						for (uint32_t t = 0; t < m_threads; t++) {
++							if (index[t] >= length) continue; // the program tests for it
++							if (!stores) {
++								if (owner[index[t]] != None && owner[index[t]] != t) return Refuse("threads share memory");
++								continue;
++							}
++							if ((owner[index[t]] != None && owner[index[t]] != t)) return Refuse("threads share memory");
++							owner[index[t]] = t;
++							if (m_after[inst.block]) continue;
++							if (stored[index[t]] != None) return Refuse("shared memory is stored twice before the loop");
++							stored[index[t]] = access;
++						}
++					}
++				}
++			}
++		}
++		return true;
++	}
++
++	bool ChooseChunks() {
++		const auto sum = uint64_t {m_lanes} * m_sums.size() * 4u;
++		const auto shared =
++		    m_limits.max_shared_bytes > m_shared_bytes ? (m_limits.max_shared_bytes - m_shared_bytes) / sum : 0u;
++		const auto most = std::min<uint64_t>({m_limits.max_chunks, m_limits.max_invocations / m_lanes, shared,
++		                                      m_limits.max_size_y});
++		if (most < m_limits.min_chunks) return Refuse("no room for the sums");
++		m_chunks = static_cast<uint32_t>(std::bit_floor(most));
++		return true;
++	}
++
++	uint32_t NewId() { return m_next_id++; }
++	// A uint constant of the module, or a new one.
++	uint32_t U32(uint32_t value) {
++		if (const auto found = m_constants.find(value); found != m_constants.end()) return found->second;
++		const auto id = NewId();
++		Emit(m_declarations, spv::OpConstant, {m_u32, id, value});
++		return m_constants[value] = id;
++	}
++
++	Words Rewrite() {
++		m_next_id = m.bound;
++		for (const auto& inst: m.insts) {
++			if (inst.op == spv::OpConstant && inst.type == m_u32) m_constants.emplace(m.At(inst)[3], inst.result);
++		}
++		// At the program's start: which guest thread and which chunk this host thread is.
++		Words      start;
++		const auto binary = [&](Words& out, spv::Op op, uint32_t a, uint32_t b) {
++			const auto id = NewId();
++			Emit(out, op, {m_u32, id, a, b});
++			return id;
++		};
++		const auto uvec3 = m.At(*m.Def(m.Def(m_local_id)->type))[3];
++		const auto part  = [&](uint32_t vector, uint32_t component) {
++			const auto id = NewId();
++			Emit(start, spv::OpCompositeExtract, {m_u32, id, vector, component});
++			return id;
++		};
++		const auto host_local = NewId(), host_group = NewId();
++		Emit(start, spv::OpLoad, {uvec3, host_local, m_local_id});
++		Emit(start, spv::OpLoad, {uvec3, host_group, m_workgroup_id});
++		const auto lane = part(host_local, 0), group_x = part(host_group, 0);
++		const std::array<uint32_t, 3> guest_group {binary(start, spv::OpUDiv, group_x, U32(m_groups_x)),
++		                                           part(host_group, 1), part(host_group, 2)};
++		const auto                    piece  = binary(start, spv::OpUMod, group_x, U32(m_groups_x));
++		const auto thread = binary(start, spv::OpIAdd, binary(start, spv::OpIMul, piece, U32(m_lanes)), lane);
++		const auto row    = binary(start, spv::OpUDiv, thread, U32(m_local_size[0]));
++		const std::array<uint32_t, 3> guest_local {binary(start, spv::OpUMod, thread, U32(m_local_size[0])),
++		                                           binary(start, spv::OpUMod, row, U32(m_local_size[1])),
++		                                           binary(start, spv::OpUDiv, row, U32(m_local_size[1]))};
++		uint32_t start_at = m.blocks[0].first + 1u; // behind the function's variables
++		while (m.insts[start_at].op == spv::OpVariable) start_at++;
++
++		// With chunks: what differs in the loop, what comes at its end, and by what a sum is replaced then.
++		uint32_t                               array = 0, first_pass = 0, step = 0, merge = 0, merge_at = None, rest = 0;
++		Words                                  end;
++		std::unordered_map<uint32_t, uint32_t> total;
++		if (m_chunks > 1) {
++			const auto chunk = part(host_local, 1);
++			first_pass       = binary(start, spv::OpIAdd, chunk, U32(m_counter_from));
++			step             = U32(m_chunks);
++			merge_at         = m.blocks[m_merge].first;
++			merge            = m.blocks[m_merge].label;
++			rest             = NewId();
++			array            = NewId();
++			end              = AddUp(chunk, lane, array, rest, total);
++		}
++
++		Words out(m.words.begin(), m.words.begin() + HeaderWords);
++		out.reserve(m.words.size() + m_declarations.size() + start.size() + end.size() + 16u);
++		for (uint32_t i = 0; i < m.insts.size(); i++) {
++			const auto& inst = m.insts[i];
++			const auto* w    = m.At(inst);
++			if (i == m_function) out.insert(out.end(), m_declarations.begin(), m_declarations.end());
++			if (i == start_at) out.insert(out.end(), start.begin(), start.end());
++			const auto at = out.size();
++			if (const auto number = inst.op == spv::OpLoad ? GuestNumber(w[3], guest_group, guest_local, thread) : Words {};
++			    !number.empty()) {
++				out.push_back((static_cast<uint32_t>(3u + number.size()) << 16u) |
++				              static_cast<uint32_t>(number.size() == 1 ? spv::OpCopyObject : spv::OpCompositeConstruct));
++				out.insert(out.end(), {inst.type, inst.result});
++				out.insert(out.end(), number.begin(), number.end());
++				continue;
++			}
++			out.insert(out.end(), w, w + inst.count);
++			if (i == m_local_size_at) {
++				out[at + 3] = m_lanes;
++				out[at + 4] = m_chunks;
++				out[at + 5] = 1;
++			}
++			if (m_chunks == 1) continue;
++			if (i == m_entry_point && m.version >= 0x10400u) {
++				out.push_back(array);
++				out[at] += 1u << 16u;
++			} else if (i == m_step) {
++				out[at + (w[3] == m_counter ? 4u : 3u)] = step;
++			} else if (inst.result == m_counter && inst.op == spv::OpPhi) {
++				for (uint32_t o = 3; o + 1 < inst.count; o += 2) {
++					if (!m_in_loop[m.block_of.at(w[o + 1])]) out[at + o] = first_pass;
++				}
++			} else if (inst.block != None && m_after[inst.block]) {
++				// The loop's end is two blocks now; what follows comes from the second and reads the totals.
++				ReplaceIds(inst, out, at, [&](uint32_t id) {
++					if (id == merge && inst.op == spv::OpPhi) return rest;
++					const auto sum = total.find(id);
++					return sum != total.end() ? sum->second : id;
++				});
++			}
++			if (i == merge_at) out.insert(out.end(), end.begin(), end.end());
++		}
++		out[3] = m_next_id;
++		return out;
++	}
++
++	// After the loop: every chunk leaves its sums in `array`, the first one adds them (`total`: by what each
++	// is replaced) and goes on alone, in block `rest`.
++	Words AddUp(uint32_t chunk, uint32_t lane, uint32_t array, uint32_t rest,
++	            std::unordered_map<uint32_t, uint32_t>& total) {
++		Words      end;
++		const auto binary = [&](Words& out, spv::Op op, uint32_t a, uint32_t b) {
++			const auto id = NewId();
++			Emit(out, op, {m_u32, id, a, b});
++			return id;
++		};
++		uint32_t shared_u32 = 0;
++		for (const auto& inst: m.insts) {
++			if (inst.op == spv::OpTypePointer && m.At(inst)[2] == spv::StorageClassWorkgroup && m.At(inst)[3] == m_u32) {
++				shared_u32 = inst.result;
++			}
++		}
++		const auto sums = static_cast<uint32_t>(m_sums.size());
++		if (shared_u32 == 0) {
++			shared_u32 = NewId();
++			Emit(m_declarations, spv::OpTypePointer, {shared_u32, spv::StorageClassWorkgroup, m_u32});
++		}
++		const auto array_type = NewId(), array_pointer = NewId();
++		const auto length = U32(m_lanes * m_chunks * sums);
++		Emit(m_declarations, spv::OpTypeArray, {array_type, m_u32, length});
++		Emit(m_declarations, spv::OpTypePointer, {array_pointer, spv::StorageClassWorkgroup, array_type});
++		Emit(m_declarations, spv::OpVariable, {array_pointer, array, spv::StorageClassWorkgroup});
++		const auto slot = binary(end, spv::OpIMul,
++		                         binary(end, spv::OpIAdd, binary(end, spv::OpIMul, chunk, U32(m_lanes)), lane), U32(sums));
++		for (uint32_t i = 0; i < sums; i++) {
++			auto value = m_sums[i];
++			if (m.Def(value)->type != m_u32) {
++				const auto bits = NewId();
++				Emit(end, spv::OpBitcast, {m_u32, bits, value});
++				value = bits;
++			}
++			const auto pointer = NewId();
++			const auto index   = binary(end, spv::OpIAdd, slot, U32(i));
++			Emit(end, spv::OpAccessChain, {shared_u32, pointer, array, index});
++			Emit(end, spv::OpStore, {pointer, value});
++		}
++		const auto workgroup = U32(spv::ScopeWorkgroup);
++		Emit(end, spv::OpControlBarrier,
++		     {workgroup, workgroup, U32(spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask)});
++		const auto leaves = NewId(), is_first = NewId();
++		Emit(end, spv::OpIEqual, {m_bool, is_first, chunk, U32(0)});
++		Emit(end, spv::OpSelectionMerge, {rest, spv::SelectionControlMaskNone});
++		Emit(end, spv::OpBranchConditional, {is_first, rest, leaves});
++		Emit(end, spv::OpLabel, {leaves});
++		Emit(end, spv::OpReturn, {});
++		Emit(end, spv::OpLabel, {rest});
++		for (uint32_t i = 0; i < sums; i++) {
++			uint32_t sum = 0;
++			for (uint32_t c = 0; c < m_chunks; c++) {
++				const auto pointer = NewId(), bits = NewId(), value = NewId();
++				const auto index = binary(end, spv::OpIAdd, slot, U32(c * m_lanes * sums + i));
++				Emit(end, spv::OpAccessChain, {shared_u32, pointer, array, index});
++				Emit(end, spv::OpLoad, {m_u32, bits, pointer});
++				Emit(end, spv::OpBitcast, {m_f32, value, bits});
++				if (sum == 0) {
++					sum = value;
++					continue;
++				}
++				const auto next = NewId();
++				Emit(end, spv::OpFAdd, {m_f32, next, sum, value});
++				sum = next;
++			}
++			if (m.Def(m_sums[i])->type == m_u32) {
++				const auto bits = NewId();
++				Emit(end, spv::OpBitcast, {m_u32, bits, sum});
++				sum = bits;
++			}
++			total[m_sums[i]] = sum;
++		}
++		return end;
++	}
++
++	// The ids of what a load of a thread-number variable has to give now (none: another variable).
++	[[nodiscard]] Words GuestNumber(uint32_t pointer, const std::array<uint32_t, 3>& group,
++	                                const std::array<uint32_t, 3>& local, uint32_t thread) const {
++		const auto* chain    = m.Def(pointer);
++		const bool  indexed  = chain != nullptr && chain->op == spv::OpAccessChain;
++		const auto  builtin  = m.builtins.find(indexed ? m.At(*chain)[3] : pointer);
++		if (builtin == m.builtins.end()) return {};
++		if (builtin->second == spv::BuiltInLocalInvocationIndex) return {thread};
++		if (builtin->second != spv::BuiltInWorkgroupId && builtin->second != spv::BuiltInLocalInvocationId) return {};
++		const auto& values = builtin->second == spv::BuiltInWorkgroupId ? group : local;
++		if (indexed) return {values[*m.Constant(m.At(*chain)[4])]};
++		return {values[0], values[1], values[2]};
++	}
++
++	// The id operands of an instruction already copied to out[at, ...), through `replace`.
++	template <typename Replace>
++	void ReplaceIds(const Inst& inst, Words& out, size_t at, Replace replace) const {
++		for (uint32_t i = 0; i < inst.id_count; i++) {
++			out[at + m.places[inst.ids + i]] = replace(m.operands[inst.ids + i]);
++		}
++	}
++
++	Module      m;
++	Limits      m_limits;
++	std::string m_refused;
++
++	uint32_t                m_entry_point = None, m_local_size_at = None, m_function = None;
++	std::array<uint32_t, 3> m_local_size {};
++	uint32_t                m_threads = 0;
++	uint32_t                m_u32 = 0, m_f32 = 0, m_bool = 0, m_glsl = 0;
++	uint32_t                m_workgroup_id = 0, m_local_id = 0;
++
++	uint32_t          m_header = None, m_merge = None;
++	std::vector<bool> m_in_loop, m_after;
++	uint32_t          m_loop_instructions = 0;
++	uint32_t          m_counter = 0, m_counter_from = 0, m_step = None;
++
++	std::unordered_map<uint32_t, bool>                  m_flags;
++	std::unordered_map<uint32_t, std::optional<bool>>   m_known;
++	std::vector<uint32_t>                               m_sums;
++	std::unordered_map<uint32_t, std::vector<uint32_t>> m_per_thread;
++	uint64_t                                            m_shared_bytes = 0;
++
++	uint32_t                               m_lanes = 0, m_chunks = 0, m_groups_x = 0;
++	uint32_t                               m_next_id = 0;
++	std::unordered_map<uint32_t, uint32_t> m_constants;
++	Words                                  m_declarations;
++};
++
++} // namespace
++
++Result Split(std::span<const uint32_t> module, const Limits& limits) {
++	return Splitter(module, limits).Run();
++}
++
++bool MaySplit(std::span<const uint32_t> module) {
++	if (module.size() <= HeaderWords || module[0] != spv::MagicNumber) return false;
++	bool large = false;
++	for (size_t i = HeaderWords; i < module.size();) {
++		const auto* w     = &module[i];
++		const auto  count = w[0] >> 16u;
++		const auto  op    = w[0] & 0xffffu;
++		if (count == 0 || i + count > module.size()) return false;
++		if (op == spv::OpExecutionMode && w[2] == spv::ExecutionModeLocalSize) large = w[3] * w[4] * w[5] >= MinThreads;
++		if (op == spv::OpFunction && !large) return false;
++		if (op == spv::OpControlBarrier) return false;
++		i += count;
++	}
++	return large;
++}
++
++} // namespace Libs::Graphics::SpirvWorkgroupSplit
+diff --git a/src/graphics/host_gpu/spirvWorkgroupSplit.h b/src/graphics/host_gpu/spirvWorkgroupSplit.h
+new file mode 100644
+index 00000000..702d264f
+--- /dev/null
++++ b/src/graphics/host_gpu/spirvWorkgroupSplit.h
+@@ -0,0 +1,77 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_SPIRVWORKGROUPSPLIT_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_SPIRVWORKGROUPSPLIT_H_
++
++#include <cstdint>
++#include <span>
++#include <string>
++#include <vector>
++
++// A few large workgroups, spread over the whole GPU (KYTY_WORKGROUP_SPLIT, FastballX).
++//
++// A GPU runs all threads of a workgroup on one of its shader processors. MLB The Show 26 lights the ten
++// probes of the player it shows close up with one dispatch of ten 8x8x6 workgroups: on an RTX 3060 Ti 10
++// of 38 processors work 2.7 ms, 28 wait, and the barriers around the dispatch keep everything else out.
++//
++// Split() makes a version of a compute program with smaller workgroups; a dispatch of it has `groups_x`
++// times as many, next to each other in x. Two ways:
++//
++// Cut: one host workgroup for each subgroup of the guest's. Asked of the program: no barrier, no shared
++// memory, no atomics (their order would change). Threads then never meet beyond their subgroup, which
++// keeps its threads: the results are the same bit for bit.
++//
++// Loop: when every thread walks one long list and adds something up (the example: ~1,300 lights, ~2,000
++// instructions each), a guest thread also becomes `chunks` host threads. Chunk c takes the passes c,
++// c + chunks, c + 2 * chunks, ... of the loop, the partial sums meet in shared memory, and after a barrier
++// chunk 0 adds them and runs the rest of the program. The passes are the same, only the order the floats
++// are added in changes (a relative difference of ~2e-6). Asked of the program:
++//  - the loop runs exactly once a thread, over a counter that goes up by one while it is below a value
++//    known before the loop, and only its header leaves it;
++//  - what a pass hands to the next one is the counter, sums (a value something is only ever added to,
++//    and that nothing else in the loop reads) or a flag that provably never changes. A register that
++//    the guest merely keeps under EXEC is none of these, and does not count: with EXEC proven to
++//    stay set, no pass reads the old value;
++//  - nothing is written before the end of the loop, except shared memory that only the writing thread
++//    itself reads (registers the guest spills);
++//  - threads do not see each other: no barrier, no atomic, no subgroup operation but "does any thread
++//    take this branch". The caller vouches for the latter: a program that runs one guest lane a host
++//    thread and was proven lane-local (KYTY_LANE_LOCAL) gives the same result however lanes are
++//    grouped. A subgroup holds different guest threads at the same pass.
++// Everything else is refused (Result::refused says why).
++namespace Libs::Graphics::SpirvWorkgroupSplit {
++
++struct Limits {
++	uint32_t subgroup         = 32;    // threads of a host subgroup
++	uint32_t max_invocations  = 1024;  // maxComputeWorkGroupInvocations
++	uint32_t max_shared_bytes = 32768; // maxComputeSharedMemorySize
++	uint32_t max_size_x       = 1024;  // maxComputeWorkGroupSize
++	uint32_t max_size_y       = 1024;
++	// 4 chunks take the example from 2.70 to 0.85 ms, 32 to 0.81; fewer repeat less of what comes before
++	// the loop.
++	uint32_t max_chunks = 4;
++	uint32_t min_chunks = 2;
++	// A shorter loop is not worth the barrier.
++	uint32_t min_loop_instructions = 500;
++	// The guest workgroup's threads: a module with another number (two lanes a host thread) is only cut.
++	uint32_t guest_threads = 0; // 0: not asked
++};
++
++struct Result {
++	std::vector<uint32_t> spirv;        // empty: refused
++	std::string           refused;      // why (with the reason against the loop first)
++	uint32_t              groups_x = 0; // host workgroups in x a guest workgroup becomes
++	uint32_t              chunks   = 0; // 1: cut
++	uint32_t              sums     = 0;
++	uint32_t              loop_instructions = 0;
++	uint32_t              guest_threads     = 0; // of a guest workgroup
++};
++
++[[nodiscard]] Result Split(std::span<const uint32_t> module, const Limits& limits);
++
++// Whether Split() may be worth asking: a workgroup of at least MinThreads threads and no barrier. One look
++// over the module.
++constexpr uint32_t MinThreads = 128;
++[[nodiscard]] bool MaySplit(std::span<const uint32_t> module);
++
++} // namespace Libs::Graphics::SpirvWorkgroupSplit
++
++#endif /* EMULATOR_SRC_GRAPHICS_HOST_GPU_SPIRVWORKGROUPSPLIT_H_ */
+diff --git a/tests/SpirvWorkgroupSplitTests.cpp b/tests/SpirvWorkgroupSplitTests.cpp
+new file mode 100644
+index 00000000..8bca425b
+--- /dev/null
++++ b/tests/SpirvWorkgroupSplitTests.cpp
+@@ -0,0 +1,764 @@
++// KYTY_WORKGROUP_SPLIT (graphics/host_gpu/spirvWorkgroupSplit.h): a program gets smaller workgroups only when its
++// subgroups never meet, and more threads only when the passes of its loop are independent; the result validates
++// and computes the same: both versions run in a small SPIR-V interpreter here, workgroup by workgroup, on the
++// same memory.
++//
++// With arguments: SpirvWorkgroupSplitTests <in.spv> [<folder> [<out.spv>]] splits a program of the game (tools/progcache.py
++// extract) and compares the two on the first workgroup, with memory from <folder>/<binding>_<element>.bin
++// (missing: zeros; images give a made-up colour).
++#include "graphics/host_gpu/spirvWorkgroupSplit.h"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <functional>
++#include <iterator>
++#include <map>
++#include <span>
++#include <spirv-tools/libspirv.hpp>
++#include <spirv/unified1/GLSL.std.450.h>
++#define SPV_ENABLE_UTILITY_CODE
++#include <spirv/unified1/spirv.hpp>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace {
++
++using Libs::Graphics::SpirvWorkgroupSplit::Limits;
++using Libs::Graphics::SpirvWorkgroupSplit::MaySplit;
++using Libs::Graphics::SpirvWorkgroupSplit::Result;
++using Libs::Graphics::SpirvWorkgroupSplit::Split;
++
++int g_failures = 0;
++
++void Expect(bool condition, const std::string& what) {
++	if (!condition) {
++		std::printf("SpirvWorkgroupSplitTests: failed: %s\n", what.c_str());
++		g_failures++;
++	}
++}
++
++std::vector<uint32_t> Assemble(const std::string& text) {
++	spvtools::SpirvTools  tools(SPV_ENV_UNIVERSAL_1_3);
++	std::vector<uint32_t> binary;
++	tools.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t& position, const char* message) {
++		std::printf("assembler: line %zu: %s\n", position.line, message);
++	});
++	Expect(tools.Assemble(text, &binary), "assembly");
++	return binary;
++}
++
++bool Validate(const std::vector<uint32_t>& binary) {
++	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
++	tools.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
++		std::printf("validator: %s\n", message);
++	});
++	spvtools::ValidatorOptions options;
++	options.SetUniformBufferStandardLayout(true);
++	return tools.Validate(binary.data(), binary.size(), options);
++}
++
++// One compute program, run a workgroup at a time. Values are four 32-bit words (vectors, bools as 0 and 1,
++// pointers as variable, element, word offset); it stops with an error at anything it does not know.
++class Interpreter {
++public:
++	using Value = std::array<uint32_t, 4>;
++	// (binding, element of its array) -> words
++	using Memory = std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>>;
++
++	Interpreter(const std::vector<uint32_t>& words, Memory& memory): w(words), m_memory(memory) {
++		m_def.assign(w[3], 0);
++		m_const.assign(w[3], {});
++		for (uint32_t i = 5; i < w.size(); i += w[i] >> 16u) {
++			const auto* p = &w[i];
++			const auto  op = p[0] & 0xffffu;
++			bool        result = false, type = false;
++			spv::HasResultAndType(static_cast<spv::Op>(op), &result, &type);
++			if (result) m_def[p[type ? 2 : 1]] = i;
++			switch (op) {
++				case spv::OpDecorate:
++					if (p[2] == spv::DecorationBuiltIn) m_builtin[p[1]] = p[3];
++					if (p[2] == spv::DecorationBinding) m_binding[p[1]] = p[3];
++					break;
++				case spv::OpExecutionMode:
++					if (p[2] == spv::ExecutionModeLocalSize) size = {p[3], p[4], p[5]};
++					break;
++				case spv::OpConstant: m_const[p[2]] = {p[3]}; break;
++				case spv::OpConstantTrue: m_const[p[2]] = {1}; break;
++				case spv::OpConstantComposite:
++					for (uint32_t k = 3; k < (p[0] >> 16u); k++) m_const[p[2]][k - 3] = m_const[p[k]][0];
++					break;
++				case spv::OpFunction: m_entry = i; break;
++				case spv::OpVariable:
++					if (p[3] == spv::StorageClassWorkgroup) m_shared[p[2]].assign(1u << 14u, 0xdeadbeefu);
++					break;
++				default: break;
++			}
++		}
++	}
++
++	bool Run(std::array<uint32_t, 3> group) {
++		const auto          threads = size[0] * size[1] * size[2];
++		std::vector<Thread> all(threads);
++		for (auto& [id, words]: m_shared) std::ranges::fill(words, 0xdeadbeefu);
++		for (uint32_t t = 0; t < threads; t++) {
++			auto& thread  = all[t];
++			thread.values = m_const;
++			thread.at     = m_entry;
++			thread.local  = {t % size[0], t / size[0] % size[1], t / (size[0] * size[1])};
++			thread.index  = t;
++			thread.group  = group;
++		}
++		while (error.empty()) {
++			uint32_t waiting = 0, ended = 0;
++			for (auto& thread: all) {
++				if (!thread.ended) Step(thread);
++				thread.ended ? ended++ : waiting++;
++				if (!error.empty()) return false;
++			}
++			if (waiting == 0) return true;
++			if (ended != 0) error = "threads wait at a barrier others never reach";
++		}
++		return false;
++	}
++
++	std::array<uint32_t, 3>                           size {};
++	std::string                                       error;
++	std::map<std::array<uint32_t, 3>, Value>          image; // OpImageWrite
++	uint64_t                                          steps = 0;
++
++private:
++	struct Thread {
++		std::vector<Value>      values;
++		uint32_t                at = 0, block = 0, from = 0;
++		bool                    ended = false;
++		std::array<uint32_t, 3> local {}, group {};
++		uint32_t                index = 0;
++	};
++
++	uint32_t* Word(const Value& pointer) {
++		const auto kind = w[m_def[pointer[0]] + 3];
++		auto&      words = kind == spv::StorageClassWorkgroup
++		                       ? m_shared[pointer[0]]
++		                   : kind == spv::StorageClassPushConstant
++		                       ? m_memory[{UINT32_MAX, 0u}]
++		                       : m_memory[{m_binding[pointer[0]], pointer[1]}];
++		static uint32_t outside;
++		outside = 0;
++		return pointer[2] < words.size() ? &words[pointer[2]] : &outside;
++	}
++
++	// Runs until the thread ends or meets a barrier.
++	void Step(Thread& t) {
++		auto&      v = t.values;
++		const auto f = [&](uint32_t id, uint32_t k = 0) { return std::bit_cast<float>(v[id][k]); };
++		const auto u = [](float value) { return std::bit_cast<uint32_t>(value); };
++		for (;;) {
++			const auto* p     = &w[t.at];
++			const auto  op    = p[0] & 0xffffu;
++			const auto  count = p[0] >> 16u;
++			t.at += count;
++			steps++;
++			const auto jump = [&](uint32_t label) {
++				t.from = t.block;
++				t.at   = m_def[label];
++			};
++			const auto set = [&](uint32_t value) { v[p[2]] = {value}; };
++			switch (op) {
++				case spv::OpFunction:
++				case spv::OpLoopMerge:
++				case spv::OpSelectionMerge:
++				case spv::OpMemoryBarrier: break;
++				case spv::OpLabel: {
++					t.block = p[1];
++					// Phis read what was there before any of them.
++					std::vector<std::pair<uint32_t, Value>> phis;
++					while ((w[t.at] & 0xffffu) == spv::OpPhi) {
++						const auto* q = &w[t.at];
++						bool        found = false;
++						for (uint32_t k = 3; k + 1 < (q[0] >> 16u); k += 2) {
++							if (q[k + 1] != t.from) continue;
++							phis.emplace_back(q[2], v[q[k]]);
++							found = true;
++						}
++						if (!found) {
++							error = "a phi without the block it is entered from";
++							return;
++						}
++						t.at += q[0] >> 16u;
++					}
++					for (const auto& [id, value]: phis) v[id] = value;
++					break;
++				}
++				case spv::OpBranch: jump(p[1]); break;
++				case spv::OpBranchConditional: jump(v[p[1]][0] != 0 ? p[2] : p[3]); break;
++				case spv::OpReturn: t.ended = true; return;
++				case spv::OpControlBarrier: return;
++				case spv::OpVariable: v[p[2]] = {p[2], 0, 0}; break;
++				case spv::OpAccessChain: {
++					const auto kind = w[m_def[p[3]] + 3];
++					if (kind == spv::StorageClassInput || kind == spv::StorageClassWorkgroup) {
++						v[p[2]] = {p[3], 0, v[p[4]][0]};
++					} else if (kind == spv::StorageClassUniformConstant) {
++						v[p[2]] = {p[3], v[p[4]][0], 0};
++					} else if (kind == spv::StorageClassPushConstant) {
++						v[p[2]] = {p[3], 0, v[p[5]][0]};
++					} else if (count == 5 && Def(p[3])[0] == spv::OpVariable && IsArrayOfBlocks(p[3])) {
++						v[p[2]] = {p[3], v[p[4]][0], 0}; // one buffer of the array
++					} else if (Def(p[3])[0] == spv::OpAccessChain) {
++						const auto base = v[p[3]];
++						v[p[2]]         = {base[0], base[1], v[p[5]][0] * WordsOf(p[1])};
++					} else {
++						v[p[2]] = count == 7 ? Value {p[3], v[p[4]][0], v[p[6]][0] * WordsOf(p[1])}
++						                     : Value {p[3], 0, v[p[5]][0] * WordsOf(p[1])};
++					}
++					break;
++				}
++				case spv::OpLoad: {
++					const auto root = v[p[3]].at(0) != 0 ? v[p[3]] : Value {p[3], 0, 0};
++					const auto kind = w[m_def[root[0]] + 3];
++					if (kind == spv::StorageClassInput) {
++						const auto                    builtin = m_builtin[root[0]];
++						const std::array<uint32_t, 3> all = builtin == spv::BuiltInWorkgroupId         ? t.group
++						                                    : builtin == spv::BuiltInLocalInvocationId ? t.local
++						                                                                               : std::array<uint32_t, 3> {t.index};
++						v[p[2]] = Def(p[1])[0] == spv::OpTypeVector ? Value {all[0], all[1], all[2]} : Value {all[root[2]]};
++					} else if (kind == spv::StorageClassUniformConstant) {
++						v[p[2]] = root;
++					} else {
++						for (uint32_t k = 0; k < Components(p[1]); k++) {
++							v[p[2]][k] = *Word({root[0], root[1], root[2] + k});
++						}
++					}
++					break;
++				}
++				case spv::OpStore:
++					for (uint32_t k = 0; k < Components(TypeOf(p[2])); k++) {
++						auto pointer = v[p[1]];
++						pointer[2] += k;
++						*Word(pointer) = v[p[2]][k];
++					}
++					break;
++				case spv::OpArrayLength: set(1u << 24u); break;
++				case spv::OpCopyObject:
++				case spv::OpBitcast: v[p[2]] = v[p[3]]; break;
++				case spv::OpCompositeConstruct:
++					for (uint32_t k = 3; k < count; k++) v[p[2]][k - 3] = v[p[k]][0];
++					break;
++				case spv::OpCompositeExtract: set(v[p[3]][p[4]]); break;
++				case spv::OpSelect: v[p[2]] = v[p[3]][0] != 0 ? v[p[4]] : v[p[5]]; break;
++				case spv::OpGroupNonUniformBallot: set(v[p[4]][0]); break; // a subgroup of its own
++				case spv::OpSampledImage: v[p[2]] = v[p[3]]; break;
++				case spv::OpImageSampleExplicitLod:
++					for (uint32_t k = 0; k < 4; k++) {
++						v[p[2]][k] = u(0.5f + 0.5f * std::sin(f(p[4], 0) * 12.9f + f(p[4], 1) * 78.2f + static_cast<float>(k)));
++					}
++					break;
++				case spv::OpImageWrite: {
++					const std::array<uint32_t, 3> at {v[p[2]][0], v[p[2]][1], v[p[2]][2]};
++					if (!image.emplace(at, v[p[3]]).second) {
++						error = "a texel is written twice";
++						return;
++					}
++					break;
++				}
++				case spv::OpIAdd: set(v[p[3]][0] + v[p[4]][0]); break;
++				case spv::OpISub: set(v[p[3]][0] - v[p[4]][0]); break;
++				case spv::OpIMul: set(v[p[3]][0] * v[p[4]][0]); break;
++				case spv::OpUDiv: set(v[p[3]][0] / v[p[4]][0]); break;
++				case spv::OpUMod: set(v[p[3]][0] % v[p[4]][0]); break;
++				case spv::OpSMulExtended: {
++					const auto product = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v[p[3]][0])) *
++					                                           static_cast<int32_t>(v[p[4]][0]));
++					v[p[2]] = {static_cast<uint32_t>(product), static_cast<uint32_t>(product >> 32u)};
++					break;
++				}
++				case spv::OpBitwiseAnd: set(v[p[3]][0] & v[p[4]][0]); break;
++				case spv::OpBitwiseOr: set(v[p[3]][0] | v[p[4]][0]); break;
++				case spv::OpBitwiseXor: set(v[p[3]][0] ^ v[p[4]][0]); break;
++				case spv::OpShiftLeftLogical: set(v[p[3]][0] << (v[p[4]][0] & 31u)); break;
++				case spv::OpShiftRightLogical: set(v[p[3]][0] >> (v[p[4]][0] & 31u)); break;
++				case spv::OpShiftRightArithmetic:
++					set(static_cast<uint32_t>(static_cast<int32_t>(v[p[3]][0]) >> (v[p[4]][0] & 31u)));
++					break;
++				case spv::OpBitFieldUExtract:
++				case spv::OpBitFieldSExtract: {
++					const auto bits  = v[p[5]][0];
++					const auto left  = v[p[3]][0] << (32u - v[p[4]][0] - bits);
++					set(bits == 0                         ? 0
++					    : op == spv::OpBitFieldUExtract ? left >> (32u - bits)
++					                                    : static_cast<uint32_t>(static_cast<int32_t>(left) >> (32u - bits)));
++					break;
++				}
++				case spv::OpLogicalAnd: set(v[p[3]][0] & v[p[4]][0]); break;
++				case spv::OpLogicalOr: set(v[p[3]][0] | v[p[4]][0]); break;
++				case spv::OpLogicalNot: set(v[p[3]][0] ^ 1u); break;
++				case spv::OpIEqual: set(v[p[3]][0] == v[p[4]][0]); break;
++				case spv::OpINotEqual: set(v[p[3]][0] != v[p[4]][0]); break;
++				case spv::OpULessThan: set(v[p[3]][0] < v[p[4]][0]); break;
++				case spv::OpULessThanEqual: set(v[p[3]][0] <= v[p[4]][0]); break;
++				case spv::OpUGreaterThanEqual: set(v[p[3]][0] >= v[p[4]][0]); break;
++				case spv::OpSLessThan: set(static_cast<int32_t>(v[p[3]][0]) < static_cast<int32_t>(v[p[4]][0])); break;
++				case spv::OpSLessThanEqual: set(static_cast<int32_t>(v[p[3]][0]) <= static_cast<int32_t>(v[p[4]][0])); break;
++				case spv::OpFOrdLessThan: set(f(p[3]) < f(p[4])); break;
++				case spv::OpFOrdLessThanEqual: set(f(p[3]) <= f(p[4])); break;
++				case spv::OpFOrdGreaterThan: set(f(p[3]) > f(p[4])); break;
++				case spv::OpFOrdGreaterThanEqual: set(f(p[3]) >= f(p[4])); break;
++				case spv::OpFOrdEqual: set(f(p[3]) == f(p[4])); break;
++				case spv::OpIsNan: set(std::isnan(f(p[3]))); break;
++				case spv::OpFAdd: set(u(f(p[3]) + f(p[4]))); break;
++				case spv::OpFSub: set(u(f(p[3]) - f(p[4]))); break;
++				case spv::OpFMul: set(u(f(p[3]) * f(p[4]))); break;
++				case spv::OpFDiv: set(u(f(p[3]) / f(p[4]))); break;
++				case spv::OpFNegate: set(v[p[3]][0] ^ 0x80000000u); break;
++				case spv::OpConvertSToF: set(u(static_cast<float>(static_cast<int32_t>(v[p[3]][0])))); break;
++				case spv::OpConvertUToF: set(u(static_cast<float>(v[p[3]][0]))); break;
++				case spv::OpConvertFToS: {
++					const auto value = f(p[3]);
++					set(static_cast<uint32_t>(std::abs(value) < 2147483648.0f ? static_cast<int32_t>(value) : 0));
++					break;
++				}
++				case spv::OpExtInst: {
++					const auto a = f(p[5]);
++					switch (p[4]) {
++						case GLSLstd450FAbs: set(u(std::abs(a))); break;
++						case GLSLstd450Fma: set(u(std::fma(a, f(p[6]), f(p[7])))); break;
++						case GLSLstd450Fract: set(u(a - std::floor(a))); break;
++						case GLSLstd450InverseSqrt: set(u(1.0f / std::sqrt(a))); break;
++						case GLSLstd450Sqrt: set(u(std::sqrt(a))); break;
++						case GLSLstd450Sin: set(u(std::sin(a))); break;
++						case GLSLstd450Trunc: set(u(std::trunc(a))); break;
++						case GLSLstd450NMax: set(u(std::fmax(a, f(p[6])))); break;
++						case GLSLstd450NMin: set(u(std::fmin(a, f(p[6])))); break;
++						case GLSLstd450NClamp: set(u(std::fmin(std::fmax(a, f(p[6])), f(p[7])))); break;
++						default: error = "extended instruction " + std::to_string(p[4]); return;
++					}
++					break;
++				}
++				default: error = "instruction " + std::to_string(op); return;
++			}
++		}
++	}
++
++	// Opcode first, then the instruction's other words.
++	std::vector<uint32_t> Def(uint32_t id) const {
++		const auto            at = m_def[id];
++		std::vector<uint32_t> words(w.begin() + at, w.begin() + at + (w[at] >> 16u));
++		words[0] &= 0xffffu;
++		return words;
++	}
++	uint32_t TypeOf(uint32_t id) const { return w[m_def[id] + 1]; }
++	uint32_t Components(uint32_t type) const {
++		const auto def = Def(type);
++		return def[0] == spv::OpTypeVector ? def[3] : 1u;
++	}
++	uint32_t WordsOf(uint32_t pointer_type) const { return Components(Def(pointer_type)[3]); }
++	bool     IsArrayOfBlocks(uint32_t variable) const {
++		return Def(Def(TypeOf(variable))[3])[0] == spv::OpTypeArray;
++	}
++
++	const std::vector<uint32_t>&                        w;
++	Memory&                                             m_memory;
++	std::vector<uint32_t>                               m_def;
++	std::vector<Value>                                  m_const;
++	std::unordered_map<uint32_t, uint32_t>              m_builtin, m_binding;
++	std::unordered_map<uint32_t, std::vector<uint32_t>> m_shared;
++	uint32_t                                            m_entry = 0;
++};
++
++// A made-up program of the kind: 8x4x2 threads; each spills its x to shared memory, goes through
++// buffer 0's list (word 0: its length, then the values), adds up value * (thread + 1) for values above
++// zero and the values themselves, and writes both sums to buffer 1. `keep` stays set like an EXEC mask, and
++// `old` is a register the guest only keeps under it.
++struct Program {
++	std::string local_size = "8 4 2";
++	std::string spill      = "%local_x";                    // the shared memory index
++	std::string condition  = "%more = OpSLessThan %bool %i %n";
++	std::string step       = "%next = OpIAdd %uint %i %uint_1";
++	std::string keep_next  = "%keep_next = OpPhi %bool %keep %body %true %take";
++	std::string add        = "%b_next_f = OpFAdd %float %b_f %value_f";
++	std::string in_loop;     // more in the loop's last block
++	std::string before_loop; // more before the loop
++	std::string after        = "%i_out = OpCopyObject %uint %uint_0";
++	bool        spills       = true;
++
++	[[nodiscard]] std::string Text() const {
++		const std::string shared_types = !spills ? "" : R"(
++%lds_t = OpTypeArray %uint %uint_64
++%wg_lds = OpTypePointer Workgroup %lds_t
++%wg_u = OpTypePointer Workgroup %uint
++%lds = OpVariable %wg_lds Workgroup)";
++		const std::string store        = !spills ? "" : R"(
++%spill_p = OpAccessChain %wg_u %lds )" + spill + R"(
++OpStore %spill_p %local_x0)";
++		const std::string load         = !spills ? "%spilled = OpCopyObject %uint %local_x0" : R"(
++%sp = OpAccessChain %wg_u %lds %local_x
++%spilled = OpLoad %uint %sp)";
++		return R"(
++OpCapability Shader
++OpCapability GroupNonUniform
++OpCapability GroupNonUniformBallot
++%glsl = OpExtInstImport "GLSL.std.450"
++OpMemoryModel Logical GLSL450
++OpEntryPoint GLCompute %main "main" %group %local %index
++OpExecutionMode %main LocalSize )" + local_size + R"(
++OpDecorate %group BuiltIn WorkgroupId
++OpDecorate %local BuiltIn LocalInvocationId
++OpDecorate %index BuiltIn LocalInvocationIndex
++OpDecorate %words ArrayStride 4
++OpMemberDecorate %block 0 Offset 0
++OpDecorate %block Block
++OpDecorate %list DescriptorSet 0
++OpDecorate %list Binding 0
++OpDecorate %out DescriptorSet 0
++OpDecorate %out Binding 1
++%void = OpTypeVoid
++%fn = OpTypeFunction %void
++%bool = OpTypeBool
++%true = OpConstantTrue %bool
++%uint = OpTypeInt 32 0
++%float = OpTypeFloat 32
++%v3uint = OpTypeVector %uint 3
++%v4uint = OpTypeVector %uint 4
++%uint_0 = OpConstant %uint 0
++%uint_1 = OpConstant %uint 1
++%uint_2 = OpConstant %uint 2
++%uint_3 = OpConstant %uint 3
++%uint_8 = OpConstant %uint 8
++%uint_64 = OpConstant %uint 64
++%uint_264 = OpConstant %uint 264
++%float_0 = OpConstant %float 0
++%in_v3 = OpTypePointer Input %v3uint
++%in_u = OpTypePointer Input %uint
++%group = OpVariable %in_v3 Input
++%local = OpVariable %in_v3 Input
++%index = OpVariable %in_u Input
++%words = OpTypeRuntimeArray %uint
++%block = OpTypeStruct %words
++%sb_block = OpTypePointer StorageBuffer %block
++%sb_u = OpTypePointer StorageBuffer %uint
++%list = OpVariable %sb_block StorageBuffer
++%out = OpVariable %sb_block StorageBuffer)" + shared_types + R"(
++%main = OpFunction %void None %fn
++%entry = OpLabel
++%local_xp = OpAccessChain %in_u %local %uint_0
++%local_x0 = OpLoad %uint %local_xp
++%local_v = OpLoad %v3uint %local
++%local_y = OpCompositeExtract %uint %local_v 1
++%local_z = OpCompositeExtract %uint %local_v 2
++%group_v = OpLoad %v3uint %group
++%group_x = OpCompositeExtract %uint %group_v 0
++%thread = OpLoad %uint %index
++%local_x = OpCopyObject %uint %thread)" + store + "\n" + before_loop + R"(
++%np = OpAccessChain %sb_u %list %uint_0 %uint_0
++%n = OpLoad %uint %np
++%weight_u = OpIAdd %uint %thread %uint_1
++%weight = OpConvertUToF %float %weight_u
++OpBranch %header
++%header = OpLabel
++%i = OpPhi %uint %uint_0 %entry %next %latch
++%a = OpPhi %uint %uint_0 %entry %a_next %latch
++%b = OpPhi %float %float_0 %entry %b_next %latch
++%keep = OpPhi %bool %true %entry %keep_next %latch
++%old = OpPhi %uint %uint_3 %entry %old_next %latch
++OpLoopMerge %done %latch None
++OpBranch %test
++%test = OpLabel
++)" + condition + R"(
++%end = OpLogicalNot %bool %more
++OpBranchConditional %end %done %body
++%body = OpLabel
++%at = OpIAdd %uint %i %uint_1
++%vp = OpAccessChain %sb_u %list %uint_0 %at
++%value = OpLoad %uint %vp
++%value_f = OpBitcast %float %value
++%reg = OpSelect %uint %keep %value %old
++%reg_f = OpBitcast %float %reg
++%positive = OpFOrdGreaterThan %bool %reg_f %float_0
++%lit = OpLogicalAnd %bool %keep %positive
++%ballot = OpGroupNonUniformBallot %v4uint %uint_3 %lit
++%ballot_0 = OpCompositeExtract %uint %ballot 0
++%any = OpINotEqual %bool %ballot_0 %uint_0
++OpSelectionMerge %join None
++OpBranchConditional %any %take %join
++%take = OpLabel
++%a_f = OpBitcast %float %a
++%a_sum = OpExtInst %float %glsl Fma %reg_f %weight %a_f
++%a_bits = OpBitcast %uint %a_sum
++%a_taken = OpSelect %uint %lit %a_bits %a
++OpBranch %join
++%join = OpLabel
++%a_next = OpPhi %uint %a %body %a_taken %take
++)" + keep_next + R"(
++%old_next = OpPhi %uint %old %body %reg %take
++%b_f = OpCopyObject %float %b
++)" + add + "\n%b_next = OpSelect %float %keep %b_next_f %b\n" + in_loop + R"(
++OpBranch %latch
++%latch = OpLabel
++)" + step + R"(
++OpBranch %header
++%done = OpLabel
++)" + after + "\n" + load + R"(
++%row = OpIMul %uint %local_y %uint_8
++%plane = OpIMul %uint %local_z %uint_64
++%half = OpShiftRightLogical %uint %plane %uint_1
++%xy = OpIAdd %uint %spilled %row
++%xyz = OpIAdd %uint %xy %half
++%groups = OpIMul %uint %group_x %uint_64
++%cell = OpIAdd %uint %xyz %groups
++%twice = OpShiftLeftLogical %uint %cell %uint_1
++%second = OpIAdd %uint %twice %uint_1
++%b_bits = OpBitcast %uint %b
++%a_kept = OpSelect %uint %keep %a %uint_0
++%o0 = OpAccessChain %sb_u %out %uint_0 %twice
++%o1 = OpAccessChain %sb_u %out %uint_0 %second
++OpStore %o0 %a_kept
++OpStore %o1 %b_bits
++OpReturn
++OpFunctionEnd
++)";
++	}
++};
++
++constexpr Limits Small {.max_chunks = 32, .min_chunks = 4, .min_loop_instructions = 10};
++
++float Worst(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
++	float worst = 0;
++	for (size_t i = 0; i < a.size(); i++) {
++		const auto x = std::bit_cast<float>(a[i]), y = std::bit_cast<float>(b[i]);
++		const auto scale = std::max(std::abs(x), 1e-6f);
++		worst            = std::isfinite(x) && std::isfinite(y) ? std::max(worst, std::abs(x - y) / scale)
++		                   : a[i] == b[i]                       ? worst
++		                                                        : INFINITY;
++	}
++	return worst;
++}
++
++// Whole numbers: the sums are exact whatever the order.
++void TestSame(uint32_t length, const Limits& limits, const std::string& name, const Program& program = {},
++              uint32_t sums = 2) {
++	const auto module = Assemble(program.Text());
++	Expect(Validate(module), name + ": the test's program is valid");
++	const auto split = Split(module, limits);
++	Expect(!split.spirv.empty(), name + ": is split (" + split.refused + ")");
++	if (split.spirv.empty()) return;
++	Expect(Validate(split.spirv), name + ": the split program is valid");
++	Expect(split.sums == sums && split.groups_x == 64 / limits.subgroup, name + ": the sums, 64 threads a group");
++	Expect((split.chunks == 1) == (sums == 0), name + ": cut without sums");
++	std::vector<uint32_t> list {length};
++	for (uint32_t i = 0; i < length; i++) {
++		list.push_back(std::bit_cast<uint32_t>(static_cast<float>(static_cast<int32_t>(i * 7u % 23u) - 5)));
++	}
++	Interpreter::Memory plain, more;
++	plain[{0, 0}] = more[{0, 0}] = list;
++	plain[{1, 0}] = more[{1, 0}] = std::vector<uint32_t>(64 * 2 * 3, 0x7fc00000u);
++	Interpreter a(module, plain), b(split.spirv, more);
++	for (uint32_t x = 0; x < 3; x++) Expect(a.Run({x, 0, 0}), name + ": runs: " + a.error);
++	for (uint32_t x = 0; x < 3 * split.groups_x; x++) Expect(b.Run({x, 0, 0}), name + ": runs split: " + b.error);
++	Expect(plain[{1, 0}] == more[{1, 0}], name + ": the same results");
++	const auto expected = std::bit_cast<float>(plain[{1, 0}][1]);
++	Expect(length == 0 ? expected == 0.0f : expected != 0.0f, name + ": the program adds something up");
++}
++
++void TestRefused(const Program& program, const std::string& why, Limits limits = Small) {
++	const auto module = Assemble(program.Text());
++	const auto split  = Split(module, limits);
++	Expect(split.spirv.empty() && split.refused.find(why) != std::string::npos,
++	       "refused for \"" + why + "\", got \"" + split.refused + "\"");
++}
++
++std::vector<uint32_t> ReadWords(const std::string& path) {
++	std::ifstream           in(path, std::ios::binary);
++	const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++	std::vector<uint32_t>   words(bytes.size() / 4);
++	std::memcpy(words.data(), bytes.data(), words.size() * 4);
++	return words;
++}
++
++int CheckFile(int argc, char** argv) {
++	const auto module = ReadWords(argv[1]);
++	const auto begin  = std::chrono::steady_clock::now();
++	const auto split  = Split(module, {});
++	const auto ms     = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
++	if (split.spirv.empty()) {
++		std::printf("refused: %s (loop of %u instructions, %.1f ms)\n", split.refused.c_str(), split.loop_instructions, ms);
++		return 1;
++	}
++	const bool valid = Validate(split.spirv);
++	std::printf("split: %u threads x %u chunks, %u groups for one, %u sums, loop of %u instructions, %.1f ms, %s\n",
++	            split.guest_threads / split.groups_x, split.chunks, split.groups_x, split.sums, split.loop_instructions, ms,
++	            valid ? "valid" : "INVALID");
++	if (argc > 3) {
++		std::ofstream out(argv[3], std::ios::binary);
++		out.write(reinterpret_cast<const char*>(split.spirv.data()), static_cast<std::streamsize>(split.spirv.size() * 4));
++	}
++	if (argc < 3) return valid ? 0 : 1;
++	Interpreter::Memory memory;
++	for (uint32_t binding = 0; binding < 64; binding++) {
++		for (uint32_t element = 0; element < 8; element++) {
++			auto words = ReadWords(std::string(argv[2]) + "/" + std::to_string(binding) + "_" + std::to_string(element) + ".bin");
++			if (!words.empty()) memory[{binding, element}] = std::move(words);
++		}
++	}
++	Interpreter a(module, memory), b(split.spirv, memory);
++	bool        ran = a.Run({0, 0, 0});
++	for (uint32_t x = 0; ran && x < split.groups_x; x++) ran = b.Run({x, 0, 0});
++	if (!ran) {
++		std::printf("does not run: %s%s\n", a.error.c_str(), b.error.c_str());
++		return 1;
++	}
++	std::vector<uint32_t> x, y;
++	bool                  same = a.image.size() == b.image.size();
++	for (const auto& [at, value]: a.image) {
++		const auto other = b.image.find(at);
++		same             = same && other != b.image.end();
++		if (!same) break;
++		x.insert(x.end(), value.begin(), value.end());
++		y.insert(y.end(), other->second.begin(), other->second.end());
++	}
++	uint32_t zero = 0;
++	for (const auto word: x) zero += word == 0 ? 1u : 0u;
++	std::printf("%zu texels, %s; %u of %zu numbers zero; first %g %g %g; largest relative difference %g\n", a.image.size(),
++	            same ? "the same ones" : "NOT THE SAME ONES", zero, x.size(), std::bit_cast<float>(x[0]),
++	            std::bit_cast<float>(x[1]), std::bit_cast<float>(x[2]), same ? Worst(x, y) : INFINITY);
++	std::printf("instructions: %llu a guest thread, %llu a host thread of the split\n",
++	            static_cast<unsigned long long>(a.steps / split.guest_threads),
++	            static_cast<unsigned long long>(b.steps / (split.guest_threads * split.chunks)));
++	return valid && same && Worst(x, y) < 1e-4f ? 0 : 1;
++}
++
++} // namespace
++
++int main(int argc, char** argv) {
++	if (argc > 1) return CheckFile(argc, argv);
++
++	auto narrow          = Small;
++	narrow.subgroup      = 8;
++	narrow.max_chunks    = 7; // 4
++	auto shared          = Small;
++	shared.max_shared_bytes = 256 + 32 * 2 * 4 * 16; // 16 chunks beside the 64 dwords of the program
++	for (const uint32_t length: {0u, 1u, 5u, 31u, 32u, 33u, 100u, 257u}) {
++		TestSame(length, Small, "32 chunks, " + std::to_string(length));
++		TestSame(length, narrow, "4 chunks, " + std::to_string(length));
++		TestSame(length, shared, "16 chunks, " + std::to_string(length));
++	}
++	{
++		// No long loop, or one whose passes depend on each other: cut into subgroups, whatever the ballots do.
++		Program p;
++		p.spills = false;
++		TestSame(33, {}, "cut, no long loop", p, 0);
++		p.keep_next = "%keep_next = OpPhi %bool %keep %body %positive %take";
++		p.before_loop = "%crowd = OpGroupNonUniformBallot %v4uint %uint_3 %true\n%crowd_0 = OpCompositeExtract %uint %crowd 0\n"
++		                "%crowd_1 = OpIAdd %uint %crowd_0 %uint_1";
++		TestSame(33, Small, "cut, passes that depend on each other", p, 0);
++		auto one     = Limits {};
++		one.subgroup = 64;
++		TestRefused(p, "one subgroup", one);
++		// Two guest threads a host thread: only cut.
++		Program loop;
++		loop.spills         = false;
++		auto lanes          = Small;
++		lanes.guest_threads = 128;
++		TestSame(33, Small, "a loop without shared memory", loop);
++		TestSame(33, lanes, "cut, two lanes a thread", loop, 0);
++		TestRefused({}, "64 threads for 128", lanes);
++	}
++	{
++		Program p;
++		p.local_size = "8 8 2";
++		Expect(MaySplit(Assemble(p.Text())), "128 threads may be split");
++		Expect(!MaySplit(Assemble(Program {}.Text())), "64 threads are left alone");
++		p.before_loop = "OpControlBarrier %uint_2 %uint_2 %uint_264";
++		Expect(!MaySplit(Assemble(p.Text())), "a program with a barrier is left alone");
++	}
++	Expect(Split(Assemble(Program {}.Text()), Small).chunks == 32, "32 chunks");
++	Expect(Split(Assemble(Program {}.Text()), narrow).chunks == 4, "4 chunks");
++	Expect(Split(Assemble(Program {}.Text()), shared).chunks == 16, "16 chunks fit");
++
++	TestRefused({}, "no long loop", {});
++	{
++		auto none             = Small;
++		none.max_shared_bytes = 300;
++		TestRefused({}, "no room", none);
++	}
++	{
++		Program p;
++		p.local_size = "5 4 2";
++		TestRefused(p, "a workgroup of 40 threads");
++	}
++	{
++		Program p; // half of the threads share a place
++		p.before_loop = "%half_x = OpShiftRightLogical %uint %thread %uint_1";
++		p.spill       = "%uint_2";
++		TestRefused(p, "threads share memory");
++	}
++	{
++		Program p;
++		p.before_loop = "OpStore %spill_p %uint_0";
++		TestRefused(p, "stored twice");
++	}
++	{
++		Program p;
++		p.before_loop = "%early = OpAccessChain %sb_u %out %uint_0 %uint_0\nOpStore %early %uint_0";
++		TestRefused(p, "written before the loop");
++	}
++	{
++		Program p;
++		p.before_loop = "OpControlBarrier %uint_2 %uint_2 %uint_264";
++		TestRefused(p, "instruction 224");
++	}
++	{
++		Program p;
++		p.in_loop = "OpStore %spill_p %uint_0";
++		TestRefused(p, "a pass stores");
++	}
++	{
++		Program p;
++		p.condition = "%more = OpINotEqual %bool %i %n";
++		TestRefused(p, "comparison");
++	}
++	{
++		Program p;
++		p.step = "%next = OpIAdd %uint %i %uint_2";
++		TestRefused(p, "go up by one");
++	}
++	{
++		Program p; // a later pass sees whether an earlier one was dark: the old register counts then
++		p.keep_next = "%keep_next = OpPhi %bool %keep %body %positive %take";
++		TestRefused(p, "carried from pass to pass");
++	}
++	{
++		Program p; // no sum: each pass halves what was there
++		p.add = "%b_next_f = OpFMul %float %b_f %value_f";
++		TestRefused(p, "read inside the loop");
++	}
++	{
++		Program p; // a sum twice
++		p.add = "%b_next_f = OpFAdd %float %b_f %b_f";
++		TestRefused(p, "no sum");
++	}
++	{
++		Program p;
++		p.after = "%i_out = OpCopyObject %uint %i";
++		TestRefused(p, "counter is used after");
++	}
++	{
++		Program p;
++		p.after = "%i_out = OpCopyObject %bool %more";
++		TestRefused(p, "last pass is used after");
++	}
++	{
++		Program p; // who else is in the subgroup changes the result
++		p.before_loop = "%crowd = OpGroupNonUniformBallot %v4uint %uint_3 %true\n%crowd_0 = OpCompositeExtract %uint %crowd 0\n"
++		                "%crowd_1 = OpIAdd %uint %crowd_0 %uint_1";
++		TestRefused(p, "a ballot is more");
++	}
++	if (g_failures == 0) std::printf("SpirvWorkgroupSplitTests: all passed\n");
++	return g_failures == 0 ? 0 : 1;
++}

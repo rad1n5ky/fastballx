@@ -25,12 +25,14 @@ Expected gain: <estimate, scene>
 
 ## Open
 
-### A scene of a match waits for the graphics card: 23-34 ms of GPU, compute jobs 2.6 times as long
+### A scene of a match waits for the graphics card: 17.4 ms of GPU a frame, 53 fps for 4 s
 Status: Open
 Found: 2026-12-26, 320.5-324 s of `work/scratch/far/sprotlive1-prof` (exhibition, unattended; what was on screen is not known)
-Issue: 53 fps. The GPU is busy 23 ms a frame (median; 34 at the 95th percentile) against 7.6 a few seconds later. The command thread
-needs 15 ms, 5.8 of them for compute jobs (normally 2.2), and still waits 4 ms a frame. It is most of the match's frames over 18.5 ms.
-Proposed fix: find the scene (a frame recording or an F12 capture with GPU times there), then see which passes the GPU spends it on.
+Issue: the GPU is busy 17.4 of 18.9 ms a frame against 7.6 a few seconds later (corrected: the 23-34 ms given here first came from pairs
+of frames whose work is counted in one of them). The command thread needs 15 ms, 5.8 of them for compute jobs (normally 2.2). It is most
+of that match's frames over 18.5 ms. It did not come back in three later matches (59.8-59.9 fps, 0.4-0.5 % of the frames over 18.5 ms).
+Lighting the player of an introduction was 2.5 ms of such scenes and is 1.1 now (Kyty 0078); whether this scene had it is not known.
+Proposed fix: catch the scene with GPU times, and with the GPU's clock: its busy time also jumps by a third with nothing changed.
 Expected gain: the longest drop of that match.
 
 ### A scene's first lighting bake still stops the game for 330-440 ms
@@ -410,9 +412,9 @@ Issue: the GPU is busy 28.8-29.4 ms a frame with no idle time, while the CP idle
 cannot raise this screen's frame rate. The GPU time is spread out (`gpuops/gpuops-summary.csv`, section
 `pipeline`): compute shader `cs:0x3883335bdf871ce5`, one dispatch of ~2.9 ms a frame; `cs:0x6aff9a78726acbd9`,
 66 dispatches, 1.75 ms; `vs:0x57450dfb50aeb341|ps:0x3c65138b81c66f44`, 14 draws, 0.6-1.2 ms; the rest smaller.
-Proposed fix: (1) Nsight GPU Trace of that screen (Nsight MCP, `memory/nsight-mcp.md`) and the shader profiler on
-`0x3883335bdf871ce5`: compare its translated SPIR-V (`tools/progcache.py extract`) with what the guest code does
-(slow translation patterns, wrong workgroup size, extra barriers). (2) Check the render resolution and the passes
+Done: `0x3883335bdf871ce5` used 10 of the GPU's 38 processors; since Kyty 0078 (2026-12-26) it takes 1.1 instead of 2.5 ms in a match.
+This screen runs it twice and was not measured since.
+Proposed fix: (1) Measure the screen again. (2) Check the render resolution and the passes
 the PS5 would not run at this size. (3) The image re-upload loop below.
 Expected gain: unknown until traced; this screen needs ~12 ms of GPU off for 60 fps.
 

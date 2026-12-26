@@ -2,6 +2,36 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – Lighting a player shown close up: 2.5 -> 1.1 ms of GPU (Kyty 0078)
+
+**Where the time went.** When a player is introduced, one compute job (`cs:0x3883335bdf871ce5`) lights ten probes around them: 10
+workgroups of 384 threads, each thread walking a list of ~1,300 lights. A GPU runs a whole workgroup on one of its processors, so on the
+RTX 3060 Ti 10 of 38 worked for 2.5 ms and 28 waited, and the barriers around the job kept everything else out. It was never the shader's
+code: a simpler version of it was no faster (2,705 against 2,698 us).
+
+**The change** (`KYTY_WORKGROUP_SPLIT`, `spirvWorkgroupSplit.h`). A direct dispatch of up to 64 large workgroups runs a version of its program
+with smaller ones, made from its SPIR-V in the background. Two ways, both only with a proof from the program itself:
+- cut: a program without shared memory, barriers and atomics gets one workgroup for each subgroup. Same results, bit for bit;
+- loop: a program with one long loop that adds something up over a list also shares each thread's loop among 4 threads, which add their
+  parts together at the end. Only this one program so far.
+
+**Measured.** Alone on the GPU, with the game's real light list (`work/scratch/s335/bench.cpp`): 2,698 us as it was, 2,003 cut only, 853 with 4
+threads a loop, 812-900 with 8 to 32. In a match (`far/split1`, GPU time of one frame a second, switched every 2 s), same introduction: 2,541 and
+2,791 us off, 1,080 on (one frame), the other passes equal, the frame 13.3-13.5 -> 12.0 ms. A smaller program (`72b7c147`, cut) went from 1,732 to
+1,443 us over the same frames of a replay. The substitution screen, which runs the job twice, was not measured.
+
+With ~100 workgroups the GPU is full and a cut costs time (6.55 -> 7.46 ms alone), hence the limit of 64.
+
+**Same picture.** `spirv_workgroup_split_tests` runs both versions in a small SPIR-V interpreter: the real program with the real lights gives the
+same 384 texels within 1.5e-6, the cut programs the same bits; 20 kinds of programs that must stay whole do. Introductions looked right with it on.
+
+**No difference in fps in these matches:** 59.8 and 59.9 fps, 99th percentile 17.2 ms, 0.4-0.5 % of the frames over 18.5 ms. The introductions ran at
+60 before too. The gain is room for the heavy ones.
+
+**A trap when comparing GPU time.** In a quiet scene the GPU's busy time a frame jumps between 8.3 and 11.0 ms with nothing changed
+(`far/split2`, 529-531 s), probably the card's clock. Totals of a frame can only be compared near full load; single passes against others
+of the same frame.
+
 ## 2026-12-26 – Compute jobs: two cheaper lookups, one protection change instead of two (Kyty 0077)
 
 **Where a compute job's time goes.** In a match (`far/linematch1`, a build with line tables) jobs are 4.4 of 16.7 ms of command thread in the
