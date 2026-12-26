@@ -25,6 +25,14 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### A scene of a match waits for the graphics card: 23-34 ms of GPU, compute jobs 2.6 times as long
+Status: Open
+Found: 2026-12-26, 320.5-324 s of `work/scratch/far/sprotlive1-prof` (exhibition, unattended; what was on screen is not known)
+Issue: 53 fps. The GPU is busy 23 ms a frame (median; 34 at the 95th percentile) against 7.6 a few seconds later. The command thread
+needs 15 ms, 5.8 of them for compute jobs (normally 2.2), and still waits 4 ms a frame. It is most of the match's frames over 18.5 ms.
+Proposed fix: find the scene (a frame recording or an F12 capture with GPU times there), then see which passes the GPU spends it on.
+Expected gain: the longest drop of that match.
+
 ### A scene's first lighting bake still stops the game for 330-440 ms
 Status: Open
 Found: 2026-12-25, 659.5 and 671.2 s of `profiles/run-20261225-020156` (`bakes.csv`, `first` = 0)
@@ -591,6 +599,12 @@ The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.3
 command-thread time a frame.
 
 ## Dropped
+
+### A filter in front of the list of GPU writes ("who wrote this last")
+Status: Dropped (2026-12-26)
+Found: 2026-12-26: each hair job asks twice for every input (`WriteTickLog::MaxTick`), 0.40 ms a frame in `rec-20261225-192834`
+Why dropped: 0.055 ms in a match, since small players' hair runs fewer jobs now. A filter would save about half of that and make every
+write dearer.
 
 ### One or two processor cores the game's own threads keep off, for our helper threads
 Status: Dropped (2026-12-25)

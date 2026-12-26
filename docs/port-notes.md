@@ -2,6 +2,33 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – Compute jobs: two cheaper lookups, one protection change instead of two (Kyty 0077)
+
+**Where a compute job's time goes.** In a match (`far/linematch1`, a build with line tables) jobs are 4.4 of 16.7 ms of command thread in the
+heaviest frames. A frame has ~430-460 jobs that are grouped (1.6 µs each), ~90 that go ahead, ~65 on the normal path and 800-1,000 that
+are batched at almost no cost. Like a draw, it is flat. 0.17 ms of it is the profile's own bookkeeping (`GpuTouched::RecordMark` during a
+capture), not a cost of playing. Hair weighs less than in `rec-20261225-192834`, which is older than the game patches for small players.
+
+**The change.**
+- Memory a shader writes and the game has just written changed page protection twice: read-only for the copy, then no access.
+  `KYTY_WRITTEN_UPLOAD_SINGLE_PROTECT` does it once. It was built on 2026-12-03, left off "for play testing" and forgotten; now it is on and
+  live.
+- "Does this job write into a piece that is filled ahead" scanned every such range; they are sorted now and searched.
+- The memory index of the grouped jobs asks a 2 KB filter before its table, and skips lists that cannot hold a later group.
+
+**Measured.** Replays in turns, old and new build, both with a speed profile trained on their code, four each: after a hit 12.57 -> 12.29 ms,
+`rec-20261223-025058` 12.19 -> 12.06. The protection change alone (three each): -0.14 and -0.21 ms. The two lookups alone, before
+training: -0.11 and +0.09, so nothing proven for them.
+
+In a match (`far/sprotlive1`, switched every 2 s): 8 protection changes a frame fewer (p 0.008) but only 0.02 ms of them, and no difference
+in the command thread (+0.05 ms, chance +-0.25). 59.7 fps, 95th / 99th percentile 17.0 / 18.8 ms; the slow frames are mostly one heavy scene
+that waits for the graphics card (FINDINGS.md), and were not more with the switch on.
+
+**Exact:** `KYTY_DISPATCH_GROUP_INDEX=verify`: 0 mismatches in 4.9 million queries (after a hit). `dispatch_ahead_tests` compares the sorted
+ranges with the plain scan in 200,000 random steps; `memory_tracker_tests` covers the single protection change.
+
+**What this says.** Small costs of a job are used up: what is left is spread over every step. More needs fewer jobs, not cheaper ones.
+
 ## 2026-12-26 – A draw no longer checks textures that never change (Kyty 0076)
 
 **Where a draw's time goes.** Submitting the draws is ~6.0 of 13.3 ms of command thread after a hit (`rec-20261225-192834`: 1,742 draws, 3.4 µs

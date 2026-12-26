@@ -1,0 +1,297 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 4c5e46ac..94ff367e 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -867,10 +867,12 @@ uint64_t ParseEnvU64(const char* name, uint64_t fallback) {
+ 	return end == value || *end != '\0' ? fallback : parsed;
+ }
+ 
+-bool WrittenUploadSingleProtectEnabled() {
+-	static const bool enabled = ParseEnvU64("KYTY_WRITTEN_UPLOAD_SINGLE_PROTECT", 0) == 1;
+-	return enabled;
+-}
++// KYTY_WRITTEN_UPLOAD_SINGLE_PROTECT (default 1, live): a written binding of up to 1 MiB with CPU-dirty
++// pages takes them from the guest with one protection change (straight to no-access, then the copy
++// through the backing alias) instead of two (read-only for the copy, then no-access).
++Live::Switch g_written_upload_single_protect("KYTY_WRITTEN_UPLOAD_SINGLE_PROTECT", [](const char* value) -> int64_t {
++	return value == nullptr || std::strtoull(value, nullptr, 10) != 0 ? 1 : 0;
++});
+ 
+ // Guest write-fault policy of the buffer tracker (RegionManager::MarkWriteFault):
+ //   KYTY_FAULT_AHEAD_KB   aligned window made CPU-dirty around a write-faulting page: a power of
+@@ -5166,7 +5168,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
+ 	uint64_t       reserved_begin       = 0;
+ 	const uint8_t* written_upload_alias = nullptr;
+ 	const bool     reserve_batch        = is_written && Common::RendererBatchEnabled();
+-	const bool     single_protect       = is_written && WrittenUploadSingleProtectEnabled() &&
++	const bool     single_protect       = is_written && g_written_upload_single_protect.On() &&
+ 	                                      GuestGpu::IsGpuThread() && !exclude_unpublished;
+ 	if ((reserve_batch || single_protect) && size <= MiB &&
+ 	    m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+diff --git a/src/graphics/host_gpu/renderer/dispatchAhead.h b/src/graphics/host_gpu/renderer/dispatchAhead.h
+index 8a633d95..6fed0c87 100644
+--- a/src/graphics/host_gpu/renderer/dispatchAhead.h
++++ b/src/graphics/host_gpu/renderer/dispatchAhead.h
+@@ -246,7 +246,12 @@ public:
+ 	}
+ 	// A draw reads [begin, end): the piece is finished, the next dispatch there starts another.
+ 	void Read(uint64_t begin, uint64_t end) {
+-		std::erase_if(m_open, [&](const Range& range) { return range.begin < end && begin < range.end; });
++		const auto first = FirstEndingAfter(m_open, begin);
++		auto       last  = first;
++		while (last != m_open.end() && last->begin < end) {
++			++last;
++		}
++		m_open.erase(first, last);
+ 	}
+ 	// No piece is being filled: Read has nothing to do.
+ 	[[nodiscard]] bool Empty() const { return m_open.empty(); }
+@@ -256,24 +261,36 @@ private:
+ 		uint64_t begin = 0;
+ 		uint64_t end   = 0;
+ 	};
+-	static bool Meets(const std::vector<Range>& ranges, uint64_t begin, uint64_t end) {
+-		return std::any_of(ranges.begin(), ranges.end(),
+-		                   [&](const Range& range) { return range.begin < end && begin < range.end; });
++	// Disjoint, not touching, in order: every dispatch asks (hundreds a frame, hundreds of ranges).
++	using Ranges = std::vector<Range>;
++
++	static Ranges::const_iterator FirstEndingAfter(const Ranges& ranges, uint64_t at) {
++		return std::partition_point(ranges.begin(), ranges.end(), [at](const Range& range) { return range.end <= at; });
+ 	}
+-	static void Add(std::vector<Range>& ranges, Range added) {
+-		std::erase_if(ranges, [&](const Range& range) {
+-			if (range.begin > added.end || added.begin > range.end) {
+-				return false;
+-			}
+-			added = {std::min(added.begin, range.begin), std::max(added.end, range.end)};
+-			return true;
+-		});
+-		ranges.push_back(added);
++	static bool Meets(const Ranges& ranges, uint64_t begin, uint64_t end) {
++		const auto it = FirstEndingAfter(ranges, begin);
++		return it != ranges.end() && it->begin < end;
++	}
++	// Joins what `added` meets or touches.
++	static void Add(Ranges& ranges, Range added) {
++		const auto first = std::partition_point(ranges.begin(), ranges.end(),
++		                                        [&](const Range& range) { return range.end < added.begin; });
++		auto       last  = first;
++		while (last != ranges.end() && last->begin <= added.end) {
++			added = {std::min(added.begin, last->begin), std::max(added.end, last->end)};
++			++last;
++		}
++		if (first == last) {
++			ranges.insert(first, added);
++			return;
++		}
++		*first = added;
++		ranges.erase(first + 1, last);
+ 	}
+ 
+-	std::vector<Range> m_open;
+-	std::vector<Range> m_scratch;
+-	uint64_t           m_flip = 0;
++	Ranges   m_open;
++	Ranges   m_scratch;
++	uint64_t m_flip = 0;
+ };
+ 
+ // What is known about one program.
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.cpp b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+index 742fb787..9a3648d4 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+@@ -534,11 +534,16 @@ using GroupRangeMax = RangeMaxMap<int32_t, -1, 64, 256>;
+ // scans. A note is a table probe and a short walk for an exact repeat per bucket; a query walks the
+ // lists of the buckets it touches. Exact: the answer is the highest group noted over any part of
+ // the range, as RangeMaxMap's (groups below the floor may differ; callers ignore them).
++// Most queries meet nothing, and the table does not fit the first-level cache: a small filter answers
++// for most buckets without a note, and a list that holds no group above the best one is not walked.
+ class BucketRangeMax {
+ public:
+ 	BucketRangeMax() { m_table.resize(1024); }
+ 
+ 	void Clear() {
++		if (!m_nodes.empty()) {
++			m_filter.fill(0);
++		}
+ 		m_nodes.clear();
+ 		m_large.clear();
+ 		m_used = 0;
+@@ -569,6 +574,7 @@ public:
+ 		bool repeated = false;
+ 		for (auto bucket = first; bucket <= last; bucket++) {
+ 			auto& slot = Insert(bucket);
++			slot.top   = static_cast<int16_t>(std::max<int32_t>(slot.top, std::min<int32_t>(group, AnyGroup)));
+ 			// An exact repeat of one of the bucket's newest nodes only raises its group.
+ 			bool found = false;
+ 			for (uint32_t i = slot.head, seen = 0; i != None && seen < RepeatWalk; i = m_nodes[i].next, seen++) {
+@@ -588,8 +594,8 @@ public:
+ 		repeats += repeated ? 1u : 0u;
+ 	}
+ 
+-	[[nodiscard]] int32_t Last(uint64_t address, uint64_t end) const {
+-		int32_t best = -1;
++	// The highest group over the range, or `best` when none is higher.
++	[[nodiscard]] int32_t Last(uint64_t address, uint64_t end, int32_t best = -1) const {
+ 		for (const auto& range: m_large) {
+ 			if (range.group > best && range.low < end && range.high > address) {
+ 				best = range.group;
+@@ -607,8 +613,11 @@ public:
+ 			return best;
+ 		}
+ 		for (auto bucket = first; bucket <= last; bucket++) {
++			if (!MayHold(bucket)) {
++				continue;
++			}
+ 			const auto* slot = Find(bucket);
+-			if (slot == nullptr) {
++			if (slot == nullptr || (slot->top <= best && slot->top != AnyGroup)) {
+ 				continue;
+ 			}
+ 			for (uint32_t i = slot->head; i != None; i = m_nodes[i].next) {
+@@ -637,12 +646,22 @@ private:
+ 	struct Slot {
+ 		uint64_t key   = 0;
+ 		uint32_t head  = None;
+-		uint32_t stamp = 0;
++		uint16_t stamp = 0;
++		int16_t  top   = -1; // the highest group in its list; AnyGroup: that one or higher
+ 	};
++	static constexpr int16_t AnyGroup   = INT16_MAX;
++	static constexpr size_t  FilterBits = 14;
+ 
+ 	[[nodiscard]] static size_t Hash(uint64_t key) {
+ 		return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 32u);
+ 	}
++	[[nodiscard]] static size_t FilterBit(uint64_t key) {
++		return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> (64u - FilterBits));
++	}
++	[[nodiscard]] bool MayHold(uint64_t key) const {
++		const auto bit = FilterBit(key);
++		return ((m_filter[bit / 64u] >> (bit % 64u)) & 1u) != 0;
++	}
+ 	[[nodiscard]] const Slot* Find(uint64_t key) const {
+ 		const auto mask = m_table.size() - 1u;
+ 		for (size_t i = Hash(key) & mask;; i = (i + 1u) & mask) {
+@@ -663,8 +682,10 @@ private:
+ 		for (size_t i = Hash(key) & mask;; i = (i + 1u) & mask) {
+ 			auto& slot = m_table[i];
+ 			if (slot.stamp != m_stamp) {
+-				slot = {key, None, m_stamp};
++				slot = {key, None, m_stamp, -1};
+ 				m_used++;
++				const auto bit = FilterBit(key);
++				m_filter[bit / 64u] |= uint64_t {1} << (bit % 64u);
+ 				return slot;
+ 			}
+ 			if (slot.key == key) {
+@@ -692,7 +713,8 @@ private:
+ 	std::vector<Node> m_large;
+ 	std::vector<Slot> m_table;
+ 	size_t            m_used  = 0;
+-	uint32_t          m_stamp = 1;
++	uint16_t          m_stamp = 1;
++	std::array<uint64_t, (size_t {1} << FilterBits) / 64u> m_filter {}; // buckets with a list (and others)
+ };
+ 
+ // KYTY_DISPATCH_GROUP_INDEX: 0 (default) the sorted pieces (RangeMaxMap), "bucket" the bucketed
+@@ -768,13 +790,13 @@ public:
+ 		const auto end = address + size;
+ 		if (m_mode == 1) {
+ 			const auto best = m_bucket_written.Last(address, end);
+-			return writes ? std::max(best, m_bucket_read.Last(address, end)) : best;
++			return writes ? m_bucket_read.Last(address, end, best) : best;
+ 		}
+ 		const auto best   = m_written.Last(address, end);
+ 		const auto answer = writes ? std::max(best, m_read.Last(address, end)) : best;
+ 		if (m_mode == 2) {
+ 			const auto bucket_best = m_bucket_written.Last(address, end);
+-			const auto bucket = writes ? std::max(bucket_best, m_bucket_read.Last(address, end)) : bucket_best;
++			const auto bucket = writes ? m_bucket_read.Last(address, end, bucket_best) : bucket_best;
+ 			const auto a      = answer >= m_floor ? answer : -1;
+ 			const auto b      = bucket >= m_floor ? bucket : -1;
+ 			verify_checks++;
+diff --git a/tests/DispatchAheadTests.cpp b/tests/DispatchAheadTests.cpp
+index e9f15cc6..4c895717 100644
+--- a/tests/DispatchAheadTests.cpp
++++ b/tests/DispatchAheadTests.cpp
+@@ -135,6 +135,69 @@ void TestSharedPieces() {
+ 	CHECK(mixed > 5000 && ahead_pieces > 5000);
+ }
+ 
++// InPlace's ordered ranges against a plain list that joins what meets or touches and scans all of it.
++void TestInPlaceRanges() {
++	using Range = std::pair<uint64_t, uint64_t>;
++	std::mt19937       random(11);
++	std::vector<Range> open, scratch;
++	uint64_t           flip = 0, met = 0, checks = 0;
++	const auto         add = [](std::vector<Range>& ranges, Range added) {
++        std::erase_if(ranges, [&](const Range& range) {
++            if (range.first > added.second || added.first > range.second) {
++                return false;
++            }
++            added = {std::min(added.first, range.first), std::max(added.second, range.second)};
++            return true;
++        });
++        ranges.push_back(added);
++	};
++	const auto meets = [](const std::vector<Range>& ranges, uint64_t begin, uint64_t end) {
++		return std::any_of(ranges.begin(), ranges.end(),
++		                   [&](const Range& range) { return range.first < end && begin < range.second; });
++	};
++	for (uint32_t round = 0; round < 50; round++) {
++		DispatchAhead::InPlace tested;
++		open.clear();
++		scratch.clear();
++		flip = round;
++		for (uint32_t step = 0; step < 4000; step++) {
++			const uint64_t begin = random() % 8192;
++			const uint64_t end   = begin + 1 + random() % 24;
++			switch (random() % 8) {
++				case 0:
++					if (step < 1000) { // later ones would join everything
++						tested.NoteScratch(begin, end);
++						add(scratch, {begin, end});
++					}
++					break;
++				case 1:
++				case 2:
++					if (random() % 512 == 0) {
++						flip += 1000;
++						open.clear();
++					}
++					tested.Write(begin, end, flip);
++					add(open, {begin, end});
++					break;
++				case 3:
++				case 4:
++					tested.Read(begin, end);
++					std::erase_if(open, [&](const Range& range) { return range.first < end && begin < range.second; });
++					break;
++				default: break;
++			}
++			const uint64_t at = random() % 8300;
++			const uint64_t to = at + 1 + random() % 16;
++			CHECK(tested.MeetsScratch(at, to) == meets(scratch, at, to));
++			CHECK(tested.Continues(at, to, flip) == meets(open, at, to));
++			CHECK(tested.Empty() == open.empty());
++			met += meets(open, at, to) ? 1u : 0u;
++			checks++;
++		}
++	}
++	CHECK(met > checks / 20 && met < checks - checks / 20);
++}
++
+ void TestProgram() {
+ 	using Program = DispatchAhead::Program;
+ 	Program p;
+@@ -450,6 +513,7 @@ int main() {
+ 	TestRingWaits();
+ 	TestPieces();
+ 	TestSharedPieces();
++	TestInPlaceRanges();
+ 	TestProgram();
+ 	Totals totals;
+ 	for (uint32_t seed = 1; seed <= 3000; seed++) {
