@@ -25,15 +25,16 @@ Expected gain: <estimate, scene>
 
 ## Open
 
-### A scene of a match waits for the graphics card: 17.4 ms of GPU a frame, 53 fps for 4 s
-Status: Open
-Found: 2026-12-26, 320.5-324 s of `work/scratch/far/sprotlive1-prof` (exhibition, unattended; what was on screen is not known)
-Issue: the GPU is busy 17.4 of 18.9 ms a frame against 7.6 a few seconds later (corrected: the 23-34 ms given here first came from pairs
-of frames whose work is counted in one of them). The command thread needs 15 ms, 5.8 of them for compute jobs (normally 2.2). It is most
-of that match's frames over 18.5 ms. It did not come back in three later matches (59.8-59.9 fps, 0.4-0.5 % of the frames over 18.5 ms).
-Lighting the player of an introduction was 2.5 ms of such scenes and is 1.1 now (Kyty 0078); whether this scene had it is not known.
-Proposed fix: catch the scene with GPU times, and with the GPU's clock: its busy time also jumps by a third with nothing changed.
-Expected gain: the longest drop of that match.
+### A few seconds of most matches wait for the graphics card: 15-20 ms of GPU a frame, 46-55 fps
+Status: Open (part of it fixed 2026-12-26, Kyty 0078: lighting the introduced player 2.5 -> 0.8-1.1 ms)
+Found: 2026-12-26, `work/scratch/far/<match>-prof`: sprotlive1 320.5-324 s (17.4 of 18.9 ms busy; the 23-34 ms given here first came from pairs of
+frames whose work is counted in one of them), linematch1 351-353 s (20 ms), hs1 179 s, split2 171 s, ops1 357-359 s, 2-4 s each. The
+command thread also has more compute jobs then (4.4-6.4 ms, normally 2.2)
+Issue: only ops1 has a picture and pass times: a player's introduction (name on a blue wall). 17.0 ms with timers: main pass 4.0, the lighting
+job 2.55, hair, skin and cloth jobs ~3.5, Kyty's own steps and small jobs between them ~2.8 in 250 pieces, the player's shadow 0.8. Whether the others
+are introductions is not known. Not the card's clock (1950 MHz through a whole match).
+Proposed fix: record a heavy introduction (F10 while the name is shown) and look for the next large item there.
+Expected gain: the longest drops of a match.
 
 ### A scene's first lighting bake still stops the game for 330-440 ms
 Status: Open
@@ -412,7 +413,7 @@ Issue: the GPU is busy 28.8-29.4 ms a frame with no idle time, while the CP idle
 cannot raise this screen's frame rate. The GPU time is spread out (`gpuops/gpuops-summary.csv`, section
 `pipeline`): compute shader `cs:0x3883335bdf871ce5`, one dispatch of ~2.9 ms a frame; `cs:0x6aff9a78726acbd9`,
 66 dispatches, 1.75 ms; `vs:0x57450dfb50aeb341|ps:0x3c65138b81c66f44`, 14 draws, 0.6-1.2 ms; the rest smaller.
-Done: `0x3883335bdf871ce5` used 10 of the GPU's 38 processors; since Kyty 0078 (2026-12-26) it takes 1.1 instead of 2.5 ms in a match.
+Done: `0x3883335bdf871ce5` used 10 of the GPU's 38 processors; since Kyty 0078 (2026-12-26) it takes 0.8-1.1 instead of 2.5 ms in a match.
 This screen runs it twice and was not measured since.
 Proposed fix: (1) Measure the screen again. (2) Check the render resolution and the passes
 the PS5 would not run at this size. (3) The image re-upload loop below.

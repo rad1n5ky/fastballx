@@ -17,7 +17,8 @@ with smaller ones, made from its SPIR-V in the background. Two ways, both only w
 
 **Measured.** Alone on the GPU, with the game's real light list (`work/scratch/s335/bench.cpp`): 2,698 us as it was, 2,003 cut only, 853 with 4
 threads a loop, 812-900 with 8 to 32. In a match (`far/split1`, GPU time of one frame a second, switched every 2 s), same introduction: 2,541 and
-2,791 us off, 1,080 on (one frame), the other passes equal, the frame 13.3-13.5 -> 12.0 ms. A smaller program (`72b7c147`, cut) went from 1,732 to
+2,791 us off, 1,080 on (one frame), the other passes equal, the frame 13.3-13.5 -> 12.0 ms. In a whole match with it on (`far/clocks1`): 828-830 us
+in all four samples, against 2,542-2,776 in the match before the change (`far/ops1`, eight samples). A smaller program (`72b7c147`, cut) went from 1,732 to
 1,443 us over the same frames of a replay. The substitution screen, which runs the job twice, was not measured.
 
 With ~100 workgroups the GPU is full and a cut costs time (6.55 -> 7.46 ms alone), hence the limit of 64.
@@ -25,12 +26,13 @@ With ~100 workgroups the GPU is full and a cut costs time (6.55 -> 7.46 ms alone
 **Same picture.** `spirv_workgroup_split_tests` runs both versions in a small SPIR-V interpreter: the real program with the real lights gives the
 same 384 texels within 1.5e-6, the cut programs the same bits; 20 kinds of programs that must stay whole do. Introductions looked right with it on.
 
-**No difference in fps in these matches:** 59.8 and 59.9 fps, 99th percentile 17.2 ms, 0.4-0.5 % of the frames over 18.5 ms. The introductions ran at
-60 before too. The gain is room for the heavy ones.
+**Which scenes gain.** Introductions with many other things on the card: `far/ops1` 357-359 s ran at 18.0-18.1 ms a frame with 15.2 ms of GPU (17 with
+timers) and 1.5 ms idle, 2.55 of it this job. Light introductions ran at 60 before too, and the matches as a whole show no difference: 59.8 and
+59.9 fps, 99th percentile 17.2 ms, 0.4-0.6 % of the frames over 18.5 ms. A heavy one was not seen again since the change.
 
 **A trap when comparing GPU time.** In a quiet scene the GPU's busy time a frame jumps between 8.3 and 11.0 ms with nothing changed
-(`far/split2`, 529-531 s), probably the card's clock. Totals of a frame can only be compared near full load; single passes against others
-of the same frame.
+(`far/split2`, 529-531 s). It is not the card's clock, which stayed at 1950 MHz through a whole match (`far/clocks1`, ten samples a second); the cause is
+not known (another program on the card, e.g. the remote desktop, would look like this). Compare single passes with others of the same frame.
 
 ## 2026-12-26 – Compute jobs: two cheaper lookups, one protection change instead of two (Kyty 0077)
 
