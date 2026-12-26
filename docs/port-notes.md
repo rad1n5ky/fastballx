@@ -2,6 +2,34 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – A draw no longer checks textures that never change (Kyty 0076)
+
+**Where a draw's time goes.** Submitting the draws is ~6.0 of 13.3 ms of command thread after a hit (`rec-20261225-192834`: 1,742 draws, 3.4 µs
+each; `dc/prof-*`, a build with line tables). It is flat: no source line has more than 3 %. Three kinds of repeated work stood out: checks of
+switches that are always off (~0.6 ms), bookkeeping per texture (~0.8 ms, 1.1-1.3 in play) and searches (~0.5 ms).
+
+**The change.**
+- Textures that rest (`KYTY_IMAGE_SET_REST`, `pipeline/imageSet.h`). A draw has ~12 textures, and each was compared, marked, unmarked and
+  stamped, though nearly none ever changes. A texture without a change for 30 frames now rests; a draw visits only the others while one
+  count says that nothing at rest changed. What was left out is written when someone reads it.
+- The commit workers' ~120 checks and the ordering trace's watch window are not compiled into a normal build; seven settings read by
+  every draw are a plain load.
+- Whether an address is depth metadata is answered without a lock and a map. The uniform buffer lists are walked, not searched, and a
+  draw's vertex buffer list is not cleared first.
+
+**Measured.** Replays, old and new build in turns, four each: after a hit 13.30 -> 12.56 ms, `rec-20261223-025058` 13.00 -> 12.21 ms. That is
+the change AND a new speed profile (PGO, trained on these recordings among others). With the old profile there was no gain (+0.10 and
+0.00 ms), because changed functions lose theirs: a comparison before training judges such a change wrongly. Resting textures alone,
+switched off and on: -0.22 ms with the old profile, -0.39 with the new one (which was trained with them on). How much of the rest is the
+code and how much the new training was not taken apart.
+
+In a match (`far/texrest1`, switched every 2 s): -0.30 ms, chance +-0.32, p 0.35, so not proven there; it had almost no heavy frames. 59.8 fps,
+95th / 99th percentile 16.9 / 17.2 ms. In play ~90 % of the uses leave their resting textures out while the switch is on (99 % in a replay); after a cut
+about a third, since images come and go.
+
+**Exact:** `KYTY_IMAGE_SET_REST=verify`: 0 mismatches in 74 million checks of three recordings (two of them with a made-up new image in every
+frame) and in 83 million of the match.
+
 ## 2026-12-25 – Shaders no longer evict each other's recorded traces: command thread -0.6 ms in play (Kyty 0075)
 
 **What was slow.** In play the command thread waited for a draw-prep helper that was still preparing the next draw: 0.6 ms a frame, 1.1-1.4 in

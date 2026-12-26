@@ -149,7 +149,8 @@ Needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program Files\LLVM`, 
   `bash tools/train_kyty_pgo.sh` makes the profile from the recordings in `work/recordings/` and one unattended match
   (no player needed), then `configure` again. Retrain only after a batch of larger command-thread changes, when a new
   kind of heavy scene was recorded, or before a release: a retrain after one change gave nothing measurable, and a stale
-  profile is safe.
+  profile is safe. But a function whose code changed loses its profile: a change to the busiest functions (a draw's
+  commit) looks up to 0.8 ms slower than it is until the profile is retrained (`replay` step alone will do).
 
 ### Run
 

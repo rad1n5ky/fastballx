@@ -1,0 +1,1501 @@
+diff --git a/src/common/hangTrace.h b/src/common/hangTrace.h
+index 3efa2c98..ca2d04ea 100644
+--- a/src/common/hangTrace.h
++++ b/src/common/hangTrace.h
+@@ -256,8 +256,12 @@ void RecordLodReport(const LodReportEvent& event);
+ [[nodiscard]] bool CpTraceEnabled();
+ void               SetCpContext(uint32_t queue, uint64_t sequence);
+ // Whether [address, address + size) overlaps the CP watch window (never without the CP trace:
+-// the window is only set with it). Inlined: checked on every texture-cache image use.
+-[[nodiscard]] inline bool CpWatch(uint64_t address, uint64_t size) {
++// the window is only set with it). Inlined: checked on every texture-cache image use. A build with
++// KYTY_CP_DIAGNOSTICS=OFF has no watch window.
++[[nodiscard]] inline bool CpWatch([[maybe_unused]] uint64_t address, [[maybe_unused]] uint64_t size) {
++#if defined(KYTY_CP_DIAGNOSTICS) && !KYTY_CP_DIAGNOSTICS
++	return false;
++#endif
+ 	return Detail::g_cp_watch_end > Detail::g_cp_watch_begin && address < Detail::g_cp_watch_end &&
+ 	       Detail::g_cp_watch_begin < address + size;
+ }
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 4c6cfca9..4c5e46ac 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -240,11 +240,11 @@ int BdaDirtyLogVerifyMode() {
+ // KYTY_UPLOAD_BATCH_SCOPED_FLUSH=0 restores recording every pending barrier at the end of each
+ // outermost UploadBatch scope, even when the scope queued no upload.
+ bool UploadBatchScopedFlushEnabled() {
+-	static const bool enabled = [] {
++	static constinit std::atomic<int64_t> slot {Common::OnceUnset};
++	return Common::Once(slot, [] {
+ 		const auto* value = std::getenv("KYTY_UPLOAD_BATCH_SCOPED_FLUSH");
+ 		return value == nullptr || !(value[0] == '0' && value[1] == '\0');
+-	}();
+-	return enabled;
++	}) != 0;
+ }
+ 
+ // Guest read faults copy GPU-owned bytes on a side command buffer unless this is "0".
+@@ -1032,8 +1032,8 @@ void StreamCopyProbeAdd(uint64_t size, uint64_t cycles, uint64_t vaddr) {
+ }
+ 
+ bool StreamDirectReadEnabled() {
+-	static const bool enabled = ParseEnvU64("KYTY_STREAM_DIRECT_READ", 0) != 0;
+-	return enabled;
++	static constinit std::atomic<int64_t> slot {Common::OnceUnset};
++	return Common::Once(slot, [] { return ParseEnvU64("KYTY_STREAM_DIRECT_READ", 0) != 0; }) != 0;
+ }
+ 
+ int RangeMemoVerifyMode() {
+@@ -1146,14 +1146,14 @@ int BdaEpochVerifyMode() {
+ // the transitions other threads can make in between (a page turning CPU-dirty, a GPU-dirty page
+ // published) may separate them, and only while the range's mutation serials moved.
+ int RelaxedVerifyMode() {
+-	static const int mode = [] {
++	static constinit std::atomic<int64_t> slot {Common::OnceUnset};
++	return static_cast<int>(Common::Once(slot, [] {
+ 		const auto* value = std::getenv("KYTY_TRACKER_RELAXED_VERIFY");
+ 		if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
+-	return mode;
++	}));
+ }
+ 
+ // Readback window of guest write faults on GPU-owned pages, in bytes: a power of two between
+@@ -6498,11 +6498,11 @@ struct StreamCopyStats {
+ };
+ 
+ bool StreamCopyStatsEnabled() {
+-	static const bool enabled = [] {
++	static constinit std::atomic<int64_t> slot {Common::OnceUnset};
++	return Common::Once(slot, [] {
+ 		const auto* value = std::getenv("KYTY_STREAM_COPY_STATS");
+ 		return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+-	}();
+-	return enabled;
++	}) != 0;
+ }
+ 
+ void NoteStreamCopy(uint64_t vaddr, uint64_t size, uint32_t frame) {
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 408cf3e4..5bed014a 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -988,11 +988,16 @@ void TextureCache::RetireIdlePartialImages() {
+ 		if (image == nullptr || !image->registered || image->FullyResident()) {
+ 			continue;
+ 		}
+-		const bool idle =
+-		    frame - std::min(frame, image->frame_accessed_last) > m_resident_idle_frames &&
+-		    tick - std::min(tick, image->tick_accessed_last) > NumFramesBeforeRemoval &&
+-		    !image->binding.is_bound && !image->binding.is_target && !image->IsGpuModified();
+-		if (idle) {
++		const auto idle = [&] {
++			return frame - std::min(frame, image->frame_accessed_last) > m_resident_idle_frames &&
++			       tick - std::min(tick, image->tick_accessed_last) > NumFramesBeforeRemoval &&
++			       !image->binding.is_bound && !image->binding.is_target && !image->IsGpuModified();
++		};
++		// KYTY_IMAGE_SET_REST: a stamp left out makes an image look older than it is, never younger.
++		if (idle() && image->hot.MayLackStamps()) {
++			SettleUses();
++		}
++		if (idle()) {
+ 			Profiler::CountFrameEvent(Profiler::FrameEvent::TextureResidentIdleFrees);
+ 			FreeImage(id, HangTrace::ImageFreeReason::ResidentIdle);
+ 			continue;
+@@ -2766,6 +2771,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
+ 	if (owner == nullptr) {
+ 		return {merged_id};
+ 	}
++	if (owner->hot.MayLackStamps()) {
++		SettleUses();
++	}
+ 	auto&      cached       = *owner;
+ 	const auto current_tick = m_scheduler.CurrentTick();
+ 	const auto current_frame = m_frame.load(std::memory_order_relaxed);
+@@ -5531,8 +5539,19 @@ void TextureCache::InsertDepthMeta(const Image& image, const ImageDesc& desc) {
+ 	}
+ 	// Inserts only when the key is absent, without building and freeing a node (and its
+ 	// 8192-slice clear mask) every draw when it is present.
+-	const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
++	const auto address    = desc.info.metadata.range.address;
++	const auto generation = m_surface_meta_generation.load(std::memory_order_relaxed);
++	auto&      memo       = m_meta_present[MetaHash(address) % m_meta_present.size()];
++	const bool use_memo   = !CommitWorker::Active();
++	if (use_memo && memo.address == address && memo.generation == generation) {
++		return;
++	}
++	const auto [metadata, inserted] = m_surface_metas.try_emplace(address);
++	if (use_memo && !inserted) {
++		memo = {address, generation};
++	}
+ 	if (inserted) {
++		NoteMetaInserted(address);
+ 		metadata->second.type = MetaDataInfo::Type::HTile;
+ 		if (image.info.htile_initial_clear) {
+ 			metadata->second.clear_mask.set();
+@@ -7500,9 +7519,22 @@ void TextureCache::InvalidateCpuAliases(uint64_t address, uint64_t size) {
+ }
+ 
+ bool TextureCache::IsMeta(uint64_t address) {
++	if (!MayBeMeta(address)) {
++		return false;
++	}
++	// The generation before the lookup: a change racing with it leaves the memo stale (looked up again).
++	const auto generation = m_surface_meta_generation.load(std::memory_order_acquire);
++	auto&      memo       = m_meta_present[MetaHash(address) % m_meta_present.size()];
++	const bool use_memo   = !CommitWorker::Active();
++	if (use_memo && memo.address == address && memo.generation == generation) {
++		return true;
++	}
+ 	std::scoped_lock lock {m_lock};
+-	const auto       found = m_surface_metas.find(address);
+-	return found != m_surface_metas.end();
++	const bool       found = m_surface_metas.contains(address);
++	if (use_memo && found) {
++		memo = {address, generation};
++	}
++	return found;
+ }
+ 
+ // Live switch (common/liveSwitch.h). Every change of m_surface_metas bumps m_surface_meta_generation
+@@ -7562,6 +7594,9 @@ bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice) {
+ }
+ 
+ bool TextureCache::ClearMeta(uint64_t address) {
++	if (!MayBeMeta(address)) {
++		return false;
++	}
+ 	CommitWorker::Stop(CommitWorker::Reason::TextureCache);
+ 	std::scoped_lock lock {m_lock};
+ 	const auto       found = m_surface_metas.find(address);
+@@ -7709,6 +7744,7 @@ bool TextureCache::MayBuildAhead(uint64_t address, uint64_t size, uint64_t frame
+ 	if (m_buffer_cache.HasGpuDirtyBytes(address, size)) {
+ 		return false;
+ 	}
++	SettleUses();
+ 	for (const auto id: FindImagesInRegion(address, size, false)) {
+ 		const auto* image = m_slot_images.try_get(id);
+ 		if (image == nullptr) {
+@@ -7748,6 +7784,7 @@ void TextureCache::RetireFreedTextures(uint64_t frame) {
+ 		return;
+ 	}
+ 	for (TextureAhead::Freed freed; m_ahead.TakeFreed(frame - AheadFreedFrames, freed);) {
++		SettleUses();
+ 		for (const auto id: FindImagesInRegion(freed.address, freed.size, false)) {
+ 			// Freeing a depth image frees its stencil associations: look every image up.
+ 			const auto* image = m_slot_images.try_get(id);
+@@ -7834,6 +7871,7 @@ uint64_t TextureCache::RetireUnusedImages(uint64_t frame, uint64_t min_age, size
+ 	if (newer == m_frame_ticks.begin()) {
+ 		return 0;
+ 	}
++	SettleUses();
+ 	const auto           limit_tick = std::prev(newer)->second;
+ 	std::vector<ImageId> candidates;
+ 	size_t               scanned = 0;
+@@ -7879,8 +7917,13 @@ uint64_t TextureCache::RetireUnusedImages(uint64_t frame, uint64_t min_age, size
+ void TextureCache::RunGarbageCollector() {
+ 	std::scoped_lock lock {m_lock};
+ 	RetireIdlePartialImages();
+-	const uint64_t tick = m_gc_tick++;
+ 	const auto frame = m_frame.load(std::memory_order_relaxed);
++	if (frame - m_settle_uses_frame >= 60) {
++		// KYTY_IMAGE_SET_REST: the uses of resting images are never older than this.
++		m_settle_uses_frame = frame;
++		SettleUses();
++	}
++	const uint64_t tick = m_gc_tick++;
+ 	const bool budget_gc = VramBudget::GcEnabled();
+ 	const bool plot_memory = (tick & 63u) == 0 && Profiler::DetailedEnabled() && tracy::ProfilerAvailable();
+ 	// Budget GC can retire only once per presented frame. Subsequent submissions
+@@ -7930,6 +7973,7 @@ void TextureCache::RunGarbageCollector() {
+ 		}
+ 		return;
+ 	}
++	SettleUses();
+ 	const auto collect = [&](bool allow_aggressive) {
+ 		bool           pressured  = m_total_used_memory >= m_pressure_gc_memory;
+ 		bool           aggressive = allow_aggressive && m_total_used_memory >= m_critical_gc_memory;
+@@ -8014,6 +8058,7 @@ void TextureCache::RunPressureGarbageCollector(uint64_t tick) {
+ 		return;
+ 	}
+ 	KYTY_PROFILER_BLOCK("TextureCache::PressureGarbageCollection");
++	SettleUses();
+ 	m_scheduler.GetMasterSemaphore().Refresh();
+ 	const auto completed_tick = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+ 	std::vector<ImageId> candidates;
+@@ -8097,6 +8142,7 @@ void TextureCache::ReportVram() {
+ 	};
+ 
+ 	std::scoped_lock lock {m_lock};
++	SettleUses();
+ 	const auto       frame = m_frame.load(std::memory_order_relaxed);
+ 	std::array<std::array<Bucket, age_names.size()>, KindCount> by_kind_age {};
+ 	std::array<Bucket, KindCount>                               by_kind {};
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index 0e7fe6bb..bb8f7685 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -257,7 +257,17 @@ public:
+ 	// Called once per completed guest flip. Alias lifetimes are measured in presented frames:
+ 	// a frame spans hundreds of scheduler ticks, so tick age alone treats every alias used
+ 	// earlier in the same frame as stale.
+-	void AdvanceFrame() noexcept { m_frame.fetch_add(1, std::memory_order_relaxed); }
++	void AdvanceFrame() noexcept {
++		m_frame.fetch_add(1, std::memory_order_relaxed);
++		g_image_frame.fetch_add(1, std::memory_order_relaxed);
++	}
++	// KYTY_IMAGE_SET_REST: the renderer writes the use of resting images (LRU, frame and tick stamps, the
++	// current draw's binding marks) only when asked to. Every reader of those asks first (command
++	// processor's thread, with or without m_lock).
++	void SetUseSettler(void (*settle)(void*), void* context) noexcept {
++		m_settle_uses         = settle;
++		m_settle_uses_context = context;
++	}
+ 	[[nodiscard]] uint64_t Frame() const noexcept { return m_frame.load(std::memory_order_relaxed); }
+ 	// The image of a slot id, or nullptr when the slot is free (GPU thread).
+ 	[[nodiscard]] Image* TryGetImage(ImageId id) noexcept { return m_slot_images.try_get(id); }
+@@ -688,6 +698,28 @@ private:
+ 	void                  NoteSurfaceMetaChange() noexcept {
+ 		m_surface_meta_generation.fetch_add(1, std::memory_order_release);
+ 	}
++	// IsMeta, ClearMeta and InsertDepthMeta ask for the same few addresses at every depth draw, and for
++	// every buffer of every dispatch, nearly all of which never were metadata: a bit per address hash
++	// ever inserted (never cleared) answers those without the lock and the map; found addresses are
++	// remembered while m_surface_meta_generation holds (command processor only).
++	static constexpr uint32_t                          MetaFilterBits = 4096;
++	std::array<std::atomic<uint64_t>, MetaFilterBits / 64> m_meta_filter {};
++	struct MetaPresent {
++		uint64_t address    = UINT64_MAX;
++		uint64_t generation = UINT64_MAX;
++	};
++	std::array<MetaPresent, 16> m_meta_present {};
++	[[nodiscard]] static uint32_t MetaHash(uint64_t address) noexcept {
++		return static_cast<uint32_t>((address * 0x9e3779b97f4a7c15ull) >> 52u); // 12 bits
++	}
++	[[nodiscard]] bool MayBeMeta(uint64_t address) const noexcept {
++		const auto hash = MetaHash(address);
++		return (m_meta_filter[hash / 64u].load(std::memory_order_acquire) >> (hash % 64u)) & 1u;
++	}
++	void NoteMetaInserted(uint64_t address) noexcept {
++		const auto hash = MetaHash(address);
++		m_meta_filter[hash / 64u].fetch_or(uint64_t {1} << (hash % 64u), std::memory_order_release);
++	}
+ 	struct MetaClearMemo {
+ 		uint64_t address    = 0;
+ 		uint64_t generation = 0;
+@@ -927,6 +959,57 @@ private:
+ 	// registered image's SameBacking fields (address, size, extent, resources, samples, block
+ 	// size, tile mode, format, type) in place must call it too. Caller holds m_lock.
+ 	std::unique_ptr<uint64_t[]> m_page_versions;
++	// KYTY_IMAGE_SET_REST: per page, the frame its version last moved, whether some resting member's
++	// lookup starts on it (then a move also moves g_image_rest_epoch), and how often it was woken (as
++	// ImageHot::wakes). Null until the switch is on.
++	struct PageRest {
++		uint32_t changed_frame = 0;
++		bool     resting       = false;
++		uint8_t  wakes         = 0;
++	};
++	std::unique_ptr<PageRest[]> m_page_rest;
++	// Whether a member whose lookup starts on the page may rest; the page then rests too. Caller holds
++	// m_lock.
++	[[nodiscard]] bool TryRestPage(uint64_t page) {
++		if (!m_page_rest) {
++			m_page_rest = std::make_unique<PageRest[]>(
++			    size_t {1} << (ImagePageTable::kAddressSpaceBits - ImagePageTable::kPageBits));
++		}
++		auto& rest = m_page_rest[page];
++		if (!rest.resting) {
++			if (g_image_frame.load(std::memory_order_relaxed) - rest.changed_frame <
++			    RestAfterFrames(rest.wakes)) {
++				return false;
++			}
++			rest.resting = true;
++		}
++		return true;
++	}
++	// Whether the page's change woke resting members.
++	bool NotePageChange(uint64_t page) noexcept {
++		if (!m_page_rest) {
++			return false;
++		}
++		auto&      rest  = m_page_rest[page];
++		const auto frame = g_image_frame.load(std::memory_order_relaxed);
++		const bool woken = rest.resting;
++		if (woken) {
++			rest.resting = false;
++			rest.wakes   = frame - rest.changed_frame > ImageLongRestFrames ? uint8_t {1}
++			               : rest.wakes != UINT8_MAX ? static_cast<uint8_t>(rest.wakes + 1u)
++			                                         : rest.wakes;
++		}
++		rest.changed_frame = frame;
++		return woken;
++	}
++	void (*m_settle_uses)(void*) = nullptr;
++	void*    m_settle_uses_context = nullptr;
++	uint64_t m_settle_uses_frame   = 0;
++	void     SettleUses() const {
++		if (m_settle_uses != nullptr) {
++			m_settle_uses(m_settle_uses_context);
++		}
++	}
+ 	void NoteStructureChange(const Image& image) {
+ 		ImagePageTable::PageRange pages {};
+ 		if (!ImagePageTable::TryGetPageRange(image.live.address, image.live.size, pages)) {
+@@ -936,8 +1019,13 @@ private:
+ 			m_page_versions = std::make_unique<uint64_t[]>(
+ 			    size_t {1} << (ImagePageTable::kAddressSpaceBits - ImagePageTable::kPageBits));
+ 		}
++		bool rested = false;
+ 		for (auto page = pages.first; page < pages.last_exclusive; ++page) {
+ 			++m_page_versions[page];
++			rested |= NotePageChange(page);
++		}
++		if (rested) {
++			g_image_rest_epoch.fetch_add(1, std::memory_order_seq_cst);
+ 		}
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::TextureCacheStructureChanges);
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h b/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h
+index 8f2f16e9..c74c1d3c 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/commitWorker.h
+@@ -91,25 +91,37 @@ void                                Throw(Reason reason, const std::source_locat
+ void                                NoteWatched(Reason reason, const std::source_location& site);
+ } // namespace Detail
+ 
++// KYTY_CP_DIAGNOSTICS=OFF (CMake): no commit workers in this build. Their checks are constant, so the
++// ~120 of them and the paths behind them fold away. KYTY_COMMIT_WORKERS and KYTY_CP_WATCH_CENSUS are
++// then ignored.
++#if defined(KYTY_CP_DIAGNOSTICS) && !KYTY_CP_DIAGNOSTICS
++inline constexpr bool Built = false;
++#else
++inline constexpr bool Built = true;
++#endif
++
+ [[nodiscard]] inline Mode GetMode() noexcept {
+-	return Detail::g_mode;
++	return Built ? Detail::g_mode : Mode::Off;
+ }
+ [[nodiscard]] inline bool Enabled() noexcept {
+-	return Detail::g_mode != Mode::Off;
++	return GetMode() != Mode::Off;
+ }
+ // This thread commits in worker mode.
+ [[nodiscard]] inline bool Active() noexcept {
+-	return Detail::g_used.load(std::memory_order_relaxed) && Detail::t_mode == Detail::ThreadMode::Worker;
++	return Built && Detail::g_used.load(std::memory_order_relaxed) &&
++	       Detail::t_mode == Detail::ThreadMode::Worker;
+ }
+ // This thread's normal-mode commit is watched (Watch): sites that check a stop's condition only in
+ // worker mode check it here too, so the change is noted.
+ [[nodiscard]] inline bool Watching() noexcept {
+-	return Detail::g_used.load(std::memory_order_relaxed) && Detail::t_mode == Detail::ThreadMode::Watch;
++	return Built && Detail::g_used.load(std::memory_order_relaxed) &&
++	       Detail::t_mode == Detail::ThreadMode::Watch;
+ }
+ // A shared-state change about to happen: in worker mode the commit stops here; in a watched normal
+ // commit the change's kind is noted.
+ inline void Stop(Reason reason, const std::source_location site = std::source_location::current()) {
+-	if (Detail::g_used.load(std::memory_order_relaxed) && Detail::t_mode != Detail::ThreadMode::Normal)
++	if (Built && Detail::g_used.load(std::memory_order_relaxed) &&
++	    Detail::t_mode != Detail::ThreadMode::Normal)
+ 	    [[unlikely]] {
+ 		if (Detail::t_mode == Detail::ThreadMode::Worker) {
+ 			Detail::Throw(reason, site);
+@@ -143,7 +155,7 @@ private:
+ 
+ // The command buffer this thread records into in worker mode (CommandScheduler::Current() returns it).
+ [[nodiscard]] inline CommandBuffer* Buffer() noexcept {
+-	return Detail::g_used.load(std::memory_order_relaxed) ? Detail::t_buffer : nullptr;
++	return Built && Detail::g_used.load(std::memory_order_relaxed) ? Detail::t_buffer : nullptr;
+ }
+ 
+ // Worker mode on this thread while alive, recording into `buffer` (nests: the outer scope restores).
+diff --git a/src/graphics/host_gpu/renderer/image/image.cpp b/src/graphics/host_gpu/renderer/image/image.cpp
+index f031d3f4..4eb2c51a 100644
+--- a/src/graphics/host_gpu/renderer/image/image.cpp
++++ b/src/graphics/host_gpu/renderer/image/image.cpp
+@@ -238,12 +238,33 @@ uint64_t Image::RecordedTransitions() noexcept {
+ 	return g_recorded_transitions.load(std::memory_order_relaxed);
+ }
+ 
++constinit thread_local void (*t_image_woken)() noexcept = nullptr;
++
++void WakeImage(ImageHot& hot) noexcept {
++	hot.woken_settles.store(g_image_settles.load(std::memory_order_relaxed), std::memory_order_relaxed);
++	if (!hot.resting.exchange(false, std::memory_order_seq_cst)) {
++		return;
++	}
++	// Woken after a long rest: as good as never woken before.
++	const auto quiet = g_image_frame.load(std::memory_order_relaxed) -
++	                   hot.changed_frame.load(std::memory_order_relaxed);
++	const auto wakes = quiet > ImageLongRestFrames ? uint8_t {0} : hot.wakes.load(std::memory_order_relaxed);
++	if (wakes != UINT8_MAX) {
++		hot.wakes.store(static_cast<uint8_t>(wakes + 1u), std::memory_order_relaxed);
++	}
++	hot.changed_frame.store(g_image_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
++	g_image_rest_epoch.fetch_add(1, std::memory_order_seq_cst);
++	if (t_image_woken != nullptr) {
++		t_image_woken();
++	}
++}
++
+ void Image::NotePossibleWrite() noexcept {
+ 	m_content_serial = NextContentSerial();
+ 	NoteImageStateChange();
+ 	// Image sets' run marks (ImageSets::Entry::run_marks) hold the content serial: a new one is a
+ 	// state change of the member.
+-	hot.state_serial.fetch_add(1, std::memory_order_acq_rel);
++	NoteHotStateChange(hot);
+ 	// Every native write (copy, clear, draw/dispatch binding, upload) ends the guarantee that
+ 	// clean chunks match guest memory; a guest-sourced upload sets it again afterwards.
+ 	m_partial_valid = false;
+@@ -1050,6 +1071,8 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
+ 	KYTY_PROFILER_FUNCTION();
+ 	// A new occupant of the slot: its per-draw state starts empty, and image sets that recorded the
+ 	// slot's counters for an earlier image see a change.
++	WakeForOtherUse(hot);
++	hot.wakes.store(0, std::memory_order_relaxed);
+ 	hot.binding             = {};
+ 	hot.tick_accessed_last  = 0;
+ 	hot.frame_accessed_last = 0;
+@@ -1057,7 +1080,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
+ 	hot.lru_id              = 0;
+ 	*hot.gpu_modified       = 0;
+ 	hot.struct_serial.fetch_add(1, std::memory_order_acq_rel);
+-	hot.state_serial.fetch_add(1, std::memory_order_acq_rel);
++	NoteHotStateChange(hot);
+ 	ImageOps::Validate(info);
+ 	m_cpu_dirty =
+ 	    !info.data.Empty() && info.metadata.compression == VideoOutCompression::Uncompressed;
+@@ -1166,10 +1189,11 @@ Image::~Image() {
+ 		m_graphics.DeleteImage(backing);
+ 	}
+ 	// The slot's record outlives the image (ImageHot).
++	WakeForOtherUse(hot);
+ 	hot.binding       = {};
+ 	*hot.gpu_modified = 0;
+ 	hot.struct_serial.fetch_add(1, std::memory_order_acq_rel);
+-	hot.state_serial.fetch_add(1, std::memory_order_acq_rel);
++	NoteHotStateChange(hot);
+ 	g_image_struct_changes.fetch_add(1, std::memory_order_acq_rel);
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/image/image.h b/src/graphics/host_gpu/renderer/image/image.h
+index 8b77ab8d..dd7a8a1f 100644
+--- a/src/graphics/host_gpu/renderer/image/image.h
++++ b/src/graphics/host_gpu/renderer/image/image.h
+@@ -75,6 +75,14 @@ inline std::atomic<uint64_t> g_image_registry_epoch {1};
+ // Advanced by every structural change of any image (Image::NoteTextureHeapChange): a stage whose set
+ // was checked before buffer discovery checks its members again only when this moved since.
+ inline std::atomic<uint64_t> g_image_struct_changes {1};
++// KYTY_IMAGE_SET_REST (pipeline/imageSet.h): presented frames (TextureCache::AdvanceFrame), and a count
++// that moves whenever an image that rests changes or gets another use, or a page that a resting image's
++// lookup starts on changes. While it stands still an image set checks only its members that do not rest.
++inline std::atomic<uint32_t> g_image_frame {1};
++inline std::atomic<uint32_t> g_image_rest_epoch {1};
++// Counts the times the left-out last-use stamps of all resting images were written
++// (RenderExecutor::SettleImageUses).
++inline std::atomic<uint32_t> g_image_settles {1};
+ 
+ struct ImageBinding {
+ 	vk::ImageLayout  attachment_layout = vk::ImageLayout::eUndefined;
+@@ -118,6 +126,19 @@ struct ImageHot {
+ 	// dirtiness, under the texture-cache lock) and the command processor.
+ 	std::atomic<uint32_t> struct_serial {0};
+ 	std::atomic<uint32_t> state_serial {0};
++	// KYTY_IMAGE_SET_REST: the frame of the last change of either counter; the image rests (no change
++	// for a while: image sets leave it out of their checks until WakeImage); how often it was woken (an
++	// image woken often waits longer).
++	std::atomic<uint32_t> changed_frame {0};
++	std::atomic<bool>     resting {false};
++	std::atomic<uint8_t>  wakes {0};
++	// g_image_settles when it last woke: uses from before may still lack their stamps while it stands.
++	std::atomic<uint32_t> woken_settles {0};
++	[[nodiscard]] bool    MayLackStamps() const noexcept {
++		return resting.load(std::memory_order_relaxed) ||
++		       woken_settles.load(std::memory_order_relaxed) ==
++		           g_image_settles.load(std::memory_order_relaxed);
++	}
+ 	// Image::binding, tick_accessed_last, frame_accessed_last, lru_id and lru_tick refer here
+ 	// (TextureCache::TouchHot touches an image without visiting it while its LRU item is current).
+ 	ImageBinding          binding;
+@@ -130,6 +151,36 @@ struct ImageHot {
+ 	uint8_t*              gpu_modified        = nullptr;
+ };
+ 
++// Runs on the thread that set it when that thread wakes an image: the binding marks its draw left out
++// for resting images are made up for (RenderExecutor::MarkRestingMembers).
++extern constinit thread_local void (*t_image_woken)() noexcept;
++// The image no longer rests: every image set checks all its members at its next use.
++void WakeImage(ImageHot& hot) noexcept;
++// A change of the image's state counter (and, before it, possibly of its structural one).
++inline void NoteHotStateChange(ImageHot& hot) noexcept {
++	// Sequentially consistent with RebuildRest, which marks the image resting and then reads the counters
++	// again: one of the two sees the other.
++	hot.state_serial.fetch_add(1, std::memory_order_seq_cst);
++	if (hot.resting.load(std::memory_order_seq_cst)) [[unlikely]] {
++		WakeImage(hot);
++		return;
++	}
++	hot.changed_frame.store(g_image_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
++}
++// How many frames without a change an image (or a page) needs before it rests: more after every wake
++// that followed a short rest.
++inline constexpr uint32_t ImageRestFrames     = 30;
++inline constexpr uint32_t ImageLongRestFrames = 1800;
++[[nodiscard]] inline uint32_t RestAfterFrames(uint32_t wakes) noexcept {
++	return ImageRestFrames << std::min(wakes, 6u);
++}
++// The image is about to be a render target or a storage image: never while it rests.
++inline void WakeForOtherUse(ImageHot& hot) noexcept {
++	if (hot.resting.load(std::memory_order_relaxed)) [[unlikely]] {
++		WakeImage(hot);
++	}
++}
++
+ // Stable-address records, one per image slot index (never moved or freed while the cache lives).
+ class ImageHotTable {
+ public:
+@@ -293,7 +344,7 @@ public:
+ 	void AdoptContentSerial(uint64_t serial) noexcept {
+ 		m_content_serial = serial;
+ 		NoteImageStateChange();
+-		hot.state_serial.fetch_add(1, std::memory_order_acq_rel); // image sets' run marks
++		NoteHotStateChange(hot); // image sets' run marks
+ 	}
+ 	// A fresh serial from the same sequence, for ordering other writers against image writes
+ 	// (BufferCache::InvalidateContentRevisions stamps unbounded buffer writers with it).
+@@ -713,7 +764,7 @@ public:
+ 			hot.struct_serial.fetch_add(1, std::memory_order_acq_rel);
+ 			g_image_struct_changes.fetch_add(1, std::memory_order_acq_rel);
+ 		}
+-		hot.state_serial.fetch_add(1, std::memory_order_acq_rel);
++		NoteHotStateChange(hot);
+ 	}
+ 	mutable uint32_t query_epoch    = 0;
+ 	uint64_t         track_addr     = 0;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 8744ac6b..96255355 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -1493,6 +1493,9 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
+ 	if (image.info.data.Empty()) {
+ 		return;
+ 	}
++	if (storage) {
++		WakeForOtherUse(image.hot);
++	}
+ 	MarkImageBound(id, image.binding, storage);
+ }
+ 
+@@ -1510,8 +1513,9 @@ void RenderExecutor::MarkImageBound(ImageId id, ImageBinding& shared, bool stora
+ }
+ 
+ void RenderExecutor::BindRenderTarget(ImageId id) {
+-	auto& image             = m_context.GetTextureCache().GetImage(id);
+-	auto& marks             = Marks(image.binding);
++	auto& image = m_context.GetTextureCache().GetImage(id);
++	WakeForOtherUse(image.hot);
++	auto& marks = Marks(image.binding);
+ 	if (!Common::RendererBatchEnabled() || (!marks.is_bound && !marks.is_target)) {
+ 		m_bound_images.push_back(id);
+ 	}
+@@ -1533,6 +1537,10 @@ void RenderExecutor::ResetBindings() {
+ 		hot[id.index].binding = {};
+ 	}
+ 	m_bound_images.clear();
++	for (auto* stage: m_rest_stages) {
++		stage->image_moving = nullptr;
++	}
++	m_rest_stages.clear();
+ }
+ 
+ // KYTY_GDS_TRACE=1 logs the user SGPRs of the first draws or dispatches of every program that
+@@ -1744,7 +1752,12 @@ bool RenderExecutor::PrepareImageSet(const ShaderRecompiler::IR::CompiledShaderI
+ 		return PrepareImageSetWorker(program, snapshot, prepared);
+ 	}
+ 	if (!m_image_sets) {
+-		m_image_sets = std::make_shared<ImageSets::Table>();
++		m_image_sets                 = std::make_shared<ImageSets::Table>();
++		m_image_sets->settle_context = this;
++		m_image_sets->settle         = [](void* executor, ImageSets::Entry& entry) {
++			static_cast<RenderExecutor*>(executor)->SettleImageSet(entry);
++		};
++		m_context.GetTextureCache().SetUseSettler(&RenderExecutor::SettleImageUses, this);
+ 	}
+ 	ReportImageSets();
+ 	if (program.info.images.empty()) {
+@@ -1807,6 +1820,8 @@ bool RenderExecutor::PrepareImageSet(const ShaderRecompiler::IR::CompiledShaderI
+ 	// a skipped draw never reaches.
+ 	const auto slow = [&](uint64_t& counter) {
+ 		counter++;
++		SettleImageSet(entry);
++		entry.rest_epoch             = 0;
+ 		entry.pending_registry_epoch = registry_epoch;
+ 		entry.resolved               = false;
+ 		entry.proof++; // KYTY_TABLE_IMAGES: the views may change
+@@ -1815,18 +1830,52 @@ bool RenderExecutor::PrepareImageSet(const ShaderRecompiler::IR::CompiledShaderI
+ 	if (!entry.resolved) {
+ 		return slow(inserted ? totals.slow_new : totals.slow_unresolved);
+ 	}
+-	if (entry.registry_epoch != registry_epoch) {
+-		// Images were registered since. Their pages' versions moved with them: a member's lookup can
+-		// answer differently only when its own first page's did, and then it is made again.
+-		if (ImageSets::TestPageBump() && m_image_sets_pages_frame != frame && entry.members.size() >= 8) [[unlikely]] {
+-			m_image_sets_pages_frame = frame;
+-			std::scoped_lock lock {texture_cache.m_lock};
+-			for (const auto& member: entry.members) {
+-				if (!member.null && texture_cache.m_page_versions) {
+-					++texture_cache.m_page_versions[member.page];
++	const auto finish = [&] {
++		if (HangTrace::Enabled()) {
++			for (const auto& word: words) {
++				const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(word);
++				if (!descriptor.IsNull()) {
++					HangTrace::RecordTexture(descriptor.fields);
++				}
++			}
++		}
++		if (!DrawRun::Enabled()) {
++			// Only a draw run compares the words (DrawRunRecall); the set's entry has them too.
++			prepared.texture_program = nullptr;
++		} else if (prepared.texture_program != &program ||
++		           !std::ranges::equal(prepared.texture_words, words)) {
++			prepared.texture_program = &program;
++			prepared.texture_words.assign(words.begin(), words.end());
++		}
++		prepared.image_set_fast = true;
++		totals.fast++;
++		return true;
++	};
++	if (ImageSets::TestPageBump() && entry.registry_epoch != registry_epoch &&
++	    m_image_sets_pages_frame != frame && entry.members.size() >= 8) [[unlikely]] {
++		m_image_sets_pages_frame = frame;
++		std::scoped_lock lock {texture_cache.m_lock};
++		for (const auto& member: entry.members) {
++			if (!member.null && texture_cache.m_page_versions) {
++				++texture_cache.m_page_versions[member.page];
++				if (texture_cache.NotePageChange(member.page)) {
++					g_image_rest_epoch.fetch_add(1, std::memory_order_seq_cst);
+ 				}
+ 			}
+ 		}
++	}
++	const bool rest = ImageSets::GetRestMode() != ImageSets::RestMode::Off && !CommitWorker::Enabled() &&
++	                  ImageSets::GetMode() == ImageSets::Mode::On;
++	if (rest && entry.rest_epoch != 0) {
++		switch (RestImageSet(entry, prepared, registry_epoch)) {
++			case RestUse::Held: return finish();
++			case RestUse::Changed: return slow(totals.slow_changed);
++			case RestUse::Full: break;
++		}
++	}
++	if (entry.registry_epoch != registry_epoch) {
++		// Images were registered since. Their pages' versions moved with them: a member's lookup can
++		// answer differently only when its own first page's did, and then it is made again.
+ 		if (!ImageSets::PageChecks() || !ImageSetPagesHold(entry, prepared.images)) {
+ 			return slow(totals.slow_registry);
+ 		}
+@@ -1861,21 +1910,231 @@ bool RenderExecutor::PrepareImageSet(const ShaderRecompiler::IR::CompiledShaderI
+ 			MarkImageBound(id, hot[id.index].binding, false);
+ 		}
+ 	}
+-	if (HangTrace::Enabled()) {
+-		for (const auto& word: words) {
+-			const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(word);
+-			if (!descriptor.IsNull()) {
+-				HangTrace::RecordTexture(descriptor.fields);
++	if (rest) {
++		ProveRest(entry, static_cast<uint32_t>(index), prepared.images);
++	}
++	return finish();
++}
++
++// KYTY_IMAGE_SET_REST (pipeline/imageSet.h).
++namespace {
++constinit thread_local RenderExecutor* t_rest_executor = nullptr;
++}
++
++RenderExecutor::RestUse RenderExecutor::RestImageSet(ImageSets::Entry& entry, PreparedBindings& prepared,
++                                                     uint64_t registry_epoch) {
++	const auto epoch = g_image_rest_epoch.load(std::memory_order_seq_cst);
++	if (entry.rest_epoch != epoch ||
++	    static_cast<int32_t>(g_image_frame.load(std::memory_order_relaxed) - entry.rest_until) >= 0) {
++		return RestUse::Full;
++	}
++	auto& totals = m_image_sets->GetTotals();
++	if (entry.registry_epoch != registry_epoch) {
++		if (!ImageSets::PageChecks() || !ImageSetPagesHold(entry, prepared.images, &entry.moving)) {
++			return RestUse::Full;
++		}
++		// The page check held the texture-cache lock, so a registration `registry_epoch` counts was
++		// complete: had it been on a resting member's page, the count would have moved.
++		if (g_image_rest_epoch.load(std::memory_order_seq_cst) != epoch) {
++			return RestUse::Full;
++		}
++		entry.registry_epoch = registry_epoch;
++		totals.registry_held++;
++	}
++	prepared.image_set_struct_mark = g_image_struct_changes.load(std::memory_order_acquire);
++	if (!ImageSetMembersHold(entry, true, &entry.moving)) {
++		return RestUse::Changed;
++	}
++	if (ImageSets::GetRestMode() == ImageSets::RestMode::Verify) [[unlikely]] {
++		CheckResting(entry, prepared, "use");
++	}
++	auto& hot = m_context.GetTextureCache().m_image_hot;
++	for (const auto i: entry.moving) {
++		if (!entry.members[i].null) {
++			const auto id = prepared.images[i].image_id;
++			MarkImageBound(id, hot[id.index].binding, false);
++		}
++	}
++	prepared.image_moving = &entry.moving;
++	m_rest_stages.push_back(&prepared);
++	entry.rest_uses++;
++	totals.rest_uses++;
++	totals.rest_moving += entry.moving.size();
++	totals.rest_members += entry.members.size() - entry.moving.size();
++	return RestUse::Held;
++}
++
++void RenderExecutor::ProveRest(ImageSets::Entry& entry, uint32_t index,
++                               std::span<const TextureBinding> bindings) {
++	const auto frame  = g_image_frame.load(std::memory_order_relaxed);
++	auto&      totals = m_image_sets->GetTotals();
++	if (entry.rest_epoch != 0) {
++		// A proof costs about two checks of all members: a set whose proofs end before a third use
++		// waits longer each time.
++		totals.rest_unused += entry.rest_uses == 0 ? 1 : 0;
++		entry.rest_fails = entry.rest_uses < 3 ? static_cast<uint8_t>(std::min(entry.rest_fails + 1, 6))
++		                                       : uint8_t {0};
++		if (entry.rest_fails > 1) {
++			entry.rest_retry = frame + (1u << entry.rest_fails);
++		}
++		entry.rest_epoch = 0;
++	}
++	if (static_cast<int32_t>(frame - entry.rest_retry) < 0) {
++		return;
++	}
++	auto& cache = m_context.GetTextureCache();
++	if (cache.ExactRangeModeOn()) {
++		return; // a diagnostic that wants every use
++	}
++	m_rest_thread   = std::this_thread::get_id();
++	t_rest_executor = this;
++	t_image_woken   = [] () noexcept { t_rest_executor->MarkRestingMembers(); };
++	entry.moving.clear();
++	entry.rest_uses  = 0;
++	const auto epoch = g_image_rest_epoch.load(std::memory_order_seq_cst);
++	{
++		std::scoped_lock lock {cache.m_lock};
++		for (size_t i = 0; i < bindings.size(); i++) {
++			const auto& member = entry.members[i];
++			auto&       hot    = cache.m_image_hot[bindings[i].image_id.index];
++			const auto  same   = [&] {
++                return hot.state_serial.load(std::memory_order_seq_cst) == member.state_serial &&
++                       (member.null ||
++                        hot.struct_serial.load(std::memory_order_seq_cst) == member.struct_serial);
++			};
++			const auto& marks = hot.binding;
++			bool        rests = !member.transit && same() && !marks.is_target && !marks.force_general &&
++			             !marks.shader_write && !marks.needs_rebind &&
++			             (hot.resting.load(std::memory_order_relaxed) ||
++			              frame - hot.changed_frame.load(std::memory_order_relaxed) >=
++			                  RestAfterFrames(hot.wakes.load(std::memory_order_relaxed))) &&
++			             (member.null || (cache.PageVersion(member.page) == member.page_version &&
++			                              cache.TryRestPage(member.page)));
++			if (rests) {
++				// Resting first, then the counters again: a change on another thread moves its counter
++				// first and then looks whether the image rests (NoteHotStateChange).
++				hot.resting.store(true, std::memory_order_seq_cst);
++				rests = same();
++			}
++			if (!rests) {
++				entry.moving.push_back(static_cast<uint16_t>(i));
+ 			}
+ 		}
+ 	}
+-	if (prepared.texture_program != &program || !std::ranges::equal(prepared.texture_words, words)) {
+-		prepared.texture_program = &program;
+-		prepared.texture_words.assign(words.begin(), words.end());
++	if (entry.moving.size() * 2 > bindings.size()) {
++		entry.rest_retry = frame + 32; // not worth it now
++		return;
++	}
++	entry.rest_epoch = epoch;
++	entry.rest_until = frame + 32 + (index & 31u);
++	totals.rest_builds++;
++}
++
++void RenderExecutor::MarkRestingMembers() {
++	if (m_rest_stages.empty()) {
++		return;
++	}
++	auto& hot = m_context.GetTextureCache().m_image_hot;
++	for (auto* stage: m_rest_stages) {
++		if (std::exchange(stage->image_moving, nullptr) == nullptr || stage->image_set < 0) {
++			continue;
++		}
++		const auto& members = m_image_sets->At(static_cast<uint32_t>(stage->image_set)).members;
++		for (size_t i = 0; i < std::min(members.size(), stage->images.size()); i++) {
++			if (!members[i].null) {
++				// (Nothing changes for the moving ones, marked already.)
++				const auto id = stage->images[i].image_id;
++				MarkImageBound(id, hot[id.index].binding, false);
++			}
++		}
++	}
++	m_rest_stages.clear();
++	m_image_sets->GetTotals().rest_marks++;
++}
++
++void RenderExecutor::SettleImageSet(ImageSets::Entry& entry) {
++	if (!entry.use_pending) {
++		return;
++	}
++	entry.use_pending = false;
++	const auto& bindings = entry.holder != nullptr
++	                           ? static_cast<const PreparedBindings*>(entry.holder)->images
++	                           : entry.bindings;
++	if (bindings.size() != entry.members.size()) {
++		return;
++	}
++	auto& cache = m_context.GetTextureCache();
++	for (size_t i = 0; i < bindings.size(); i++) {
++		const auto id = bindings[i].image_id;
++		if (entry.members[i].null || cache.m_slot_images.try_get(id) == nullptr) {
++			continue;
++		}
++		auto&      hot   = cache.m_image_hot[id.index];
++		const auto frame = std::max(hot.frame_accessed_last, entry.ready_frame);
++		hot.tick_accessed_last = std::max(hot.tick_accessed_last, entry.ready_tick);
++		cache.TouchHot(id); // the LRU list; it also stamps the current frame
++		hot.frame_accessed_last = frame;
++	}
++	m_image_sets->GetTotals().rest_settles++;
++}
++
++void RenderExecutor::SettleImageUses(void* executor) {
++	auto& self = *static_cast<RenderExecutor*>(executor);
++	if (!self.m_image_sets || std::this_thread::get_id() != self.m_rest_thread) {
++		return;
++	}
++	self.MarkRestingMembers();
++	auto& pending = self.m_image_sets->pending;
++	for (const auto index: pending) {
++		self.SettleImageSet(self.m_image_sets->At(index));
++	}
++	pending.clear();
++	g_image_settles.fetch_add(1, std::memory_order_relaxed);
++}
++
++void RenderExecutor::CheckResting(const ImageSets::Entry& entry, const PreparedBindings& prepared,
++                                  const char* where) {
++	auto&  cache  = m_context.GetTextureCache();
++	auto&  totals = m_image_sets->GetTotals();
++	size_t next   = 0;
++	for (size_t i = 0; i < entry.members.size(); i++) {
++		if (next < entry.moving.size() && entry.moving[next] == i) {
++			next++;
++			continue;
++		}
++		const auto& member = entry.members[i];
++		const auto& hot    = cache.m_image_hot[prepared.images[i].image_id.index];
++		const char* what   = nullptr;
++		if (member.transit || hot.state_serial.load(std::memory_order_seq_cst) != member.state_serial) {
++			what = "its state";
++		} else if (!member.null &&
++		           hot.struct_serial.load(std::memory_order_seq_cst) != member.struct_serial) {
++			what = "its structure";
++		} else if (!member.null && cache.PageVersion(member.page) != member.page_version) {
++			what = "its page";
++		} else if (!hot.resting.load(std::memory_order_seq_cst)) {
++			what = "it does not rest";
++		} else if (hot.binding.is_target || hot.binding.shader_write || hot.binding.force_general) {
++			what = "a target or storage image";
++		}
++		totals.rest_checks++;
++		if (what == nullptr) {
++			continue;
++		}
++		// Another thread's change in progress: its count follows at once.
++		std::this_thread::sleep_for(std::chrono::microseconds(50));
++		if (g_image_rest_epoch.load(std::memory_order_seq_cst) != entry.rest_epoch) {
++			return;
++		}
++		if (totals.rest_mismatches++ < 16) {
++			std::fprintf(stderr,
++			             "ImageRest verify MISMATCH at the %s: %s (program 0x%016" PRIx64
++			             ", binding %zu of %zu, frame %" PRIu64 ")\n",
++			             where, what, prepared.runtime != nullptr && *prepared.runtime
++			                              ? prepared.runtime->program->shader_hash : uint64_t {0},
++			             i, entry.members.size(), cache.Frame());
++		}
+ 	}
+-	prepared.image_set_fast = true;
+-	totals.fast++;
+-	return true;
+ }
+ 
+ // Commit workers (drawPrep/commitWorker.h): PrepareImageSet without changing the table. A proven set
+@@ -1933,12 +2192,15 @@ bool RenderExecutor::PrepareImageSetWorker(const ShaderRecompiler::IR::CompiledS
+ // Whether every member's first-page lookup still answers as when the set was proven: its page's owner
+ // list did not change (TextureCache::PageVersion, the condition TextureBindingMemo puts on its
+ // entries), or the lookup made again for the new list finds the same image (RevalidateBinding).
+-bool RenderExecutor::ImageSetPagesHold(ImageSets::Entry& entry, std::span<const TextureBinding> bindings) {
++bool RenderExecutor::ImageSetPagesHold(ImageSets::Entry& entry, std::span<const TextureBinding> bindings,
++                                       const std::vector<uint16_t>* only) {
+ 	auto&            texture_cache = m_context.GetTextureCache();
+ 	auto&            totals        = m_image_sets->GetTotals();
+ 	std::scoped_lock lock {texture_cache.m_lock};
+-	for (size_t i = 0; i < entry.members.size(); i++) {
+-		auto& member = entry.members[i];
++	const auto       count = only != nullptr ? only->size() : entry.members.size();
++	for (size_t at = 0; at < count; at++) {
++		const auto i      = only != nullptr ? size_t {(*only)[at]} : at;
++		auto&      member = entry.members[i];
+ 		if (member.null) {
+ 			continue;
+ 		}
+@@ -1955,7 +2217,8 @@ bool RenderExecutor::ImageSetPagesHold(ImageSets::Entry& entry, std::span<const
+ 	return true;
+ }
+ 
+-bool RenderExecutor::ImageSetMembersHold(ImageSets::Entry& entry, bool touch) {
++bool RenderExecutor::ImageSetMembersHold(ImageSets::Entry& entry, bool touch,
++                                         const std::vector<uint16_t>* only) {
+ 	auto&      texture_cache = m_context.GetTextureCache();
+ 	auto&      hot_table     = texture_cache.m_image_hot;
+ 	const auto frame         = texture_cache.Frame();
+@@ -1969,7 +2232,9 @@ bool RenderExecutor::ImageSetMembersHold(ImageSets::Entry& entry, bool touch) {
+ 	const auto& bindings   = entry.holder != nullptr
+ 	                             ? static_cast<const PreparedBindings*>(entry.holder)->images
+ 	                             : entry.bindings;
+-	for (size_t i = 0; i < bindings.size(); i++) {
++	const auto  count      = only != nullptr ? only->size() : bindings.size();
++	for (size_t at = 0; at < count; at++) {
++		const auto  i      = only != nullptr ? size_t {(*only)[at]} : at;
+ 		const auto& member = entry.members[i];
+ 		if (member.null) {
+ 			continue;
+@@ -1997,6 +2262,12 @@ bool RenderExecutor::ImageSetMembersHold(ImageSets::Entry& entry, bool touch) {
+ 		entry.ready_frame   = frame;
+ 		entry.ready_gc_tick = gc_tick;
+ 		entry.ready_tick    = tick;
++		if (only == nullptr) {
++			entry.use_pending = false; // written for all members just now
++		} else if (!entry.use_pending) {
++			entry.use_pending = true;
++			m_image_sets->pending.push_back(static_cast<uint32_t>(&entry - &m_image_sets->At(0)));
++		}
+ 	}
+ 	return true;
+ }
+@@ -2036,9 +2307,13 @@ void RenderExecutor::FinishImageSet(PreparedBindings& prepared, uint32_t skipped
+ 	// they are now, and whether a member is one of the draw's targets or storage images (its layout
+ 	// and access are per draw: its transition runs at the next use too). structure: also whether the
+ 	// member is a null image and its structural counter (a proof).
++	// (KYTY_IMAGE_SET_REST: of the moving members only; the others' counters stand.)
+ 	const auto record = [&](bool structure) {
+ 		entry.members.resize(bindings.size());
+-		for (size_t i = 0; i < bindings.size(); i++) {
++		const auto* only  = structure ? nullptr : prepared.image_moving;
++		const auto  count = only != nullptr ? only->size() : bindings.size();
++		for (size_t at = 0; at < count; at++) {
++			const auto i      = only != nullptr ? size_t {(*only)[at]} : at;
+ 			auto&      member = entry.members[i];
+ 			const auto id     = bindings[i].image_id;
+ 			if (structure) {
+@@ -2203,12 +2478,24 @@ void RenderExecutor::ReportImageSets() {
+ 	            t.refused[3], t.refused[4], t.refused[5], m_image_sets->Used(), t.evictions,
+ 	            t.verify_checks, t.verify_mismatches, t.run_copies, t.run_takes, t.run_checks,
+ 	            t.run_mismatches);
++	// KYTY_IMAGE_SET_REST. "changes": how often g_image_rest_epoch moved.
++	const auto rest_epoch = g_image_rest_epoch.load(std::memory_order_relaxed);
++	std::printf("ImageRest 10s: %" PRIu64 " of %" PRIu64 " current uses left out %" PRIu64
++	            " resting textures and checked %" PRIu64 "; changes %u, proofs %" PRIu64 " (%" PRIu64
++	            " unused), marks made late %" PRIu64 ", stamps written late %" PRIu64
++	            "; verify %" PRIu64 " checks, %" PRIu64 " MISMATCH\n",
++	            t.rest_uses, t.fast, t.rest_members, t.rest_moving, rest_epoch - m_rest_epoch_reported,
++	            t.rest_builds, t.rest_unused, t.rest_marks, t.rest_settles, t.rest_checks,
++	            t.rest_mismatches);
++	m_rest_epoch_reported = rest_epoch;
+ 	std::fflush(stdout);
+-	const auto mismatches     = t.verify_mismatches;
+-	const auto run_mismatches = t.run_mismatches;
+-	t                         = {};
+-	t.verify_mismatches       = mismatches; // cumulative
+-	t.run_mismatches          = run_mismatches;
++	const auto mismatches      = t.verify_mismatches;
++	const auto run_mismatches  = t.run_mismatches;
++	const auto rest_mismatches = t.rest_mismatches;
++	t                          = {};
++	t.verify_mismatches        = mismatches; // cumulative
++	t.run_mismatches           = run_mismatches;
++	t.rest_mismatches          = rest_mismatches;
+ }
+ 
+ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
+@@ -2404,11 +2691,11 @@ uint32_t BufferOutOfBoundsCombination(const ShaderBufferResource& descriptor) {
+ //    cut at the first unmapped page.
+ // The draw-prep binding plan abstains from such bindings, so the serial path decides them.
+ bool BufferRangeFixesEnabled() {
+-	static const bool enabled = [] {
++	static constinit std::atomic<int64_t> slot {Common::OnceUnset};
++	return Common::Once(slot, [] {
+ 		const char* value = std::getenv("KYTY_BUFFER_RANGE_FIXES");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
+-	return enabled;
++	}) != 0;
+ }
+ 
+ static void NoteBufferRangeFix(const char* what, uint64_t address, uint64_t before, uint64_t after) {
+@@ -3262,6 +3549,25 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	                                  ? nullptr
+ 	                                  : ShaderRecompiler::IR::FindBinding(
+ 	                                        program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::Buffers);
++	// Both lists ascend and so does the loop below: a cursor per list instead of a search per buffer.
++	struct Cursor {
++		const uint32_t* at  = nullptr;
++		const uint32_t* end = nullptr;
++		explicit Cursor(const ShaderRecompiler::IR::DescriptorBinding* binding) {
++			if (binding != nullptr) {
++				at  = binding->resources.data();
++				end = at + binding->resources.size();
++			}
++		}
++		[[nodiscard]] bool Has(uint32_t resource) {
++			while (at != end && *at < resource) {
++				++at;
++			}
++			return at != end && *at == resource;
++		}
++	};
++	Cursor uniform_resources(uniform_binding);
++	Cursor storage_resources(storage_binding);
+ 	// KYTY_DISPATCH_RUN (renderCompute.cpp): the previous dispatch's descriptor and offset.
+ 	const auto* reuse = m_dispatch_reuse;
+ 	EXIT_IF(reuse != nullptr && reuse->size() != program.info.buffers.size());
+@@ -3360,8 +3666,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 			if (buffer != nullptr) {
+ 				const auto& graphics = m_context.GetGraphics();
+ 				const auto& limits   = graphics.GetPhysicalDeviceProperties().limits;
+-				const bool  uniform  = uniform_binding != nullptr &&
+-				                     std::ranges::binary_search(uniform_binding->resources, i);
++				const bool  uniform  = uniform_resources.Has(i);
+ 				uint32_t          adjustment = 0;
+ 				vk::DeviceAddress address    = 0;
+ 				prepared.buffers.push_back(StorageView(
+@@ -3371,8 +3676,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 				            : graphics.StorageMinAlignment(),
+ 				    limits.maxStorageBufferRange, StorageRangeCap(graphics), adjustment,
+ 				    buffer_table ? &address : nullptr));
+-				if (uniform && storage_binding != nullptr &&
+-				    std::ranges::binary_search(storage_binding->resources, i)) {
++				if (uniform && storage_resources.Has(i)) {
+ 					vk::DescriptorBufferInfo constant_view {};
+ 					auto                     rest = adjustment;
+ 					AlignConstantView(m_context, source, *buffer, offset, true, constant_view, rest);
+@@ -3414,15 +3718,13 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 				                           BufferLookupStats::Now() - ranges_start);
+ 			}
+ 		}
+-		const bool uniform_view = uniform_binding != nullptr &&
+-		                          std::ranges::binary_search(uniform_binding->resources, i);
++		const bool uniform_view = uniform_resources.Has(i);
+ 		if (rebind_side != nullptr) [[unlikely]] {
+ 			cache.ResetLastLookupHit(); // WorkerMiss: did the CP's own lookup hit
+ 		}
+ 		vk::DeviceAddress device_address = 0;
+ 		vk::DescriptorBufferInfo constant_view {};
+-		const bool               both_views = uniform_view && storage_binding != nullptr &&
+-		                        std::ranges::binary_search(storage_binding->resources, i);
++		const bool               both_views = uniform_view && storage_resources.Has(i);
+ 		prepared.buffers.push_back(NativeStorageBuffer(m_context, prepared.buffer_sources[i],
+ 		                                               program.info.buffers[i], program.stage, i,
+ 		                                               buffer_offset, written, uniform_view,
+@@ -3551,9 +3853,16 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 			return;
+ 		}
+ 		totals.rechecks++;
+-		if (ImageSetMembersHold(entry, false)) {
++		if (prepared.image_moving != nullptr &&
++		    g_image_rest_epoch.load(std::memory_order_seq_cst) != entry.rest_epoch) {
++			MarkRestingMembers(); // another thread woke an image
++		}
++		if (ImageSetMembersHold(entry, false, prepared.image_moving)) {
+ 			return;
+ 		}
++		MarkRestingMembers();
++		SettleImageSet(entry);
++		entry.rest_epoch        = 0;
+ 		prepared.image_set_fast = false;
+ 		totals.late_changed++;
+ 		// The bindings were resolved under the epoch PrepareImageSet checked.
+@@ -4325,7 +4634,24 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		const bool set_verify = image_set && prepared->image_set_verify;
+ 		uint32_t   set_skipped = 0;
+ 		uint32_t   set_ran     = 0;
+-		for (uint32_t i = 0; !keep_images && i < program.info.images.size(); i++) {
++		if (set_fast && prepared->image_moving != nullptr) {
++			// KYTY_IMAGE_SET_REST: the resting members need no transition (while none woke).
++			const auto& entry = m_image_sets->At(static_cast<uint32_t>(prepared->image_set));
++			if (g_image_rest_epoch.load(std::memory_order_seq_cst) != entry.rest_epoch) {
++				MarkRestingMembers();
++			} else {
++				if (ImageSets::GetRestMode() == ImageSets::RestMode::Verify) [[unlikely]] {
++					CheckResting(entry, *prepared, "commit");
++				}
++				set_skipped = static_cast<uint32_t>(entry.members.size() - entry.moving.size());
++			}
++		}
++		const auto* moving = set_fast ? prepared->image_moving : nullptr;
++		const auto  visits = keep_images         ? size_t {0}
++		                     : moving != nullptr ? moving->size()
++		                                         : program.info.images.size();
++		for (size_t visit = 0; visit < visits; visit++) {
++			const auto i       = static_cast<uint32_t>(moving != nullptr ? (*moving)[visit] : visit);
+ 			const bool settled = (set_fast || set_verify) && ImageSetMemberSettled(*prepared, i);
+ 			if (settled && set_fast) {
+ 				set_skipped++;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+index eda2a593..a2dcd8bf 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -121,6 +121,9 @@ struct PreparedBindings {
+ 	int32_t                               image_set        = -1;
+ 	bool                                  image_set_fast   = false;
+ 	bool                                  image_set_verify = false;
++	// KYTY_IMAGE_SET_REST: the only bindings whose images may have changed, are marked bound, and can be
++	// a target of the draw (null: all of them). Null again after ResetBindings.
++	const std::vector<uint16_t>*          image_moving     = nullptr;
+ 	// g_image_struct_changes when the members were checked (RebindImages checks again if it moved).
+ 	uint64_t                              image_set_struct_mark = 0;
+ 	struct ImageSetClaim {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp b/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp
+index e79637c5..9c033b6e 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/imageSet.cpp
+@@ -1,5 +1,7 @@
+ #include "graphics/host_gpu/renderer/pipeline/imageSet.h"
+ 
++#include "common/liveSwitch.h"
++
+ #include <algorithm>
+ #include <cstdlib>
+ #include <cstring>
+@@ -26,6 +28,19 @@ bool MarksVerify() {
+ 	return enabled;
+ }
+ 
++static Live::Switch g_image_set_rest("KYTY_IMAGE_SET_REST", [](const char* value) -> int64_t {
++	if (value == nullptr) {
++		return static_cast<int64_t>(RestMode::On);
++	}
++	return std::strcmp(value, "0") == 0        ? static_cast<int64_t>(RestMode::Off)
++	       : std::strcmp(value, "verify") == 0 ? static_cast<int64_t>(RestMode::Verify)
++	                                           : static_cast<int64_t>(RestMode::On);
++});
++
++RestMode GetRestMode() {
++	return static_cast<RestMode>(g_image_set_rest.Get());
++}
++
+ bool PageChecks() {
+ 	static const bool enabled = [] {
+ 		const auto* value = std::getenv("KYTY_IMAGE_SET_PAGES");
+@@ -105,6 +120,9 @@ int32_t Table::Insert(const ShaderRecompiler::IR::CompiledShaderInfo*      progr
+ 	auto& entry = m_entries[victim];
+ 	if (entry.used) {
+ 		m_totals.evictions++;
++		if (entry.use_pending && settle != nullptr) {
++			settle(settle_context, entry); // (its index stays in `pending`, skipped or used again there)
++		}
+ 	} else {
+ 		m_used++;
+ 	}
+@@ -123,6 +141,11 @@ int32_t Table::Insert(const ShaderRecompiler::IR::CompiledShaderInfo*      progr
+ 	entry.ready_gc_tick          = 0;
+ 	entry.ready_tick             = 0;
+ 	entry.last_use               = now;
++	entry.rest_epoch             = 0;
++	entry.rest_retry             = 0;
++	entry.rest_uses              = 0;
++	entry.rest_fails             = 0;
++	entry.moving.clear();
+ 	// KYTY_TABLE_IMAGES: an old image table no longer describes the entry; the caller retires it.
+ 	entry.proof++;
+ 	return victim;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/imageSet.h b/src/graphics/host_gpu/renderer/pipeline/imageSet.h
+index de8c79bb..f9d2f9a8 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/imageSet.h
++++ b/src/graphics/host_gpu/renderer/pipeline/imageSet.h
+@@ -145,6 +145,18 @@ struct Entry {
+ 	uint64_t                                             ready_gc_tick = 0;
+ 	uint64_t                                             ready_tick    = 0;
+ 	uint64_t                                             last_use      = 0;
++	// KYTY_IMAGE_SET_REST: while g_image_rest_epoch is rest_epoch (0: no such proof) and the frame
++	// (g_image_frame) is before rest_until, every member not in `moving` holds, needs no transition and
++	// is no target or storage image. use_pending: a use at ready_frame/ready_tick was not written to the
++	// members' access stamps yet (Table::pending). rest_retry: no new proof before that frame, after
++	// rest_fails proofs in a row that no use profited from; rest_uses: uses of the current proof.
++	uint32_t                                             rest_epoch    = 0;
++	uint32_t                                             rest_until    = 0;
++	uint32_t                                             rest_retry    = 0;
++	uint32_t                                             rest_uses     = 0;
++	uint8_t                                              rest_fails    = 0;
++	bool                                                 use_pending   = false;
++	std::vector<uint16_t>                                moving;
+ 	// KYTY_TABLE_IMAGES (docs/table-mode.md, stage 3): the entry's image table, a descriptor set that
+ 	// outlives command buffers (DescriptorHeap::AllocatePersistent), written for set layout
+ 	// table_layout from the bindings of resolution `table_proof`, with these image layouts (one per
+@@ -187,8 +199,34 @@ struct Totals {
+ 	uint64_t run_takes = 0;     // ... that took them from the images and kept them
+ 	uint64_t run_checks = 0;    // KYTY_IMAGE_SET_MARKS_VERIFY: copies compared with fresh marks
+ 	uint64_t run_mismatches = 0; // ... that differed (must stay 0)
++	// KYTY_IMAGE_SET_REST.
++	uint64_t rest_uses = 0;        // uses that checked only the moving members
++	uint64_t rest_members = 0;     // ... members left out
++	uint64_t rest_moving = 0;      // ... members checked
++	uint64_t rest_builds = 0;      // proofs of the resting members
++	uint64_t rest_unused = 0;      // ... replaced before a use
++	uint64_t rest_marks = 0;       // draws whose left-out binding marks had to be made
++	uint64_t rest_settles = 0;     // sets whose access stamps were written late
++	uint64_t rest_checks = 0;      // verify: resting members checked
++	uint64_t rest_mismatches = 0;  // ... that had changed (must stay 0)
+ };
+ 
++// KYTY_IMAGE_SET_REST (live; default on; 0 off, verify): most textures of a scene never change, yet
++// every draw compared their counters, marked them bound, unmarked them and wrote their access stamps:
++// about 20 small records per draw. An image without a change for RestAfterFrames frames rests
++// (ImageHot::resting, set here), as does the page its lookup starts on (TextureCache::TryRestPage). Any
++// later change of either, or its use as a target or storage image, wakes it and moves the one counter
++// g_image_rest_epoch. A set keeps the list of its members that do not rest; while the counter stands
++// still a use visits only those. What the visit did for the others is made up for when someone reads it:
++//  - the access stamps and LRU touches: Entry::use_pending, written before the texture cache reads any
++//    (TextureCache::SettleUses), at the latest every 60 frames;
++//  - the binding marks of the current draw: RenderExecutor::MarkRestingMembers, when an image wakes or
++//    the texture cache asks.
++// The proof is made again every 32-63 frames (members may have come to rest) and after the counter
++// moved. verify: every resting member is checked at the use and again at the commit.
++enum class RestMode : uint8_t { Off, On, Verify };
++[[nodiscard]] RestMode GetRestMode();
++
+ // KYTY_IMAGE_SET_MARKS_VERIFY=1 (startup; diagnostic): a run record that copies a set's marks also
+ // takes them from the images and compares (counted in the "ImageSets" line).
+ [[nodiscard]] bool MarksVerify();
+@@ -211,6 +249,11 @@ public:
+ 	[[nodiscard]] int32_t Insert(const ShaderRecompiler::IR::CompiledShaderInfo*      program,
+ 	                             std::span<const ShaderRecompiler::IR::DescriptorValue> words,
+ 	                             uint64_t hash, uint64_t now);
++	// KYTY_IMAGE_SET_REST: the entries with use_pending, and what writes one's access stamps (called for
++	// an entry Insert replaces).
++	std::vector<uint32_t> pending;
++	void (*settle)(void* context, Entry& entry) = nullptr;
++	void* settle_context                        = nullptr;
+ 	[[nodiscard]] Entry& At(uint32_t index) { return m_entries[index]; }
+ 	[[nodiscard]] Totals& GetTotals() { return m_totals; }
+ 	[[nodiscard]] uint32_t Used() const { return m_used; }
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index b8115227..4263d7be 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -22,6 +22,7 @@
+ #include <memory>
+ #include <optional>
+ #include <span>
++#include <thread>
+ #include <vector>
+ 
+ namespace Libs::Graphics {
+@@ -1531,10 +1532,31 @@ private:
+ 	std::vector<vk::DescriptorImageInfo>     m_table_images;
+ 	// Checks the set's member serials on the dense records (touches the members on a new frame or
+ 	// tick when `touch`). Returns false when a member changed structurally.
+-	[[nodiscard]] bool ImageSetMembersHold(ImageSets::Entry& entry, bool touch);
++	// only (KYTY_IMAGE_SET_REST): the members to check (null: all).
++	[[nodiscard]] bool ImageSetMembersHold(ImageSets::Entry& entry, bool touch,
++	                                       const std::vector<uint16_t>* only = nullptr);
+ 	// After image registrations: whether every member's lookup would answer as at the set's proof
+ 	// (`bindings`: the set's).
+-	[[nodiscard]] bool ImageSetPagesHold(ImageSets::Entry& entry, std::span<const TextureBinding> bindings);
++	[[nodiscard]] bool ImageSetPagesHold(ImageSets::Entry& entry, std::span<const TextureBinding> bindings,
++	                                     const std::vector<uint16_t>* only = nullptr);
++	// KYTY_IMAGE_SET_REST (pipeline/imageSet.h). RestImageSet: a proven set's use that visits only its
++	// moving members; false: the caller checks them all. ProveRest: after such a check, which members
++	// rest. MarkRestingMembers: the binding marks this draw's uses left out, and every later step visits
++	// all members. SettleImageSet: the access stamps a set's uses left out (SettleImageUses: of all sets,
++	// TextureCache::SetUseSettler). CheckResting: verify mode.
++	enum class RestUse : uint8_t { Full, Held, Changed };
++	[[nodiscard]] RestUse RestImageSet(ImageSets::Entry& entry, PreparedBindings& prepared,
++	                                   uint64_t registry_epoch);
++	void                  ProveRest(ImageSets::Entry& entry, uint32_t index,
++	                                std::span<const TextureBinding> bindings);
++	void                  MarkRestingMembers();
++	void                  SettleImageSet(ImageSets::Entry& entry);
++	static void           SettleImageUses(void* executor);
++	void                  CheckResting(const ImageSets::Entry& entry, const PreparedBindings& prepared,
++	                                   const char* where);
++	std::vector<PreparedBindings*> m_rest_stages; // this draw's stages with image_moving
++	std::thread::id                m_rest_thread; // the command processor's
++	uint32_t                       m_rest_epoch_reported = 0;
+ 	// Records the metadata clears a dispatch's buffer writes establish; whether it recorded one
+ 	// (renderCompute.cpp, KYTY_COMPUTE_META_CLEAR_DISPATCH).
+ 	bool                      UpdateComputeMetaClears(const ShaderComputeInputInfo& input,
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index a9ad2d28..68defe86 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -1051,7 +1051,11 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
+ 		}
+ 		vk::ImageAspectFlags sampled_aspects;
+ 		for (const auto* stage: stages) {
+-			for (const auto& binding: stage->images) {
++			// KYTY_IMAGE_SET_REST: a target never rests (BindRenderTarget wakes it).
++			const auto* moving = stage->image_moving;
++			const auto  count  = moving != nullptr ? moving->size() : stage->images.size();
++			for (size_t at = 0; at < count; at++) {
++				const auto& binding = stage->images[moving != nullptr ? size_t {(*moving)[at]} : at];
+ 				if (binding.image_id != depth.image_id ||
+ 				    binding.desc.type != TextureCache::BindingType::Texture) continue;
+ 				const auto native =
+@@ -1522,10 +1526,13 @@ static uint64_t VertexBufferDescriptorSize(const ShaderVertexInputBuffer& buffer
+ struct PreparedVertexBuffers {
+ 	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
+ 
+-	std::array<vk::Buffer, MaxBuffers>     buffers {};
+-	std::array<vk::DeviceSize, MaxBuffers> offsets {};
+-	std::array<vk::DeviceSize, MaxBuffers> sizes {};
++	// [0, count) written; the rest stays uninitialised (three quarters of a KiB per draw).
++	std::array<VkBuffer, MaxBuffers>       buffers;
++	std::array<vk::DeviceSize, MaxBuffers> offsets;
++	std::array<vk::DeviceSize, MaxBuffers> sizes;
+ 	uint32_t                               count = 0;
++
++	PreparedVertexBuffers() {}
+ };
+ 
+ bool DrawPrep::CollectVertexRanges(const ShaderVertexInputInfo& vs_input_info,
+@@ -1674,6 +1681,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(RenderExecutor&
+ 			}
+ 			prepared.buffers[i] = null_buffer;
+ 			prepared.offsets[i] = 0;
++			prepared.sizes[i]   = 0;
+ 			continue;
+ 		}
+ 
+@@ -1683,7 +1691,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(RenderExecutor&
+ 		prepared.offsets[i] = acquired[index].second + vertex.addr - range.base_address;
+ 		prepared.sizes[i]   = std::min(size, range.acquired_end - vertex.addr);
+ 		SetVulkanObjectNameF(
+-		    buffer.GetContext().GetGraphics().device, prepared.buffers[i],
++		    buffer.GetContext().GetGraphics().device, vk::Buffer(prepared.buffers[i]),
+ 		    "Kyty.VertexBuffer[slot={} guest=0x{:016x} size=0x{:x} stride={} records={}]", i,
+ 		    vertex.addr, size, vertex.stride, vertex.num_records);
+ 	}
+@@ -1765,6 +1773,7 @@ static void AcquireVertexBuffersInto(RenderExecutor&                  executor,
+ 			}
+ 			prepared.buffers[i] = null_buffer;
+ 			prepared.offsets[i] = 0;
++			prepared.sizes[i]   = 0;
+ 			continue;
+ 		}
+ 
+@@ -1774,7 +1783,7 @@ static void AcquireVertexBuffersInto(RenderExecutor&                  executor,
+ 		prepared.offsets[i] = acquired[index].offset + vertex.addr - range.base_address;
+ 		prepared.sizes[i]   = std::min(size, range.acquired_end - vertex.addr);
+ 		SetVulkanObjectNameF(
+-		    buffer.GetContext().GetGraphics().device, prepared.buffers[i],
++		    buffer.GetContext().GetGraphics().device, vk::Buffer(prepared.buffers[i]),
+ 		    "Kyty.VertexBuffer[slot={} guest=0x{:016x} size=0x{:x} stride={} records={}]", i,
+ 		    vertex.addr, size, vertex.stride, vertex.num_records);
+ 	}
+@@ -2909,6 +2918,7 @@ void RenderExecutor::DrawRunMarkBindings() {
+ 			MarkImageBound(mark.id, binding, false);
+ 		} else {
+ 			// BindRenderTarget.
++			WakeForOtherUse(hot[mark.id.index]);
+ 			if (!Common::RendererBatchEnabled() || (!binding.is_bound && !binding.is_target)) {
+ 				m_bound_images.push_back(mark.id);
+ 			}
+@@ -3705,7 +3715,8 @@ static void CommitVertexBuffers(const CommandSink&           vk_buffer,
+ 	}
+ 	if (prepared.count != 0) {
+ 		// Guest descriptor bounds must survive allocation merging in the cache.
+-		vk_buffer.bindVertexBuffers2(0, prepared.count, prepared.buffers.data(),
++		vk_buffer.bindVertexBuffers2(0, prepared.count,
++		                             reinterpret_cast<const vk::Buffer*>(prepared.buffers.data()),
+ 		                             prepared.offsets.data(), prepared.sizes.data(), nullptr);
+ 	}
+ }
+@@ -3954,7 +3965,11 @@ static bool DrawIsBarrierSafe(std::span<PreparedBindings* const> stages,
+ 		     !DrawPrep::ProgramBarrierSafe(*stage->runtime->program, plain_pixel))) {
+ 			return false;
+ 		}
+-		for (const auto& image: stage->images) {
++		// KYTY_IMAGE_SET_REST: a target never rests (BindRenderTarget wakes it).
++		const auto* moving = stage->image_moving;
++		const auto  count  = moving != nullptr ? moving->size() : stage->images.size();
++		for (size_t at = 0; at < count; at++) {
++			const auto& image = stage->images[moving != nullptr ? size_t {(*moving)[at]} : at];
+ 			if (depth.image_id && image.image_id == depth.image_id) {
+ 				return false;
+ 			}
+@@ -4177,7 +4192,7 @@ static CommitStats::DrawShape MakeCommitShape(
+ 	words.Add(static_cast<uint64_t>(index.type));
+ 	shape.index = words.Finish();
+ 	for (uint32_t i = 0; i < vertex.count; i++) {
+-		words.AddHandle(vertex.buffers[i]);
++		words.AddHandle(vk::Buffer(vertex.buffers[i]));
+ 		words.Add(vertex.offsets[i]);
+ 		words.Add(vertex.sizes[i]);
+ 	}
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 96faddaa..75794593 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -5,6 +5,7 @@
+ #include "common/hangTrace.h"
+ #include "common/liveSwitch.h"
+ #include "common/logging/log.h"
++#include "common/onceValue.h"
+ #include "common/platform/uffdWriteWatch.h"
+ #include "common/profiler.h"
+ #include "common/skipInvalid.h"
+@@ -280,23 +281,23 @@ static bool g_test_fail_next_range_replace = false;
+ // (VirtualRanges::m_generation). Buffer bindings clamp every V# range (tens of thousands per
+ // frame); the locked lookup was about 1.2 ms per flip on the command processor (U49).
+ static bool ClampRangeMemoEnabled() {
+-	static const bool enabled = [] {
++	static constinit std::atomic<int64_t> slot {Common::OnceUnset};
++	return Common::Once(slot, [] {
+ 		const auto* value = std::getenv("KYTY_CLAMP_RANGE_MEMO");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
+-	return enabled;
++	}) != 0;
+ }
+ 
+ // KYTY_CLAMP_RANGE_MEMO_VERIFY=1|exit: every cached answer is compared with the locked lookup.
+ static int ClampRangeMemoVerifyMode() {
+-	static const int mode = [] {
++	static constinit std::atomic<int64_t> slot {Common::OnceUnset};
++	return static_cast<int>(Common::Once(slot, [] {
+ 		const auto* value = std::getenv("KYTY_CLAMP_RANGE_MEMO_VERIFY");
+ 		if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
+-	return mode;
++	}));
+ }
+ 
+ namespace {
