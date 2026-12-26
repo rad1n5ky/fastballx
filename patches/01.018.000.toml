@@ -992,17 +992,23 @@ description = "hair light: smooth once, at the end"
 # of the lit directions). The hair's is a block of the frame's temporary memory: 0x16de930, called by every call of the bake and
 # by nothing else, takes a new one and clears it. A bake in steps kept only its last frame's directions that way, two or three
 # of 24: hair that gets its light from the others was black (the chin of every beard in the portraits). Now a bake in steps
-# keeps the hair's sums behind the body's, and they are cleared when it begins. Room: 786,432 points (12 MB); the largest of 73
-# looks seen has 455,872. With more the bake runs in one go in the temporary block, as the game does it.
+# keeps the hair's sums behind the body's, and they are cleared when it begins.
 #
-#   0x1e634b6  mov esi, 0xbb800   ->   mov esi, 0xcbb800      (size of object +8)
+# The same function then works out where the hair points are (cs 5e59599a: 16 bytes a point, 24 a strand), 1.3-2.9 ms of GPU,
+# only for the program that adds up the light. The head is in the same rest pose in every call (its 15 matrices are the same
+# bits in all frames of a recorded bake), so these two blocks are kept as well and only a bake's first call fills them.
+#
+# Room for all three: 20 MB, 32 bytes a point and 24 a strand; the largest of 73 looks seen (455,872 points) needs 15.3. With more
+# the bake runs in one go in the temporary blocks, as the game does it.
+#
+#   0x1e634b6  mov esi, 0xbb800   ->   mov esi, 0x14bb800      (size of object +8)
 [[patch]]
 name        = "hair_sums_memory"
 target      = "eboot.elf"
 va          = 0x1e634b6
 expected    = "be00b80b00"
-value       = "be00b8cb00"
-description = "hair light: 12 MB behind the body's sums for the hair's"
+value       = "be00b84b01"
+description = "hair light: 20 MB behind the body's sums for the hair's"
 
 #   0x16dea1e  mov r8, [r12+0x60]   ->   call 0x2430aa0      (address of the hair's sums)
 [[patch]]
@@ -1013,27 +1019,74 @@ expected    = "4d8b442460"
 value       = "e87d20d500"
 description = "hair light: a bake in steps keeps the hair's sums"
 
-#   0x16deaa9  call 0x779b90   ->   call 0x2430aec      (clears them)
+#   0x16deaa9  call 0x779b90   ->   call 0x2430b0c      (clears them)
 [[patch]]
 name        = "hair_sums_clear"
 target      = "eboot.elf"
 va          = 0x16deaa9
 expected    = "e8e2b009ff"
-value       = "e83e20d500"
+value       = "e85e20d500"
 description = "hair light: the hair's sums are cleared when a bake begins"
 
+# The points' address, once to write and once to read; then the strands'.
+#   0x16deb25, 0x16deb77  mov r8, [r12+0x60]   ->   call 0x2430ade
+#   0x16dec07, 0x16dec56  mov r8, [r12+0x60]   ->   call 0x2430ae3
+[[patch]]
+name        = "hair_points_block_1"
+target      = "eboot.elf"
+va          = 0x16deb25
+expected    = "4d8b442460"
+value       = "e8b41fd500"
+description = "hair light: a bake in steps keeps the hair's points"
+
+[[patch]]
+name        = "hair_points_block_2"
+target      = "eboot.elf"
+va          = 0x16deb77
+expected    = "4d8b442460"
+value       = "e8621fd500"
+description = "hair light: a bake in steps keeps the hair's points (to read)"
+
+[[patch]]
+name        = "hair_strands_block_1"
+target      = "eboot.elf"
+va          = 0x16dec07
+expected    = "4d8b442460"
+value       = "e8d71ed500"
+description = "hair light: a bake in steps keeps the hair's strands"
+
+[[patch]]
+name        = "hair_strands_block_2"
+target      = "eboot.elf"
+va          = 0x16dec56
+expected    = "4d8b442460"
+value       = "e8881ed500"
+description = "hair light: a bake in steps keeps the hair's strands (to read)"
+
+# The loop over the hair sets that fills them.
+#   0x16deca0  mov eax, [rbp-0x40] ; mov dword [rbp-0x34], 0   ->   call 0x243169c ; nop      (eax: hair sets; 0: no loop)
+[[patch]]
+name        = "hair_points_once"
+target      = "eboot.elf"
+va          = 0x16deca0
+expected    = "8b45c0c745cc00000000"
+value       = "e8f729d5000f1f440000"
+description = "hair light: the hair's points are worked out when a bake begins"
+
 # The stubs, in two dead library functions (0x2430aa0 and 0x2430ae0, 135 bytes in all; nothing calls or points to them; no
-# instruction may cross from one into the other, the relinker reads them one by one). object: [0x3a384a8]; its +0xd00 is not 0
-# while the bake that runs is one in steps, +0xd08 is -1 in its first call.
-#   0x2430aa0 block: r8 = [r12+0x60] ; object.0xd00 == 0 -> ret ; r13 (points) <= 0xc0000 -> r8 = object.8 + 0xbb800, ret ;
-#     object.0xd00 = 0 ; the bake's last step ([rbp-0x28]: its frame, +0x38) = entry.last = 127 ; ret
-#   0x2430aec clear: object.0xd00 != 0 and object.0xd08 != -1 -> ret ; jmp 0x779b90
+# instruction may cross from one into the other, the relinker reads them one by one) and behind the stubs for the steps below.
+# object: [0x3a384a8]; its +0xd00 is not 0 while the bake that runs is one in steps, +0xd08 is -1 in its first call.
+#   0x2430aa0 sums: ecx = 0 ; r13 (points) * 32 + r15 (strands) * 24 > 20 MB -> object.0xd00 = 0, the bake's last step
+#     ([rbp-0x28]: its frame, +0x38) = entry.last = 127 ; jmp place
+#   0x2430ade points: ecx = 1 ; jmp place      0x2430ae3 strands: ecx = 2
+#   0x2430ae6 place: r8 = [r12+0x60] ; object.0xd00 != 0 -> r8 = object.8 + 0xbb800 + rcx * [rbp-0x60] (points * 16) ; ret
+#   0x2430b0c clear: call begins ; "equal" -> jmp 0x779b90 ; ret
 [[patch]]
 name        = "hair_sums_stubs"
 target      = "eboot.elf"
 va          = 0x2430aa0
 expected    = "4885ff7435554889e541574156535089f34989fee8b7f4ffff4c89f74989c7e8ccf4ffff89c64c89ff89da4883c4085b415e415f5de926192400b816000280c34885ff743c554889e5415741564154534889d34189f64989ffe872f4ffff4c89ff4989c4e887f4ffff89c64c89e74489f24889d95b415c415e415f5de9ef182400b816000280c3"
-value       = "4d8b442460488b0dfc79600183b9000d00000074144981fd00000c00770c4c8b41084981c000b80b00c34883a1000d000000488b55d8c742387f0000000f1f00488b5218c742107f000000c3488b05b579600183b8000d000000740a83b8080d0000ff7401c3e9859034fecccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+value       = "496bd5204b8d0c7f488d14ca31c94881fa00004001762f488b15ea7960014883a2000d000000488b55d8c742387f000000488b5218c742107f000000eb086a0159eb036a02594d8b442460488b15b679600183ba000d0000007410480faf4da048034a084c8d8100b80b00c3e8730b00007401c3e9779034fecccccccccccccccccccccccccccc"
 description = "hair light: the stubs for the sums"
 
 # Steps a frame, in the argument that says "bake one and stop" (any number but 0 does that; 1 now also means all steps).
@@ -1136,12 +1189,14 @@ description = "hair light: the stubs for waiting"
 #   0x243164f smooth: object.0x54 = object.directions (the bake itself raises them from 24 to 51 for some characters) ;
 #     entry.last + 1 < object.directions -> flags "less" ; else cmp dword [0x31e30f0], 0 ; ret
 #   0x243166d budget: ecx = renderer.0xd50 & 1 ? 1 : 3 ; ret      (the player editor's mode does not wait)
+#   0x2431684 begins: "equal" when object.0xd00 == 0 or object.0xd08 == -1 (a bake begins with this call) ; ret
+#   0x243169c points: eax = [rbp-0x40] ; dword [rbp-0x34] = 0 ; not begins -> eax = 0 ; ret
 [[patch]]
 name        = "portrait_hair_stubs"
 target      = "eboot.elf"
 va          = 0x2431530
 expected    = "4885ff745e4883bfb0000000007457b801000000488d0d35767c01488d15a3848600c60527767c01520f1f8000000000488b3410488934084883c0084883f83975ee31c031f6662e0f1f8400000000000fb67c163940887c0e3948ffc683fe0675eec331c0c3554889e54156534989fe8bbfc00100004889f3e8122d020085c00f8488000000418b16b80100000083c21f83e2e08993b4000000418b560483c20f83e2f08993b8000000488d159f899a00488913418b16418b760483c21f83c61fc1ea05c1ee050faff269d68808000069f6280200008993a000000089b3a400000089b3a8000000418b7620c1e60bc1fe1f21d689b3ac000000418b4e20c1e11dc1f91f21d1898bb0000000eb74b801000000488d0d36757c01488d153caa7e00c60528757c01420f1f840000000000c5f8100410c5f81104084883c0104883f83175ec31c0662e0f1f8400000000008b741031897408314883c0044883f80475ee31c031f6662e0f1f8400000000000fb67c163540887c0e3548ffc683fe0375ee5b415e5dc3"
-value       = "4c8b47384f8b04e04983c010837dd801752857c746107f000000834e0cff4883a7000d000000488b07ff1059c34c8d8698000000837dd80375d857c746107f000000f646240475d28b86940000008b8efc0100008b57403987000d000075103997100d00007508398f040d0000743883bf000d0000007416ff870c0d000083bf0c0d00000477075983660c00eb578987000d0000898f040d00008997100d0000838f080d0000ff83a70c0d000000418320008b87080d000089460c0345d88946108b4740894754488b07ff105985c074308b73108d7e013b79547d2589b1080d000089730c4883ec084889df488b731848635320488b03ff50284883c40831c0c3834b0cff4883a1000d000000c3834e0cff4883a7000d000000488b07ff20488b43188b4010ffc0488b0b8b514089515439d07c07833d841adb0000c3488b8d80feffff0fb689500d000083e10101c983f103c3cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+value       = "4c8b47384f8b04e04983c010837dd801752857c746107f000000834e0cff4883a7000d000000488b07ff1059c34c8d8698000000837dd80375d857c746107f000000f646240475d28b86940000008b8efc0100008b57403987000d000075103997100d00007508398f040d0000743883bf000d0000007416ff870c0d000083bf0c0d00000477075983660c00eb578987000d0000898f040d00008997100d0000838f080d0000ff83a70c0d000000418320008b87080d000089460c0345d88946108b4740894754488b07ff105985c074308b73108d7e013b79547d2589b1080d000089730c4883ec084889df488b731848635320488b03ff50284883c40831c0c3834b0cff4883a1000d000000c3834e0cff4883a7000d000000488b07ff20488b43188b4010ffc0488b0b8b514089515439d07c07833d841adb0000c3488b8d80feffff0fb689500d000083e10101c983f103c3488b051d6e600183b8000d000000740783b8080d0000ffc3e8e3ffffff8b45c0c745cc00000000740231c0c3cccccccccccccc"
 description = "hair light: the stubs for the steps"
 
 # ---- Spectators have the detail of a 1080p picture, not of a 4K one ----

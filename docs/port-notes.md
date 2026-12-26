@@ -17,24 +17,28 @@ sums. The body's has memory of its own. The hair's (16 bytes a point) is taken f
 bake in steps kept only the two or three directions of its last frame, and hair that gets its light from the others was black. Wrong guesses
 before that: the number of directions at load, dispatches run ahead of their time. What found it was the program itself: its SPIR-V says what a
 record is, and `KYTY_BUFFER_WATCH=p072ec9f730fb8168` (new, Kyty 0083) on a recording of a half-finished bake says where the records are, which
-is where every character's strands are expanded a moment later. The hair's sums now sit behind the body's (12 MB more), cleared when a bake begins.
-A look that would not fit (none of 73 seen comes near) is baked in one go, as before.
+is where every character's strands are expanded a moment later. The hair's sums now sit behind the body's (20 MB more), cleared when a bake begins.
+A look that would not fit (none of 73 seen does) is baked in one go, as before.
+
+**Hair points once a bake** (`hair_points_*`, `hair_strands_*`). Every call also worked out again where the hair is (`cs:0x5e59599a`), though the
+head is in one rest pose: its 15 matrices are the same bits in all frames of a recorded bake. The points now stay behind the sums, and only the first
+call fills them. GPU time of it in the calls after the first (`cut9` -> `cut10`): 2,700 -> 0, 2,070 -> 0, 1,330 -> 0 us, by look.
 
 **Measured** (unattended matches, from 125 s on, GPU work of nearly every frame):
 
-| | before (`cut1`, `cut2`) | after (`cut9`) |
-|---|---|---|
-| heaviest frame with a bake | 79.5, 75.8 ms GPU | 32.7 ms GPU |
-| frames with over 30 ms of GPU | 12, 12 | 4, one after another at the same cut |
-| frames that took over 33 ms | 13, 12 | 6 |
-| fps, 99th percentile | 59.9, 17.14 ms | 59.8, 18.75 ms |
+| | before (`cut1`, `cut2`) | in steps (`cut9`) | and points once (`cut10`) |
+|---|---|---|---|
+| heaviest frame with a bake | 79.5, 75.8 ms GPU | 32.7 ms GPU | 30.8 ms GPU (first frame of a view, 301 MB of uploads) |
+| frames with over 30 ms of GPU | 12, 12 | 4 | 1 |
+| frames that took over 33 ms | 13, 12 | 6 | 7 |
+| fps, 99th percentile | 59.9, 17.14 ms | 59.8, 18.75 ms | 59.9, 17.15 ms |
 
 The 99th percentile of `cut9` is a 12 s long shot of the whole stadium (Fancam, 58-59 fps, limited by the command thread, the GPU idle half
 of the time) that the other matches did not show. Portraits of the same players look the same before and after.
 
-**Left of a cut.** More frames that are a little late instead of one that is very late: 20-25 ms of GPU for 8 to 13 frames where a bake falls into a
-close-up that is heavy by itself (`cut9`, 200 and 218 s; at 200 s two bakes and a 2048x1024 pass in a row, 30-33 ms). And the first frames of a new
-view: ~200 textures uploaded, the command thread and the GPU both busy.
+**Left of a cut.** More frames that are a little late instead of one that is very late: 20-27 ms of GPU for a few frames where a bake falls into a
+close-up that is heavy by itself (`cut10`, 162 s). And the first frames of a new view: 200-300 MB of textures uploaded, the command thread and the
+GPU both busy. Those are the frames over 33 ms now.
 
 ## 2026-12-26 – Preparing hair strands for a close-up: 2.35 times faster (Kyty 0081)
 
