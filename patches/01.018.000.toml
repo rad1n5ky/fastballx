@@ -687,6 +687,38 @@ expected    = "4885c9740f554889e5e8e219240085c078085dc3b80e000280c3e8e1e823008b0
 value       = "83fe03772156575089f0488b7cc7486a205e6a035ae8f6192400585f5e83fe030f84df7336fee9e27336fecccccc"
 description = "textures: stub, madvise(T#, 32, MADV_WILLNEED), then as before"
 
+# ---- A texture the game locks to write is not announced any more ----
+#
+# The renderer does not write-protect the pages of an announced texture (KYTY_TEXTURE_PROMISE): the announcement says
+# that its texels are complete, and the heap's free says when they end. The game changes some afterwards: 17 of about
+# 15,800 in a match, all while it loads, by the memset at 0x1e95697 (it clears the smallest levels of a few). Every
+# change goes through the texture's lock, 0x1832360(texture, level, flags, ...), 40 callers. So the lock takes the
+# announcement back, with the PS5's own word for "treat it as usual", madvise(T#, 32, 0 = MADV_NORMAL).
+#
+# Site 1, the start of the lock (its first two instructions are done by the stub):
+#   0x1832360  mov eax, edx ; or eax, 8   ->   jmp 0x24366a0
+[[patch]]
+name        = "texture_lock_advise_jump"
+target      = "eboot.elf"
+va          = 0x1832360
+expected    = "89d083c808"
+value       = "e93b43c000"
+description = "textures: the lock goes through the madvise stub"
+
+# Site 2. The stub replaces a function that nothing calls or points to (0x24366a0, 74 bytes). It keeps every argument of
+# the lock (the last one is in xmm0), passes the current level's T# ([texture+0x22e] is its number) to madvise and
+# goes on in the lock. The stack is 16-byte aligned at the call.
+#   push rdi, rsi, rdx, rcx, r8, r9, rax ; vmovss [rsp], xmm0 ; movzx eax, byte [rdi+0x22e] ;
+#   mov rdi, [rdi+rax*8+0x48] ; push 0x20 ; pop rsi ; xor edx, edx ; call 0x2671e80 (import) ; vmovss xmm0, [rsp] ;
+#   pop rax, r9, r8, rcx, rdx, rsi, rdi ; mov eax, edx ; or eax, 8 ; jmp 0x1832365 ; int3 x14 (to the end of the function)
+[[patch]]
+name        = "texture_lock_advise_stub"
+target      = "eboot.elf"
+va          = 0x24366a0
+expected    = "b8ffffffff4885ff743f488b8fe80200004885c97433554889e553504881c7b8020000ffd1833d00287c01007415488d3dfb277c01be0100000089c3e84fe8010089d84883c4085b5dc3"
+value       = "575652514150415150c5fa1104240fb6872e020000488b7cc7486a205e31d2e8bcb72300c5fa1004245841594158595a5e5f89d083c808e989bc3fffcccccccccccccccccccccccccccc"
+description = "textures: stub, madvise(T#, 32, MADV_NORMAL), then the lock as before"
+
 # ---- A body's collision grid is announced as read without waiting ----
 #
 # Clothes and hair collide with a grid of distances around the body (half floats, up to 80x80x64 cells, one grid a

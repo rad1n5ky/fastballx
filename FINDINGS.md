@@ -63,13 +63,12 @@ file; empty it before `EXIT` ends the process.
 Expected gain: a rare long stutter less.
 
 ### ~200 textures loaded and drawn in the same frame, at each pitch
-Status: Open
+Status: Open (the page protection is gone since 2026-12-26, Kyty 0085: 2.5 -> 0.2 ms; the upload is left, 3-8 ms)
 Found: 2026-12-24, 132.0, 154.1, 169.8, 178.5, 191.1 s of `profiles/run-20261224-175156` (`work/scratch/late.py`)
 Issue: at each cut to the pitch the game loads 40-200 textures and draws them at once ("announced too late" in "Kyty textures
 ahead"): 5-6 ms of upload and 2-3 ms of page protection (240 calls) on top of a 22 ms frame, one 32 ms frame.
-Proposed fix: protect the pages of all textures announced together in one call per run of pages; copy their texels into the
-staging buffer on another thread when they are announced.
-Expected gain: 4-6 ms in one frame a pitch.
+Proposed fix: copy their texels into the staging buffer on another thread when they are announced, and make the images there.
+Expected gain: 2-5 ms in one frame a pitch.
 
 ### Texture sets that are never kept: ~140 a frame in the wide shot
 Status: Open

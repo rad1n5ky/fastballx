@@ -1,0 +1,608 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/textureAhead.cpp b/src/graphics/host_gpu/renderer/cache/textureAhead.cpp
+index 007265a6..e69d10e9 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureAhead.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureAhead.cpp
+@@ -1,19 +1,33 @@
+ #include "graphics/host_gpu/renderer/cache/textureAhead.h"
+ 
++#include "common/hangTrace.h"
+ #include "common/liveSwitch.h"
+ #include "common/profiler.h"
++#include "graphics/host_gpu/faultCost.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cinttypes>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <string>
+ 
+ namespace Libs::Graphics {
+ 
+ namespace {
+ 
+ Live::Switch g_texture_ahead("KYTY_TEXTURE_AHEAD", Live::ParseDefaultOn);
++// KYTY_TEXTURE_PROMISE (textureAhead.h): 0 off, 1 on (default), 2 or verify.
++Live::Switch g_texture_promise("KYTY_TEXTURE_PROMISE", [](const char* value) -> int64_t {
++	if (value == nullptr) {
++		return 1;
++	}
++	if (std::strcmp(value, "0") == 0) {
++		return 0;
++	}
++	return std::strcmp(value, "2") == 0 || std::strcmp(value, "verify") == 0 ? 2 : 1;
++});
+ 
+ // KYTY_TEXTURE_AHEAD_LOG=1 (default off): the first 4,000 sampled textures of 64 KiB and more that a draw
+ // had to create without an announcement, one line each on stdout.
+@@ -41,6 +55,106 @@ bool TextureAhead::Enabled() noexcept {
+ 	return g_texture_ahead.On();
+ }
+ 
++int TextureAhead::PromiseMode() noexcept {
++	return g_texture_ahead.On() ? static_cast<int>(g_texture_promise.Get()) : 0;
++}
++
++bool TextureAhead::Promise(uint64_t address, uint64_t size) {
++	if (address == 0 || size == 0) {
++		return false;
++	}
++	// In the ranges first, then the question: a free either is seen here (it clears the fate, then looks at
++	// the ranges) or sees the range.
++	const auto last = (address + size - 1) >> PromiseBlockBits;
++	for (auto block = address >> PromiseBlockBits; block <= last; block++) {
++		m_promised[PromiseSlot(block)].fetch_add(1);
++	}
++	{
++		std::scoped_lock lock(m_mutex);
++		if (const auto& slot = SlotAt(address); slot.address == address && slot.fate == Fate::Announced) {
++			m_totals.promised++;
++			return true;
++		}
++	}
++	for (auto block = address >> PromiseBlockBits; block <= last; block++) {
++		m_promised[PromiseSlot(block)].fetch_sub(1);
++	}
++	return false;
++}
++
++uint64_t TextureAhead::Withdraw(const Words& words) {
++	const auto address = BaseAddress(words);
++	if (address != 0) {
++		std::scoped_lock lock(m_mutex);
++		if (auto& slot = SlotAt(address); slot.address == address && slot.fate == Fate::Announced) {
++			slot.fate = Fate::None;
++		}
++	}
++	return address;
++}
++
++void TextureAhead::EndPromise(uint64_t address, uint64_t size, PromiseEnd why) {
++	const auto last = (address + size - 1) >> PromiseBlockBits;
++	for (auto block = address >> PromiseBlockBits; block <= last; block++) {
++		m_promised[PromiseSlot(block)].fetch_sub(1);
++	}
++	std::scoped_lock lock(m_mutex);
++	m_totals.promise_ends[static_cast<size_t>(why)]++;
++}
++
++bool TextureAhead::MayHoldPromise(uint64_t address, uint64_t size) const noexcept {
++	if (size == 0) {
++		return false;
++	}
++	const auto last  = (address + size - 1) >> PromiseBlockBits;
++	const auto first = address >> PromiseBlockBits;
++	if (last - first >= PromiseSlots) {
++		return true;
++	}
++	for (auto block = first; block <= last; block++) {
++		if (m_promised[PromiseSlot(block)].load() != 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void TextureAhead::NoteBrokenPromise(uint64_t written, uint64_t address, uint64_t size) {
++	static std::atomic<uint32_t> logged {0};
++	if (logged.fetch_add(1, std::memory_order_relaxed) < 200) {
++		// Who wrote: the faulting instruction and what looks like return addresses into the game above it on
++		// the stack, relative to the executable.
++		constexpr uint64_t         CodeBytes = 0x2800000;
++		std::array<uint64_t, 1024> stack {};
++		const auto                 base    = FaultCost::ExeBase();
++		const auto                 rsp     = FaultCost::CurrentFaultWait().stack & ~uint64_t {7};
++		const auto                 rip     = FaultCost::FaultInstruction();
++		std::string                callers;
++		char                       thread[64] {};
++		FaultCost::DescribeThread(thread, sizeof(thread));
++		const uint64_t bytes = std::min<uint64_t>(sizeof(stack), 0x1000 - (rsp & 0xfff) + 0x1000);
++		if (base != 0 && rsp != 0 && HangTrace::TryReadReadable(rsp, stack.data(), bytes)) {
++			uint32_t found = 0;
++			for (size_t i = 0; i < bytes / 8 && found < 14; i++) {
++				uint8_t code[5] {};
++				if (stack[i] - base >= CodeBytes || !HangTrace::TryReadReadable(stack[i] - 5, code, sizeof(code)) ||
++				    (code[0] != 0xe8 && code[3] != 0xff && code[2] != 0xff && code[0] != 0xff)) {
++					continue;
++				}
++				char text[24];
++				std::snprintf(text, sizeof(text), " %" PRIx64, stack[i] - base);
++				callers += text;
++				found++;
++			}
++		}
++		std::printf("Kyty texture promise BROKEN: a write to 0x%" PRIx64 ", texture 0x%" PRIx64 " +0x%" PRIx64
++		            ", thread '%s', at %" PRIx64 "%s, callers%s\n",
++		            written, address, size, thread, rip - base < CodeBytes ? rip - base : rip,
++		            rip - base < CodeBytes ? "" : " (not the game's)", callers.c_str());
++		std::fflush(stdout);
++	}
++}
++
+ TextureAhead::Slot& TextureAhead::SlotAt(uint64_t address) {
+ 	return m_slots[((address >> 8u) * 0x9e3779b97f4a7c15ull) >> 49u];
+ }
+@@ -68,14 +182,35 @@ bool TextureAhead::Announce(const Words& words, uint64_t frame) {
+ void TextureAhead::NoteFreed(uint64_t address, uint64_t size, uint64_t frame) {
+ 	// A texture starts at the first 256-byte boundary of its block.
+ 	const auto texture = (address + 255u) & ~uint64_t {255u};
+-	if (texture - address >= size ||
+-	    std::atomic_ref(SlotAt(texture).address).load(std::memory_order_relaxed) != texture) {
++	const bool known   = texture - address < size &&
++	                   std::atomic_ref(SlotAt(texture).address).load(std::memory_order_relaxed) == texture;
++	// One announced in the middle of the block: only what waits or is being built matters here (Promise);
++	// an image is found by its range (TextureCache::EndPromises).
++	if (!known && m_pending.load() == 0 && m_taken.load() == 0) {
+ 		return;
+ 	}
+ 	std::scoped_lock lock(m_mutex);
+ 	const auto       inside = [&](const Entry& entry) {
+         return entry.address >= address && entry.address - address < size;
+ 	};
++	const auto forget = [&](uint64_t at) {
++		if (auto& slot = SlotAt(at); slot.address == at) {
++			slot.fate = Fate::None;
++		}
++	};
++	for (const auto& entry: m_entries) {
++		if (inside(entry)) {
++			forget(entry.address);
++		}
++	}
++	if (const auto taken = m_taken.load(); taken >= address && taken - address < size) {
++		forget(taken);
++	}
++	if (!known) {
++		m_totals.forgotten += std::erase_if(m_entries, inside) + std::erase_if(m_deferred, inside);
++		m_pending.store(m_entries.size(), std::memory_order_release);
++		return;
++	}
+ 	m_totals.forgotten += std::erase_if(m_entries, inside) + std::erase_if(m_deferred, inside);
+ 	m_pending.store(m_entries.size(), std::memory_order_release);
+ 	m_freed.push_back({address, size, frame});
+@@ -110,9 +245,11 @@ void TextureAhead::NoteFreedImage(uint64_t address, uint64_t bytes) {
+ bool TextureAhead::Take(Entry& out) {
+ 	std::scoped_lock lock(m_mutex);
+ 	if (m_entries.empty()) {
++		m_taken.store(0);
+ 		return false;
+ 	}
+ 	out = m_entries.front();
++	m_taken.store(out.address); // before m_pending: NoteFreed sees one or the other
+ 	m_entries.pop_front();
+ 	m_pending.store(m_entries.size(), std::memory_order_release);
+ 	return true;
+@@ -125,6 +262,7 @@ void TextureAhead::NoteBuilt(uint64_t address, uint64_t bytes, uint64_t ns) {
+ 	m_totals.built++;
+ 	m_totals.built_bytes += bytes;
+ 	m_totals.built_ns += ns;
++	m_taken.store(0);
+ 	SetFate(address, Fate::Built);
+ }
+ 
+@@ -132,6 +270,7 @@ void TextureAhead::NoteSkipped(uint64_t address, Skip reason) {
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::TextureAheadSkips);
+ 	std::scoped_lock lock(m_mutex);
+ 	m_totals.skipped[static_cast<size_t>(reason)]++;
++	m_taken.store(0);
+ 	SetFate(address, Fate::Skipped);
+ }
+ 
+@@ -247,6 +386,21 @@ void TextureAhead::Report(uint64_t used, uint64_t trigger) {
+ 	            none_mb, total.freed_images - m_reported.freed_images,
+ 	            static_cast<double>(total.freed_bytes - m_reported.freed_bytes) / (1024.0 * 1024.0), used >> 20u,
+ 	            trigger >> 20u);
++	if (const auto unwatched = m_unwatched.load(std::memory_order_relaxed);
++	    total.promised != m_reported.promised || total.promise_ends != m_reported.promise_ends ||
++	    unwatched != m_unwatched_reported) {
++		const auto ended = [&](PromiseEnd why) {
++			const auto index = static_cast<size_t>(why);
++			return total.promise_ends[index] - m_reported.promise_ends[index];
++		};
++		std::printf("Kyty texture promises 10s: %" PRIu64 " new, %" PRIu64 " times not protected; ended: %" PRIu64
++		            " freed, %" PRIu64 " taken back, %" PRIu64 " BROKEN, %" PRIu64 " written by the GPU, %" PRIu64
++		            " image gone\n",
++		            total.promised - m_reported.promised, unwatched - m_unwatched_reported,
++		            ended(PromiseEnd::Freed), ended(PromiseEnd::Withdrawn), ended(PromiseEnd::Broken),
++		            ended(PromiseEnd::GpuWrite), ended(PromiseEnd::Gone));
++		m_unwatched_reported = unwatched;
++	}
+ 	m_reported = total;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/cache/textureAhead.h b/src/graphics/host_gpu/renderer/cache/textureAhead.h
+index 56d6d20c..98435b4f 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureAhead.h
++++ b/src/graphics/host_gpu/renderer/cache/textureAhead.h
+@@ -27,6 +27,14 @@
+ // KYTY_DISCARD), its image is freed a few frames later, unless it was used since. Video memory then holds
+ // the textures the game has loaded, not those it had, and the collector rarely has to choose.
+ //
++// Between the two the texels do not change: that is what the game says with them (KYTY_TEXTURE_PROMISE; live).
++// An image made from a waiting announcement keeps the promise until the game frees the memory or takes the
++// announcement back before it writes (madvise(T#, 32, MADV_NORMAL), Withdraw), and its pages are not
++// write-protected (TextureCache::WatchImage): no VirtualProtect for each new texture, which at a cut is 200 of
++// them in one frame, and no fault when the memory is used again. The end of the promise makes the image
++// CPU-dirty instead of the fault. With =verify the pages stay protected, and a write while the promise holds
++// is counted and logged ("broken"): the game must not do it.
++//
+ // It also remembers, per guest address, what last happened to a texture there, so that a draw that has to
+ // create an image can say why (NoteDrawCreated): one "Kyty textures ahead" line every 10 s with changes.
+ namespace Libs::Graphics {
+@@ -61,6 +69,8 @@ public:
+ 	};
+ 
+ 	[[nodiscard]] static bool Enabled() noexcept;
++	// KYTY_TEXTURE_PROMISE: 0 off, 1 on, 2 verify.
++	[[nodiscard]] static int  PromiseMode() noexcept;
+ 
+ 	// Any thread. Returns true when nothing was pending before (the command processor may sleep).
+ 	bool Announce(const Words& words, uint64_t frame);
+@@ -95,6 +105,20 @@ public:
+ 
+ 	[[nodiscard]] Fate LastFate(uint64_t address);
+ 
++	// Whether a new image at `address` is one the game announced and has not freed since. True: it is in the
++	// promised ranges until EndPromise. (Texture cache's lock held.)
++	[[nodiscard]] bool Promise(uint64_t address, uint64_t size);
++	enum class PromiseEnd : uint8_t { Freed, Withdrawn, Broken, GpuWrite, Gone, Count };
++	// Any thread: the game is going to change the texture; one that still waits is built without a promise.
++	// Returns its address (then EndPromises: an image may be there already).
++	uint64_t           Withdraw(const Words& words);
++	void               EndPromise(uint64_t address, uint64_t size, PromiseEnd why);
++	// Any thread, no lock: false when no promised image is in the range (never false when one is; an
++	// announcement freed before Promise asked is refused there).
++	[[nodiscard]] bool MayHoldPromise(uint64_t address, uint64_t size) const noexcept;
++	void               NoteBrokenPromise(uint64_t written, uint64_t address, uint64_t size);
++	void               NoteUnwatched() noexcept { m_unwatched++; }
++
+ private:
+ 	struct Slot {
+ 		uint64_t address = 0;
+@@ -114,8 +138,22 @@ private:
+ 	std::vector<Slot>     m_slots = std::vector<Slot>(SlotCount);
+ 	std::atomic<uint64_t> m_pending {0};
+ 	std::atomic<uint64_t> m_freed_pending {0};
++	std::atomic<uint64_t> m_taken {0}; // the announcement being built (its address), written with m_mutex held
++
++	// Promised ranges: how many touch each 64 KiB block, by a hash of the block (equal hashes only cost a
++	// needless look).
++	static constexpr uint32_t PromiseBlockBits = 16;
++	static constexpr size_t   PromiseSlots     = 1u << 16u;
++	[[nodiscard]] static size_t PromiseSlot(uint64_t block) noexcept {
++		return static_cast<size_t>((block * 0x9e3779b97f4a7c15ull) >> 48u);
++	}
++	std::vector<std::atomic<uint32_t>> m_promised = std::vector<std::atomic<uint32_t>>(PromiseSlots);
++	std::atomic<uint64_t>              m_unwatched {0}; // times an image's pages stayed unprotected
++	uint64_t                           m_unwatched_reported = 0;
+ 
+ 	struct Totals {
++		uint64_t promised = 0;
++		std::array<uint64_t, static_cast<size_t>(PromiseEnd::Count)> promise_ends {};
+ 		uint64_t announced = 0, forgotten = 0, freed_images = 0, freed_bytes = 0, retried = 0;
+ 		uint64_t built = 0, built_bytes = 0, built_ns = 0;
+ 		std::array<uint64_t, static_cast<size_t>(Skip::Count)> skipped {};
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 5bed014a..de26f031 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1225,6 +1225,7 @@ void TextureCache::DeleteImage(ImageId id) {
+ 		}
+ 	}
+ 	UnregisterImage(id);
++	EndPromise(m_slot_images[id], TextureAhead::PromiseEnd::Gone);
+ 	if (m_scheduler.Active()) {
+ 		// Budget GC is a live switch: account for deferred retirement under both policies.
+ 		const uint64_t retiring_bytes = m_graphics.CanReportMemoryUsage()
+@@ -1465,6 +1466,40 @@ void TextureCache::MarkAsMaybeDirty(ImageId id, Image& image) {
+ 	UntrackImage(id);
+ }
+ 
++template <bool track>
++void TextureCache::WatchImage(const Image& image, uint64_t address, uint64_t size) {
++	if (!image.unwatched) {
++		m_page_manager.UpdatePageWatchers<track>(address, size);
++	}
++}
++
++void TextureCache::EndPromise(Image& image, TextureAhead::PromiseEnd why) {
++	if (image.promised) {
++		image.promised = false;
++		m_ahead.EndPromise(image.info.data.address, image.info.data.size, why);
++	}
++}
++
++void TextureCache::EndPromises(uint64_t address, uint64_t size, TextureAhead::PromiseEnd why) {
++	if (!m_ahead.MayHoldPromise(address, size)) {
++		return;
++	}
++	std::scoped_lock lock {m_lock};
++	for (const auto id: FindImagesInRegion(address, size, false)) {
++		auto* image = m_slot_images.try_get(id);
++		if (image == nullptr || !image->promised) {
++			continue;
++		}
++		EndPromise(*image, why);
++		if (image->unwatched) {
++			// Nothing would tell of the next write: as after one. A use from here on uploads the texels
++			// again and watches them.
++			image->InvalidateCpuWrite(image->live.address, image->live.size);
++			UntrackImage(id);
++		}
++	}
++}
++
+ void TextureCache::TrackImage(ImageId id) {
+ 	auto& image = m_slot_images[id];
+ 	if (!image.registered) {
+@@ -1492,7 +1527,11 @@ void TextureCache::TrackImage(ImageId id) {
+ 		NoteImageStateChange();
+ 		image.track_addr_end = image_end;
+ 		NoteImageStateChange();
+-		m_page_manager.UpdatePageWatchers<true>(image_begin, image.live.size);
++		if (image.promised && TextureAhead::PromiseMode() == 1) {
++			image.unwatched = true;
++			m_ahead.NoteUnwatched();
++		}
++		WatchImage<true>(image, image_begin, image.live.size);
+ 		return;
+ 	}
+ 	if (image_begin < image.track_addr) {
+@@ -1518,7 +1557,7 @@ void TextureCache::TrackImageHead(ImageId id) {
+ 	const auto size  = image.track_addr - image_begin;
+ 	image.track_addr = image_begin;
+ 	NoteImageStateChange();
+-	m_page_manager.UpdatePageWatchers<true>(image_begin, size);
++	WatchImage<true>(image, image_begin, size);
+ }
+ 
+ void TextureCache::TrackImageTail(ImageId id) {
+@@ -1537,7 +1576,7 @@ void TextureCache::TrackImageTail(ImageId id) {
+ 	const auto size      = image_end - address;
+ 	image.track_addr_end = image_end;
+ 	NoteImageStateChange();
+-	m_page_manager.UpdatePageWatchers<true>(address, size);
++	WatchImage<true>(image, address, size);
+ }
+ 
+ void TextureCache::TrackChunkImage(Image& image) {
+@@ -1550,7 +1589,11 @@ void TextureCache::TrackChunkImage(Image& image) {
+ 		NoteImageStateChange();
+ 		image.track_addr_end = image.live.End();
+ 		NoteImageStateChange();
+-		m_page_manager.UpdatePageWatchers<true>(image.live.address, image.live.size);
++		if (image.promised && TextureAhead::PromiseMode() == 1) {
++			image.unwatched = true;
++			m_ahead.NoteUnwatched();
++		}
++		WatchImage<true>(image, image.live.address, image.live.size);
+ 		return;
+ 	}
+ 	// Watch again every chunk a CPU write released. Their dirty marks stay until a refresh:
+@@ -1579,7 +1622,7 @@ uint32_t TextureCache::UpdateChunkWatchers(Image& image, uint32_t first, uint32_
+ 		const auto run_begin = std::max(begin, chunks.base + uint64_t {run_first} * chunk_size);
+ 		const auto run_end   = std::min(end, chunks.base + uint64_t {run_last} * chunk_size);
+ 		if (run_begin < run_end) {
+-			m_page_manager.UpdatePageWatchers<track>(run_begin, run_end - run_begin);
++			WatchImage<track>(image, run_begin, run_end - run_begin);
+ 		}
+ 		run_first = UINT32_MAX;
+ 	};
+@@ -1924,6 +1967,7 @@ void TextureCache::UntrackImage(ImageId id) {
+ 		NoteImageStateChange();
+ 		// Writes are no longer observed: only a full refresh can restore partial validity.
+ 		image.SetPartialValid(false);
++		image.unwatched = false;
+ 		return;
+ 	}
+ 	const auto address   = image.track_addr;
+@@ -1950,8 +1994,9 @@ void TextureCache::UntrackImage(ImageId id) {
+ 		return;
+ 	}
+ 	if (size != 0) {
+-		m_page_manager.UpdatePageWatchers<false>(address, size);
++		WatchImage<false>(image, address, size);
+ 	}
++	image.unwatched = false;
+ }
+ 
+ void TextureCache::UntrackImageHead(ImageId id) {
+@@ -4843,6 +4888,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RepeatLookup
+ 			    (AliasBytesEnabled() && OtherImagesOwnBytes(inserted.live, result))) {
+ 				inserted.MarkBufferModified();
+ 			}
++			if (desc.type == BindingType::Texture && TextureAhead::PromiseMode() != 0) {
++				inserted.promised = m_ahead.Promise(desc.info.data.address, desc.info.data.size);
++			}
+ 			if (desc.type == BindingType::Texture && !m_building_ahead && TextureAhead::Enabled()) {
+ 				m_ahead.NoteDrawCreated(desc.info.data.address, desc.info.data.size,
+ 				                        desc.info.extent.width, desc.info.extent.height,
+@@ -7340,6 +7388,13 @@ void TextureCache::InvalidateCleanImageProofs(uint64_t address, uint64_t size,
+ }
+ 
+ void TextureCache::MarkImageGpuModified(Image& image) {
++	if (image.promised || image.unwatched) [[unlikely]] {
++		// KYTY_TEXTURE_PROMISE: not the game's texels any more; its writes must be seen from here on.
++		EndPromise(image, TextureAhead::PromiseEnd::GpuWrite);
++		if (std::exchange(image.unwatched, false) && image.IsTracked()) {
++			WatchImage<true>(image, image.track_addr, image.track_addr_end - image.track_addr);
++		}
++	}
+ 	if (!image.info.data.Empty()) {
+ 		m_buffer_cache.SettlePrivate(image.info.data.address, image.info.data.size); // KYTY_DISPATCH_AHEAD
+ 	}
+@@ -7482,6 +7537,25 @@ void TextureCache::InvalidateCpuAliases(uint64_t address, uint64_t size) {
+ 		if (owner == nullptr) {
+ 			continue;
+ 		}
++		if (owner->promised || owner->unwatched) {
++			// KYTY_TEXTURE_PROMISE: a neighbour's write on a shared page says nothing about an image that
++			// does not watch the page. A write to its texels is what the game said it would not do.
++			if (!owner->Overlaps(address, size)) {
++				if (owner->unwatched) {
++					continue;
++				}
++			} else {
++				if (owner->promised) {
++					m_ahead.NoteBrokenPromise(address, owner->info.data.address, owner->info.data.size);
++					EndPromise(*owner, TextureAhead::PromiseEnd::Broken);
++				}
++				if (owner->unwatched) {
++					owner->InvalidateCpuWrite(owner->live.address, owner->live.size);
++					UntrackImage(id);
++					continue;
++				}
++			}
++		}
+ 		if (owner->ChunkTracked()) {
+ 			InvalidateChunks(*owner, address, size);
+ 			continue;
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index bb8f7685..99f10175 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -292,6 +292,9 @@ public:
+ 	// since (m_lock held).
+ 	static constexpr uint64_t AheadFreedFrames = 4;
+ 	void                      RetireFreedTextures(uint64_t frame);
++	// KYTY_TEXTURE_PROMISE (textureAhead.h). Any thread: the game freed the range, or is going to write to it;
++	// the promised images over it are what a write would have made them.
++	void                      EndPromises(uint64_t address, uint64_t size, TextureAhead::PromiseEnd why);
+ 
+ 	// KYTY_ALIAS_BYTES (default on; =0 restores whole-image ownership). GPU ownership follows the
+ 	// bytes a write can reach: a write takes only those bytes from overlapping images (a draw only
+@@ -408,6 +411,10 @@ private:
+ 	[[nodiscard]] bool        ExactRangeModeOn() const noexcept { return m_exact_range_mode != 0; }
+ 	void                      SyncAliasFromOwner(ImageId id);
+ 	void                      TrackImage(ImageId id);
++	// Every page watch of a tracked image goes through here: none for a promised one (Image::unwatched).
++	template <bool track>
++	void                      WatchImage(const Image& image, uint64_t address, uint64_t size);
++	void                      EndPromise(Image& image, TextureAhead::PromiseEnd why);
+ 	// Chunk-granular tracking (Image::ChunkState). Caller holds m_lock.
+ 	[[nodiscard]] bool        ChunkTrackingEligible(const Image& image) const;
+ 	void                      TrackChunkImage(Image& image);
+diff --git a/src/graphics/host_gpu/renderer/image/image.h b/src/graphics/host_gpu/renderer/image/image.h
+index dd7a8a1f..412c1ea9 100644
+--- a/src/graphics/host_gpu/renderer/image/image.h
++++ b/src/graphics/host_gpu/renderer/image/image.h
+@@ -797,6 +797,10 @@ public:
+ 	// the image loses owned bytes.
+ 	vk::Rect2D       claimed_rect {};
+ 	bool             claimed_rect_valid  = false;
++	// KYTY_TEXTURE_PROMISE (textureAhead.h): the game announced these texels and has not freed them; and while
++	// tracked: the pages are not write-protected for this image (TextureCache::WatchImage).
++	bool             promised            = false;
++	bool             unwatched           = false;
+ 	ChunkState       chunks;
+ 	// KYTY_IMAGE_GPU_KEEP: see NoteKeptCpuWrite. kept_holes are the page-aligned ranges inside
+ 	// [track_addr, track_addr_end) whose watch a kept CPU write released (the faulting pages); the
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index 3a524ebd..4e53fc56 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -296,7 +296,7 @@ bool RenderContext::PrepareHostOverwrite(uint64_t vaddr, uint64_t size) {
+ 		return false;
+ 	}
+ 	const auto watched = m_page_manager.CountWatchedPages(vaddr, size);
+-	if (watched.write == 0 && watched.access == 0) {
++	if (watched.write == 0 && watched.access == 0 && !m_texture_cache.Ahead().MayHoldPromise(vaddr, size)) {
+ 		return false;
+ 	}
+ 	return InvalidateMemory(vaddr, size);
+@@ -312,6 +312,15 @@ void RenderContext::AnnounceTexture(const TextureAhead::Words& words) {
+ 	}
+ }
+ 
++void RenderContext::WithdrawTexture(const TextureAhead::Words& words) {
++	if (TextureAhead::PromiseMode() == 0) {
++		return;
++	}
++	if (const auto address = m_texture_cache.Ahead().Withdraw(words); address != 0) {
++		m_texture_cache.EndPromises(address, 1, TextureAhead::PromiseEnd::Withdrawn);
++	}
++}
++
+ void RenderContext::AnnounceCpuReads(uint64_t vaddr, uint64_t size) {
+ 	if (IsMapped(vaddr, size)) {
+ 		m_buffer_cache.AnnounceCpuReads(vaddr, size);
+@@ -323,6 +332,7 @@ void RenderContext::DiscardMemory(uint64_t vaddr, uint64_t size) {
+ 	if (TextureAhead::Enabled()) {
+ 		m_texture_cache.Ahead().NoteFreed(vaddr, size, m_texture_cache.Frame());
+ 	}
++	m_texture_cache.EndPromises(vaddr, size, TextureAhead::PromiseEnd::Freed);
+ 	if (!BufferCache::DiscardEnabled() || !GuestRange {vaddr, size}.Valid()) {
+ 		return;
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/renderContext.h b/src/graphics/host_gpu/renderer/renderContext.h
+index 2e84c85f..34d4344c 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.h
++++ b/src/graphics/host_gpu/renderer/renderContext.h
+@@ -167,6 +167,8 @@ public:
+ 	// The game loaded a texture (the words of its T#): built before its first draw when the command
+ 	// processor has time (KYTY_TEXTURE_AHEAD, textureAhead.h). Any guest thread.
+ 	void AnnounceTexture(const TextureAhead::Words& words);
++	// The game is going to change an announced texture (KYTY_TEXTURE_PROMISE). Any guest thread.
++	void WithdrawTexture(const TextureAhead::Words& words);
+ 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
+ 	// GPU preparation only, outside texture-cache/tracker locks. Does not download dirty images.
+ 	[[nodiscard]] bool SynchronizeGpuBackingForRead(uint64_t vaddr, uint64_t size);
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 75794593..42ab6264 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -1978,12 +1978,14 @@ int KYTY_SYSV_ABI KernelMadvise(void* addr, size_t len, int advice) {
+ 	// FreeBSD's MADV_FREE: the contents are no longer needed. The kernel may drop whole pages; the
+ 	// renderer drops the GPU's bytes in exactly this range. MADV_WILLNEED of the 32 bytes of a texture
+ 	// descriptor: the texture will be sampled and its texels are in memory (KYTY_TEXTURE_AHEAD,
+-	// textureAhead.h). MADV_NOSYNC: the program does not need the range synchronised; its reads take the
++	// textureAhead.h); MADV_NORMAL of them: treat it as usual again, the program is going to change the
++	// texels (KYTY_TEXTURE_PROMISE). MADV_NOSYNC: the program does not need the range synchronised; its reads take the
+ 	// last result the GPU finished instead of waiting for the newest (KYTY_PUBLISHED_BLOCKS).
+ 	// MADV_DONTNEED: the program will not access the range soon. Right after MADV_FREE of the same range
+ 	// it is a block without contents that only the GPU uses next (KYTY_GPU_BLOCKS,
+ 	// BufferCache::HandToGpu); alone it keeps the contents and is a hint without effect, as is every
+ 	// other advice.
++	constexpr int    AdviceNormal        = 0;
+ 	constexpr int    AdviceWillNeed      = 3;
+ 	constexpr int    AdviceDontNeed      = 4;
+ 	constexpr int    AdviceFree          = 5;
+@@ -2003,10 +2005,15 @@ int KYTY_SYSV_ABI KernelMadvise(void* addr, size_t len, int advice) {
+ 		g_gpu_resources->HandToGpu(reinterpret_cast<uint64_t>(addr), len);
+ 	} else if (advice == AdviceNoSync && len != 0) {
+ 		g_gpu_resources->AnnounceCpuReads(reinterpret_cast<uint64_t>(addr), len);
+-	} else if (advice == AdviceWillNeed && len == TextureDescriptorSize && addr != nullptr) {
++	} else if ((advice == AdviceWillNeed || advice == AdviceNormal) && len == TextureDescriptorSize &&
++	           addr != nullptr) {
+ 		std::array<uint32_t, 8> words;
+ 		std::memcpy(words.data(), addr, sizeof(words));
+-		g_gpu_resources->AnnounceTexture(words);
++		if (advice == AdviceWillNeed) {
++			g_gpu_resources->AnnounceTexture(words);
++		} else {
++			g_gpu_resources->WithdrawTexture(words);
++		}
+ 	}
+ 	return OK;
+ }

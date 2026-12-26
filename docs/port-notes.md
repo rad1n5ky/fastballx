@@ -2,6 +2,36 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – New textures are not write-protected any more: the game says when they change (Kyty 0085, AnyPS5 0010, game patch `texture_lock_advise_*`)
+
+**Where.** 0.2-0.3 s after a camera cut the finer versions of 100-200 textures arrive and are drawn at once: one frame of 25-43 ms.
+A third of what Kyty does for a new texture was `VirtualProtect` (14-20 us each): its pages are write-protected so that Kyty notices
+when the game changes them. The freed memory then faults when something else is written there.
+
+**The change.** The game already says when a texture is complete (`madvise(T#, MADV_WILLNEED)`, game patch `texture_ready_advise_*`) and
+when its memory is freed (`MADV_FREE`). Between the two it does not change: that is now taken as a promise, and the pages stay writable.
+The free makes the image stale, as a write did before.
+
+**Is it true?** `KYTY_TEXTURE_PROMISE=verify` keeps the protection and reports each write to a promised texture. First match (`prom1`): 17 of about
+15,800, all during loading, from one place (the smallest levels of a few textures are cleared after loading). The game changes textures only
+through its lock function, 0x1832360, so that now takes the announcement back first (`madvise(T#, 32, MADV_NORMAL)`; AnyPS5 0010 passes it on).
+Second match (`prom3`): about 15,000 promises, 50 taken back, none broken. Checked in exhibition matches only: after a new mode shows a wrong
+or old texture, run it with `verify` first and look for "BROKEN" in the log; the line names the code that wrote.
+
+**Measured** (unattended matches, from 125 s on; `work/scratch/s335/texframes.py`):
+
+| | before (`cut10`, `cut11`, `prom3`) | after (`cut12`) |
+|---|---|---|
+| page protection in a frame with many new textures | 2.3-2.8 ms | 0.18 ms |
+| such a frame | 23.2-27.8 ms | 20.7 ms |
+| frames over 33 ms | 7, 8, 5 | 0 |
+| longest frame | 47, 49, 39 ms | 28 ms |
+| 99.9 % of frames within | 26.3, 28.6, 27.4 ms | 21.0 ms |
+| fps, 99th percentile | 59.9, 17.15; 59.8, 18.70; 59.8, 18.03 ms | 60.0, 17.14 ms |
+
+Only the first two rows are this change alone. Matches differ in their views, so part of the rest is luck, and part Kyty 0084 (`cut11` and
+`prom3` had it too).
+
 ## 2026-12-26 – The first frame after a camera cut no longer uploads 54 MB nobody reads (Kyty 0084)
 
 **Where.** The first frame of some views took 60 ms, 22 of them in one place: 10 of its 41 command-thread samples copied memory for a
