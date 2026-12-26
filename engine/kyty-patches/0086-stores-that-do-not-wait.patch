@@ -1,0 +1,770 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index cc3dc66a..07ad5710 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2355,6 +2355,15 @@ if(BUILD_TESTING)
+ 		ENVIRONMENT "KYTY_BACKING_INPLACE=0")
+ 	add_test(NAME buffer_cache_eager_readback
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --readback-eager-only)
++	# KYTY_WRITE_FAULT_SHARED: stores under an eager copy on its way, and on pages with images.
++	add_test(NAME shared_stores
++		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shared-stores-only)
++	set_tests_properties(shared_stores PROPERTIES
++		ENVIRONMENT "KYTY_WRITE_FAULT_UNOWNED=1")
++	add_test(NAME shared_stores_off
++		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shared-stores-only)
++	set_tests_properties(shared_stores_off PROPERTIES
++		ENVIRONMENT "KYTY_WRITE_FAULT_UNOWNED=1;KYTY_WRITE_FAULT_SHARED=0")
+ 	# KYTY_READBACK_FLUSH_SIDE: a guest read of the unsubmitted recording's bytes is a side copy.
+ 	add_test(NAME buffer_cache_readback_flush_side
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --readback-flush-side-only)
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 53f8c2f4..87caa74d 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -454,6 +454,18 @@ uint32_t ReadFaultUnownedCheckEvery() {
+ // write-fault unowned" line every 10 s while on: served stores (and their wait for the command
+ // processor), and why the others took the normal path.
+ Live::Switch g_write_fault_unowned("KYTY_WRITE_FAULT_UNOWNED", Live::ParseDefaultOff);
++// KYTY_WRITE_FAULT_SHARED (live, default 7): more kinds of stores it serves instead of waiting.
++// 1: a copy of the store's bytes to guest memory is on its way: the copy loses them (CutEagerCopies).
++// 2: an image lies over the page: it keeps its bytes, or loses the store's to the buffer.
++// 4: a page's stores cost more than its last wait, but the GPU has not finished its writer: the next
++//    wait would be long whatever the last one was (StoreBudget::ServeWhileBusy). 0: none of them.
++constexpr int64_t WriteSharedCopies = 1;
++constexpr int64_t WriteSharedImages = 2;
++constexpr int64_t WriteSharedBusy   = 4;
++Live::Switch      g_write_fault_shared("KYTY_WRITE_FAULT_SHARED", [](const char* value) -> int64_t {
++    return value == nullptr || value[0] == '\0' ? WriteSharedCopies | WriteSharedImages | WriteSharedBusy
++	                                             : std::strtoll(value, nullptr, 10);
++});
+ 
+ enum WriteFaultUnownedReason : int {
+ 	WriteServed = 0,
+@@ -471,6 +483,9 @@ struct WriteFaultUnownedState {
+ 	std::atomic<uint64_t> reasons[WriteReasonCount] {};
+ 	std::atomic<uint64_t> shared {0}; // served stores over bytes the GPU owns
+ 	std::atomic<uint64_t> submitted {0}; // of which: their GPU writer was already submitted
++	std::atomic<uint64_t> cut {0};        // KYTY_WRITE_FAULT_SHARED: taken out of a copy on its way
++	std::atomic<uint64_t> over_image {0}; // and taken from an image
++	std::atomic<uint64_t> busy {0};       // and past the budget, the GPU not being done
+ 	std::atomic<uint32_t> logged {0};
+ 	std::atomic<uint64_t> served_ns {0};
+ 	std::atomic<uint64_t> served_max_ns {0};
+@@ -479,6 +494,14 @@ struct WriteFaultUnownedState {
+ // The page of this thread's write fault while the GPU owned it and its store was not served: the normal
+ // path then waits. A retried store faults again on the page that wait released, which is no wait.
+ thread_local uint64_t   t_write_fault_gpu_page = 0;
++thread_local int        t_write_fault_refusal  = WriteServed; // why it was not served
++uint32_t                WriteFaultLogLimit() {
++    static const uint32_t limit = [] {
++        const char* value = std::getenv("KYTY_WRITE_FAULT_UNOWNED_LOG");
++        return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
++    }();
++    return limit;
++}
+ WriteFaultUnownedState& WriteFaultUnowned() {
+ 	static WriteFaultUnownedState state;
+ 	return state;
+@@ -501,11 +524,12 @@ void ReportWriteFaultUnowned() {
+ 	}
+ 	const auto served_ns = state.served_ns.exchange(0);
+ 	std::printf("Kyty write-fault unowned %.0fs: served %" PRIu64 " (%" PRIu64 " over GPU-owned bytes, %" PRIu64
+-	            " of them behind a submitted writer; %.1f us avg, %.1f us max); normal path: not a plain store %" PRIu64 ", page not GPU-owned %" PRIu64
++	            " of them behind a submitted writer, %" PRIu64 " taken out of a copy on its way, %" PRIu64
++	            " from an image, %" PRIu64 " past the budget; %.1f us avg, %.1f us max); normal path: not a plain store %" PRIu64 ", page not GPU-owned %" PRIu64
+ 	            ", publication pending %" PRIu64 ", image %" PRIu64 ", unbounded writer %" PRIu64 ", other %" PRIu64
+ 	            ", burst %" PRIu64 "\n",
+ 	            static_cast<double>(now - last) / 1e9, count[WriteServed], state.shared.exchange(0),
+-	            state.submitted.exchange(0),
++	            state.submitted.exchange(0), state.cut.exchange(0), state.over_image.exchange(0), state.busy.exchange(0),
+ 	            count[WriteServed] != 0 ? static_cast<double>(served_ns) / 1e3 / static_cast<double>(count[WriteServed])
+ 	                                    : 0.0,
+ 	            static_cast<double>(state.served_max_ns.exchange(0)) / 1e3, count[WriteNotPlain],
+@@ -1231,8 +1255,8 @@ struct BufferCache::SideReadback {
+ 	uint64_t                producer    = 0;
+ 	// HangTrace clock at issue (eager rows report issue-to-publication time).
+ 	uint64_t                issue_ns    = 0;
+-	// Staged at (address - begin) within the slot. After the issue only DropEagerCopies changes them,
+-	// holding `mutex` and SideReadbackState::pending_mutex: a reader holds either.
++	// Staged at (address - begin) within the slot. After the issue only DropEagerCopies and
++	// CutEagerCopies change them, holding `mutex` and SideReadbackState::pending_mutex: a reader holds either.
+ 	std::vector<GuestRange> ranges;
+ 	// Eager: ended by DropEagerCopies. The recording may still write the slot, so it stays taken
+ 	// until the completion runner sees the recording done (FinishEagerReadback).
+@@ -3379,7 +3403,10 @@ bool BufferCache::TryWriteFaultUnowned(uint64_t fault_vaddr) {
+ 	// cheaper (StoreBudget).
+ 	const auto start       = ReadFaultDiag::NowNs();
+ 	t_write_fault_gpu_page = page;
+-	if (!state.budget.Serve(page, start)) {
++	// Past the budget, only while the GPU has not finished the page's writer (asked on the CP).
++	const bool burst = !state.budget.Serve(page, start);
++	if (burst && ((g_write_fault_shared.Get() & WriteSharedBusy) == 0 || !state.budget.ServeWhileBusy(page))) {
++		t_write_fault_refusal = WriteBurst;
+ 		state.reasons[WriteBurst].fetch_add(1, std::memory_order_relaxed);
+ 		return false;
+ 	}
+@@ -3387,11 +3414,9 @@ bool BufferCache::TryWriteFaultUnowned(uint64_t fault_vaddr) {
+ 	ReportWriteFaultUnowned();
+ 	// KYTY_WRITE_FAULT_UNOWNED_LOG=<N>: the first N faults the path did not serve, one line each
+ 	// (reason, faulting byte, decoded store), to see which pages and writers it misses.
+-	static const uint32_t log_limit = [] {
+-		const char* value = std::getenv("KYTY_WRITE_FAULT_UNOWNED_LOG");
+-		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+-	}();
++	const auto log_limit   = WriteFaultLogLimit();
+ 	const auto log_refusal = [&](int reason) {
++		t_write_fault_refusal = reason;
+ 		if (log_limit != 0 && state.logged.fetch_add(1, std::memory_order_relaxed) < log_limit) {
+ 			std::printf("Kyty write-fault unowned refused (%d): fault 0x%" PRIx64 " store 0x%" PRIx64
+ 			            " size %u value %d length %u\n",
+@@ -3408,8 +3433,14 @@ bool BufferCache::TryWriteFaultUnowned(uint64_t fault_vaddr) {
+ 	}
+ 	int reason = WriteOther;
+ 	m_scheduler.Context().GetGpu().SendCommandSync(
+-	    [&, this] { reason = WriteFaultUnownedOnCp(store.address, store.size, store.value); });
++	    [&, this] {
++		    reason = burst && PageWriterDone(page) ? WriteBurst
++		                                           : WriteFaultUnownedOnCp(store.address, store.size, store.value);
++	    });
+ 	state.reasons[reason].fetch_add(1, std::memory_order_relaxed);
++	if (burst && reason == WriteServed) {
++		state.busy.fetch_add(1, std::memory_order_relaxed);
++	}
+ 	if (reason != WriteServed) {
+ 		log_refusal(reason);
+ 		if (reason == WriteNotGpuPage) {
+@@ -3432,7 +3463,14 @@ bool BufferCache::TryWriteFaultUnowned(uint64_t fault_vaddr) {
+ void BufferCache::NoteWriteFaultWait(uint64_t fault_vaddr, uint64_t ns) {
+ 	const auto page = Common::AlignDown(fault_vaddr, TRACKER_PAGE_SIZE);
+ 	if (std::exchange(t_write_fault_gpu_page, 0) == page) {
+-		WriteFaultUnowned().budget.Waited(page, ns);
++		const auto now    = ReadFaultDiag::NowNs();
++		const auto before = WriteFaultUnowned().budget.Waited(page, ns, now);
++		// KYTY_WRITE_FAULT_UNOWNED_LOG: every wait of a page the budget knows, and what it took it for.
++		if (WriteFaultLogLimit() != 0 && ns >= 1'000'000u) {
++			std::printf("Kyty write-fault unowned waited: 0x%" PRIx64 " %" PRIu64 " us, refused (%d), remembered %" PRIu64
++			            " us, t_us %" PRIu64 "\n",
++			            fault_vaddr, ns / 1000u, t_write_fault_refusal, before / 1000u, now / 1000u);
++		}
+ 	}
+ }
+ 
+@@ -3473,6 +3511,15 @@ std::vector<uint64_t> BufferCache::ReplayDropGpuBytes() {
+ 	return pages;
+ }
+ 
++bool BufferCache::PageWriterDone(uint64_t page) {
++	// GPU thread. The newest recorded writer of the page's GPU bytes, or the copy that brings them.
++	auto tick = PendingBackingPublicationTick(page, TRACKER_PAGE_SIZE).value_or(0);
++	m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t begin, uint64_t end) {
++		tick = std::max(tick, m_write_ticks.MaxTick(begin, end - begin));
++	});
++	return tick == 0 || m_scheduler.IsFree(tick);
++}
++
+ int BufferCache::WriteFaultUnownedOnCp(uint64_t address, uint32_t size, const uint8_t* bytes) {
+ 	// GPU thread, at a service-command boundary: every GPU write recorded so far is in
+ 	// m_gpu_modified_ranges or a pending publication.
+@@ -3489,8 +3536,12 @@ int BufferCache::WriteFaultUnownedOnCp(uint64_t address, uint32_t size, const ui
+ 	// A copy of GPU bytes to guest memory already on its way (a backing publication, an early
+ 	// release) would land after this store with older bytes. Side and eager readbacks register the
+ 	// exact bytes they carry as a publication too: one on its way for other bytes of the page is fine.
++	// KYTY_WRITE_FAULT_SHARED: an eager copy gives up the store's bytes instead (below, once nothing
++	// else stands in the way).
++	const auto shared_mode = g_write_fault_shared.Get();
++	const bool on_its_way  = HasPendingBackingPublication(address, size);
+ 	if ((!m_early_released.empty() && OverlapsUnpublished(address, size)) ||
+-	    HasPendingBackingPublication(address, size)) {
++	    (on_its_way && (shared_mode & WriteSharedCopies) == 0)) {
+ 		return WriteGpuBytes;
+ 	}
+ 	if (m_unbounded_write_tick != 0 && !m_scheduler.IsFree(m_unbounded_write_tick)) {
+@@ -3504,16 +3555,33 @@ int BufferCache::WriteFaultUnownedOnCp(uint64_t address, uint32_t size, const ui
+ 	if (!buffer.IsInBounds(address, size)) {
+ 		return WriteOther;
+ 	}
++	bool over_image = false;
+ 	{
+ 		std::scoped_lock lock {m_texture_cache.m_lock};
+-		if (!m_texture_cache.FindImagesInRegion(page_begin, TRACKER_PAGE_SIZE, true).empty()) {
++		const auto       images = m_texture_cache.FindImagesInRegion(page_begin, TRACKER_PAGE_SIZE, true);
++		if (!images.empty() && ((shared_mode & WriteSharedImages) == 0 || !TextureCache::AliasBytesEnabled())) {
+ 			return WriteImage;
+ 		}
++		// KYTY_WRITE_FAULT_SHARED: an image that only shares the page keeps its bytes and the page its
++		// protection. One over the store's bytes loses them to the buffer (below), as to any GPU write.
++		for (const auto id: images) {
++			const auto& image = m_texture_cache.m_slot_images[id];
++			if (!image.Overlaps(address, size)) {
++				continue;
++			}
++			if (image.promised) {
++				return WriteImage; // the normal path ends the promise and reports it
++			}
++			over_image = true;
++		}
+ 	}
+ 	auto [staging, staging_offset] = m_staging_buffer.Map(size, 4);
+ 	if (staging == nullptr) {
+ 		return WriteOther;
+ 	}
++	if (on_its_way && !CutEagerCopies(address, size)) {
++		return WriteGpuBytes;
++	}
+ 	std::memcpy(staging, bytes, size);
+ 	m_staging_buffer.Commit();
+ 	// The guest copy (the page stays no-access for the guest) and, behind every recorded GPU
+@@ -3546,6 +3614,15 @@ int BufferCache::WriteFaultUnownedOnCp(uint64_t address, uint32_t size, const ui
+ 		const Libs::LibKernel::Memory::GuestStoreScope guest_store; // frame recording: the game's bytes
+ 		Libs::LibKernel::Memory::WriteBacking(address, bytes, size);
+ 	}
++	if (on_its_way) {
++		// Guest memory holds the newest bytes now: no reader has to wait for the copy because of them.
++		TrimBackingPublications(address, size);
++		WriteFaultUnowned().cut.fetch_add(1, std::memory_order_relaxed);
++	}
++	if (over_image) {
++		m_texture_cache.InvalidateMemoryFromGPU(address, size);
++		WriteFaultUnowned().over_image.fetch_add(1, std::memory_order_relaxed);
++	}
+ 	Coherence::NoteContentWrite(address, size, Coherence::Source::CpWrite);
+ 	std::array<vk::BufferCopy, 1> copies {vk::BufferCopy {staging_offset, buffer.Offset(address), size}};
+ 	auto&      command = m_scheduler.Current();
+@@ -4113,6 +4190,98 @@ void BufferCache::DropEagerCopies(uint64_t vaddr, uint64_t size) {
+ 	}
+ }
+ 
++// `from` without [begin, end).
++static std::vector<GuestRange> WithoutBytes(std::span<const GuestRange> from, uint64_t begin, uint64_t end) {
++	std::vector<GuestRange> left;
++	left.reserve(from.size() + 1);
++	for (const auto& range: from) {
++		const auto first = std::max(range.address, begin);
++		const auto last  = std::min(range.End(), end);
++		if (first >= last) {
++			left.push_back(range);
++			continue;
++		}
++		if (range.address < first) {
++			left.push_back({range.address, first - range.address});
++		}
++		if (last < range.End()) {
++			left.push_back({last, range.End() - last});
++		}
++	}
++	return left;
++}
++
++bool BufferCache::CutEagerCopies(uint64_t vaddr, uint64_t size) {
++	EXIT_IF(!GuestGpu::IsGpuThread());
++	if (m_side == nullptr) {
++		return false;
++	}
++	auto&                                      side = *m_side;
++	const auto                                 stop = vaddr + size;
++	std::vector<std::shared_ptr<SideReadback>> overlapping;
++	{
++		std::lock_guard lock(side.pending_mutex);
++		for (const auto& entry: side.pending) {
++			if (entry->eager && entry->begin < stop && vaddr < entry->end) {
++				overlapping.push_back(entry);
++			}
++		}
++	}
++	// All of them, or none: every copy is held while the others are looked at. A thread that completes
++	// one holds it until the GPU is done, and the store waits with it.
++	std::vector<std::unique_lock<std::mutex>> held;
++	std::vector<std::vector<GuestRange>>      left(overlapping.size());
++	held.reserve(overlapping.size());
++	for (size_t i = 0; i < overlapping.size(); i++) {
++		auto& readback = *overlapping[i];
++		held.emplace_back(readback.mutex, std::try_to_lock);
++		if (!held.back().owns_lock()) {
++			return false;
++		}
++		if (readback.done.load(std::memory_order_acquire)) {
++			continue; // landed meanwhile: before the store
++		}
++		left[i] = WithoutBytes(readback.ranges, vaddr, stop);
++		if (left[i].empty()) {
++			return false; // a copy keeps something to publish, so that its page is released as always
++		}
++	}
++	{
++		// Copies of other kinds (a side copy a thread waits for, an image's) are not cut.
++		std::lock_guard lock(m_backing_publication_mutex);
++		for (const auto& entry: m_backing_publications) {
++			const bool ours = std::any_of(overlapping.begin(), overlapping.end(), [&](const auto& readback) {
++				return readback->publication == entry.token;
++			});
++			if (!ours && std::any_of(entry.ranges.begin(), entry.ranges.end(), [&](const GuestRange& range) {
++				    return range.address < stop && vaddr < range.End();
++			    })) {
++				return false;
++			}
++		}
++	}
++	std::lock_guard lock(side.pending_mutex);
++	for (size_t i = 0; i < overlapping.size(); i++) {
++		if (!left[i].empty()) {
++			overlapping[i]->ranges = std::move(left[i]);
++		}
++	}
++	return true;
++}
++
++void BufferCache::TrimBackingPublications(uint64_t vaddr, uint64_t size) {
++	std::lock_guard lock(m_backing_publication_mutex);
++	for (auto& entry: m_backing_publications) {
++		if (std::any_of(entry.ranges.begin(), entry.ranges.end(), [&](const GuestRange& range) {
++			    return range.address < vaddr + size && vaddr < range.End();
++		    })) {
++			entry.ranges = WithoutBytes(entry.ranges, vaddr, vaddr + size);
++		}
++	}
++	CleanVerdict::Invalidate(vaddr, size, Coherence::Source::PublicationEnd);
++	RewritePublicationSnapshot();
++}
++
+ void BufferCache::NotePendingBytes(uint64_t begin, uint64_t end, uint64_t vaddr, uint64_t size) {
+ 	auto& wait      = FaultCost::CurrentFaultWait();
+ 	wait.page_bytes = 0;
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index e5731943..262cfab2 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -181,6 +181,8 @@ public:
+ 	// stays protected and GPU-owned. This is the order the drain gives the write (after all recorded
+ 	// GPU work), and the GPU's bytes are untouched: exact, without the wait. True on success
+ 	// (GuestLoad::t_store_served is set); anything else takes the normal path. Guest thread.
++	// KYTY_WRITE_FAULT_SHARED (live, default 3) lifts two of those conditions, both exact as well: an eager
++	// copy on its way loses the store's bytes, and an image over the page keeps its own.
+ 	[[nodiscard]] bool TryWriteFaultUnowned(uint64_t fault_vaddr);
+ 	// What the normal path took for a write fault TryWriteFaultUnowned did not serve. Guest thread.
+ 	void NoteWriteFaultWait(uint64_t fault_vaddr, uint64_t ns);
+@@ -987,6 +989,14 @@ private:
+ 	// KYTY_WRITE_FAULT_UNOWNED: the checks and the store on the command processor; 0 when served,
+ 	// else the refusal reason (WriteFaultUnownedReason).
+ 	[[nodiscard]] int WriteFaultUnownedOnCp(uint64_t address, uint32_t size, const uint8_t* bytes);
++	// Whether a wait for the GPU's bytes of this page would be short: the GPU has finished their writers.
++	[[nodiscard]] bool PageWriterDone(uint64_t page);
++	// KYTY_WRITE_FAULT_SHARED: takes a store's bytes out of the eager copies on their way, so that they
++	// cannot land over it. False, with nothing changed, when another copy brings them too, when a thread
++	// is completing one, or when a copy would have nothing left. After the store is in guest memory,
++	// TrimBackingPublications: its bytes are no longer awaited. GPU thread.
++	[[nodiscard]] bool CutEagerCopies(uint64_t vaddr, uint64_t size);
++	void               TrimBackingPublications(uint64_t vaddr, uint64_t size);
+ 	// The publication of an early release in merge mode (priority worker).
+ 	void PublishEarlyMerged(EarlyReleasedDownload& early, uint64_t buffer_address, const uint8_t* mapped,
+ 	                        uint64_t offset, std::span<const vk::BufferCopy> copies);
+diff --git a/src/graphics/host_gpu/renderer/cache/storeBudget.h b/src/graphics/host_gpu/renderer/cache/storeBudget.h
+index cccbc757..c9ded83f 100644
+--- a/src/graphics/host_gpu/renderer/cache/storeBudget.h
++++ b/src/graphics/host_gpu/renderer/cache/storeBudget.h
+@@ -28,6 +28,7 @@ public:
+ 	static constexpr uint64_t FaultNs     = 4'000;     // the exception around a served store
+ 	static constexpr uint64_t BurstGapNs  = 2'000'000; // stores further apart are separate bursts
+ 	static constexpr uint64_t DearNs      = 200'000;   // a burst worth measuring the wait again for
++	static constexpr uint64_t BusyNs      = 4'000'000; // for a burst while the page's writer is not done
+ 	static constexpr size_t   MaxPages    = 4096;
+ 
+ 	// Whether a store to the page at `now` is to be served.
+@@ -46,26 +47,46 @@ public:
+ 		p.last = std::max(p.last, now);
+ 		return p.spent + FaultNs < p.wait;
+ 	}
++	// Serve refused a store: is it still to be served if the GPU has not finished what it writes there?
++	// The last wait says little about the next one then: 0.2 ms with the writer done, 12 ms with a frame
++	// queued before it.
++	[[nodiscard]] bool ServeWhileBusy(uint64_t page) {
++		std::lock_guard lock(m_mutex);
++		const auto      it = m_pages.find(page);
++		return it != m_pages.end() && it->second.spent + FaultNs < BusyNs;
++	}
+ 	void Served(uint64_t page, uint64_t ns, uint64_t now) {
+ 		std::lock_guard lock(m_mutex);
+ 		auto&           p = m_pages[page];
+ 		p.spent += ns + FaultNs;
+ 		p.last = std::max(p.last, now);
+ 	}
+-	// The normal path took `ns` for the page.
+-	void Waited(uint64_t page, uint64_t ns) {
++	// The normal path took `ns` for the page, until `now`. A thread that comes to a wait under way sees
++	// only its end: waits that overlap count as the longest of them. And one short wait (the GPU was just
++	// done) does not make the next ones short: the remembered wait falls to a quarter at most. Else a
++	// single 30 us wait had the next store of the game's main thread wait 12 ms, frame after frame.
++	// Returns the wait remembered before.
++	uint64_t Waited(uint64_t page, uint64_t ns, uint64_t now) {
+ 		std::lock_guard lock(m_mutex);
+-		if (const auto it = m_pages.find(page); it != m_pages.end()) {
+-			it->second.wait  = ns;
+-			it->second.spent = 0;
++		const auto      it = m_pages.find(page);
++		if (it == m_pages.end()) {
++			return 0;
+ 		}
++		auto&      p       = it->second;
++		const auto before  = p.wait;
++		const bool overlap = now - ns < p.waited_until;
++		p.wait             = std::max(ns, overlap ? p.wait : p.wait / 4u);
++		p.waited_until     = std::max(p.waited_until, now);
++		p.spent            = 0;
++		return before;
+ 	}
+ 
+ private:
+ 	struct Page {
+-		uint64_t wait  = FirstWaitNs;
+-		uint64_t spent = 0; // on the stores of this burst
+-		uint64_t last  = 0;
++		uint64_t wait         = FirstWaitNs;
++		uint64_t spent        = 0; // on the stores of this burst
++		uint64_t last         = 0;
++		uint64_t waited_until = 0; // the end of the last wait
+ 	};
+ 	std::mutex                         m_mutex;
+ 	std::unordered_map<uint64_t, Page> m_pages;
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index c2fd6cd4..e031bffa 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -8500,6 +8500,237 @@ public:
+     std::printf("[host]    %-32s ok\n", name);
+   }
+ 
++  // --shared-stores-only, with KYTY_WRITE_FAULT_UNOWNED=1 (ctest shared_stores, shared_stores_off):
++  // KYTY_WRITE_FAULT_SHARED. A guest store to bytes an eager copy is bringing to guest memory is done at
++  // once: the copy lands around it, and the GPU's buffer gets the stored value. A store over all of a
++  // copy's bytes waits as before. A store on a page an image lies over is done too: an image beside it
++  // keeps its bytes, an image under it loses exactly those.
++  void CheckSharedStores() {
++    constexpr const char *name = "SharedStores";
++    constexpr uintptr_t base = EagerReadbackFixture::base;
++    constexpr uint64_t allocation_size = EagerReadbackFixture::allocation_size;
++    constexpr uint64_t block = 0x1430; // 16 GPU-written bytes, one page
++    constexpr uint64_t whole = 0x5430; // the same on another page, stored over completely
++    constexpr uint64_t under = 0x9430; // and on a page with images
++    const auto *shared_env = std::getenv("KYTY_WRITE_FAULT_SHARED");
++    const bool on = shared_env == nullptr || std::strcmp(shared_env, "0") != 0;
++
++    SetEnvironment("KYTY_READBACK_EAGER", "1");
++    EnsureRuntimeContext();
++    const auto context_owner = MakeRenderContext();
++    auto &context = *context_owner;
++    auto &scheduler = context.GetCommandScheduler();
++    HW::Context registers{};
++    HW::UserConfig user_config{};
++    HW::Shader shaders{};
++    scheduler.Begin(registers, user_config, shaders);
++    context.InitializeGpu(nullptr);
++
++    int64_t direct_offset = -1;
++    Require(name, "direct allocation",
++            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
++                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
++                EagerReadbackFixture::allocation_alignment, 0, &direct_offset) == 0,
++            "direct-memory allocation failed");
++    void *mapped = reinterpret_cast<void *>(base);
++    Require(name, "direct mapping",
++            Libs::LibKernel::Memory::KernelMapDirectMemory(
++                &mapped, allocation_size, 0x3, 0x10, direct_offset,
++                EagerReadbackFixture::allocation_alignment) == 0 &&
++                mapped == reinterpret_cast<void *>(base),
++            "fixed direct-memory mapping failed");
++    std::memset(mapped, 0, allocation_size);
++
++    {
++      auto &cache = context.GetBufferCache();
++      auto &textures = context.GetTextureCache();
++      context.MapMemory(base, allocation_size);
++      const auto gpu_write = [&](uint64_t offset, uint32_t value) {
++        Require(name, "gpu write", cache.ObtainBuffer(base + offset, 16, true, false).first != nullptr,
++                "buffer allocation failed");
++        cache.FillBuffer(base + offset, 16, value, false);
++      };
++      const auto backing = [&](uint64_t offset) {
++        uint32_t value = 0;
++        Libs::LibKernel::Memory::TryReadBacking(base + offset, &value, sizeof(value));
++        return value;
++      };
++      const auto submit = [&] {
++        OnGpuThread(context, [&] {
++          cache.IssueEagerReadbacks();
++          scheduler.Flush();
++        });
++      };
++      const auto complete = [&] {
++        scheduler.Finish();
++        scheduler.DrainPriorityOperations();
++      };
++      const auto protected_page = [&](uint64_t offset) {
++        return cache.IsRegionGpuModified(base + (offset & ~uint64_t{0xfff}), 0x1000);
++      };
++      const auto pending = [&](uint64_t offset, uint64_t size) {
++        return cache.HasPendingBackingPublication(base + offset, size);
++      };
++      std::atomic<bool> runner_released{true};
++      const auto hold_runner = [&] {
++        runner_released.store(false, std::memory_order_release);
++        OnGpuThread(context, [&] {
++          scheduler.DeferPriorityOperation([&runner_released] {
++            while (!runner_released.load(std::memory_order_acquire)) {
++              std::this_thread::yield();
++            }
++          });
++        });
++      };
++      // As the hybrid's fault handler: the decoded store is known while the fault is handled. True: done.
++      const auto store = [&](uint64_t offset, uint32_t size, uint32_t value) {
++        GuestLoad::Store decoded{};
++        decoded.address = base + offset;
++        decoded.size = size;
++        decoded.length = 7;
++        decoded.has_value = true;
++        for (uint32_t at = 0; at < size; at += 4) {
++          std::memcpy(decoded.value + at, &value, sizeof(value));
++        }
++        const GuestLoad::StoreScope scope(decoded);
++        GuestLoad::t_store_served = false;
++        Require(name, "write fault", context.HandleFault(PageFaultAccess::Write, base + offset),
++                "a store to a GPU-owned page did not fault through the tracker");
++        return std::exchange(GuestLoad::t_store_served, false);
++      };
++      const auto native = [&](uint64_t offset) {
++        auto readback = CreateHostBuffer(name, 16, vk::BufferUsageFlagBits::eTransferDst, {0});
++        OnGpuThread(context, [&] {
++          const auto [buffer, at] = cache.ObtainBuffer(base + offset, 16, false, false);
++          scheduler.Current().FlushBarriers();
++          vk::BufferMemoryBarrier barrier{};
++          barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
++          barrier.dstAccessMask = vk::AccessFlagBits::eTransferRead;
++          barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++          barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++          barrier.buffer = buffer->Handle();
++          barrier.offset = at;
++          barrier.size = 16;
++          const auto command = scheduler.Current().Handle();
++          command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
++                                  vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &barrier, 0,
++                                  nullptr);
++          const vk::BufferCopy copy{at, 0, 16};
++          command.copyBuffer(buffer->Handle(), readback.buffer, 1, &copy);
++          barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
++          barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
++          barrier.buffer = readback.buffer;
++          barrier.offset = 0;
++          command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
++                                  {}, 0, nullptr, 1, &barrier, 0, nullptr);
++          scheduler.Finish();
++        });
++        const auto words = ReadBuffer(name, readback, 4);
++        DestroyBuffer(&readback);
++        return words;
++      };
++      // Read-hot pages: their next writer is copied eagerly.
++      for (const auto offset : {block, whole, under}) {
++        gpu_write(offset, 0x11111111u);
++        cache.ReadMemory(base + offset, 1);
++      }
++
++      // 1. The copy of the block is on its way, the game stores one word of it.
++      gpu_write(block, 0x22222222u);
++      submit();
++      hold_runner();
++      submit();
++      const bool on_its_way = pending(block, 16);
++      const bool served = on && store(block + 4, 4, 0xc0c0c0c0u);
++      const bool still = pending(block, 4) && pending(block + 8, 8);
++      const bool cut = !pending(block + 4, 4);
++      const bool kept = protected_page(block);
++      const auto at_once = backing(block + 4);
++      runner_released.store(true, std::memory_order_release);
++      Require(name, "copy on its way", on_its_way, "the eager copy was not issued");
++      if (on) {
++        Require(name, "served", served && at_once == 0xc0c0c0c0u && kept,
++                "a store to bytes of a copy on its way waited, or its value is not in guest memory");
++        Require(name, "copy cut", still && cut,
++                "the copy still brings the store's bytes, or lost others");
++        complete();
++        Require(name, "landed around it",
++                backing(block) == 0x22222222u && backing(block + 4) == 0xc0c0c0c0u &&
++                    backing(block + 8) == 0x22222222u && backing(block + 12) == 0x22222222u &&
++                    !protected_page(block) && !pending(block, 16),
++                "the copy landed over the store, lost its other bytes or left the page protected");
++        const auto words = native(block);
++        Require(name, "buffer", words[0] == 0x22222222u && words[1] == 0xc0c0c0c0u &&
++                                    words[2] == 0x22222222u && words[3] == 0x22222222u,
++                "the GPU's buffer does not hold the store (or lost the GPU's bytes)");
++      } else {
++        Require(name, "waits when off", !store(block + 4, 4, 0xc0c0c0c0u) && !protected_page(block) &&
++                                            backing(block + 4) == 0x22222222u,
++                "with the switch off the store did not wait for the copy");
++      }
++      complete();
++
++      // 2. A store over everything the copy brings: as before, the copy lands first.
++      cache.AdvanceFrame();
++      gpu_write(whole, 0x33333333u);
++      submit();
++      hold_runner();
++      submit();
++      const bool whole_pending = pending(whole, 16);
++      runner_released.store(true, std::memory_order_release);
++      Require(name, "second copy", whole_pending, "the second eager copy was not issued");
++      Require(name, "whole copy waits",
++              !store(whole, 16, 0xd0d0d0d0u) && !protected_page(whole) && backing(whole) == 0x33333333u,
++              "a store over a whole copy was done without it, or the page stayed protected");
++      complete();
++
++      // 3. Images over the page: one beside the store, one under it.
++      cache.AdvanceFrame();
++      gpu_write(under, 0x44444444u);
++      ImageInfo info{};
++      info.data = {base + 0x9800, 0x1000};
++      const auto beside = TextureCacheTestAccess::InsertImage(textures, info);
++      info.data = {base + 0x8000, 0x1500};
++      const auto below = TextureCacheTestAccess::InsertImage(textures, info);
++      textures.GetImage(beside).MarkGpuModified();
++      textures.GetImage(below).MarkGpuModified();
++      const bool over_images = store(under + 0x40, 4, 0xe0e0e0e0u);
++      if (on) {
++        const auto &image = textures.GetImage(below);
++        Require(name, "served over images",
++                over_images && protected_page(under) && backing(under + 0x40) == 0xe0e0e0e0u,
++                "a store on a page with images waited");
++        Require(name, "image beside", textures.GetImage(beside).OwnsAllBytes() &&
++                                          !textures.GetImage(beside).IsBufferModified(),
++                "an image that only shares the page lost bytes");
++        Require(name, "image below",
++                image.IsBufferModified() && !image.OwnsBytesIn(base + under + 0x40, 4) &&
++                    image.OwnsBytes(base + 0x8000, under + 0x40 - 0x8000) &&
++                    image.OwnsBytes(base + under + 0x44, 0x9500 - (under + 0x44)),
++                "an image under the store kept its bytes, or lost others");
++        Require(name, "buffer under image", native(under + 0x40)[0] == 0xe0e0e0e0u,
++                "the GPU's buffer does not hold the store");
++      } else {
++        Require(name, "waits over images", !over_images,
++                "with the switch off a store on a page with images was done");
++      }
++      textures.GetImage(beside).ClearGpuModified();
++      textures.GetImage(below).ClearGpuModified();
++      TextureCacheTestAccess::DeleteImage(textures, beside);
++      TextureCacheTestAccess::DeleteImage(textures, below);
++      complete();
++      context.UnmapMemory(base, allocation_size);
++      scheduler.Finish();
++    }
++    context.ShutdownGpu();
++    Require(name, "unmap direct backing",
++            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0, "unmap failed");
++    Require(name, "release direct backing",
++            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
++            "release failed");
++    std::printf("[host]    %-32s ok (%s)\n", name, on ? "on" : "off");
++  }
++
+   void CheckEagerReadbackDisabled() {
+     constexpr const char *name = "EagerReadbackDisabled";
+     constexpr uintptr_t base = EagerReadbackFixture::base;
+@@ -60510,6 +60741,11 @@ int main(int argc, char **argv) {
+     vulkan.CheckEagerReadback();
+     return 0;
+   }
++  if (argc == 2 && std::strcmp(argv[1], "--shared-stores-only") == 0) {
++    VulkanHarness vulkan;
++    vulkan.CheckSharedStores();
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--late-storage-write-only") == 0) {
+     VulkanHarness vulkan;
+     vulkan.CheckLateStorageWrite();
+diff --git a/tests/StoreBudgetTests.cpp b/tests/StoreBudgetTests.cpp
+index b25e540c..945d9184 100644
+--- a/tests/StoreBudgetTests.cpp
++++ b/tests/StoreBudgetTests.cpp
+@@ -38,7 +38,7 @@ Result Run(StoreBudget& budget, uint64_t& now, uint32_t stores, uint64_t wait) {
+ 	for (uint32_t i = 0; i < stores; i++) {
+ 		if (!budget.Serve(Page, now)) {
+ 			now += wait;
+-			budget.Waited(Page, wait);
++			(void)budget.Waited(Page, wait, now);
+ 			result.waits++;
+ 			break; // the page is open now
+ 		}
+@@ -92,6 +92,7 @@ int main() {
+ 		StoreBudget budget;
+ 		uint64_t    now = Frame;
+ 		(void)Run(budget, now, 128, 50'000);
++		(void)Run(budget, now, 128, 50'000);
+ 		auto result = Run(budget, now, 128, 50'000);
+ 		CHECK(result.waits == 1 && result.served <= 4);
+ 		// The scene gets heavy: the next wait is measured, then the stores are served.
+@@ -105,23 +106,63 @@ int main() {
+ 		while (Run(budget, now, 128, 50'000).waits == 0) {
+ 			CHECK(++frames < 600);
+ 		}
+-		result = Run(budget, now, 128, 50'000);
+-		CHECK(result.waits == 1 && result.served <= 4);
++		// The remembered wait falls to a quarter each time: waits are the rule again after a second or so
++		// more, however long they were.
++		frames = 0;
++		while (result = Run(budget, now, 128, 50'000), result.waits != 1 || result.served > 4) {
++			CHECK(++frames < 200);
++		}
++	}
++	// A thread that joins a wait near its end does not make the page's waits look short, before or after
++	// the long one is noted, and neither does a single short wait of its own.
++	{
++		StoreBudget budget;
++		uint64_t    now = Frame;
++		(void)budget.Serve(Page, now);
++		now += 12'000'000;
++		(void)budget.Waited(Page, 12'000'000, now);
++		(void)budget.Waited(Page, 20'000, now + 5'000);
++		CHECK(Run(budget, now, 40, 12'000'000).waits == 0);
++		now += 12'000'000;
++		(void)budget.Waited(Page, 20'000, now - 10'000);
++		(void)budget.Waited(Page, 12'000'000, now);
++		CHECK(Run(budget, now, 40, 12'000'000).waits == 0);
++		(void)budget.Waited(Page, 30'000, now);
++		CHECK(Run(budget, now, 40, 12'000'000).waits == 0);
+ 	}
+ 	// Two threads: a clock value read a little before the page's last store is no new burst.
+ 	{
+ 		StoreBudget budget;
+ 		uint64_t    now = Frame;
+ 		(void)budget.Serve(Page, now);
+-		budget.Waited(Page, 100'000);
++		for (uint64_t at = 1; at < 4; at++) {
++			(void)budget.Waited(Page, 100'000, now - 1'000'000 + at * 200'000);
++		}
+ 		CHECK(budget.Serve(Page, now));
+ 		budget.Served(Page, 200'000, now + 200'000);
+ 		CHECK(!budget.Serve(Page, now + 150'000));
+ 	}
++	// Past the budget a store is still served while the GPU is busy with the page, up to BusyNs a burst.
++	{
++		StoreBudget budget;
++		uint64_t    now = Frame;
++		CHECK(!budget.ServeWhileBusy(Page)); // never faulted
++		for (uint32_t i = 0; i < 40; i++) {
++			(void)budget.Serve(Page, now);
++			budget.Served(Page, Serve, now += each);
++		}
++		CHECK(!budget.Serve(Page, now) && budget.ServeWhileBusy(Page));
++		while (budget.ServeWhileBusy(Page)) {
++			budget.Served(Page, Serve, now += each);
++		}
++		CHECK(now - Frame >= StoreBudget::BusyNs - each && now - Frame <= StoreBudget::BusyNs + each);
++		now += 2 * StoreBudget::BurstGapNs;
++		CHECK(budget.Serve(Page, now)); // the next burst
++	}
+ 	// Pages do not share a budget, and the table stays bounded.
+ 	{
+ 		StoreBudget budget;
+-		budget.Waited(Page, 1); // never faulted: nothing to remember
++		(void)budget.Waited(Page, 1, Frame); // never faulted: nothing to remember
+ 		for (uint64_t i = 0; i < 3 * StoreBudget::MaxPages; i++) {
+ 			CHECK(budget.Serve(i << 12u, Frame));
+ 		}

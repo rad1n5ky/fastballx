@@ -2,6 +2,34 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – Stores next to the lighting data no longer wait 12 ms for the GPU (Kyty 0086)
+
+**Where.** After a camera cut the game bakes light for a second, and in many of those frames the command thread was idle for 13-22 ms: a game
+thread sat in the page-fault handler. It writes a few bytes into a block that the GPU's lighting jobs also write (`mlb26.exe+0x1e05fec`,
+0x13dadbd4a0), or into a page under a large old image (`+0x1e003ee`, `+0x1d5e4c2`). `KYTY_WRITE_FAULT_UNOWNED` was built for such stores but refused
+these: a copy of the bytes to guest memory was on its way, or an image lay over the page.
+
+**The change** (`KYTY_WRITE_FAULT_SHARED`, a sum):
+1. A copy on its way leaves the store's bytes out (`CutEagerCopies`), all or nothing, under the copies' own locks.
+2. A store on a page with an image is served; an image that has those very bytes loses them to the buffer first.
+4. The first two alone gained nothing: the wait moved to the next stores of the same functions. A page's stores were served only until they
+   had cost as much as its last wait, and that said 0.3 ms before a wait of 12. The command thread now asks whether the GPU has finished the
+   page's writer. If not, the next wait is long whatever the last one was, and the store is served, up to 4 ms a burst.
+
+**Measured** (unattended matches `st3`, `st4`; off and on taking turns every 2 s, about 16,400 frames each; `work/scratch/join/latewait.py`):
+
+| | off | on |
+|---|---|---|
+| waits of 5 ms or more at a store | 50 | 4 |
+| frames over 18.5 ms with such a wait | 27 | 2 |
+| all waits of the three stores above | 655 ms | 9 ms |
+| fps, 99th percentile of the whole match | | 59.9, 17.22; 59.9, 17.16 ms |
+
+The number of all late frames says nothing here (`st3` 150 to 126, `st4` 114 to 159): in `st4` two views with 2,600-3,200 draws a frame fell
+into "on" turns, and their time is draw commits. Pictures of both matches looked right. Tests: `--shared-stores-only`, `store_budget_tests`.
+
+**Left.** Reads: `memcpy` of 0x13acd66858 waits 10-20 ms a few times a match, right after the GPU wrote it.
+
 ## 2026-12-26 – New textures are not write-protected any more: the game says when they change (Kyty 0085, AnyPS5 0010, game patch `texture_lock_advise_*`)
 
 **Where.** 0.2-0.3 s after a camera cut the finer versions of 100-200 textures arrive and are drawn at once: one frame of 25-43 ms.
