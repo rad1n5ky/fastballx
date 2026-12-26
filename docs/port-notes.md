@@ -2,6 +2,19 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Small characters: hair casts no shadow of its own (game patch `hair_shadow_limit`)
+
+**What was slow.** The seconds after a hit (`rec-20261225-192834`: 22 players of ~105 pixels): the command thread needs 20-24 ms a frame. Hair is
+2.4 ms of it in a replay, and 46 % of the hair jobs are a repeat for the shadow map (`0x1e04890` calls `0x1dfc250` again). The game has a
+switch for hair shadows but no detail level that stops them.
+
+**The change.** From detail level 6 on (below ~137 pixels at 1080p) the shadow pass leaves the hair out. The head keeps its shadow.
+
+**Measured** (`far/combo1`, one unattended match that switched it every 0.8 s; `smt/epis.py`, per window of 2.4 s): in frames with 13-16 ms of
+command thread -1.6 ms (+-0.4), GPU -0.7 ms (+-0.4), 84 draws fewer; nothing in light frames. No hair shadow at any distance
+(`far/hs1`) saved the same 1.6 ms, and nothing more. Pictures: `far/hairpic1`, 65 sets, no difference, also enlarged. The match: 59.7 fps, 95th / 99th
+percentile 16.9 / 19.1 ms with the frame recorder on.
+
 ## 2026-12-25 – Compute programs share groups again after a clash (Kyty 0073)
 
 **What was wrong.** Jobs of several characters run in the same GPU steps while a dispatch hold is open. A program whose job ended a hold

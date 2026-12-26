@@ -837,6 +837,38 @@ expected    = "00006041"
 value       = "00002041"
 description = "clothes: no distance maps for characters from detail level 10 on, not 14"
 
+# ---- Small characters: hair casts no shadow of its own ----
+#
+# The character draw function (0x1e04890) also runs for the shadow map, and there it computes and draws all of a
+# character's hair a second time (0x1dfc250) while the byte 0x31e1cf4 is 1. No detail level stops it: after a hit, with
+# 22 players on screen, 46 % of all hair jobs are this repeat. The head under the hair keeps its shadow either way.
+# The check of the byte now goes to a stub in a dead function (0x24311c0, 80 bytes, nothing calls or points to it) that
+# also leaves the hair out when the character's detail level, which the function keeps at rbp-0x1e4, has reached 6 (a
+# player about 137 pixels tall at 1080p; a level is a quarter of a halving). At the call flags and xmm0 hold nothing
+# that is read later.
+#
+# Measured in a match that switched it every 0.8 s (`work/scratch/smt/epis.py`), frames with 13-16 ms of command thread:
+# command thread -1.6 ms (+-0.4), GPU -0.7 ms (+-0.4); nothing in light frames. 65 sets of pictures (hair shadow for all,
+# this or a limit of 0, for all; 0.1 s apart) show no difference, also enlarged.
+#   0x1e0507e  cmp byte [0x31e1cf4], 0 ; je 0x1e0509e   ->   jmp 0x24311c0 ; nop4
+#   0x24311c0  vmovss xmm0, [rbp-0x1e4] ; vucomiss xmm0, [6.0] ; jae skip ; cmp byte [0x31e1cf4], 0 ; je skip
+#              jmp 0x1e05087            skip: jmp 0x1e0509e            0x24311e8: float 6.0
+[[patch]]
+name        = "hair_shadow_limit_stub"
+target      = "eboot.elf"
+va          = 0x24311c0
+expected    = "4885ff488d05cb598200b901000000488d15aa797c01480f45c70fb6304088359c797c016666662e0f1f8400"
+value       = "c5fa10851cfeffffc5f82e0518000000730e803d1b0bdb00007405e9a73e9dffe9b93e9dffcccccc0000c040"
+description = "hair shadow: leave it out from detail level 6 on"
+
+[[patch]]
+name        = "hair_shadow_limit"
+target      = "eboot.elf"
+va          = 0x1e0507e
+expected    = "803d6fcc3d01007417"
+value       = "e93dc162000f1f4000"
+description = "hair shadow: ask hair_shadow_limit_stub"
+
 # ---- Spectators have the detail of a 1080p picture, not of a 4K one ----
 #
 # The crowd has five detail levels by distance (5/21/40/160 or 12/21/54/160 feet), all times the camera's zoom and times
