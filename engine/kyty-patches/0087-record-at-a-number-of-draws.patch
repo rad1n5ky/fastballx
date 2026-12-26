@@ -1,0 +1,88 @@
+diff --git a/src/graphics/guest_gpu/frameReplay.cpp b/src/graphics/guest_gpu/frameReplay.cpp
+index 20902391..ce740ea7 100644
+--- a/src/graphics/guest_gpu/frameReplay.cpp
++++ b/src/graphics/guest_gpu/frameReplay.cpp
+@@ -889,6 +889,31 @@ void Request(const char* reason) {
+ 	Detail::g_engaged.store(1, std::memory_order_relaxed);
+ }
+ 
++void NoteFrameDraws(uint64_t draws) {
++	struct Rule {
++		uint64_t draws = 0, frames = 3;
++	};
++	static const Rule rule = [] {
++		Rule        r;
++		const auto* text = Configured() ? std::getenv("KYTY_FRAME_RECORD_DRAWS") : nullptr;
++		if (text != nullptr) {
++			char* end = nullptr;
++			r.draws   = std::strtoull(text, &end, 10);
++			if (*end == ',') r.frames = std::max<uint64_t>(1, std::strtoull(end + 1, nullptr, 10));
++			std::printf("FrameRecord: records at %" PRIu64 " draws in %" PRIu64 " frames in a row\n", r.draws, r.frames);
++			std::fflush(stdout);
++		}
++		return r;
++	}();
++	static uint64_t row = 0;
++	if (rule.draws == 0 || row >= rule.frames) return; // off, or done
++	row = draws >= rule.draws ? row + 1 : 0;
++	if (row < rule.frames) return;
++	char why[64];
++	std::snprintf(why, sizeof(why), "%" PRIu64 " draws in the last frame", draws);
++	Request(why);
++}
++
+ // One thread calls it (the one that collects GPU times).
+ void NoteGpuFrame(uint64_t busy_ns, uint64_t idle_ns) {
+ 	struct Rule {
+@@ -1530,6 +1555,7 @@ bool Configured() {
+ }
+ void Request(const char*) {}
+ void NoteGpuFrame(uint64_t, uint64_t) {}
++void NoteFrameDraws(uint64_t) {}
+ void OnSubmit(GuestGpu&, uint32_t, std::span<const uint32_t>) {}
+ void OnFrameEnd(GuestGpu&) {}
+ void OnCpuFlip(int, int, int, int64_t) {}
+diff --git a/src/graphics/guest_gpu/frameReplay.h b/src/graphics/guest_gpu/frameReplay.h
+index 4584f1a3..51f6e178 100644
+--- a/src/graphics/guest_gpu/frameReplay.h
++++ b/src/graphics/guest_gpu/frameReplay.h
+@@ -18,6 +18,8 @@
+ // of that compute program ran in each of them. For scenes too short to press a key in.
+ // KYTY_FRAME_RECORD_GPU_FRAMES=<1..12> asks for fewer frames than 12; KYTY_FRAME_RECORD_GPU_AFTER=<s> starts looking
+ // that long after the first frame.
++// KYTY_FRAME_RECORD_DRAWS=<n>[,<frames, default 3>] records by itself, once: when that many frames in a row had n
++// draws or more. Needs a performance capture (KYTY_RUN_PROFILE=1): that is what counts them.
+ //
+ // A recording starts at a frame boundary (sceAgcSuspendPoint), where the next graphics submission
+ // resets the queue's registers. It holds
+@@ -57,6 +59,8 @@ void Request(const char* reason);
+ 
+ // KYTY_FRAME_RECORD_GPU_MS: a frame's GPU time, and a direct dispatch.
+ void NoteGpuFrame(uint64_t busy_ns, uint64_t idle_ns);
++// KYTY_FRAME_RECORD_DRAWS: a frame's draws (command processor, while a performance capture runs).
++void NoteFrameDraws(uint64_t draws);
+ inline void NoteDispatch(uint64_t shader_hash) noexcept {
+ 	if (const auto watched = Detail::g_watched_shader.load(std::memory_order_relaxed);
+ 	    watched != 0 && watched == shader_hash) [[unlikely]] {
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
+index fa54b020..5fa392d2 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/cpGaps.cpp
+@@ -1,5 +1,6 @@
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ 
++#include "graphics/guest_gpu/frameReplay.h"
+ #include "graphics/host_gpu/faultCost.h"
+ 
+ #include <algorithm>
+@@ -395,7 +396,9 @@ void CaptureFrame(ThreadState& state, uint64_t now_tsc) {
+ 		std::snprintf(text, sizeof(text), ",%.0f", static_cast<double>(ticks[i]) * us_tick);
+ 		line += text;
+ 	}
+-	std::snprintf(text, sizeof(text), ",%" PRIu64, state.ledger.Calls(Cat::Commit) - capture.commits);
++	const auto commits = state.ledger.Calls(Cat::Commit) - capture.commits;
++	FrameReplay::NoteFrameDraws(commits);
++	std::snprintf(text, sizeof(text), ",%" PRIu64, commits);
+ 	line += text;
+ 	for (size_t i = 0; i < EventCount; i++) {
+ 		std::snprintf(text, sizeof(text), ",%" PRIu64, state.events[i] - capture.events[i]);

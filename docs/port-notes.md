@@ -2,6 +2,35 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – The stadium is not drawn behind the "Starting lineup" transition (game patch `fullscreen_graphic_*`)
+
+**Which late frames are seen.** A command-thread frame over 16.7 ms is often not a late picture: the frames queued before the display
+absorb it (the 23 ms frame at every pitch, for example, reaches the screen on time). `work/scratch/join/presents.py` lists the pictures that
+came late (over 20 ms: `st3`, `st4`, `cut12`, 148 in all). 112 of them belong to frames with 1,400-3,200 draws, mostly in the first second of a
+new view. The draws cost what they always do, ~4 us each (5-8 in the first few frames).
+
+**Where.** 46 of the 148 were one thing, which 42 of 48 profiled matches have, once or twice each: 400-1,300 draws, then 2,500-2,700 for
+half a second (16-26 frames of 22-37 ms on average, single ones to 106), then 200-350. On screen: the team logo that leads to "Starting lineup". A recording
+(new trigger `KYTY_FRAME_RECORD_DRAWS`, Kyty 0087) shows it covering the whole picture from the first of these frames to the last.
+
+**Why.** The game hides the world behind a full-screen graphic, but only once the graphic is fully in. Until then it waits for the transition to
+open again, and the transition covers the screen for 0.5 s. The world was drawn from the new camera all that time.
+
+**The change** (game patch): the world is also hidden while such a graphic waits behind a transition that covers the screen. Found with
+`work/scratch/join/watchmem.py`, which logs values of the running game from outside; addresses and states are in the patch's comment.
+
+| | before (`lf1`) | after (`fs2`) |
+|---|---|---|
+| draws a frame in that half second | 2,490-2,560 | 50-280 |
+| such a frame | 22-23 ms, longest 32 | 16.7 ms |
+| pictures later than 18.5 ms, whole match | 0.97 % (`st3`, `st4`: 0.55, 0.57 %) | 0.17 % |
+| longest picture | 42 ms | 30 ms |
+| fps, 99th percentile | 59.8, 18.26 ms | 60.0, 17.13 ms |
+
+Pictures from the game into the graphic and back look the same. The whole-match rows also depend on the views of a match. Not seen yet: a
+lineup skipped by the player during the logo (a second stub shows the world again then), and the other graphics of this kind (standings, top
+prospects) in RTTS and Franchise. If the stadium ever stays black after such a screen, look here first.
+
 ## 2026-12-26 – Stores next to the lighting data no longer wait 12 ms for the GPU (Kyty 0086)
 
 **Where.** After a camera cut the game bakes light for a second, and in many of those frames the command thread was idle for 13-22 ms: a game

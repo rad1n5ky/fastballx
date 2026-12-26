@@ -1349,3 +1349,62 @@ va          = 0x2430cf0
 expected    = "554889e5534883ec18488b1d0074bd004189c889d14889f24889fe41b9fb03000031ff488b03488945f0488d45e848890424e88910240085c075038b45e8488b0b483b4df075074883c4185b5dc3e8cdd923000f0b"
 value       = "534883ec104889fbc5f8104720c5f8290424e8996937ffc5f8104320c5f9760424c5f850c083f80f751148837b0800740a807b310280533100eb04c64331004883c4105bc3cccccccccccccccccccccccccccccccc"
 description = "field colours: stub, count how often the result was the same"
+
+# ---- The stadium is not drawn behind the transition that leads to a full-screen graphic ----
+#
+# "Starting lineup", "Standings", "Top prospects" and a few more graphics cover the whole screen, so the game stops drawing
+# the world behind them: the graphics manager (update 0x151b680, five slots at +0x58, +0x2574: the world is drawn) posts
+# event 0x2da with command 10 to the scene, which sets bit 19 of its flags. It does so when the graphic is fully in (state
+# +0x1f5c = 6). But such a graphic opens behind a team-logo transition: that covers the screen for half a second, and the
+# graphic waits for its end (state 4, +0x1f84 = 1; 0x152dfc6). In that half second the whole stadium was drawn from the
+# new camera, 2,500-2,700 draws a frame instead of 200, and nobody could see it: 20-25 frames of 22-37 ms in every match.
+#
+# Now the world is also hidden while a full-screen graphic waits behind a transition that covers the screen (the transition,
+# *0x38ff658, state +0x58: 0 none, 1 closing, 2 covering, 3 opening) and will open in the tick the transition starts to open
+# (its delay +0x1f7c is 0). The transition is opaque until after the game itself used to hide the world, so no picture changes.
+#
+# Site 1, the test for the state (the result goes to sil; rax, ecx and edx are in use):
+#   0x151b773  cmp r15d, 6 ; sete sil   ->   call 0x24355b0 ; nop
+[[patch]]
+name        = "fullscreen_graphic_hide_call"
+target      = "eboot.elf"
+va          = 0x151b773
+expected    = "4183ff06400f94c6"
+value       = "e8389ef1000f1f00"
+description = "full-screen graphics: the test for hiding the world goes through a stub"
+
+# The stub replaces a library function that nothing calls or points to (0x24355b0, 115 bytes).
+#   cmp r15d, 6 ; je out ; cmp r15d, 4 ; jne out ; mov rsi, [rbx+r13*8+0x58] ; cmp byte [rsi+0x1f84], 1 ; jne out ;
+#   cmp dword [rsi+0x1f7c], 0 ; jne out ; mov rsi, [0x38ff658] ; cmp rsi, 1 ; jb out ; cmp dword [rsi+0x58], 2 ;
+#   out: sete sil ; ret ; int3 (to the end of the function)
+[[patch]]
+name        = "fullscreen_graphic_hide_stub"
+target      = "eboot.elf"
+va          = 0x24355b0
+expected    = "554889e58d8f00fcffff31c083f9087324488d15a03c7c01803c11007433488d052b3c7c01488b3cc8e852f30100b8010000005dc383ff02742783ff017520833d6a397c01007417488d3df1397c01ebd8488d0d40eb840048890d29377c015dc3833db4387c010074f5488d3dd73a7c01ebb6"
+value       = "4183ff06742e4183ff0475284a8b74eb5880be841f000001751a83be7c1f0000007511488b357ea04c014883fe017204837e5802400f94c6c3cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+description = "full-screen graphics: stub, fully in, or waiting behind a transition that covers the screen"
+
+# Site 2, where the manager deletes a graphic (state 0 or 9). One that is taken away while it still waits never passed the
+# states that show the world again, so that is done here. It cannot happen without the change above.
+#   0x151b714  mov r12, [0x390edb0]   ->   call 0x2435cb0 ; nop
+[[patch]]
+name        = "fullscreen_graphic_drop_call"
+target      = "eboot.elf"
+va          = 0x151b714
+expected    = "4c8b2595363f02"
+value       = "e897a5f1006690"
+description = "full-screen graphics: deleting one goes through a stub"
+
+# The stub replaces a library function that nothing calls or points to (0x2435cb0, 102 bytes). rax: the graphic. The flags
+# are the caller's compare. The stack is 16-byte aligned at the call.
+#   pushf ; cmp byte [rbx+0x2574], 0 ; jne out ; cmp byte [rax+0x1f84], 1 ; jne out ; cmp byte [rax+0x29c1], 1 ; jne out ;
+#   mov byte [rbx+0x2574], 1 ; sub rsp, 0x540 ; mov rax, 0xda00000009 ; mov [rsp], rax ; mov rsi, rsp ; mov edi, 0x2da ;
+#   call 0x7d9b80 (post: draw the world) ; add rsp, 0x540 ; out: popf ; mov r12, [0x390edb0] ; ret ; int3 (to the end)
+[[patch]]
+name        = "fullscreen_graphic_drop_stub"
+target      = "eboot.elf"
+va          = 0x2435cb0
+expected    = "4885ff7460486387d40100004885c07e54488b8fc80000004c8b87980200004c69c8c001000031c00f1f8400000000004c63114339349074114805c00100004883c1044939c175e8eb1b488bbf60020000488b8c07880100004885c974074801c789d6ffe1c3"
+value       = "9c80bb7425000000754280b8841f000001753980b8c1290000017530c68374250000014881ec4005000048b809000000da000000488904244889e6bfda020000e88b3e3afe4881c4400500009d4c8b25ac904d01c3cccccccccccccccccccccccccccccccccc"
+description = "full-screen graphics: stub, the world is drawn again when a waiting graphic is deleted"
