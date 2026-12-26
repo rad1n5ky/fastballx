@@ -1,0 +1,44 @@
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+index d4f83f2d..9b80e4b7 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+@@ -839,13 +839,14 @@ static void LogZeroStrideFold(uint64_t shader_hash, uint32_t buffer, bool folded
+ // KYTY_BUFFER_WATCH=<hex address> (diagnostic, off by default): one line per (program, buffer,
+ // written) whose descriptor's range holds the address, with the descriptor's words. Finds the shaders
+ // that write or read a guest buffer seen in another shader (MLB: which compute pass writes the hair
+-// strand VS's guide buffer). First 128 lines.
++// strand VS's guide buffer). First 128 lines. KYTY_BUFFER_WATCH=p<program hash>: one line per
++// different descriptor each buffer of that program gets.
+ static void LogBufferWatch(const ResourcePlan& program, uint32_t buffer, const std::array<uint32_t, 8>& words) {
+-	static const uint64_t watch = [] {
+-		const char* value = std::getenv("KYTY_BUFFER_WATCH");
+-		return value == nullptr ? uint64_t {0} : std::strtoull(value, nullptr, 16);
+-	}();
+-	if (watch == 0u) {
++	static const char*    given      = std::getenv("KYTY_BUFFER_WATCH");
++	static const bool     by_program = given != nullptr && given[0] == 'p';
++	static const uint64_t watch =
++	    given == nullptr ? uint64_t {0} : std::strtoull(by_program ? given + 1 : given, nullptr, 16);
++	if (watch == 0u || (by_program && program.shader_hash != watch)) {
+ 		return;
+ 	}
+ 	ShaderBufferResource descriptor;
+@@ -856,14 +857,15 @@ static void LogBufferWatch(const ResourcePlan& program, uint32_t buffer, const s
+ 	const uint64_t bytes = descriptor.Stride() != 0u
+ 	                           ? static_cast<uint64_t>(descriptor.Stride()) * descriptor.NumRecords()
+ 	                           : descriptor.NumRecords();
+-	if (watch < base || watch >= base + bytes) {
++	if (!by_program && (watch < base || watch >= base + bytes)) {
+ 		return;
+ 	}
+ 	const bool written = program.info.buffers[buffer].written;
+ 	static std::mutex mutex;
+-	static std::set<std::tuple<uint64_t, uint32_t, bool>> seen;
++	static std::set<std::tuple<uint64_t, uint32_t, bool, uint64_t, uint64_t>> seen;
+ 	const std::lock_guard lock(mutex);
+-	if (seen.size() >= 128u || !seen.emplace(program.shader_hash, buffer, written).second) {
++	if (seen.size() >= 128u ||
++	    !seen.emplace(program.shader_hash, buffer, written, by_program ? base : 0u, by_program ? bytes : 0u).second) {
+ 		return;
+ 	}
+ 	std::fprintf(stderr,

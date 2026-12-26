@@ -26,7 +26,8 @@ Expected gain: <estimate, scene>
 ## Open
 
 ### A few seconds of most matches wait for the graphics card: 15-20 ms of GPU a frame, 46-55 fps
-Status: Open (part of it fixed 2026-12-26, Kyty 0078: lighting the introduced player 2.5 -> 0.8-1.1 ms)
+Status: Open (parts fixed 2026-12-26: Kyty 0078, lighting the introduced player 2.5 -> 0.8-1.1 ms; Kyty 0081, hair strands 2.35 times faster; game
+patches `portrait_hair_*`, `hair_sums_*`, the 60-80 ms frames after a cut, which were the light in hair baked in one frame)
 Found: 2026-12-26, `work/scratch/far/<match>-prof`: sprotlive1 320.5-324 s (17.4 of 18.9 ms busy; the 23-34 ms given here first came from pairs of
 frames whose work is counted in one of them), linematch1 351-353 s (20 ms), hs1 179 s, split2 171 s, ops1 357-359 s, 2-4 s each. The
 command thread also has more compute jobs then (4.4-6.4 ms, normally 2.2)
@@ -38,7 +39,8 @@ replay. Live the same introduction takes 11.6: the remote desktop (parsecd) had 
 recorder off were the first frames after a camera cut (21-28 ms each for ~8 frames); both scenes then ran at 60 fps.
 The pitcher's 15.8 ms with a timer at each draw are spread: main picture 7.1 (3D grass 1.7 in 369 draws, one draw of `ps:cf88ed5a` 1.0, 83 draws of
 `ps:3e3a3b17` 1.1), compute jobs 4.7, copies and barriers 2.0 (the image uploads among them only in replays: none in a typical live frame).
-Proposed fix: none for the steady scenes, no large item is left. The frames after a cut are the next thing to take apart (GPU ops of a cut).
+Proposed fix: none for the steady scenes, no large item is left. After a cut 8-13 frames of 20-33 ms are left where a hair light bake falls into a heavy
+close-up: spend fewer steps on it in frames that are already late, or bake the looks of the players on the field ahead, in quiet frames.
 Expected gain: the longest drops of a match.
 
 ### A scene's first lighting bake still stops the game for 330-440 ms

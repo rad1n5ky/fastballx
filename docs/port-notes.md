@@ -2,6 +2,40 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – The light in hair is baked over several frames: 60-76 ms frames after a camera cut are gone (game patches `portrait_hair_*`, `field_hair_*`, `hair_sums_*`)
+
+**What the slow frames after a cut were.** When a player appears with a look they were not loaded with (a helmet instead of a cap), in a
+portrait of the score display or in the lineup graphic, the game bakes how much light reaches each hair: head and hair drawn from 24 or 51
+directions, twice each, in one frame. In a match (`far/cut2`) that was 11 of the 13 frames over 18 ms of GPU: 33-76 ms each.
+
+**The change.** The game's own bake can go in steps, but never does. Now it does two directions a frame (three for a portrait), and whoever
+asked waits with the light they had; a portrait appears when its bake is done, 7 to 16 frames later. The comments in
+`patches/01.018.000.toml` have every site.
+
+**The trap: black chins.** The first versions looked right except for the chin of every beard in the portraits. The bake has two running
+sums. The body's has memory of its own. The hair's (16 bytes a point) is taken from the frame's temporary memory by every call and cleared, so a
+bake in steps kept only the two or three directions of its last frame, and hair that gets its light from the others was black. Wrong guesses
+before that: the number of directions at load, dispatches run ahead of their time. What found it was the program itself: its SPIR-V says what a
+record is, and `KYTY_BUFFER_WATCH=p072ec9f730fb8168` (new, Kyty 0083) on a recording of a half-finished bake says where the records are, which
+is where every character's strands are expanded a moment later. The hair's sums now sit behind the body's (12 MB more), cleared when a bake begins.
+A look that would not fit (none of 73 seen comes near) is baked in one go, as before.
+
+**Measured** (unattended matches, from 125 s on, GPU work of nearly every frame):
+
+| | before (`cut1`, `cut2`) | after (`cut9`) |
+|---|---|---|
+| heaviest frame with a bake | 79.5, 75.8 ms GPU | 32.7 ms GPU |
+| frames with over 30 ms of GPU | 12, 12 | 4, one after another at the same cut |
+| frames that took over 33 ms | 13, 12 | 6 |
+| fps, 99th percentile | 59.9, 17.14 ms | 59.8, 18.75 ms |
+
+The 99th percentile of `cut9` is a 12 s long shot of the whole stadium (Fancam, 58-59 fps, limited by the command thread, the GPU idle half
+of the time) that the other matches did not show. Portraits of the same players look the same before and after.
+
+**Left of a cut.** More frames that are a little late instead of one that is very late: 20-25 ms of GPU for 8 to 13 frames where a bake falls into a
+close-up that is heavy by itself (`cut9`, 200 and 218 s; at 200 s two bakes and a 2048x1024 pass in a row, 30-33 ms). And the first frames of a new
+view: ~200 textures uploaded, the command thread and the GPU both busy.
+
 ## 2026-12-26 – Preparing hair strands for a close-up: 2.35 times faster (Kyty 0081)
 
 **Where.** Each time hair is lit or drawn close up, `cs:0x5e59599adf827f41` prepares its strands, 2.7 to 6.3 ms a frame on the RTX 3060 Ti in

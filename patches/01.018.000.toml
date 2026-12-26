@@ -869,6 +869,281 @@ expected    = "803d6fcc3d01007417"
 value       = "e93dc162000f1f4000"
 description = "hair shadow: ask hair_shadow_limit_stub"
 
+# ---- The light in a character's hair is baked over several frames ----
+#
+# How much light reaches each hair is baked per look (head, hair, cap, helmet, glasses: 0x1e624c0 makes the key). The bake
+# (0x1e63c00) draws head and hair from 24 directions (51 for some players), twice each, every pass with hair jobs that wait for one
+# another: 48 or 102 passes in one frame, 20-85 ms of GPU time on an RTX 3060 Ti. That was nearly every frame over 30 ms after a
+# camera cut. Three places ask for it during play, one look a frame each (0x166d4e0):
+# - 0x1e63600, for the characters in the picture whose look is not the one they were loaded with (a helmet instead of a cap);
+# - 0x1e85530, the portraits of the score display and the menus: it takes one request (renderer +0xd58), loads the look, bakes,
+#   draws the head into a texture, copies it out and marks the request done (request +0x32 = 1);
+# - 0x1d4b3e0, the characters in full-screen broadcast graphics (the starting lineup), always from 51 directions: 105 ms.
+#
+# The bake can work in steps: it goes from entry +0x0c (last finished step, -1: none, then it clears the result first) to
+# entry +0x10 (last step to do), and object +0x40 / +0x48 / +0x50 are the directions, the last step's number and the
+# directions of a step. The game always asks for one step with all directions. Now a step is one direction, in the same
+# order, with two steps a frame for a character in the picture or a graphic and three for a portrait. The finished result is the
+# same sum in the same order.
+# - A character waits 12 or 26 frames with the light of the look it was loaded with. (The game has that wait too, one frame for
+#   each other new look before it, with whatever the character used last.)
+# - A portrait is not drawn, not copied and not marked done until its bake is finished, so the scheduler (0x1e846b0) picks the same
+#   request again in the next frame. It arrives 7 or 16 frames later; it also waits for its files.
+# Loading, the player editor and the bake of a character in the picture into its own buffer (it has nothing finished to wait
+# with; not seen in a match) still run in one go.
+#
+# The result goes into one of ten slots, found again by the look's key, or into the character's own buffer if a portrait
+# loaded its own character. One unfinished bake is remembered: object +0xd00 the look's key, +0xd04 the buffer (low half of its
+# address), +0xd08 the last finished step, +0xd0c how many others were sent away since it last went on, +0xd10 the directions asked
+# for (all in the unused end of a debug name, +0xce3 to +0xd46). Others wait for it, up to four times; then it counts as
+# abandoned. A bake that runs in one go forgets it. Object +0x54 (unused): how many directions the last bake had. The key that
+# says what a buffer holds is cleared while it is half done.
+#
+# Steps: directions, last step, one direction a step. "All steps" is 127 (object +0x4c), the bake stops at the last one.
+#   0x166d170  (object, directions, edx)   ->   +0x54 = +0x40 ; +0x40 = esi ; +0x44 = edx ; +0x48 = esi - 1 ; +0x50 = 1 ; ret
+[[patch]]
+name        = "portrait_hair_steps"
+target      = "eboot.elf"
+va          = 0x166d170
+expected    = "89d189f083e2fe83c901894f4489774089574899f7f9894750c3"
+value       = "8b4740894754897740895744ffce897748c7475001000000c3cc"
+description = "hair light: one direction is one step"
+
+#   0x166d2f7  mov eax, [rbx+0x48]   ->   mov eax, [rbx+0x4c]
+[[patch]]
+name        = "portrait_hair_all_steps_loading"
+target      = "eboot.elf"
+va          = 0x166d2f7
+expected    = "8b4348"
+value       = "8b434c"
+description = "hair light: loading bakes all steps"
+
+#   0x166d38b  mov rax, [rbx] ; call [rax]   ->   call 0x243163e      (forgets an unfinished bake first)
+[[patch]]
+name        = "portrait_hair_loading_call"
+target      = "eboot.elf"
+va          = 0x166d38b
+expected    = "488b03ff10"
+value       = "e8ae42dc00"
+description = "hair light: loading forgets an unfinished bake"
+
+#   0x1e0710c  mov ecx, [rax+0x48] ; mov [rax+0x4c], ecx   ->   mov byte [rax+0x4c], 127 ; nop
+[[patch]]
+name        = "portrait_hair_all_steps_value"
+target      = "eboot.elf"
+va          = 0x1e0710c
+expected    = "8b484889484c"
+value       = "c6404c7f6690"
+description = "hair light: 127 means all steps"
+
+# The same copy after the baker got its own body, when a match loads. Without it loading stops after 24 of 51 directions and
+# never smooths the result.
+#   0x1e4c3e2  mov eax, [r15+0x48] ; mov [r15+0x4c], eax   ->   mov byte [r15+0x4c], 127 ; nop
+[[patch]]
+name        = "portrait_hair_all_steps_value_2"
+target      = "eboot.elf"
+va          = 0x1e4c3e2
+expected    = "418b47484189474c"
+value       = "41c6474c7f0f1f00"
+description = "hair light: 127 means all steps, also after a match loads"
+
+# The bake into a slot. 0 from the stub means "not finished": the caller then leaves the slot unassigned.
+#   0x166d9da  mov eax, [rdi+0x4c] ; mov [rbx+0x10], eax ; mov rax, [rdi] ; call [rax]   ->   call 0x2431530 ; nop
+[[patch]]
+name        = "portrait_hair_bake_call"
+target      = "eboot.elf"
+va          = 0x166d9da
+expected    = "8b474c894310488b07ff10"
+value       = "e8513bdc00660f1f440000"
+description = "hair light: bake into a slot through the stub"
+
+# The two bakes into the character's own buffer. 0: its key (entry +0x98) is not set to the look's.
+#   0x166d863  mov eax, [r13+0x48] ; mov rdi, r13 ; mov rsi, rbx ; mov [rbx+0x10], eax ; mov rax, [r13] ; call [rax]   ->
+#              mov rdi, r13 ; mov rsi, rbx ; call 0x243155d ; nop
+[[patch]]
+name        = "portrait_hair_bake_own"
+target      = "eboot.elf"
+va          = 0x166d863
+expected    = "418b45484c89ef4889de894310498b4500ff10"
+value       = "4c89ef4889dee8ef3cdc000f1f4400000f1f00"
+description = "hair light: bake into the character's buffer through the stub"
+
+#   0x166d8da  mov eax, [rdi+0x4c] ; mov [rbx+0x10], eax ; mov rax, [rdi] ; call [rax]   ->   call 0x243155d ; nop
+[[patch]]
+name        = "portrait_hair_bake_own_no_slot"
+target      = "eboot.elf"
+va          = 0x166d8da
+expected    = "8b474c894310488b07ff10"
+value       = "e87e3cdc00660f1f440000"
+description = "hair light: bake into the character's buffer through the stub, without slots"
+
+# The smoothing of the result at the end of a bake, only after the last step.
+#   0x1e64ad2  cmp dword [0x31e30f0], 0   ->   call 0x243164f ; nop      (jle follows: no smoothing)
+[[patch]]
+name        = "portrait_hair_smooth"
+target      = "eboot.elf"
+va          = 0x1e64ad2
+expected    = "833d17e6370100"
+value       = "e878cb5c006690"
+description = "hair light: smooth once, at the end"
+
+# The sums of a bake in steps have to outlive the frame. There are two: the body's (24,000 x 32 bytes, object +8, allocated once
+# with the baker, cleared only when a bake begins) and the hair's (16 bytes a hair point: directions tested and lit, and the sum
+# of the lit directions). The hair's is a block of the frame's temporary memory: 0x16de930, called by every call of the bake and
+# by nothing else, takes a new one and clears it. A bake in steps kept only its last frame's directions that way, two or three
+# of 24: hair that gets its light from the others was black (the chin of every beard in the portraits). Now a bake in steps
+# keeps the hair's sums behind the body's, and they are cleared when it begins. Room: 786,432 points (12 MB); the largest of 73
+# looks seen has 455,872. With more the bake runs in one go in the temporary block, as the game does it.
+#
+#   0x1e634b6  mov esi, 0xbb800   ->   mov esi, 0xcbb800      (size of object +8)
+[[patch]]
+name        = "hair_sums_memory"
+target      = "eboot.elf"
+va          = 0x1e634b6
+expected    = "be00b80b00"
+value       = "be00b8cb00"
+description = "hair light: 12 MB behind the body's sums for the hair's"
+
+#   0x16dea1e  mov r8, [r12+0x60]   ->   call 0x2430aa0      (address of the hair's sums)
+[[patch]]
+name        = "hair_sums_block"
+target      = "eboot.elf"
+va          = 0x16dea1e
+expected    = "4d8b442460"
+value       = "e87d20d500"
+description = "hair light: a bake in steps keeps the hair's sums"
+
+#   0x16deaa9  call 0x779b90   ->   call 0x2430aec      (clears them)
+[[patch]]
+name        = "hair_sums_clear"
+target      = "eboot.elf"
+va          = 0x16deaa9
+expected    = "e8e2b009ff"
+value       = "e83e20d500"
+description = "hair light: the hair's sums are cleared when a bake begins"
+
+# The stubs, in two dead library functions (0x2430aa0 and 0x2430ae0, 135 bytes in all; nothing calls or points to them; no
+# instruction may cross from one into the other, the relinker reads them one by one). object: [0x3a384a8]; its +0xd00 is not 0
+# while the bake that runs is one in steps, +0xd08 is -1 in its first call.
+#   0x2430aa0 block: r8 = [r12+0x60] ; object.0xd00 == 0 -> ret ; r13 (points) <= 0xc0000 -> r8 = object.8 + 0xbb800, ret ;
+#     object.0xd00 = 0 ; the bake's last step ([rbp-0x28]: its frame, +0x38) = entry.last = 127 ; ret
+#   0x2430aec clear: object.0xd00 != 0 and object.0xd08 != -1 -> ret ; jmp 0x779b90
+[[patch]]
+name        = "hair_sums_stubs"
+target      = "eboot.elf"
+va          = 0x2430aa0
+expected    = "4885ff7435554889e541574156535089f34989fee8b7f4ffff4c89f74989c7e8ccf4ffff89c64c89ff89da4883c4085b415e415f5de926192400b816000280c34885ff743c554889e5415741564154534889d34189f64989ffe872f4ffff4c89ff4989c4e887f4ffff89c64c89e74489f24889d95b415c415e415f5de9ef182400b816000280c3"
+value       = "4d8b442460488b0dfc79600183b9000d00000074144981fd00000c00770c4c8b41084981c000b80b00c34883a1000d000000488b55d8c742387f0000000f1f00488b5218c742107f000000c3488b05b579600183b8000d000000740a83b8080d0000ff7401c3e9859034fecccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+description = "hair light: the stubs for the sums"
+
+# Steps a frame, in the argument that says "bake one and stop" (any number but 0 does that; 1 now also means all steps).
+#   0x1e8592b  mov ecx, 1   ->   call 0x243166d
+[[patch]]
+name        = "portrait_hair_budget"
+target      = "eboot.elf"
+va          = 0x1e8592b
+expected    = "b901000000"
+value       = "e83dbd5a00"
+description = "hair light: three steps a frame for a portrait"
+
+#   0x1e6365d  mov ecx, 1   ->   mov ecx, 2
+[[patch]]
+name        = "field_hair_budget"
+target      = "eboot.elf"
+va          = 0x1e6365d
+expected    = "b901000000"
+value       = "b902000000"
+description = "hair light: two steps a frame for a character in the picture"
+
+#   0x1d4b6ff  mov ecx, 1   ->   mov ecx, 2
+[[patch]]
+name        = "lineup_hair_budget"
+target      = "eboot.elf"
+va          = 0x1d4b6ff
+expected    = "b901000000"
+value       = "b902000000"
+description = "hair light: two steps a frame in the broadcast graphics"
+
+# A character whose look is in no slot gets its own buffer until it has one (it kept the slot it had last, which can now be half
+# done for another look).
+#   0x166d5e0  the search for a slot with key eax: mov rsi, [r12+rdx] ; cmp [rsi+0x10], eax ; je 0x166d5f4 ; add rdx, 8 ;
+#              cmp rcx, rdx ; jne 0x166d5e0 ; jmp 0x166d58f   ->
+#              call 0x2431030 ; je 0x166d5f4 ; jmp 0x166d58f ; nop
+[[patch]]
+name        = "field_hair_wait_with_own"
+target      = "eboot.elf"
+va          = 0x166d5e0
+expected    = "498b3414394610740b4883c2084839d175eeeb9b"
+value       = "e84b3adc00740deba6660f1f8400000000006690"
+description = "hair light: a character without a slot uses its own buffer"
+
+# After the bake: not finished -> skip the drawing (0x1e85a54 puts the view back).
+#   0x1e85960  mov r12, [rbp-0x180]   ->   call 0x243105f ; nop
+[[patch]]
+name        = "portrait_hair_draw"
+target      = "eboot.elf"
+va          = 0x1e85960
+expected    = "4c8ba580feffff"
+value       = "e8fab65a006690"
+description = "portrait: draw it when its hair light is finished"
+
+#   0x1e85b3e  call 0x17a8170   ->   call 0x243107c
+[[patch]]
+name        = "portrait_hair_copy"
+target      = "eboot.elf"
+va          = 0x1e85b3e
+expected    = "e82d2692ff"
+value       = "e839b55a00"
+description = "portrait: copy it when its hair light is finished"
+
+# Not finished -> renderer +0xd58 = 0 and out (0x1e85ca0), without "done".
+#   0x1e85c63  mov rax, [rbp-0x188]   ->   call 0x243109e ; nop
+[[patch]]
+name        = "portrait_hair_done"
+target      = "eboot.elf"
+va          = 0x1e85c63
+expected    = "488b8578feffff"
+value       = "e836b45a006690"
+description = "portrait: done when its hair light is finished"
+
+# The stubs, in two dead library functions (0x2431030, 221 bytes; 0x2431530, 391 bytes; nothing calls or points to them).
+# bind(entry, buffer, size) is [[entry]+0x28].
+#   0x2431030 find: the search as before, "equal" when found ; else bind(r15, [r15+0x18], [r15+0x20]), "not equal" ; ret
+#   0x243105f draw: mov r12, [rbp-0x180] ; r14 == 0 or [r14+0xc] == -1 -> ret ; add rsp, 8 ; jmp 0x1e85a54
+#   0x243107c copy: the renderer's entry ([[rbx]+0x7da0]+0xb18) == 0 or its +0xc == -1 -> jmp 0x17a8170 ; ret
+#   0x243109e done: mov rax, [rbp-0x188] ; entry == 0 or its +0xc == -1 -> ret ; entry.first = -1 ; [r14+0xd58] = 0 ;
+#     add rsp, 8 ; jmp 0x1e85ca0
+[[patch]]
+name        = "portrait_hair_stubs_2"
+target      = "eboot.elf"
+va          = 0x2431030
+expected    = "31c04885ff0f84d1000000554889e5415741564155415453504c89c34989ce4989d74989f54989fce883feffff833ddc7c7c0100740c488d3d5b7d7c01e80e3c0200488b0ddf7a7c01480b0dd07a7c01488b05d97a7c014809c175094c8925cd7a7c01eb2a4c39e07422833dc77a7c010074e9833d967c7c0100740c488d3d157d7c01e84839020031c0eb424989c44c89ef4c89fe4c89f24889d941ffd44889059b7a7c01833d647c7c01007415488d3de37c7c01e816390200488b0d7f7a7c01eb034889c131c04885c90f95c04883c4085b415c415d415e415f5dc3"
+value       = "498b341439461074254883c2084839d175ee4883ec084c89ff498b771849635720498b07ff50284883c40883c801c34c8ba580feffff4d85f6741041837e0cff74094883c408e9d949a5ffc3488b03488b80a07d0000488b80180b00004885c0740683780cff7505e9d37037ffc3498b0e488b89a07d0000488b89180b0000488b8578feffff4885c9741b83790cff741583490cff4983a6580d0000004883c408e9ca4ba5ffc3cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+description = "hair light: the stubs for waiting"
+
+# steps: the steps a frame, [rbp-0x28] (rbx of 0x166d4e0). object: rdi. entry: rsi and rbx.
+#   0x2431530 slot: holds = &[rdi+0x38][r12].key ; steps != 1 -> step
+#   0x2431542 all: entry.last = 127 ; entry.first = -1 ; object.0xd00 = 0 (8 bytes) ; call [[rdi]] ; ret
+#   0x243155d own: holds = &entry.0x98 ; steps != 3 -> all
+#   0x243156a step: entry.flags & 4 -> all (it only sets the slot's key then, as before) ;
+#     (object.0xd00, .0xd04, .0xd10) != (entry.key, dword entry.0x1fc, object.directions): object.0xd00 != 0 and
+#       ++object.0xd0c <= 4 -> entry.first = 0, jmp rebind ; else set the three, object.0xd08 = -1 ;
+#     object.0xd0c = 0 ; [holds] = 0 ; entry.first = object.0xd08 ; entry.last = that + steps ;
+#     object.0x54 = object.directions ; call [[rdi]] ; failed or last step done -> entry.first = -1, object.0xd00 = 0, ret eax ;
+#     object.0xd08 = entry.first = entry.last
+#   0x2431615 rebind: bind(rbx, [rbx+0x18], [rbx+0x20]) ; ret 0
+#   0x243163e load: entry.first = -1 ; object.0xd00 = 0 ; jmp [[rdi]]
+#   0x243164f smooth: object.0x54 = object.directions (the bake itself raises them from 24 to 51 for some characters) ;
+#     entry.last + 1 < object.directions -> flags "less" ; else cmp dword [0x31e30f0], 0 ; ret
+#   0x243166d budget: ecx = renderer.0xd50 & 1 ? 1 : 3 ; ret      (the player editor's mode does not wait)
+[[patch]]
+name        = "portrait_hair_stubs"
+target      = "eboot.elf"
+va          = 0x2431530
+expected    = "4885ff745e4883bfb0000000007457b801000000488d0d35767c01488d15a3848600c60527767c01520f1f8000000000488b3410488934084883c0084883f83975ee31c031f6662e0f1f8400000000000fb67c163940887c0e3948ffc683fe0675eec331c0c3554889e54156534989fe8bbfc00100004889f3e8122d020085c00f8488000000418b16b80100000083c21f83e2e08993b4000000418b560483c20f83e2f08993b8000000488d159f899a00488913418b16418b760483c21f83c61fc1ea05c1ee050faff269d68808000069f6280200008993a000000089b3a400000089b3a8000000418b7620c1e60bc1fe1f21d689b3ac000000418b4e20c1e11dc1f91f21d1898bb0000000eb74b801000000488d0d36757c01488d153caa7e00c60528757c01420f1f840000000000c5f8100410c5f81104084883c0104883f83175ec31c0662e0f1f8400000000008b741031897408314883c0044883f80475ee31c031f6662e0f1f8400000000000fb67c163540887c0e3548ffc683fe0375ee5b415e5dc3"
+value       = "4c8b47384f8b04e04983c010837dd801752857c746107f000000834e0cff4883a7000d000000488b07ff1059c34c8d8698000000837dd80375d857c746107f000000f646240475d28b86940000008b8efc0100008b57403987000d000075103997100d00007508398f040d0000743883bf000d0000007416ff870c0d000083bf0c0d00000477075983660c00eb578987000d0000898f040d00008997100d0000838f080d0000ff83a70c0d000000418320008b87080d000089460c0345d88946108b4740894754488b07ff105985c074308b73108d7e013b79547d2589b1080d000089730c4883ec084889df488b731848635320488b03ff50284883c40831c0c3834b0cff4883a1000d000000c3834e0cff4883a7000d000000488b07ff20488b43188b4010ffc0488b0b8b514089515439d07c07833d841adb0000c3488b8d80feffff0fb689500d000083e10101c983f103c3cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+description = "hair light: the stubs for the steps"
+
 # ---- Spectators have the detail of a 1080p picture, not of a 4K one ----
 #
 # The crowd has five detail levels by distance (5/21/40/160 or 12/21/54/160 feet), all times the camera's zoom and times

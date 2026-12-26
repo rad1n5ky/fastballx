@@ -132,7 +132,7 @@ any switch:
 
 | Switch | What it gives |
 |---|---|
-| `KYTY_BUFFER_WATCH=<hex address>` | Which programs read or write a guest buffer (Kyty 0032) |
+| `KYTY_BUFFER_WATCH=<hex address>` | Which programs read or write a guest buffer (Kyty 0032). `p<program hash>` instead of an address: every buffer that program gets (Kyty 0083) |
 | `KYTY_MEMORY_PEEK=<hex address>,<bytes>[,<s>]` | The bytes at an address, read as the game would read them, every 10 s (Kyty 0032) |
 | `KYTY_ZERO_STRIDE_LOG=1` or `<program hash>` | Which buffers of a program were folded to zero (zero stride, nulled, zeroed by the activity proof), with where each descriptor comes from; a hash also prints the user data and all-zero descriptors. `KYTY_ZERO_STRIDE_DUMP=1` adds that program's small constant buffers (Kyty 0032). A/B checks: `KYTY_ACTIVE_SOURCES=0` turns the activity proof off, `KYTY_ACTIVE_USER_DATA=0` and `KYTY_ACTIVE_BUFFER_CONDITIONS=1` undo Kyty 0024 and 0025 |
 | `KYTY_STREAM_DEFER_CHECK=1` | With `KYTY_STREAM_COPY_DEFER` (preset): the CP also copies each deferred stream copy at its draw, and the recorder compares it with the bytes it copies later. A "StreamDeferCheck" line per changed copy (address, size, first changed dword; first 64). A change means the game rewrote memory a draw reads after the CP prepared it (port notes 2026-12-21, Kyty 0025) |
