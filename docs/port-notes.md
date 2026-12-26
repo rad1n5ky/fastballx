@@ -31,8 +31,9 @@ timers) and 1.5 ms idle, 2.55 of it this job. Light introductions ran at 60 befo
 59.9 fps, 99th percentile 17.2 ms, 0.4-0.6 % of the frames over 18.5 ms. A heavy one was not seen again since the change.
 
 **A trap when comparing GPU time.** In a quiet scene the GPU's busy time a frame jumps between 8.3 and 11.0 ms with nothing changed
-(`far/split2`, 529-531 s). It is not the card's clock, which stayed at 1950 MHz through a whole match (`far/clocks1`, ten samples a second); the cause is
-not known (another program on the card, e.g. the remote desktop, would look like this). Compare single passes with others of the same frame.
+(`far/split2`, 529-531 s). It is not the card's clock, which stayed at 1950 MHz through a whole match (`far/clocks1`, ten samples a second). Most likely
+it is the remote desktop: Windows' own counters gave `parsecd` 11-15 % of the card during a replay (`work/scratch/s335/gpuprocs.ps1`), 2-2.5 ms a
+frame, and it counts as ours when it falls between our command buffers' start and end. Compare single passes with others of the same frame.
 
 ## 2026-12-26 – Compute jobs: two cheaper lookups, one protection change instead of two (Kyty 0077)
 

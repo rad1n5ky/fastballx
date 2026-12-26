@@ -33,7 +33,12 @@ command thread also has more compute jobs then (4.4-6.4 ms, normally 2.2)
 Issue: only ops1 has a picture and pass times: a player's introduction (name on a blue wall). 17.0 ms with timers: main pass 4.0, the lighting
 job 2.55, hair, skin and cloth jobs ~3.5, Kyty's own steps and small jobs between them ~2.8 in 250 pieces, the player's shadow 0.8. Whether the others
 are introductions is not known. Not the card's clock (1950 MHz through a whole match).
-Proposed fix: record a heavy introduction (F10 while the name is shown) and look for the next large item there.
+Recorded 2026-12-26 (`rec-20261226-112302`, an introduction; `rec-20261226-112130`, the pitcher close up with grass): 8.9 and 14-15 ms of GPU a frame in a
+replay. Live the same introduction takes 11.6: the remote desktop (parsecd) had 11-15 % of the card during a replay, 2-2.5 ms a frame. What set the
+recorder off were the first frames after a camera cut (21-28 ms each for ~8 frames); both scenes then ran at 60 fps.
+The pitcher's 15.8 ms with a timer at each draw are spread: main picture 7.1 (3D grass 1.7 in 369 draws, one draw of `ps:cf88ed5a` 1.0, 83 draws of
+`ps:3e3a3b17` 1.1), compute jobs 4.7, copies and barriers 2.0 (the image uploads among them only in replays: none in a typical live frame).
+Proposed fix: none for the steady scenes, no large item is left. The frames after a cut are the next thing to take apart (GPU ops of a cut).
 Expected gain: the longest drops of a match.
 
 ### A scene's first lighting bake still stops the game for 330-440 ms
@@ -159,6 +164,8 @@ Found: 2026-12-25, both recordings made in a match that night: Windows reset the
 night without a recording, no loss.
 Issue: not the recorder alone: a recording in the menu (`hybrid-run-menurec2`, 30 s after it) and one made inside a replay of
 the same match (`wb/t-rr/rr2`, 200 passes after it) went on without a fault. Both lost runs also had `KYTY_GUEST_CALLERS` on.
+2026-12-26 (`work/scratch/s335/hang1`, no caller log): the first recording of the match did no harm for 90 s; 15-20 s after the second one the GPU
+stayed at 100 % and the game printed "Kick failed to complete" and stood still. Three matches that day without a recording had no fault.
 Proposed fix: `work/scratch/wb/livecrash.sh` (a match, one F10, no caller log, dump and breadcrumbs kept) names the draw.
 Expected gain: no frame time; recordings that do not end the match.
 

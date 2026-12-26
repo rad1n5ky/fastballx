@@ -1,0 +1,163 @@
+diff --git a/src/graphics/guest_gpu/frameReplay.cpp b/src/graphics/guest_gpu/frameReplay.cpp
+index 3ef23c87..cb8b7ad2 100644
+--- a/src/graphics/guest_gpu/frameReplay.cpp
++++ b/src/graphics/guest_gpu/frameReplay.cpp
+@@ -43,6 +43,8 @@ namespace Libs::Graphics::FrameReplay {
+ 
+ namespace Detail {
+ std::atomic<uint32_t> g_engaged {0};
++std::atomic<uint64_t> g_watched_shader {0};
++std::atomic<uint32_t> g_watched_runs {0};
+ } // namespace Detail
+ 
+ #ifdef _WIN32
+@@ -887,6 +889,61 @@ void Request(const char* reason) {
+ 	Detail::g_engaged.store(1, std::memory_order_relaxed);
+ }
+ 
++// One thread calls it (the one that collects GPU times).
++void NoteGpuFrame(uint64_t busy_ns, uint64_t idle_ns) {
++	struct Rule {
++		double   ms;
++		uint64_t shader;
++		bool     done = false;
++	};
++	static std::vector<Rule> rules = [] {
++		std::vector<Rule> list;
++		const auto*       text = Configured() ? std::getenv("KYTY_FRAME_RECORD_GPU_MS") : nullptr;
++		while (text != nullptr && *text != '\0') {
++			char*      end    = nullptr;
++			const auto ms     = std::strtod(text, &end);
++			uint64_t   shader = 0;
++			if (*end == ',') shader = std::strtoull(end + 1, &end, 16);
++			if (end == text || ms <= 0) break;
++			list.push_back({ms, shader});
++			// One program is watched: the first one named.
++			if (shader != 0 && Detail::g_watched_shader.load() == 0) Detail::g_watched_shader.store(shader);
++			std::printf("FrameRecord: records at %.1f ms of GPU a frame, shader 0x%016" PRIx64 "\n", ms, shader);
++			text = *end == ';' ? end + 1 : nullptr;
++		}
++		std::fflush(stdout);
++		return list;
++	}();
++	if (rules.empty()) return;
++	constexpr uint32_t Frames = 12;
++	struct Frame {
++		double busy, idle;
++		bool   ran;
++	};
++	static std::array<Frame, Frames> last {};
++	static uint64_t                  count = 0;
++	const bool ran        = Detail::g_watched_runs.exchange(0, std::memory_order_relaxed) != 0;
++	last[count++ % Frames] = {static_cast<double>(busy_ns) / 1e6, static_cast<double>(idle_ns) / 1e6, ran};
++	if (count < Frames || Engaged()) return;
++	double busy = 0, all = 0;
++	bool   each = true;
++	for (const auto& frame: last) {
++		busy += frame.busy / Frames;
++		all += (frame.busy + frame.idle) / Frames;
++		each = each && frame.ran;
++	}
++	if (all > 30.0) return; // a cut or a loading screen
++	for (auto& rule: rules) {
++		if (rule.done || busy < rule.ms || (rule.shader != 0 && !each)) continue;
++		rule.done = true;
++		count     = 0;
++		char why[128];
++		std::snprintf(why, sizeof(why), "%.1f ms of GPU a frame of %.1f, shader 0x%016" PRIx64, busy, all, rule.shader);
++		Request(why);
++		return;
++	}
++}
++
+ void OnSubmit(GuestGpu& gpu, uint32_t queue, std::span<const uint32_t> commands) {
+ 	auto&           r = GetRecorder();
+ 	std::lock_guard lock(r.mutex);
+@@ -1467,6 +1524,7 @@ bool Configured() {
+ 	return false;
+ }
+ void Request(const char*) {}
++void NoteGpuFrame(uint64_t, uint64_t) {}
+ void OnSubmit(GuestGpu&, uint32_t, std::span<const uint32_t>) {}
+ void OnFrameEnd(GuestGpu&) {}
+ void OnCpuFlip(int, int, int, int64_t) {}
+diff --git a/src/graphics/guest_gpu/frameReplay.h b/src/graphics/guest_gpu/frameReplay.h
+index 1db89fc2..01c16c40 100644
+--- a/src/graphics/guest_gpu/frameReplay.h
++++ b/src/graphics/guest_gpu/frameReplay.h
+@@ -13,6 +13,10 @@
+ // for a few seconds at the start and about half a second a frame. One beep marks the start, two the
+ // end. tools/kyty_replay.cpp plays the folder through any kyty_gpu.dll with the game closed.
+ //
++// KYTY_FRAME_RECORD_GPU_MS=<ms>[,<shader hash hex>][;<ms>...] records by itself, once for each entry: when the
++// last 12 frames kept the GPU busy that long on average (KYTY_GPU_TIMING=1) and, with a hash, a direct dispatch
++// of that compute program ran in each of them. For scenes too short to press a key in.
++//
+ // A recording starts at a frame boundary (sceAgcSuspendPoint), where the next graphics submission
+ // resets the queue's registers. It holds
+ //   state.bin    guest memory mappings, the shader table, the video output ports, the regions of memory.bin
+@@ -35,6 +39,8 @@ namespace FrameReplay {
+ 
+ namespace Detail {
+ extern std::atomic<uint32_t> g_engaged;
++extern std::atomic<uint64_t> g_watched_shader;
++extern std::atomic<uint32_t> g_watched_runs;
+ } // namespace Detail
+ 
+ // A recording was requested or runs. One relaxed load.
+@@ -47,6 +53,15 @@ extern std::atomic<uint32_t> g_engaged;
+ // Requests a recording at the next frame boundary (any thread).
+ void Request(const char* reason);
+ 
++// KYTY_FRAME_RECORD_GPU_MS: a frame's GPU time, and a direct dispatch.
++void NoteGpuFrame(uint64_t busy_ns, uint64_t idle_ns);
++inline void NoteDispatch(uint64_t shader_hash) noexcept {
++	if (const auto watched = Detail::g_watched_shader.load(std::memory_order_relaxed);
++	    watched != 0 && watched == shader_hash) [[unlikely]] {
++		Detail::g_watched_runs.fetch_add(1, std::memory_order_relaxed);
++	}
++}
++
+ // Hooks, called only while Engaged().
+ // Before a submission is admitted (submission order: the caller holds the submission mutex).
+ void OnSubmit(GuestGpu& gpu, uint32_t queue, std::span<const uint32_t> commands);
+diff --git a/src/graphics/host_gpu/renderer/gpuTiming.cpp b/src/graphics/host_gpu/renderer/gpuTiming.cpp
+index 66c7535d..c0e2ede2 100644
+--- a/src/graphics/host_gpu/renderer/gpuTiming.cpp
++++ b/src/graphics/host_gpu/renderer/gpuTiming.cpp
+@@ -6,6 +6,7 @@
+ #include "common/paceLog.h"
+ #include "common/perfCapture.h"
+ #include "common/profiler.h"
++#include "graphics/guest_gpu/frameReplay.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/eopTimestamps.h"
+ 
+@@ -328,6 +329,7 @@ void OnGuestFlip() {
+ 	HangTrace::RecordGpuFrame(frame);
+ 	PaceLog::NoteGpuFrame(frame.busy_ns, frame.idle_ns, frame.starved_ns, frame.command_buffers,
+ 	                      calibration.valid && have_cursor ? ToUnsignedNs(to_steady(cursor)) : 0);
++	FrameReplay::NoteGpuFrame(frame.busy_ns, frame.idle_ns);
+ 	g_total_busy_ns.fetch_add(frame.busy_ns, std::memory_order_relaxed);
+ 	g_total_idle_ns.fetch_add(frame.idle_ns, std::memory_order_relaxed);
+ 	g_total_starved_ns.fetch_add(frame.starved_ns, std::memory_order_relaxed);
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 35b7c55a..16c7fe3c 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -8,6 +8,7 @@
+ #include "common/profiler.h"
+ #include "common/stringUtils.h"
+ #include "common/threads.h"
++#include "graphics/guest_gpu/frameReplay.h"
+ #include "graphics/guest_gpu/gpu_defs.h"
+ #include "graphics/guest_gpu/graphicsRun.h"
+ #include "graphics/guest_gpu/hardwareContext.h"
+@@ -1326,6 +1327,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	const bool overlap_enabled = DispatchOverlapEnabled();
+ 	const bool overlap         = buffer.TakeDispatchOverlap(no_overlap, overlap_enabled);
+ 	CountDispatchOverlap(overlap, overlap_enabled);
++	FrameReplay::NoteDispatch(program.shader_hash);
+ 	if (DispatchTraceHash() != 0 && DispatchTraceHash() == program.shader_hash) [[unlikely]] {
+ 		TraceDispatch(m_context.GetCommandScheduler().CurrentTick(), overlap, thread_group_x,
+ 		              thread_group_y, thread_group_z, bindings, program.info);

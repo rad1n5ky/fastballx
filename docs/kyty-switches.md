@@ -68,7 +68,10 @@ early. While capturing a frame costs ~1 ms more. The folder `run-hybrid/captures
 ### F10 frame recording (Kyty 0034, [frame-replay.md](frame-replay.md))
 
 F10 (or `KYTY_FRAME_RECORD_AT=<s>` for smoke runs) writes the next `KYTY_FRAME_RECORD_FRAMES` (8) frames to
-`KYTY_FRAME_RECORD_DIR`. The player (`tools/replay.sh`) takes `KYTY_REPLAY_SECONDS`, `KYTY_REPLAY_LOOPS` and
+`KYTY_FRAME_RECORD_DIR`. `KYTY_FRAME_RECORD_GPU_MS=<ms>[,<shader hash>][;<ms>...]` (Kyty 0079, with `KYTY_GPU_TIMING=1`) records by itself,
+once for each entry, when 12 frames in a row average that much GPU time (with a hash: and each ran that compute program): for
+scenes too short to press a key in. The frames after a camera cut are heavy too and can set it off. Stop the match after a recording
+(FINDINGS.md: the GPU may hang seconds later). `compact /c /exe:xpress8k memory.bin` takes a recording from 5.8 to 3.5 GB, replays the same. The player (`tools/replay.sh`) takes `KYTY_REPLAY_SECONDS`, `KYTY_REPLAY_LOOPS` and
 `KYTY_REPLAY_CSV`; `KYTY_REPLAY_OVERLAP=1` lets frames overlap as in the game (Kyty 0039); `KYTY_REPLAY_GPU_BYTES=0`
 for recordings from before 2026-12-25 whose GPU hangs or whose pictures are compared (Kyty 0051, 0065);
 `KYTY_REPLAY_REWIND=0` starts each pass with what the GPU wrote in the last one, as before Kyty 0065.
