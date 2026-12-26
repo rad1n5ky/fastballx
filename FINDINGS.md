@@ -611,6 +611,18 @@ command-thread time a frame.
 
 ## Dropped
 
+### One draw for several parts of a player (game patch and renderer)
+Status: Dropped (2026-12-26)
+Found: 2026-12-26: the slow second after a camera cut has 1,700-2,700 draws, many of them the parts of figures, one draw each.
+Built: the game's loop over a figure's parts (0x17d0090) looked ahead, and one draw covered the next parts when only their index range and
+first vertex differed; a marker in front of it told Kyty the ranges. Kept in `work/scratch/join/dropped/`.
+Result (match `jd3`, pictures right, 59.8 fps): 5 joined parts a frame in play, 2-9 in the heaviest frames (1,650-2,000 draws), 157 at
+best (one second of the introduction).
+Why dropped: a figure's visible parts nearly all have their own streams, morphs, buffers or materials. An earlier count of 127 a frame (up
+to 645) was wrong: the loop's mask of visible groups counts from the TOP bit of each word (`notb` before `btq`, 0x17d0122), and the first
+versions read it from the bottom, so they joined parts the game hides and hid visible ones (grey infield, missing legs and arms).
+Lesson: look at the pictures before believing a count, and check a rewritten game function against the original with its feature off.
+
 ### A filter in front of the list of GPU writes ("who wrote this last")
 Status: Dropped (2026-12-26)
 Found: 2026-12-26: each hair job asks twice for every input (`WriteTickLog::MaxTick`), 0.40 ms a frame in `rec-20261225-192834`
