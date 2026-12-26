@@ -1,0 +1,173 @@
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 0ce87a1b..96faddaa 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "common/assert.h"
+ #include "common/hangTrace.h"
++#include "common/liveSwitch.h"
+ #include "common/logging/log.h"
+ #include "common/platform/uffdWriteWatch.h"
+ #include "common/profiler.h"
+@@ -49,6 +50,7 @@
+ #define NOMINMAX
+ #endif
+ #include <windows.h> // IWYU pragma: keep
++#include <psapi.h>   // after windows.h
+ #ifndef MEM_RESERVE_PLACEHOLDER
+ #define MEM_RESERVE_PLACEHOLDER 0x00040000
+ #endif
+@@ -1176,6 +1178,125 @@ const void* GuestBackingAlias(uint64_t vaddr, uint64_t size) {
+ 	                                        : nullptr;
+ }
+ 
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++// KYTY_UNOWNED_READ_CHECK (live, default 1): how HostPagesReadable asks Windows about a page.
++// 0: VirtualQuery. It reports the whole run of equal pages after the address, which Windows
++// measures by walking the page table under the process's address-space lock (~10 us per MiB of the
++// run), and every page fault and VirtualProtect of the process waits behind it.
++// 1: QueryWorkingSetEx, the page's own entry; only a page that is not resident asks VirtualQuery.
++static Live::Switch g_unowned_read_check("KYTY_UNOWNED_READ_CHECK", [](const char* value) -> int64_t {
++	return value != nullptr && std::strcmp(value, "0") == 0 ? 0 : 1;
++});
++
++// KYTY_UNOWNED_READ_STATS=1 (diagnostic, default off): an "UnownedReads" line every 10 s with the
++// checks, their time and the longest one, by the way they asked.
++struct UnownedReadStats {
++	std::atomic<uint64_t> checks {0};
++	std::atomic<uint64_t> ns {0};
++	std::atomic<uint64_t> longest_ns {0};
++	std::atomic<uint64_t> queries {0}; // VirtualQuery calls
++};
++static std::array<UnownedReadStats, 2> g_unowned_read_stats;
++
++static bool UnownedReadStatsEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_UNOWNED_READ_STATS");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	return enabled;
++}
++
++static uint64_t UnownedReadNow() {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                 std::chrono::steady_clock::now().time_since_epoch())
++	                                 .count());
++}
++
++static void NoteUnownedCheck(size_t way, uint64_t start, uint64_t queries) {
++	static std::atomic<uint64_t> next_print {0};
++	const auto now  = UnownedReadNow();
++	const auto took = now - start;
++	auto&      mine = g_unowned_read_stats[way];
++	mine.checks.fetch_add(1, std::memory_order_relaxed);
++	mine.ns.fetch_add(took, std::memory_order_relaxed);
++	mine.queries.fetch_add(queries, std::memory_order_relaxed);
++	auto longest = mine.longest_ns.load(std::memory_order_relaxed);
++	while (took > longest &&
++	       !mine.longest_ns.compare_exchange_weak(longest, took, std::memory_order_relaxed)) {
++	}
++	auto due = next_print.load(std::memory_order_relaxed);
++	if (now < due || !next_print.compare_exchange_strong(due, now + 10'000'000'000ull) || due == 0) {
++		return;
++	}
++	for (size_t i = 0; i < g_unowned_read_stats.size(); i++) {
++		auto&      stats  = g_unowned_read_stats[i];
++		const auto checks = stats.checks.exchange(0);
++		const auto ns     = stats.ns.exchange(0);
++		const auto top    = stats.longest_ns.exchange(0);
++		const auto asked  = stats.queries.exchange(0);
++		if (checks != 0) {
++			std::printf("UnownedReads 10s: check=%zu %" PRIu64 " checks, %.2f us each, longest %.0f us, "
++			            "%" PRIu64 " VirtualQuery\n",
++			            i, checks, static_cast<double>(ns) / 1000.0 / static_cast<double>(checks),
++			            static_cast<double>(top) / 1000.0, asked);
++		}
++	}
++	std::fflush(stdout);
++}
++
++// Every page of [vaddr, vaddr + size) is committed, readable and not a guard page.
++static bool HostPagesReadable(uint64_t vaddr, uint64_t size) {
++	constexpr uint64_t PageBytes = 4096;
++	constexpr DWORD Readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
++	                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++	const auto allowed = [](DWORD protection) {
++		return (protection & Readable) != 0 && (protection & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
++	};
++	const bool     by_page = g_unowned_read_check.Get() != 0;
++	const auto     start   = UnownedReadStatsEnabled() ? UnownedReadNow() : 0;
++	const uint64_t end     = vaddr + size;
++	uint64_t       queries = 0;
++	bool           usable  = true;
++	for (auto address = vaddr & ~(PageBytes - 1u); usable && address < end;) {
++		if (by_page) {
++			std::array<PSAPI_WORKING_SET_EX_INFORMATION, 16> batch;
++			DWORD count = 0;
++			for (auto page = address; page < end && count < batch.size(); page += PageBytes) {
++				batch[count]                = {};
++				batch[count].VirtualAddress = reinterpret_cast<void*>(page);
++				count++;
++			}
++			if (K32QueryWorkingSetEx(GetCurrentProcess(), batch.data(),
++			                         static_cast<DWORD>(count * sizeof(batch[0]))) == 0) {
++				count = 0;
++			}
++			DWORD known = 0;
++			while (usable && known < count && batch[known].VirtualAttributes.Valid != 0) {
++				usable = allowed(static_cast<DWORD>(batch[known].VirtualAttributes.Win32Protection));
++				known++;
++			}
++			address += known * PageBytes;
++			if (!usable || (count != 0 && known == count)) {
++				continue;
++			}
++		}
++		// Not resident (never touched, or trimmed): the answer holds for the rest of its run.
++		MEMORY_BASIC_INFORMATION info {};
++		queries++;
++		usable = VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) != 0 &&
++		         info.State == MEM_COMMIT && allowed(info.Protect);
++		const auto run_end =
++		    reinterpret_cast<uint64_t>(info.BaseAddress) + static_cast<uint64_t>(info.RegionSize);
++		usable  = usable && run_end > address;
++		address = run_end;
++	}
++	if (start != 0) {
++		NoteUnownedCheck(by_page ? 1 : 0, start, queries);
++	}
++	return usable;
++}
++#endif
++
+ // ReadUnownedGuestMemory / HashUnownedGuestMemory: the range lies outside every range this address
+ // space owns and (with `check_readable`) every page of it is committed, readable and not a guard
+ // page. Only on Windows, where guest addresses are host addresses in the hybrid.
+@@ -1186,25 +1307,7 @@ static bool UnownedGuestRangeUsable(uint64_t vaddr, uint64_t size, uint64_t max_
+ 		return false;
+ 	}
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+-	if (check_readable) {
+-		constexpr DWORD Readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+-		                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+-		for (auto address = vaddr; address < vaddr + size;) {
+-			MEMORY_BASIC_INFORMATION info {};
+-			if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0 ||
+-			    info.State != MEM_COMMIT || (info.Protect & Readable) == 0 ||
+-			    (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
+-				return false;
+-			}
+-			const auto region_end =
+-			    reinterpret_cast<uint64_t>(info.BaseAddress) + static_cast<uint64_t>(info.RegionSize);
+-			if (region_end <= address) {
+-				return false;
+-			}
+-			address = region_end;
+-		}
+-	}
+-	return true;
++	return !check_readable || HostPagesReadable(vaddr, size);
+ #else
+ 	(void)check_readable;
+ 	return false;

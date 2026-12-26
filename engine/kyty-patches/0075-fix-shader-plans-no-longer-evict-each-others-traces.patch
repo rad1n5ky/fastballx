@@ -1,0 +1,233 @@
+diff --git a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+index 7797ec29..450b2504 100644
+--- a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <atomic>
+ #include <bit>
++#include <chrono>
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
+@@ -2271,8 +2272,12 @@ struct TraceSlot {
+ 	uint32_t                  new_cases   = 0;     // such refreshes in a row
+ };
+ 
+-// Per thread: a worker sees several hundred plans (vertex, pixel and compute stages of every
+-// scene); a slot taken by another plan drops this one's traces.
++// KYTY_SRT_TRACE_TABLE (live, default 1): where a thread keeps a plan's traces.
++// 1: every plan has a slot of its own, found by its number (trace_identity counts up from 1).
++// 0: 4,096 slots shared by a hash of the plan's address. Two plans of one scene that meet in a slot
++// drop each other's traces at every draw and are walked every time, 5-10 times as long; with the
++// ~1,000 plans of a match some always do (a third to half of all refresh time).
++Live::Switch g_srt_trace_table("KYTY_SRT_TRACE_TABLE", Live::ParseDefaultOn);
+ constexpr size_t TraceSlotBits = 12;
+ 
+ struct TraceEvent {
+@@ -2281,12 +2286,33 @@ struct TraceEvent {
+ };
+ 
+ struct TraceThread {
+-	std::array<TraceSlot, size_t {1} << TraceSlotBits> slots;
++	// By trace_identity; a slot is made at the plan's first refresh on this thread.
++	std::vector<std::unique_ptr<TraceSlot>>           own;
++	std::unique_ptr<std::array<TraceSlot, size_t {1} << TraceSlotBits>> shared; // table 0
+ 	std::vector<int32_t>                              memo_refs[2];
+ 	std::vector<TraceEvent>                           coarse;
+ 	std::vector<uint64_t>                             values;
+ 	std::array<uint32_t, MaxFlatReadRun>              stash {};
+ 	std::unique_ptr<SrtTrace>                         spare;
++
++	TraceSlot& SlotOf(const ResourcePlan& program) {
++		if (g_srt_trace_table.Get() != 0) [[likely]] {
++			const auto at = static_cast<size_t>(program.trace_identity);
++			if (at >= own.size()) {
++				own.resize(std::max(at + 1u, own.size() * 2u));
++			}
++			auto& slot = own[at];
++			if (slot == nullptr) {
++				slot = std::make_unique<TraceSlot>();
++			}
++			return *slot;
++		}
++		if (shared == nullptr) {
++			shared = std::make_unique<std::array<TraceSlot, size_t {1} << TraceSlotBits>>();
++		}
++		const auto key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&program));
++		return (*shared)[((key >> 4u) * 0x9E3779B97F4A7C15ull) >> (64u - TraceSlotBits)];
++	}
+ };
+ 
+ TraceThread& ThreadTraces() {
+@@ -2359,17 +2385,98 @@ struct TraceStats {
+ 	std::atomic<uint64_t> differences {0};
+ 	std::mutex            mutex;
+ 	std::unordered_map<std::string, uint64_t> reasons;
++	// Since the last line, by program: refreshes, those not served, and the time of both.
++	struct Program {
++		uint64_t refreshes = 0, slow = 0, backoff = 0;
++		uint64_t ns = 0, slow_ns = 0;
++		std::unordered_map<std::string, uint64_t> reasons;
++	};
++	std::unordered_map<uint64_t, Program> programs;
++	uint64_t                              printed_ns = 0;
+ };
+ 
++uint64_t TraceNowNs() {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                 std::chrono::steady_clock::now().time_since_epoch())
++	                                 .count());
++}
++
+ TraceStats& Stats() {
+ 	static TraceStats stats;
+ 	return stats;
+ }
+ 
+-void CountReason(const char* kind, const char* reason) {
++void CountReason(const ResourcePlan& program, const char* kind, const char* reason) {
+ 	auto&            stats = Stats();
++	const auto       name  = fmt::format("{}:{}", kind, reason);
+ 	std::scoped_lock lock(stats.mutex);
+-	stats.reasons[fmt::format("{}:{}", kind, reason)]++;
++	stats.reasons[name]++;
++	stats.programs[program.shader_hash].reasons[name]++;
++}
++
++// One refresh ended (or began, `start` 0). A line every 10 s with the programs whose refreshes not
++// served from a trace took the most time.
++void CountProgram(const ResourcePlan& program, bool served, bool backoff, uint64_t start) {
++	auto&            stats = Stats();
++	const auto       now   = TraceNowNs();
++	std::scoped_lock lock(stats.mutex);
++	auto&            mine = stats.programs[program.shader_hash];
++	mine.refreshes++;
++	mine.ns += now - start;
++	if (!served) {
++		mine.slow++;
++		mine.slow_ns += now - start;
++		mine.backoff += backoff ? 1u : 0u;
++	}
++	if (stats.printed_ns == 0) {
++		stats.printed_ns = now;
++	}
++	if (now - stats.printed_ns < 10'000'000'000ull) {
++		return;
++	}
++	stats.printed_ns = now;
++	std::vector<std::pair<uint64_t, const TraceStats::Program*>> order;
++	uint64_t refreshes = 0, slow = 0, ns = 0, slow_ns = 0;
++	for (const auto& [hash, one]: stats.programs) {
++		order.emplace_back(hash, &one);
++		refreshes += one.refreshes;
++		slow += one.slow;
++		ns += one.ns;
++		slow_ns += one.slow_ns;
++	}
++	std::ranges::sort(order, [](const auto& a, const auto& b) { return a.second->slow_ns > b.second->slow_ns; });
++	auto text = fmt::format("SrtTrace 10s: {} refreshes, {:.1f} ms; {} not served, {:.1f} ms\n", refreshes,
++	                        static_cast<double>(ns) * 1e-6, slow, static_cast<double>(slow_ns) * 1e-6);
++	for (size_t i = 0; i < std::min<size_t>(order.size(), 14); i++) {
++		const auto& one = *order[i].second;
++		text += fmt::format("  SrtTrace {:016x}: {} refreshes, served {:.1f} us each; {} not served {:.1f} us each, {} of them backing off;",
++		                    order[i].first, one.refreshes,
++		                    static_cast<double>(one.ns - one.slow_ns) * 1e-3 /
++		                        static_cast<double>(std::max<uint64_t>(1, one.refreshes - one.slow)),
++		                    one.slow, static_cast<double>(one.slow_ns) * 1e-3 / static_cast<double>(std::max<uint64_t>(1, one.slow)),
++		                    one.backoff);
++		for (const auto& [reason, count]: one.reasons) {
++			text += fmt::format(" {}={}", reason, count);
++		}
++		text += "\n";
++	}
++	stats.programs.clear();
++	size_t slots = 0, kept = 0, bytes = 0;
++	for (const auto& slot: ThreadTraces().own) {
++		if (slot == nullptr) continue;
++		slots++;
++		for (const auto& trace: slot->traces) {
++			if (trace == nullptr) continue;
++			kept++;
++			bytes += sizeof(SrtTrace) + trace->ops.capacity() * sizeof(SrtTraceOp) +
++			         trace->calls.capacity() * sizeof(SrtTraceCall) + trace->immediates.capacity() * 8u +
++			         trace->results.capacity() * 4u;
++		}
++	}
++	text += fmt::format("  SrtTrace: this thread keeps {} traces of {} plans, {:.1f} MB\n", kept, slots,
++	                    static_cast<double>(bytes) / 1048576.0);
++	std::fputs(text.c_str(), stdout);
++	std::fflush(stdout);
+ }
+ 
+ void PrintTraceStats() {
+@@ -2511,15 +2618,15 @@ SrtTraceSession::SrtTraceSession(const ResourcePlan& program, SrtWalker& clean,
+ 		return;
+ 	}
+ 	const bool stats = TraceStatsEnabled();
+-	if (stats) {
++	if (stats) [[unlikely]] {
+ 		CountRefresh();
++		m_stats_start = TraceNowNs();
+ 	}
+ 	auto&      traces = ThreadTraces();
+-	const auto key    = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&program));
+-	auto&      slot   = traces.slots[((key >> 4u) * 0x9E3779B97F4A7C15ull) >> (64u - TraceSlotBits)];
++	auto&      slot   = traces.SlotOf(program);
+ 	if (slot.plan != &program || slot.identity != program.trace_identity) {
+ 		if (stats && slot.plan != nullptr) {
+-			CountReason("slot", "taken from another plan");
++			CountReason(program, "slot", "taken from another plan");
+ 		}
+ 		slot.plan     = &program;
+ 		slot.identity = program.trace_identity;
+@@ -2537,6 +2644,7 @@ SrtTraceSession::SrtTraceSession(const ResourcePlan& program, SrtWalker& clean,
+ 		slot.backoff--;
+ 		if (stats) {
+ 			Stats().backoff.fetch_add(1, std::memory_order_relaxed);
++			m_stats_backoff = true;
+ 		}
+ 		return;
+ 	}
+@@ -2570,6 +2678,9 @@ SrtTraceSession::SrtTraceSession(const ResourcePlan& program, SrtWalker& clean,
+ }
+ 
+ SrtTraceSession::~SrtTraceSession() {
++	if (m_stats_start != 0) [[unlikely]] {
++		CountProgram(m_program, m_state == State::Serve, m_stats_backoff, m_stats_start);
++	}
+ 	if (m_state == State::Off && m_recording == nullptr) {
+ 		return;
+ 	}
+@@ -2589,7 +2700,7 @@ SrtTraceSession::~SrtTraceSession() {
+ 			ThreadTraces().spare.reset(m_recording);
+ 			if (stats) {
+ 				Stats().record_failed.fetch_add(1, std::memory_order_relaxed);
+-				CountReason("record", m_abort != nullptr ? m_abort : "refresh failed");
++				CountReason(m_program, "record", m_abort != nullptr ? m_abort : "refresh failed");
+ 			}
+ 			if (++slot.misses >= TraceMaxMisses) {
+ 				slot.misses  = 0;
+@@ -2682,7 +2793,7 @@ void SrtTraceSession::Abandon(const char* reason) {
+ 		if (m_served != 0) {
+ 			Stats().partial.fetch_add(1, std::memory_order_relaxed);
+ 		}
+-		CountReason(new_case ? "new-case" : "abandon", reason);
++		CountReason(m_program, new_case ? "new-case" : "abandon", reason);
+ 	}
+ }
+ 
+diff --git a/src/graphics/shader/recompiler/ir/passes/SrtWalker.h b/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
+index d5912da7..e6217114 100644
+--- a/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
++++ b/src/graphics/shader/recompiler/ir/passes/SrtWalker.h
+@@ -224,6 +224,9 @@ private:
+ 	uint32_t*           m_stash   = nullptr;
+ 	uint32_t            m_cursor  = 0;
+ 	uint32_t            m_next_op = 0;
++	// KYTY_SRT_TRACE_STATS.
++	uint64_t            m_stats_start   = 0;
++	bool                m_stats_backoff = false;
+ };
+ 
+ // One memoized evaluation session shared by the entire shader resource refresh.

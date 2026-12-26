@@ -58,10 +58,14 @@ def main():
     used = np.flatnonzero(~np.isnan(side))
     side = np.nan_to_num(side)
     known = set(used.tolist())
-    # Which scenes are heavy is decided by the frames around, not by the frame itself (that would favour a side).
-    around = np.array([np.median(values[max(0, i - 25):i + 26, 0]) for i in range(len(time))])
+    # Which scenes are heavy is decided by the frames around, not by the frame itself (that would favour a side),
+    # and by enough of them for several periods of both sides: with the ~50 frames of one period the setting's own
+    # effect moved its frames to a lighter class and hid itself.
+    span = args.window / 2
+    around = np.array([np.median(values[np.searchsorted(time, t - span):np.searchsorted(time, t + span) + 1, 0])
+                       for t in time])
     random = np.random.default_rng(1)
-    for low, high in ((0, 10), (10, 13), (13, 99)):
+    for low, high in ((0, 99), (0, 10), (10, 13), (13, 99)):
         frames, period = [], []
         for i in np.flatnonzero((time >= args.start) & (around >= low) & (around < high) & (values[:, 0] < 45)):
             k = bisect.bisect(starts, time[i]) - 1

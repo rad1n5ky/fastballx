@@ -2,6 +2,43 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-25 – Shaders no longer evict each other's recorded traces: command thread -0.6 ms in play (Kyty 0075)
+
+**What was slow.** In play the command thread waited for a draw-prep helper that was still preparing the next draw: 0.6 ms a frame, 1.1-1.4 in
+heavy ones (`headwait.deep`), against 0.13 in a replay. The helpers were not pushed off their cores (3-5 % of that time). About 100 draws a
+frame took over 20 µs to prepare, 42 on average, more than half of it working out the pixel shader's resources ("PrepLong",
+`far/preplong`).
+
+**The cause.** That step replays a trace recorded per shader plan and thread. The traces were kept in 4,096 places found by a hash of the
+plan's address, one plan each. Two plans of one scene that met in a place threw each other's traces out at every draw, so both were walked
+the slow way: 40-90 µs instead of 4-15. 5 % of the refreshes, but 2.3 of 4.3 s in 10 s of play (~3.9 ms of helper time a frame,
+`far/srtlive`; "taken from another plan" is nearly the only reason). A replay loops a few frames with ~190 plans and shows 0.05 %: a
+difference between playing and replaying.
+
+**The change.** A plan has a number (`trace_identity`); the traces are kept under it, one place for each. `KYTY_SRT_TRACE_TABLE=0` is the old
+table. ~190 plans take 2.5 MB a thread.
+
+**Measured.** One match, switched every second in random order (`far/srttab1`, 12,073 frames): `headwait.deep` 0.544 -> 0.048 ms, command
+thread -0.60 ms (chance +-0.17, p 0.001). It had almost no frames over 13 ms, so the gain there is not measured. Replay after a hit
+(`rec-20261225-192834`): 13.72 -> 13.38 ms, one round each. The match: 59.9 fps, 95th / 99th percentile 16.9 / 17.1 ms. `KYTY_SRT_TRACE=verify`, one
+replay: no difference.
+
+`tools/switch_check.py` sorted scenes into light and heavy by ~50 frames, about one switch period, so a setting's own effect moved its frames
+to a lighter class and hid (-0.13 ms, p 0.39 in this match). It now uses `--window` seconds and also gives all frames together. The hair
+shadow result stays as it was: not proven.
+
+## 2026-12-25 – Asking whether a page can be read no longer walks its whole memory region (Kyty 0074)
+
+**What was wrong.** Helpers read shader headers and tables in memory Kyty does not manage (the game's image) and asked `VirtualQuery` first,
+every time. It measures the whole run of equal pages under the process's memory lock, the trap AnyPS5 patch 0004 removed from its own
+library on 2026-12-04. In play 8.1 µs each, ~90 a frame, ~300 in the busiest 10 s; 0.6 µs in a replay, where that memory is mapped in small pieces.
+
+**The change.** The page's own entry is asked (`QueryWorkingSetEx`); only a page that is not in memory still asks the old way.
+`KYTY_UNOWNED_READ_CHECK=0` is the old way.
+
+**Measured.** 0.79 µs each: ~0.7 ms less helper time a frame, ~2-3 in the busiest 10 s. The command thread waits 0.04 ms less for its helpers (p 0.004); its whole time does
+not change measurably (`far/unown1`). Kept because it is right and frees a core's time, not for frames.
+
 ## 2026-12-25 – Small characters: hair casts no shadow of its own (game patch `hair_shadow_limit`)
 
 **What was slow.** The seconds after a hit (`rec-20261225-192834`: 22 players of ~105 pixels): the command thread needs 20-24 ms a frame. Hair is
