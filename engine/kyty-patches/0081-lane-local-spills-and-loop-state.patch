@@ -1,0 +1,355 @@
+diff --git a/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp b/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
+index 4ff3e77d..dfdabca3 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
++++ b/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
+@@ -349,7 +349,8 @@ uint32_t LoadedVgprs(const Instruction& inst) {
+ }
+ 
+ // The VGPRs an instruction may read or write other than as a spill slot, each operand at its widest (64-bit names two
+-// registers, memory data and addresses four, an image address all its components, NSA addresses every one named).
++// registers, memory data and addresses four, an image address all its components, NSA addresses every one named), but a
++// buffer's address exactly: an index, an offset, both or none.
+ template <class Fn>
+ void ForOrdinaryVgprs(const Instruction& inst, Fn&& fn) {
+ 	const bool     memory = IsMemoryFamily(inst.family);
+@@ -363,7 +364,11 @@ void ForOrdinaryVgprs(const Instruction& inst, Fn&& fn) {
+ 	const uint32_t wide = NameHas64(inst.opcode) ? 2u : 1u;
+ 	mark(inst.dst, memory ? std::max(LoadedVgprs(inst), 1u) : wide);
+ 	mark(inst.dst2, wide);
+-	const uint32_t source = inst.family == Family::MIMG ? std::max(inst.image_address_components, 4u) : memory ? 4u : wide;
++	const bool     buffer = inst.family == Family::MUBUF || inst.family == Family::MTBUF;
++	const uint32_t source = inst.family == Family::MIMG ? std::max(inst.image_address_components, 4u)
++	                        : buffer ? (inst.idxen ? 1u : 0u) + (inst.offen ? 1u : 0u)
++	                        : memory ? 4u
++	                                 : wide;
+ 	mark(inst.src0, source);
+ 	mark(inst.src1, memory ? 4u : wide);
+ 	mark(inst.src2, memory ? 4u : wide);
+@@ -555,7 +560,21 @@ struct State {
+ 	// Per register pair holding a saved EXEC: the masks holding that EXEC's lanes (as `covers`; not written since).
+ 	// They hold EXEC's lanes again when it is restored from the pair, or narrowed from it.
+ 	std::array<Scalars, 64> saved_covers {};
+-	int              scc_pair = -1;   // SCC is whether this 64-bit lane mask (pair, EXEC) is nonzero, as written then
++	// Per register pair: another pair / 2 + 1 (0: none) whose lanes EXEC just lost while the first lay within EXEC. It
++	// lies within EXEC again once it loses them too.
++	std::array<uint8_t, 64> within_less {};
++	// A compiler's structured loops keep the lanes of the loop in a pair and what each does next in a VGPR (a constant
++	// chosen by V_CNDMASK, tested by V_CMPX_EQ): when every lane of the pair passes the test, EXEC holds the pair's.
++	struct StateVariable {
++		int      pair  = -1; // the lanes (-1: unused)
++		uint32_t vgpr  = 0;
++		uint64_t in    = 0;  // the values it may have in the pair's lanes within EXEC: bit 0-62 that number, 63 any other
++		uint64_t out   = 0;  // and in those outside
++		int      apart = -1; // a pair without any of the lanes
++		bool     operator==(const StateVariable&) const = default;
++	};
++	std::array<StateVariable, 4> variables {};
++	int              scc_pair = -1;  // SCC is whether this 64-bit lane mask (pair, EXEC) is nonzero, as written then
+ 	bool             active   = true; // each half has an active lane
+ 	bool             uniform_load_rule = false; // UniformLoad applies (the proof's second pass)
+ 	// LDS (given the workgroup): VGPRs holding a form of the thread ID in every lane (a cleared one keeps the form
+@@ -584,7 +603,23 @@ struct State {
+ 		lanes &= other.lanes;
+ 		for (size_t r = 0; r < origin.size(); ++r)
+ 			if (origin[r] != other.origin[r]) origin[r] = 0;
+-		for (size_t p = 0; p < saved_covers.size(); ++p) saved_covers[p] &= other.saved_covers[p];
++		for (size_t p = 0; p < saved_covers.size(); ++p) {
++			saved_covers[p] &= other.saved_covers[p];
++			if (within_less[p] != other.within_less[p]) within_less[p] = 0;
++		}
++		for (auto& variable: variables) {
++			if (variable.pair < 0) continue;
++			const auto found = std::ranges::find_if(other.variables, [&](const StateVariable& v) {
++				return v.pair == variable.pair && v.vgpr == variable.vgpr;
++			});
++			if (found == other.variables.end()) {
++				variable = {};
++				continue;
++			}
++			variable.in |= found->in;
++			variable.out |= found->out;
++			if (variable.apart != found->apart) variable.apart = -1;
++		}
+ 		uniform &= other.uniform;
+ 		scc_mask = scc_mask || other.scc_mask;
+ 		if (scc_pair != other.scc_pair) scc_pair = -1;
+@@ -791,6 +826,34 @@ private:
+ 	// old values elsewhere: it holds the form only if it held the same before.
+ 	void UpdateIds(const Instruction& inst, const State& before, State& state) const {
+ 		uint32_t first = 0, count = 0;
++		WrittenVgprs(inst, first, count);
++		if (count > 0) {
++			const auto value = count == 1 ? IdResult(inst, before) : std::nullopt;
++			for (uint32_t k = 0; k < count; ++k) state.ClearId(first + k);
++			if (value && first < 256 &&
++			    (before.exec_full || (before.id_valid.test(first) && before.ids[first] == *value))) {
++				state.ids[first] = *value;
++				state.id_valid.set(first);
++			}
++		}
++		Scalars written;
++		ScalarDefs(inst, false, written);
++		if (written.test(ExecLo) || written.test(ExecHi)) state.exec_full = FullExec(inst, before);
++		state.full_exec &= ~written;
++		const int dst = ScalarIndex(inst.dst);
++		const int src = ScalarIndex(inst.src0);
++		const bool saved =
++		    SaveExec(inst.opcode) ? before.exec_full
++		    : inst.opcode == Opcode::S_MOV_B64
++		        ? (src == ExecLo ? before.exec_full
++		                         : PairBase(src) && before.full_exec.test(static_cast<size_t>(src)) &&
++		                               before.full_exec.test(static_cast<size_t>(src) + 1))
++		        : false;
++		if (saved && PairBase(dst) && dst != ExecLo) SetPair(state.full_exec, dst, true);
++	}
++
++	// The VGPRs an instruction may write (none: `count` 0), each lane its own.
++	static void WrittenVgprs(const Instruction& inst, uint32_t& first, uint32_t& count) {
+ 		switch (inst.family) {
+ 			case Family::VOP1:
+ 			case Family::VOP2:
+@@ -821,29 +884,6 @@ private:
+ 				}
+ 				break;
+ 		}
+-		if (count > 0) {
+-			const auto value = count == 1 ? IdResult(inst, before) : std::nullopt;
+-			for (uint32_t k = 0; k < count; ++k) state.ClearId(first + k);
+-			if (value && first < 256 &&
+-			    (before.exec_full || (before.id_valid.test(first) && before.ids[first] == *value))) {
+-				state.ids[first] = *value;
+-				state.id_valid.set(first);
+-			}
+-		}
+-		Scalars written;
+-		ScalarDefs(inst, false, written);
+-		if (written.test(ExecLo) || written.test(ExecHi)) state.exec_full = FullExec(inst, before);
+-		state.full_exec &= ~written;
+-		const int dst = ScalarIndex(inst.dst);
+-		const int src = ScalarIndex(inst.src0);
+-		const bool saved =
+-		    SaveExec(inst.opcode) ? before.exec_full
+-		    : inst.opcode == Opcode::S_MOV_B64
+-		        ? (src == ExecLo ? before.exec_full
+-		                         : PairBase(src) && before.full_exec.test(static_cast<size_t>(src)) &&
+-		                               before.full_exec.test(static_cast<size_t>(src) + 1))
+-		        : false;
+-		if (saved && PairBase(dst) && dst != ExecLo) SetPair(state.full_exec, dst, true);
+ 	}
+ 
+ 	// An LDS read or write at slots of the lane's own (checked with the others in LanePrivate), or why not.
+@@ -1111,6 +1151,12 @@ private:
+ 			auto& masks = state.saved_covers[static_cast<size_t>(dst) / 2];
+ 			if (save || (inst.opcode == Opcode::S_MOV_B64 && ScalarIndex(inst.src0) == ExecLo)) masks = before.covers & ~written;
+ 			else if (inst.opcode == Opcode::S_MOV_B64) masks = saved_at(inst.src0);
++			// (Lanes taken out of an EXEC, saved or not: a mask holding all of them holds the rest.)
++			const auto held_at = [&](const Operand& operand) {
++				return ScalarIndex(operand) == ExecLo ? before.covers & ~written : saved_at(operand);
++			};
++			if (inst.opcode == Opcode::S_ANDN2_B64) masks = held_at(inst.src0);
++			else if (inst.opcode == Opcode::S_AND_B64) masks = held_at(inst.src0) | held_at(inst.src1);
+ 		}
+ 		// While a pair is EXEC (it holds EXEC's lanes and no other; or it is zero, which any mask holds), the masks
+ 		// made since it was saved hold its lanes too.
+@@ -1121,6 +1167,108 @@ private:
+ 		return writes_exec && narrowing;
+ 	}
+ 
++	// The bit of an integer inline constant in a state variable's values; 0 for any other operand.
++	static uint64_t ConstantBit(const Operand& operand) {
++		if (operand.kind != OperandKind::IntegerInlineConstant || operand.negate || operand.absolute || operand.signed_val < 0 ||
++		    operand.value > 62u)
++			return 0;
++		return uint64_t {1} << operand.value;
++	}
++
++	// The state variables and `within_less` after the instruction (UpdateMaskFacts has run; `narrowed` is its result), and
++	// the pairs they show within EXEC.
++	static void UpdateVariables(const Instruction& inst, bool narrowed, const State& before, State& state) {
++		constexpr uint64_t Any = ~uint64_t {0};
++		Scalars            written;
++		ScalarDefs(inst, false, written);
++		const auto gone        = [&](int pair) { return written.test(static_cast<size_t>(pair)) || written.test(static_cast<size_t>(pair) + 1); };
++		const bool writes_exec = gone(ExecLo);
++		const int  dst         = ScalarIndex(inst.dst);
++		const int  a           = ScalarIndex(inst.src0);
++		const int  b           = ScalarIndex(inst.src1);
++		// (A pair or EXEC losing the lanes of another pair.)
++		const int  minus = inst.opcode == Opcode::S_ANDN2_B64 && PairBase(dst) && a == dst && PairBase(b) && b != dst ? b : -1;
++		for (int p = 0; p < 64; ++p) {
++			auto& less = state.within_less[static_cast<size_t>(p)];
++			if (less != 0 && (writes_exec || gone(2 * p) || gone(2 * (less - 1)))) less = 0;
++			if (minus >= 0 && dst == ExecLo && 2 * p != ExecLo && PairFacts(2 * p, before).within)
++				less = static_cast<uint8_t>(minus / 2 + 1);
++		}
++		if (minus >= 0 && dst != ExecLo && before.within_less[static_cast<size_t>(dst) / 2] == minus / 2 + 1)
++			SetPair(state.within, dst, true);
++
++		// The VGPR's value where the instruction sets it, for a constant or one of two.
++		uint32_t first = 0, count = 0;
++		WrittenVgprs(inst, first, count);
++		uint64_t   values = Any;
++		const bool select = inst.opcode == Opcode::V_CNDMASK_B32;
++		if ((select || inst.opcode == Opcode::V_MOV_B32) && WritesVgprWhole(inst) && !inst.dst.clamp && inst.dst.omod == 0u) {
++			const auto x = ConstantBit(inst.src0), y = select ? ConstantBit(inst.src1) : x;
++			if (x != 0 && y != 0) values = x | y;
++		}
++		// (V_CMPX_EQ / NE of a VGPR and a constant.)
++		const bool equal = inst.opcode == Opcode::V_CMPX_EQ_U32 || inst.opcode == Opcode::V_CMPX_EQ_I32;
++		const bool other = inst.opcode == Opcode::V_CMPX_NE_U32 || inst.opcode == Opcode::V_CMPX_NE_I32;
++		uint32_t   tested = 256;
++		uint64_t   passes = 0;
++		if (equal || other) {
++			const auto plain = [](const Operand& o) {
++				return o.kind == OperandKind::Vgpr && !o.dpp && !o.dpp8 && o.sdwa_sel == 6u && !o.sdwa_sext && !o.negate && !o.absolute;
++			};
++			if (plain(inst.src1) && ConstantBit(inst.src0) != 0) tested = inst.src1.reg, passes = ConstantBit(inst.src0);
++			else if (plain(inst.src0) && ConstantBit(inst.src1) != 0) tested = inst.src0.reg, passes = ConstantBit(inst.src1);
++			if (other) passes = ~passes;
++		}
++		for (auto& v: state.variables) {
++			if (v.pair < 0) continue;
++			if (inst.opcode == Opcode::V_WRITELANE_B32 && inst.dst.reg == v.vgpr) {
++				v = {}; // (written in lanes EXEC leaves out too)
++				continue;
++			}
++			if (gone(v.pair)) {
++				// (Only fewer lanes keep what is known of all.)
++				const bool fewer = !writes_exec && dst == v.pair &&
++				                   ((inst.opcode == Opcode::S_ANDN2_B64 && a == dst) ||
++				                    (inst.opcode == Opcode::S_AND_B64 && (a == dst || b == dst)));
++				if (!fewer) {
++					v = {};
++					continue;
++				}
++				if (minus >= 0) v.apart = minus;
++			} else if (v.apart >= 0 && gone(v.apart)) {
++				v.apart = -1;
++			}
++			if (writes_exec) {
++				const auto all = v.in | v.out;
++				if (tested == v.vgpr && narrowed) {
++					v.out |= v.in & ~passes;
++					v.in &= passes;
++				} else if (inst.opcode == Opcode::S_MOV_B64 && dst == ExecLo && a == v.pair) {
++					v.in  = all;
++					v.out = 0;
++				} else if (minus < 0 || dst != ExecLo || minus != v.apart) {
++					if (!narrowed) v.in = all;
++					v.out = all;
++				}
++			}
++			if (v.vgpr >= first && v.vgpr < first + count) v.in = values;
++			if (PairFacts(v.pair, state).within) v.out = 0;
++			if (v.out == 0) SetPair(state.within, v.pair, true);
++		}
++		// A new one: a constant chosen per lane while the pair's lanes are EXEC's.
++		if (select && values != Any && inst.dst.reg < 256)
++			for (int pair = 0; pair < M0; pair += 2) {
++				if (!PairFacts(pair, state).within || !state.lanes.test(static_cast<size_t>(pair)) ||
++				    !state.lanes.test(static_cast<size_t>(pair) + 1))
++					continue;
++				const auto same = std::ranges::find_if(state.variables, [&](const auto& v) { return v.pair == pair && v.vgpr == inst.dst.reg; });
++				if (same != state.variables.end()) continue;
++				auto free = std::ranges::find_if(state.variables, [](const auto& v) { return v.pair < 0; });
++				if (free == state.variables.end()) free = state.variables.begin() + (pair / 2) % static_cast<int>(state.variables.size());
++				*free = {pair, inst.dst.reg, values, 0, -1};
++			}
++	}
++
+ 	// A spill slot keeps a scalar register's facts: a lane mask's word (each half's bits in its own word 0, as the
+ 	// translator keeps them) stays one, and the mask read back from its two halves keeps what is known of it (the
+ 	// facts of a slot hold or end with EXEC's writes as a register's do).
+@@ -1173,6 +1321,7 @@ private:
+ 	void Transfer(const Instruction& inst, State& state) const {
+ 		const State before   = state;
+ 		const bool  narrowed = UpdateMaskFacts(inst, before, state);
++		UpdateVariables(inst, narrowed, before, state);
+ 		if (m_workgroup != nullptr) UpdateIds(inst, before, state);
+ 		// A write to EXEC that may add lanes: the writes under the old EXEC skipped them.
+ 		if (WritesExec(inst) && !narrowed) state.uniform.reset();
+@@ -1298,6 +1447,10 @@ private:
+ 			return state;
+ 		const bool vcc_within = PairFacts(VccLo, state).within;
+ 		const bool scc_within = state.scc_mask && state.scc_pair >= 0 && PairFacts(state.scc_pair, state).within;
++		// (No lane in EXEC this way: none of a state variable's lanes is in it.)
++		if ((terminator.condition == CFG::BranchCondition::ExecZero && successor == terminator.true_block) ||
++		    (terminator.condition == CFG::BranchCondition::ExecNonZero && successor == terminator.false_block))
++			for (auto& variable: state.variables) variable.in = 0;
+ 		switch (terminator.condition) {
+ 			case CFG::BranchCondition::SccZero:
+ 				state.active = state.active || (scc_within && successor == terminator.false_block);
+diff --git a/tests/LaneLocalTests.cpp b/tests/LaneLocalTests.cpp
+index 5e24411e..e540ab52 100644
+--- a/tests/LaneLocalTests.cpp
++++ b/tests/LaneLocalTests.cpp
+@@ -178,6 +178,12 @@ const Case Cases[] = {
+     {"spill_nsa_used",
+      "V_WRITELANE",
+      {0xd7610005, 0x00010604, 0xd7600006, 0x00010705, 0xf09c011a, 0x03003c50, 0x0000053c, 0xbf810000}},
++    // v_writelane_b32 v5, s4, 3; v_readlane_b32 s6, v5, 3; buffer_load_dword v31, v4, s[8:11], 0 idxen (its address is v4)
++    {"spill_buffer", "", {0xd7610005, 0x00010604, 0xd7600006, 0x00010705, 0xe0302000, 0x80021f04, 0xbf810000}},
++    // the same with offen too (its address is v[4:5])
++    {"spill_buffer_used",
++     "V_WRITELANE",
++     {0xd7610005, 0x00010604, 0xd7600006, 0x00010705, 0xe0303000, 0x80021f04, 0xbf810000}},
+     // (Without v_cmpx.) v_cmp_ne_u32 s[10:11], 0, v0; v_writelane_b32 v5, s10, 0; v_writelane_b32 v5, s11, 1;
+     // v_readlane_b32 s8, v5, 0; v_readlane_b32 s9, v5, 1; s_and_b64 exec, exec, s[8:9] (a lane mask spilled)
+     {"spill_mask",
+@@ -253,6 +259,56 @@ const Case Cases[] = {
+      "scalar state escapes",
+      {0xbe8a047e, 0x7daa0080, 0xbf880004, 0xd7610005, 0x0001000a, 0xd4c5000a, 0x00020280, 0xbefe040a, 0x7e020281,
+       0xbf810000}},
++    // A structured loop: s[38:39] the lanes still in it, v1 what each does next (4: go on, 2: load first).
++    //    s_mov_b64 s[38:39], exec; s_mov_b64 s[34:35], exec
++    // L: s_cbranch_execz M; v_cmp_ne_u32 s[8:9], 0, v2; s_andn2_b64 exec, exec, s[8:9]; s_andn2_b64 s[38:39], s[38:39], s[8:9]
++    //    s_cbranch_execz M; v_cmp_ne_u32 s[10:11], 0, v3; v_cndmask_b32 v1, 4, 2, s[10:11]; v_cmpx_eq_u32 exec, 2, v1
++    //    s_cbranch_execz J; v_cmp_ne_u32 vcc, 0, v4; s_andn2_b64 s[38:39], s[38:39], vcc; s_andn2_b64 exec, exec, vcc
++    //    s_cbranch_execz J; v_mov_b32 v1, 4
++    // J: s_mov_b64 exec, s[38:39]; v_cmpx_eq_u32 exec, 4, v1; s_cbranch_execz M; v_cmp_ne_u32 vcc, 0, v5
++    //    s_andn2_b64 exec, exec, vcc; s_andn2_b64 s[38:39], s[38:39], vcc; s_cbranch_execz M; v_mov_b32 v1, 0; s_branch L
++    // M: s_mov_b64 exec, s[34:35]; v_mov_b32 v6, 1
++    {"loop_state",
++     "",
++     {0x7daa0080, 0xbea6047e, 0xbea2047e, 0xbf88001b, 0xd4c50008, 0x00020480, 0x8afe087e, 0x8aa60826, 0xbf880016,
++      0xd4c5000a, 0x00020680, 0xd5010001, 0x00290484, 0x7da40282, 0xbf880006, 0xd4c5006a, 0x00020880, 0x8aa66a26,
++      0x8afe6a7e, 0xbf880001, 0x7e020284, 0xbefe0426, 0x7da40284, 0xbf880007, 0xd4c5006a, 0x00020a80, 0x8afe6a7e,
++      0x8aa66a26, 0xbf880002, 0x7e020280, 0xbf82ffe4, 0xbefe0422, 0x7e0c0281, 0xbf810000}},
++    // the same with v_mov_b32 v1, 3 for 4 (lanes in s[38:39] fail the test at J)
++    {"loop_state_mov",
++     "EXEC gaining",
++     {0x7daa0080, 0xbea6047e, 0xbea2047e, 0xbf88001b, 0xd4c50008, 0x00020480, 0x8afe087e, 0x8aa60826, 0xbf880016,
++      0xd4c5000a, 0x00020680, 0xd5010001, 0x00290484, 0x7da40282, 0xbf880006, 0xd4c5006a, 0x00020880, 0x8aa66a26,
++      0x8afe6a7e, 0xbf880001, 0x7e020283, 0xbefe0426, 0x7da40284, 0xbf880007, 0xd4c5006a, 0x00020a80, 0x8afe6a7e,
++      0x8aa66a26, 0xbf880002, 0x7e020280, 0xbf82ffe4, 0xbefe0422, 0x7e0c0281, 0xbf810000}},
++    // the same choosing 3 or 2 (those left out of the first test fail the second)
++    {"loop_state_select",
++     "EXEC gaining",
++     {0x7daa0080, 0xbea6047e, 0xbea2047e, 0xbf88001b, 0xd4c50008, 0x00020480, 0x8afe087e, 0x8aa60826, 0xbf880016,
++      0xd4c5000a, 0x00020680, 0xd5010001, 0x00290483, 0x7da40282, 0xbf880006, 0xd4c5006a, 0x00020880, 0x8aa66a26,
++      0x8afe6a7e, 0xbf880001, 0x7e020284, 0xbefe0426, 0x7da40284, 0xbf880007, 0xd4c5006a, 0x00020a80, 0x8afe6a7e,
++      0x8aa66a26, 0xbf880002, 0x7e020280, 0xbf82ffe4, 0xbefe0422, 0x7e0c0281, 0xbf810000}},
++    // the same without s[38:39] losing the lanes that leave EXEC before v1 = 4
++    {"loop_state_left",
++     "EXEC gaining",
++     {0x7daa0080, 0xbea6047e, 0xbea2047e, 0xbf88001b, 0xd4c50008, 0x00020480, 0x8afe087e, 0x8aa60826, 0xbf880016,
++      0xd4c5000a, 0x00020680, 0xd5010001, 0x00290484, 0x7da40282, 0xbf880006, 0xd4c5006a, 0x00020880, 0xbf800000,
++      0x8afe6a7e, 0xbf880001, 0x7e020284, 0xbefe0426, 0x7da40284, 0xbf880007, 0xd4c5006a, 0x00020a80, 0x8afe6a7e,
++      0x8aa66a26, 0xbf880002, 0x7e020280, 0xbf82ffe4, 0xbefe0422, 0x7e0c0281, 0xbf810000}},
++    // the same without s[38:39] losing the lanes done at the end of a pass
++    {"loop_state_back",
++     "EXEC gaining",
++     {0x7daa0080, 0xbea6047e, 0xbea2047e, 0xbf88001b, 0xd4c50008, 0x00020480, 0x8afe087e, 0x8aa60826, 0xbf880016,
++      0xd4c5000a, 0x00020680, 0xd5010001, 0x00290484, 0x7da40282, 0xbf880006, 0xd4c5006a, 0x00020880, 0x8aa66a26,
++      0x8afe6a7e, 0xbf880001, 0x7e020284, 0xbefe0426, 0x7da40284, 0xbf880007, 0xd4c5006a, 0x00020a80, 0x8afe6a7e,
++      0xbf800000, 0xbf880002, 0x7e020280, 0xbf82ffe4, 0xbefe0422, 0x7e0c0281, 0xbf810000}},
++    // the same with vcc written between (s_mov_b64 vcc, 0 before s[38:39] loses it at the end: the lanes stay)
++    {"loop_state_changed",
++     "EXEC gaining",
++     {0x7daa0080, 0xbea6047e, 0xbea2047e, 0xbf88001c, 0xd4c50008, 0x00020480, 0x8afe087e, 0x8aa60826, 0xbf880017,
++      0xd4c5000a, 0x00020680, 0xd5010001, 0x00290484, 0x7da40282, 0xbf880006, 0xd4c5006a, 0x00020880, 0x8aa66a26,
++      0x8afe6a7e, 0xbf880001, 0x7e020284, 0xbefe0426, 0x7da40284, 0xbf880008, 0xd4c5006a, 0x00020a80, 0x8afe6a7e,
++      0xbeea0480, 0x8aa66a26, 0xbf880002, 0x7e020280, 0xbf82ffe3, 0xbefe0422, 0x7e0c0281, 0xbf810000}},
+     // s_cbranch_execz E; s_mov_b64 s[10:11], exec; s_mov_b64 s[8:9], exec; L: v_readfirstlane_b32 s4, v2;
+     // v_cmpx_eq_u32 exec, s4, v2; v_mov_b32 v1, s4; s_andn2_b64 s[8:9], s[8:9], exec; s_mov_b64 exec, s[8:9];
+     // s_cbranch_scc1 L; s_mov_b64 exec, s[10:11]; E: (a waterfall loop repeating on SCC)

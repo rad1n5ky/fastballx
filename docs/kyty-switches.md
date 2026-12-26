@@ -56,7 +56,9 @@ early. While capturing a frame costs ~1 ms more. The folder `run-hybrid/captures
 - pace.csv, cp-frames.csv (CP categories and faults per frame), counters.csv (profiler events and waits per frame);
 - timestamped CP stacks and samples of the busy threads (`run-hybrid/tools/thread_sampler.exe`);
 - with `KYTY_CAPTURE_GPU_OPS=1` (**on**), GPU time of 6 consecutive frames every 2 s (`KYTY_CAPTURE_GPU_OPS_FRAMES`),
-  alternating per pass and per draw/dispatch (so per shader);
+  alternating per pass and per draw/dispatch (so per shader). For rare heavy frames (a camera cut), in a run profile:
+  `KYTY_CAPTURE_GPU_OPS_PERIOD=0` watches nearly every frame and `KYTY_CAPTURE_GPU_OPS_MIN_MS=<ms>` writes only the captures with
+  a frame of at least that much GPU time (Kyty 0080);
 - lockstep-reads.csv: sequencer stops on GPU-touched memory, with what first marked the page;
 - slow-faults.csv: page faults that took `KYTY_CAPTURE_SLOW_FAULT_US` (500) or more: time, thread, address, the game code
   and its callers, how it waited, and the last GPU mark of those bytes with the compute shader before it (section 8 of
@@ -69,7 +71,7 @@ early. While capturing a frame costs ~1 ms more. The folder `run-hybrid/captures
 
 F10 (or `KYTY_FRAME_RECORD_AT=<s>` for smoke runs) writes the next `KYTY_FRAME_RECORD_FRAMES` (8) frames to
 `KYTY_FRAME_RECORD_DIR`. `KYTY_FRAME_RECORD_GPU_MS=<ms>[,<shader hash>][;<ms>...]` (Kyty 0079, with `KYTY_GPU_TIMING=1`) records by itself,
-once for each entry, when 12 frames in a row average that much GPU time (with a hash: and each ran that compute program): for
+once for each entry, when 12 frames in a row (`KYTY_FRAME_RECORD_GPU_FRAMES`, 1 to 12; none before `KYTY_FRAME_RECORD_GPU_AFTER` seconds) average that much GPU time (with a hash: and each ran that compute program): for
 scenes too short to press a key in. The frames after a camera cut are heavy too and can set it off. Stop the match after a recording
 (FINDINGS.md: the GPU may hang seconds later). `compact /c /exe:xpress8k memory.bin` takes a recording from 5.8 to 3.5 GB, replays the same. The player (`tools/replay.sh`) takes `KYTY_REPLAY_SECONDS`, `KYTY_REPLAY_LOOPS` and
 `KYTY_REPLAY_CSV`; `KYTY_REPLAY_OVERLAP=1` lets frames overlap as in the game (Kyty 0039); `KYTY_REPLAY_GPU_BYTES=0`

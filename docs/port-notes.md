@@ -2,6 +2,23 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – Preparing hair strands for a close-up: 2.35 times faster (Kyty 0081)
+
+**Where.** Each time hair is lit or drawn close up, `cs:0x5e59599adf827f41` prepares its strands, 2.7 to 6.3 ms a frame on the RTX 3060 Ti in
+frames after a camera cut. It ran as a split wave: two halves of 32 lanes that meet at a workgroup barrier wherever one could see the other.
+
+**The change.** The lane-local proof (`LaneLocal.cpp`) refused it for three things it could not follow, and now can:
+- the address of a buffer access is exactly the registers its `idxen` and `offen` bits ask for, not always two;
+- a saved EXEC that is only narrowed afterwards (`S_AND_B64`, `S_ANDN2_B64`) still covers what it covered;
+- the compiler's structured loops keep "where to go next" in a VGPR set from constants and test it with `V_CMPX`. The proof follows the
+  constants, so it knows that a mask saved in one part of the loop lies within EXEC in the next.
+
+**Exact.** `lane_local_tests`: 65 cases, 8 of them new, five of those wrong variants that must be refused. Of the 74 cached 64-lane programs this
+one's verdict changed and no other (55 are lane-local now).
+
+**Measured.** Matches before and after, the same looks (`far/cut4`, `far/cut5` against `far/force1`): the heaviest hair 5,546 -> 2,360 µs, and the
+same factor for every other look. The programs that are still refused take 0.03 to 0.35 ms a frame, too little to go on.
+
 ## 2026-12-26 – Lighting a player shown close up: 2.5 -> 1.1 ms of GPU (Kyty 0078)
 
 **Where the time went.** When a player is introduced, one compute job (`cs:0x3883335bdf871ce5`) lights ten probes around them: 10

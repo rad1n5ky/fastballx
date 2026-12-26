@@ -1,0 +1,45 @@
+diff --git a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp b/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
+index 6ecbf8fd..ee8e9174 100644
+--- a/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
++++ b/src/graphics/host_gpu/renderer/gpuOpProfiler.cpp
+@@ -132,7 +132,7 @@ const Config& GetConfig() {
+ 		    std::strcmp(std::getenv("KYTY_CAPTURE_GPU_OPS"), "0") != 0 && PerfCapture::Configured()) {
+ 			c.capture  = true;
+ 			c.armed    = true;
+-			c.period_s = std::max(0.1, PerfCapture::Option("GPU_OPS_PERIOD", 2.0));
++			c.period_s = std::max(0.0, PerfCapture::Option("GPU_OPS_PERIOD", 2.0));
+ 			c.frames   = static_cast<uint32_t>(std::clamp(PerfCapture::Option("GPU_OPS_FRAMES", 6.0), 1.0, 60.0));
+ 			if (!EnvSet("KYTY_GPU_OP_PROFILE_STAMPS")) {
+ 				c.stamps = StampMode::Alternate;
+@@ -890,6 +890,31 @@ void Writer::Write(CaptureData& capture) {
+ 		}
+ 		return static_cast<uint64_t>(static_cast<double>(delta) * capture.period_ns);
+ 	};
++	// KYTY_CAPTURE_GPU_OPS_MIN_MS=<ms>: only captures with a frame of at least that much GPU time are written.
++	static const double min_ms = PerfCapture::Option("GPU_OPS_MIN_MS", 0.0);
++	if (min_ms > 0.0) {
++		std::vector<uint64_t> frame_ns;
++		uint32_t              cb       = kNone;
++		uint64_t              previous = 0;
++		bool                  have     = false;
++		for (const auto& op: capture.ops) {
++			if (op.cb != cb) {
++				cb   = op.cb;
++				have = stamp(capture.cbs[cb].query, previous);
++			}
++			uint64_t value = 0;
++			if (!stamp(op.query, value)) continue;
++			const auto frame = capture.cbs[cb].frame;
++			if (frame >= frame_ns.size()) frame_ns.resize(frame + 1u);
++			if (have) frame_ns[frame] += delta_ns(value, previous);
++			previous = value;
++			have     = true;
++		}
++		if (std::none_of(frame_ns.begin(), frame_ns.end(),
++		                 [](uint64_t ns) { return static_cast<double>(ns) >= min_ms * 1e6; })) {
++			return;
++		}
++	}
+ 
+ 	const auto pipeline_key = [&](uint64_t handle) -> const std::string& {
+ 		auto iter = m_pipeline_keys.find(handle);

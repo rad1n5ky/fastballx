@@ -1,0 +1,46 @@
+diff --git a/src/graphics/guest_gpu/frameReplay.cpp b/src/graphics/guest_gpu/frameReplay.cpp
+index cb8b7ad2..20902391 100644
+--- a/src/graphics/guest_gpu/frameReplay.cpp
++++ b/src/graphics/guest_gpu/frameReplay.cpp
+@@ -915,19 +915,24 @@ void NoteGpuFrame(uint64_t busy_ns, uint64_t idle_ns) {
+ 		return list;
+ 	}();
+ 	if (rules.empty()) return;
+-	constexpr uint32_t Frames = 12;
++	constexpr uint32_t    MaxFrames = 12;
++	static const uint32_t Frames =
++	    static_cast<uint32_t>(std::clamp(EnvNumber("KYTY_FRAME_RECORD_GPU_FRAMES", MaxFrames), 1.0, 12.0));
+ 	struct Frame {
+ 		double busy, idle;
+ 		bool   ran;
+ 	};
+-	static std::array<Frame, Frames> last {};
+-	static uint64_t                  count = 0;
++	static std::array<Frame, MaxFrames> last {};
++	static uint64_t                     count = 0;
++	static const auto after = std::chrono::steady_clock::now() +
++	    std::chrono::milliseconds(static_cast<int64_t>(EnvNumber("KYTY_FRAME_RECORD_GPU_AFTER", 0) * 1e3));
++	if (std::chrono::steady_clock::now() < after) return;
+ 	const bool ran        = Detail::g_watched_runs.exchange(0, std::memory_order_relaxed) != 0;
+ 	last[count++ % Frames] = {static_cast<double>(busy_ns) / 1e6, static_cast<double>(idle_ns) / 1e6, ran};
+ 	if (count < Frames || Engaged()) return;
+ 	double busy = 0, all = 0;
+ 	bool   each = true;
+-	for (const auto& frame: last) {
++	for (const auto& frame: std::span(last).first(Frames)) {
+ 		busy += frame.busy / Frames;
+ 		all += (frame.busy + frame.idle) / Frames;
+ 		each = each && frame.ran;
+diff --git a/src/graphics/guest_gpu/frameReplay.h b/src/graphics/guest_gpu/frameReplay.h
+index 01c16c40..4584f1a3 100644
+--- a/src/graphics/guest_gpu/frameReplay.h
++++ b/src/graphics/guest_gpu/frameReplay.h
+@@ -16,6 +16,8 @@
+ // KYTY_FRAME_RECORD_GPU_MS=<ms>[,<shader hash hex>][;<ms>...] records by itself, once for each entry: when the
+ // last 12 frames kept the GPU busy that long on average (KYTY_GPU_TIMING=1) and, with a hash, a direct dispatch
+ // of that compute program ran in each of them. For scenes too short to press a key in.
++// KYTY_FRAME_RECORD_GPU_FRAMES=<1..12> asks for fewer frames than 12; KYTY_FRAME_RECORD_GPU_AFTER=<s> starts looking
++// that long after the first frame.
+ //
+ // A recording starts at a frame boundary (sceAgcSuspendPoint), where the next graphics submission
+ // resets the queue's registers. It holds
