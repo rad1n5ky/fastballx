@@ -1,0 +1,257 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 94ff367e..53f8c2f4 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -8643,6 +8643,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr,
+ 	// then uploads anything dirtied meanwhile and becomes GPU-owned under the same tracker locks,
+ 	// exactly as a whole writable binding does.
+ 	(void)SynchronizeBuffer(buffer, vaddr, size, false, false, nullptr, "written-binding");
++	TakeWrittenRanges(id, written);
++	return {&buffer, buffer.Offset(vaddr)};
++}
++
++void BufferCache::TakeWrittenRanges(BufferId id, std::span<const GuestRange> written) {
++	auto& buffer = m_slot_buffers[id];
+ 	// Writable descriptors reserve a new version before recording their shader commands.
+ 	buffer.MarkContentWritten();
+ 	for (const auto& range: written) {
+@@ -8657,6 +8663,43 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainWrittenBufferNow(uint64_t vaddr,
+ 		ForgetKnownFills(range.address, range.size);
+ 		HangTrace::NoteGpuWrite(range.address, range.size);
+ 	}
++}
++
++std::pair<Buffer*, uint64_t> BufferCache::ObtainWindow(uint64_t vaddr, uint64_t size,
++                                                       std::span<const GuestRange> used,
++                                                       std::span<const GuestRange> written, bool is_texel_buffer,
++                                                       BufferId id) {
++	if (m_mirror != nullptr || !GuestGpu::IsGpuThread()) [[unlikely]] {
++		return written.empty() ? ObtainBuffer(vaddr, size, false, is_texel_buffer, id)
++		                       : ObtainWrittenBuffer(vaddr, size, written, id);
++	}
++	auto& command = m_scheduler.Current();
++	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
++		EXIT("BufferCache: buffer request requires a recording command buffer\n");
++	}
++	for (const auto& range: used) {
++		if (!range.Valid() || range.address < vaddr || range.End() > vaddr + size) {
++			EXIT("BufferCache: used range 0x%016" PRIx64 "+0x%" PRIx64 " is outside its window 0x%016" PRIx64
++			     "+0x%" PRIx64 "\n",
++			     range.address, range.size, vaddr, size);
++		}
++	}
++	SettlePrivate(vaddr, size); // KYTY_DISPATCH_AHEAD
++	CommitWorker::Stop(written.empty() ? CommitWorker::Reason::BufferSync : CommitWorker::Reason::WrittenBinding);
++	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
++		id = FindBuffer(vaddr, size);
++	}
++	auto& buffer = m_slot_buffers[id];
++	TouchBuffer(buffer);
++	// The bytes between the used ranges keep their dirty pages: a binding that uses them uploads them.
++	for (const auto& range: used) {
++		(void)SynchronizeBuffer(buffer, range.address, range.size, false, written.empty() && is_texel_buffer, nullptr,
++		                        "window");
++	}
++	if (!written.empty()) {
++		RunStats::Note(RunStats::Event::WrittenBinding);
++		TakeWrittenRanges(id, written);
++	}
+ 	return {&buffer, buffer.Offset(vaddr)};
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 27141c1d..e5731943 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -401,6 +401,13 @@ public:
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainWrittenBuffer(uint64_t vaddr, uint64_t size,
+ 	                                                               std::span<const GuestRange> written,
+ 	                                                               BufferId id = {});
++	// KYTY_DISPATCH_GROUP_GAPS (dispatchGroup.cpp): a binding of [vaddr, vaddr + size) of which the shader
++	// uses only `used` (sorted, apart) and writes only `written` (inside them). What lies between is not
++	// synchronized: it stays as dirty as it was, for the binding that uses it.
++	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainWindow(uint64_t vaddr, uint64_t size,
++	                                                        std::span<const GuestRange> used,
++	                                                        std::span<const GuestRange> written,
++	                                                        bool is_texel_buffer, BufferId id = {});
+ 	[[nodiscard]] static bool ShaderWriteRetickEnabled();
+ 	// Binding preparation may submit before its draw/dispatch is recorded. Retain that
+ 	// command's final producer tick without expanding its GPU-dirty or protected ranges.
+@@ -1545,6 +1552,8 @@ private:
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainWrittenBufferNow(
+ 	    uint64_t vaddr, uint64_t size, std::span<const GuestRange> written, BufferId id,
+ 	    BufferId* obtained);
++	// What a writable binding does for the ranges its shader can write: GPU-owned from here on.
++	void TakeWrittenRanges(BufferId id, std::span<const GuestRange> written);
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ApplyWrittenEpochHit(BufferId id, uint64_t vaddr,
+ 	                                                                uint64_t size,
+ 	                                                                std::span<const GuestRange> written,
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.cpp b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+index 9a3648d4..3af4e738 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+@@ -67,6 +67,9 @@ uint32_t Mode() {
+ 
+ namespace {
+ Live::Switch g_group_pause("KYTY_DISPATCH_GROUP_PAUSE", Live::ParseDefaultOff);
++// KYTY_DISPATCH_GROUP_GAPS (live, default off; 1 for comparison): a group's window uploads what lies
++// between its jobs' ranges too, as it did before (FlushDispatchGroup).
++Live::Switch g_group_gaps("KYTY_DISPATCH_GROUP_GAPS", Live::ParseDefaultOff);
+ // KYTY_DISPATCH_GROUP_ACROSS_FLUSH (live, default off; needs layers): a CS partial flush does not end
+ // a run (AbsorbComputePartialFlush). Off: the same-process A/B (docs/dispatch-batching.md, 2026-12-09)
+ // measured it 0.5 ms a frame slower than runs ending at partial flushes, in the menu and in gameplay's
+@@ -125,6 +128,8 @@ uint64_t MaxWindowBytes() {
+ 	return bytes;
+ }
+ 
++// Windows from this size on upload only their jobs' ranges, when half of this lies between them.
++constexpr uint64_t GapWindowBytes  = uint64_t {1} << 20u;
+ constexpr uint64_t VerifyRingBytes = uint64_t {512} << 20u;
+ constexpr uint64_t VerifyMaxBytes  = uint64_t {96} << 20u;
+ 
+@@ -160,6 +165,8 @@ struct Totals {
+ 	std::array<uint64_t, 6> part_calls {};
+ 	uint64_t                last_print_tsc = 0;
+ 	uint64_t resolved_again = 0;
++	uint64_t gap_windows    = 0; // windows whose gaps were not uploaded, and the bytes of the gaps
++	uint64_t gap_bytes      = 0;
+ 	uint64_t compiled       = 0;
+ 	uint64_t verify_runs    = 0;
+ 	uint64_t verify_skipped = 0;
+@@ -406,15 +413,16 @@ bool PrintTotals() {
+ 		std::printf("  layers: %" PRIu64 " jobs placed after a group they meet, %" PRIu64
+ 		            " in a new group as their program's were full (groups refused a job: %" PRIu64
+ 		            " jobs, %" PRIu64 " workgroups, %" PRIu64 " window, %" PRIu64
+-		            " unmapped gap); memory index up to %" PRIu64 " ranges\n",
++		            " unmapped gap); memory index up to %" PRIu64 " ranges; %" PRIu64
++		            " windows with gaps (%" PRIu64 " MiB of gaps)\n",
+ 		            t.layers, t.layer_limit, t.limit_by[0], t.limit_by[1], t.limit_by[2], t.limit_by[3],
+-		            t.index_ranges);
++		            t.index_ranges, t.gap_windows, t.gap_bytes >> 20u);
+ 		std::printf("  across partial flushes: %" PRIu64 " flushes crossed, %" PRIu64
+ 		            " groups recorded after a barrier, %" PRIu64 " records before a command-thread read (%" PRIu64
+ 		            " dispatches prepared again)\n",
+ 		            t.absorbed, t.ordered_groups, t.read_flushes, t.prep_redone);
+ 	}
+-	t.layers = t.layer_limit = t.index_ranges = 0;
++	t.layers = t.layer_limit = t.index_ranges = t.gap_windows = t.gap_bytes = 0;
+ 	t.absorbed = t.ordered_groups = t.read_flushes = t.prep_redone = 0;
+ 	t.limit_by = {};
+ 	if (GroupStatsEnabled()) {
+@@ -1003,6 +1011,7 @@ struct DispatchGroupState {
+ 	std::unique_ptr<StreamBuffer>            verify_ring;
+ 	// The job being appended: its written spans per buffer (and pointers to them, null if read-only).
+ 	std::array<std::vector<GuestRange>, IR::ShaderInfo::MaxBuffers>        job_written;
++	std::array<std::vector<GuestRange>, IR::ShaderInfo::MaxBuffers>        used; // FlushDispatchGroup: a window's
+ 	std::array<const std::vector<GuestRange>*, IR::ShaderInfo::MaxBuffers> job_spans {};
+ 	uint32_t                                 verify_group = 0; // the last job's group
+ 	size_t                                   verify_from  = 0; // and its first check
+@@ -2508,6 +2517,33 @@ void RenderExecutor::FlushDispatchGroup(CommandBuffer& buffer, uint32_t index) {
+ 	// Each binding is one window over the jobs' ranges; `base` is where the window's first guest
+ 	// byte lies in the bound range.
+ 	std::array<uint64_t, IR::ShaderInfo::MaxBuffers> base {};
++	// KYTY_DISPATCH_GROUP_GAPS: jobs of one program can lie tens of MB apart, and everything between them
++	// was uploaded with the window: 54 MB for buffers of 4-85 KB in the first frame after a camera cut.
++	std::array<const std::vector<GuestRange>*, IR::ShaderInfo::MaxBuffers> used {};
++	if (!DispatchGroup::g_group_gaps.On()) {
++		for (uint32_t b = 0; b < n; b++) {
++			const auto window = g.high[b] - g.low[b];
++			if (window < GapWindowBytes || DispatchHold::IsPrivate(g.low[b])) {
++				continue;
++			}
++			uint64_t bytes = 0; // at least what the jobs use: their ranges may overlap
++			for (uint32_t j = 0; j < g.jobs; j++) {
++				bytes += g.size[size_t {j} * n + b];
++			}
++			if (bytes + GapWindowBytes / 2 > window) {
++				continue;
++			}
++			auto& ranges = s.used[b];
++			ranges.clear();
++			for (uint32_t j = 0; j < g.jobs; j++) {
++				ranges.push_back({g.address[size_t {j} * n + b], g.size[size_t {j} * n + b]});
++			}
++			MergeRanges(ranges);
++			used[b] = &ranges;
++			t.gap_windows++;
++			t.gap_bytes += window - bytes;
++		}
++	}
+ 	const bool     held_verify = s.recording_hold && s.run_mode == 2;
+ 	const uint64_t alignment   = std::max<uint64_t>(4, m_context.GetGraphics().StorageMinAlignment());
+ 	{
+@@ -2545,7 +2581,7 @@ void RenderExecutor::FlushDispatchGroup(CommandBuffer& buffer, uint32_t index) {
+ 				}
+ 				uint32_t adjustment = 0;
+ 				p.buffers[b] = BindStorageRange(m_context, p.buffer_sources[b], resource, ShaderType::Compute,
+-				                                b, adjustment, resource.written ? written[b] : nullptr);
++				                                b, adjustment, resource.written ? written[b] : nullptr, used[b]);
+ 				base[b]      = adjustment;
+ 			}
+ 			// A later lookup retired a buffer an earlier one returned: resolve them all again.
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 96255355..abce5857 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -268,7 +268,8 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+                     uint32_t slot, uint32_t& buffer_offset,
+                     const std::vector<GuestRange>* written_ranges, bool uniform_view,
+                     vk::DeviceAddress* device_address = nullptr,
+-                    vk::DescriptorBufferInfo* constant_view = nullptr) {
++                    vk::DescriptorBufferInfo* constant_view = nullptr,
++                    const std::vector<GuestRange>* used_ranges = nullptr) {
+ 	// constant_view (KYTY_UNIFORM_VIEWS): the buffer has both views, so the storage view stays and
+ 	// an aligned copy for the constant reads goes there (untouched when none is needed).
+ 	buffer_offset = 0;
+@@ -303,9 +304,14 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled());
+ 	const auto lookup_start = BufferLookupStats::Now();
+ 	auto [buffer, offset] =
+-	    narrowed ? context.GetBufferCache().ObtainWrittenBuffer(address, size, *written_ranges, id)
+-	             : context.GetBufferCache().ObtainBuffer(address, size, resource.written,
+-	                                                     sync_images, id);
++	    used_ranges != nullptr && (narrowed || !resource.written)
++	        ? context.GetBufferCache().ObtainWindow(
++	              address, size, *used_ranges,
++	              narrowed ? std::span<const GuestRange> {*written_ranges} : std::span<const GuestRange> {},
++	              sync_images, id)
++	    : narrowed ? context.GetBufferCache().ObtainWrittenBuffer(address, size, *written_ranges, id)
++	               : context.GetBufferCache().ObtainBuffer(address, size, resource.written,
++	                                                       sync_images, id);
+ 	if (lookup_start != 0) {
+ 		// KYTY_BUFFER_LOOKUP_STATS.
+ 		const auto outcome = BufferLookupStats::TakeOutcome();
+@@ -3067,8 +3073,10 @@ static const std::vector<GuestRange>* ResolveWrittenRanges(RenderContext&
+ vk::DescriptorBufferInfo BindStorageRange(RenderContext& context, const PreparedBindings::BufferSource& source,
+                                           const ShaderRecompiler::IR::BufferResource& resource,
+                                           ShaderType stage, uint32_t slot, uint32_t& buffer_offset,
+-                                          const std::vector<GuestRange>* written) {
+-	return NativeStorageBuffer(context, source, resource, stage, slot, buffer_offset, written, false);
++                                          const std::vector<GuestRange>* written,
++                                          const std::vector<GuestRange>* used) {
++	return NativeStorageBuffer(context, source, resource, stage, slot, buffer_offset, written, false, nullptr,
++	                           nullptr, used);
+ }
+ 
+ const std::vector<GuestRange>* ProvenWrittenRanges(RenderContext& context, const ShaderStageRuntime& runtime,
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+index a2dcd8bf..6e003d23 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -221,11 +221,14 @@ void GuestBufferRange(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                       uint64_t unbounded_read_limit, uint64_t& address, uint64_t& size);
+ // RebindBuffers' storage binding of one guest range: the buffer-cache lookup, GPU-write marks and
+ // image invalidation of a written resource (only `written` when given, else the whole range),
+-// the descriptor (whole dwords); buffer_offset receives the base adjustment in bytes.
++// the descriptor (whole dwords); buffer_offset receives the base adjustment in bytes. `used`, when given:
++// the only bytes of the range the shader touches (BufferCache::ObtainWindow; a written resource then
++// needs `written` too).
+ [[nodiscard]] vk::DescriptorBufferInfo
+ BindStorageRange(RenderContext& context, const PreparedBindings::BufferSource& source,
+                  const ShaderRecompiler::IR::BufferResource& resource, ShaderType stage, uint32_t slot,
+-                 uint32_t& buffer_offset, const std::vector<GuestRange>* written);
++                 uint32_t& buffer_offset, const std::vector<GuestRange>* written,
++                 const std::vector<GuestRange>* used = nullptr);
+ // The spans a dispatch can write through written buffer `index` as RebindBuffers proves them
+ // (prepared: buffer_sources and dispatch_groups of the dispatch), or null when the whole binding
+ // counts as written. The vector is per thread, valid until the next call; `evaluated` starts

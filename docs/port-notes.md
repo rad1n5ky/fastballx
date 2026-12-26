@@ -2,6 +2,29 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – The first frame after a camera cut no longer uploads 54 MB nobody reads (Kyty 0084)
+
+**Where.** The first frame of some views took 60 ms, 22 of them in one place: 10 of its 41 command-thread samples copied memory for a
+grouped dispatch of `cs:0xc7075ac1`, whose buffers are 4-85 KB. A group binds one window per buffer, from its first job's bytes to its last
+job's, up to 64 MB, and the buffer cache uploaded everything in it that the game had written. Two characters' buffers were 44 MB apart. It
+happened in every match looked at (`cut1`, `cut2`, `cut7` to `cut10`: 35-54 MB each time).
+
+**The change.** A window of 1 MB or more with at least half a megabyte between its jobs uploads only the jobs' own ranges
+(`BufferCache::ObtainWindow`). What lies between keeps its dirty pages, so whoever does read it uploads it then. The groups stay as they were.
+`KYTY_DISPATCH_GROUP_GAPS=1` (live) brings the old way back.
+
+**Measured** (unattended matches, the same cut to the same view):
+
+| | before (`cut10`, 160.24 s) | after (`cut11`, 148.06 s) |
+|---|---|---|
+| the frame | 59.7 ms | 40.0 ms |
+| its uploads for dispatches, above a normal frame | 22.1 ms | 2.6 ms |
+| uploads over 20 MB during play, of this kind | 1 | 0 |
+
+Replays of two recordings are as fast as before (43.3 / 43.1 and 43.9 / 44.1 frames a second), with 140-200 such windows a frame. `cut11` as a
+whole: 59.8 fps, median 16.69, 99th percentile 18.70 ms (`cut10` 59.9 and 17.15). The difference is one 0.8 s view (149.8-150.6 s) where
+the graphics card had 20-57 ms of work a frame.
+
 ## 2026-12-26 – The light in hair is baked over several frames: 60-76 ms frames after a camera cut are gone (game patches `portrait_hair_*`, `field_hair_*`, `hair_sums_*`)
 
 **What the slow frames after a cut were.** When a player appears with a look they were not loaded with (a helmet instead of a cap), in a
