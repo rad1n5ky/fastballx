@@ -463,7 +463,7 @@ Expected gain: ~0.07 ms a frame (small; only worth it together with other draw-p
 ## Fixed
 
 ### Clothes against the body: ~118 radial distance maps a frame in the wide view
-Status: Fixed (2026-12-25, game patch `clothes_push_limit`; port notes). GPU 9.45 -> 8.94 ms, command thread -0.5 ms in frames over 10 ms
+Status: Fixed (2026-12-25, game patch `clothes_push_limit`; port notes). GPU -0.4 ms, command thread about -0.35 ms in medium frames
 Found: 2026-12-25, `work/scratch/wb/t-progstats`, `wb/t-radial` (replays, 3 rounds): for each piece of clothing the game lists triangles
 (`cs:f45b40c26feb4c20`), draws them into a 256x512 map (`vs:b48c8d3d`) and moves the cloth by it (`cs:05d38a22`)
 Left: characters nearer than level 10 (batter, catcher, umpire) keep them; a limit of 6 gave nothing measurable
@@ -591,6 +591,21 @@ The command thread waits 0.28 ms longer a frame for a prepared draw (0.62 vs 0.3
 command-thread time a frame.
 
 ## Dropped
+
+### One or two processor cores the game's own threads keep off, for our helper threads
+Status: Dropped (2026-12-25)
+Found: 2026-12-25: a heavy frame of 1,741 draws costs the command thread 3.9 µs a draw in a replay and 4.9 in a match, and it waits 0.9 ms
+instead of 0.1 for prepared draws (`work/scratch/smt/livegap.py`). The game's threads do not run in a replay.
+Result: switched from outside in a running match (`smt/placeab.py`, process default CPU sets; helpers on every core but the command
+thread's). First match, two cores: -2.8 ms in heavy frames. Second match, three times the frames, random order: +0.3 +-0.4 ms.
+Why dropped: the first was chance. What stays of the difference is shared cache and memory, not cores.
+
+### Stray stores of the game wait for the end of a render pass
+Status: Dropped (2026-12-25)
+Found: 2026-12-25: after a hit ~37 small stores a frame hit pages the GPU owns (Kyty 0051 carries them out), and each ended the pass
+Result: built (`work/scratch/smt/late-stores.patch`): the copy waits for the pass's end or the next point that orders it (list start, passed
+wait). 90 % of them no longer ended a pass. Two matches: no change of the command thread or GPU time beyond chance (+-0.6 to 0.9 ms).
+Why dropped: these frames wait for the command thread, not for the GPU, and nothing measurable was gained for ~110 lines.
 
 ### Kyty's memory in 64 KB pages (own allocator for kyty_gpu.dll)
 Status: Dropped (2026-12-25)

@@ -10,10 +10,13 @@ switch for hair shadows but no detail level that stops them.
 
 **The change.** From detail level 6 on (below ~137 pixels at 1080p) the shadow pass leaves the hair out. The head keeps its shadow.
 
-**Measured** (`far/combo1`, one unattended match that switched it every 0.8 s; `smt/epis.py`, per window of 2.4 s): in frames with 13-16 ms of
-command thread -1.6 ms (+-0.4), GPU -0.7 ms (+-0.4), 84 draws fewer; nothing in light frames. No hair shadow at any distance
-(`far/hs1`) saved the same 1.6 ms, and nothing more. Pictures: `far/hairpic1`, 65 sets, no difference, also enlarged. The match: 59.7 fps, 95th / 99th
-percentile 16.9 / 19.1 ms with the frame recorder on.
+**Measured.** Counted in a match (`far/hair3`, recorded GPU operations, `smt/hair3rep.py`): hair draws in the shadow map 48 -> 6.5 a frame in views
+with many players (4 and 2 samples only), 13 -> 8.8 on average. At ~6 µs a job and ~140 repeated jobs that is ~0.9 ms of command thread
+in such a view: an estimate. The frame time itself does not show it: two matches together give -1.1 ms (chance +-0.6) in the middle
+group of frames and nothing in the heaviest. (The commit's "-1.6 ms" came from an error estimate that was too small; see
+`tools/switch_check.py`.) No hair shadow for anyone, only a test, is certain: jobs -0.9 ms, command thread -1.1 ms (p 0.02) in heavy
+frames, but GPU +1.0 ms in medium ones, not explained. Pictures: `far/hairpic1`, 65 sets, no difference seen, also enlarged. The match
+with the frame recorder on: 59.7 fps, 95th / 99th percentile 16.9 / 19.1 ms.
 
 ## 2026-12-25 – Compute programs share groups again after a clash (Kyty 0073)
 
@@ -37,8 +40,9 @@ distances and moves the cloth out of it, 3-4 times a character.
 **The change.** The game itself stops this at detail level 14 (0x31e2914), fading over the two levels before. The limit is now 10: twice the
 size on screen, where the push is below a pixel.
 
-**Measured** (`far/rad1`, `rad2`: one match that switched the limit every 0.4 s): GPU 9.45 -> 8.94 ms (168 pairs), command thread -0.5 ms in
-frames of 10-13 ms, -1.1 to -1.7 in heavier ones. A limit of 6, or none at all, gives no more. The picture: 90 sets of three 0.1 s apart
+**Measured** (`far/rad1`, `rad2`: one match that switched the limit every 0.4 s; checked again with `tools/switch_check.py`): GPU -0.4 ms in light
+and medium frames (p < 0.04), compute jobs -0.1 to -0.2 ms (certain), command thread -0.35 ms in frames of 10-13 ms (p 0.07). In heavier
+frames nothing is certain: the -1.1 to -1.7 ms first written here is inside chance (+-0.9). A limit of 6, or none at all, gives no more. The picture: 90 sets of three 0.1 s apart
 (`smt/radshots.py`); with and without differ less than two pictures without. A match with it (`far/push1`): 59.5 fps, 95th / 99th
 percentile 16.9 / 19.9 ms with the frame recorder on; the seconds after a hit 20.3-20.6 ms a frame instead of 21.3-22.5.
 

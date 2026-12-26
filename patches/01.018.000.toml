@@ -825,8 +825,8 @@ description = "characters: detail level offset -14 -> -10, the detail per pixel 
 # 0x1d63f03, 0x1d641ff, 0x1d65b2f are the only readers). A level is a quarter of a halving, so 10 is twice the
 # size on screen; the push is then below a pixel.
 #
-# Measured in a match that switched every 0.4 s (`work/scratch/smt/radrep.py`): GPU 9.45 -> 8.94 ms (168 pairs), command
-# thread -0.5 ms in frames over 10 ms and -1.1 to -1.7 over 13. 6 gives nothing more. 90 sets of pictures (shipped,
+# Measured in a match that switched every 0.4 s (`tools/switch_check.py`): GPU -0.4 ms, command thread -0.35 ms in medium
+# frames; heavy ones are too few to tell. 6 gives nothing more. 90 sets of pictures (shipped,
 # this, shipped, 0.1 s apart) differ less than the two shipped ones from each other.
 #   0x31e2914  float 14.0   ->   10.0
 [[patch]]
@@ -847,9 +847,9 @@ description = "clothes: no distance maps for characters from detail level 10 on,
 # player about 137 pixels tall at 1080p; a level is a quarter of a halving). At the call flags and xmm0 hold nothing
 # that is read later.
 #
-# Measured in a match that switched it every 0.8 s (`work/scratch/smt/epis.py`), frames with 13-16 ms of command thread:
-# command thread -1.6 ms (+-0.4), GPU -0.7 ms (+-0.4); nothing in light frames. 65 sets of pictures (hair shadow for all,
-# this or a limit of 0, for all; 0.1 s apart) show no difference, also enlarged.
+# Counted in a match: hair draws in the shadow map 48 -> 6.5 a frame in views with many players, ~0.9 ms of command thread
+# by what a job costs. Too small to see in the frame time of a match (port notes). 65 sets of pictures (hair shadow for
+# all, this or a limit of 0, for all; 0.1 s apart) show no difference, also enlarged. Not to be moved closer.
 #   0x1e0507e  cmp byte [0x31e1cf4], 0 ; je 0x1e0509e   ->   jmp 0x24311c0 ; nop4
 #   0x24311c0  vmovss xmm0, [rbp-0x1e4] ; vucomiss xmm0, [6.0] ; jae skip ; cmp byte [0x31e1cf4], 0 ; je skip
 #              jmp 0x1e05087            skip: jmp 0x1e0509e            0x24311e8: float 6.0

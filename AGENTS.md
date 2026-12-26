@@ -178,6 +178,8 @@ Needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program Files\LLVM`, 
 
 - Compare the same scene on the same machine, before and after in alternating rounds, samplers off. Give the median and
   the 95th percentile frame time, not one fps reading.
+- A setting switched inside a match: judge it with `tools/switch_check.py` (switch in random order). Heavy scenes are a few
+  moments a match, so chance alone makes 1-2 ms there. Believe p < 0.02 only, and repeat a surprising gain in a second match.
 - Compare replay with replay only, and confirm a gain once live. Menu gains do not predict match gains.
 - Warm the shader caches before timing, and discard runs that froze to compile.
 - Details, file formats and all other switches: [docs/kyty-switches.md](docs/kyty-switches.md). New switches are
