@@ -31,11 +31,14 @@ rem connected or used plays (also ps, xbox, switch, generic; 0 would be auto too
 if not defined ASTROHYBRID_PAD_PREFER set "ASTROHYBRID_PAD_PREFER=auto"
 rem On a pad without a touchpad (Xbox), View clicks the touchpad.
 if not defined KYTY_PAD_VIEW_TOUCHPAD set "KYTY_PAD_VIEW_TOUCHPAD=1"
-rem Ctrl+F2 cycles a frame-rate cap (30, 35, ... 120 FPS, no limit) even when ASTROHYBRID_FPS_LIMIT
-rem is unset. A cap holds the game's flips to an even cadence; MLB steps its simulation by measured
-rem frame time (Fastball docs/frame-rate.md), so 30 FPS keeps normal game speed. Set
-rem ASTROHYBRID_FPS_LIMIT=30 (or 10-240) to start capped. Not final: the planned settings menu owns it.
+rem The player's settings (frame-rate limit, fullscreen, overlay, vibration, ...) are in settings.ini here, written by
+rem the in-game settings menu: F1, or the pad's two sticks pressed together (L3 + R3). A variable set before the start wins
+rem over the file: ASTROHYBRID_FPS_LIMIT=30 (10-360, or unlimited), KYTY_GPU_FULLSCREEN, ASTROHYBRID_OVERLAY, ...
+rem Ctrl+F2 steps through the same frame-rate limits.
 if not defined KYTY_FPS_LIMIT_HOTKEY set "KYTY_FPS_LIMIT_HOTKEY=1"
+rem Above 60 frames a second the game must not sleep to 60 in its own code: Kyty sets this byte while the limit is
+rem above 60 or off, and the game patch frame_unlock_* reads it. The game measures its time step, so it keeps its speed.
+if not defined KYTY_GUEST_UNLOCK_FLAG set "KYTY_GUEST_UNLOCK_FLAG=0x40757fd"
 rem F12 records a 20 s performance capture of the scene on screen (one beep at the start, two at the
 rem end, F12 again ends it early) into run-hybrid\captures\cap-<date>-<time>\: per-frame timings of the
 rem game, the command thread and the GPU, page faults, profiler counters and timestamped call stacks.

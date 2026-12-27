@@ -9,7 +9,7 @@ tasklist | grep -qiE "mlb26|kyty_replay" && { echo "the game or a replay is alre
 DLL="$(cd "$(dirname "${DLL:-/c/fbx/run-hybrid/kyty_gpu.dll}")" && pwd -W)/$(basename "${DLL:-kyty_gpu.dll}")"
 LENGTH="${SECONDS_:-30}"
 cd /c/fbx/run-hybrid || exit 1
-export KYTY_LABEL_MODE=split KYTY_HANG_WATCHDOG=0
+export KYTY_LABEL_MODE=split KYTY_HANG_WATCHDOG=0 KYTY_SETTINGS_FILE=off
 while IFS= read -r line; do
   if [[ "$line" =~ ^if\ not\ defined\ ([A-Z0-9_]+)\ set\ \"([A-Z0-9_]+)=([^\"]*)\"$ ]] && [ -z "${!BASH_REMATCH[1]+x}" ]; then
     export "${BASH_REMATCH[2]}=${BASH_REMATCH[3]}"

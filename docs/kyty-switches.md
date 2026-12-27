@@ -27,7 +27,8 @@ When you add a switch, add its row here, not in AGENTS.md.
 |---|---|
 | `KYTY_PACE_LOG=<file.csv>` | One row per flip: present, reserve, ready, flip/frame submit, CP start, done and done-wait times (µs), GPU busy/idle/starved; plus `<file>.waits.csv`. Separates game time, CP translation and GPU time |
 | `KYTY_GPU_TIMING=1` | GPU timestamps per submission (feeds the pace log's GPU columns) |
-| `KYTY_FPS_LIMIT_HOTKEY=1` | **On.** Ctrl+F2 turns a frame cap on mid-run; each change is logged as `marker:fps-limit` in the pace log's waits.csv |
+| `KYTY_FPS_LIMIT_HOTKEY=1` | **On.** Ctrl+F2 steps through the frame-rate limits mid-run; each change is logged as `marker:fps-limit` in the pace log's waits.csv |
+| `ASTROHYBRID_FPS_LIMIT=<10-360>` or `unlimited` | Starts with this frame-rate limit, whatever `settings.ini` says. `unlimited` shows how much room a scene has above 60 fps |
 | `KYTY_CAPTURE_KEY=1` | **On. F12 performance capture** (below) |
 | `KYTY_FRAME_RECORD=1` (`play-record.cmd`) | **Frame recording** (F10) for replays with the game closed (below) |
 | `KYTY_RUN_PROFILE=1` (`profile-run.cmd`) | **Whole-run hitch profile** (below) |
@@ -148,6 +149,8 @@ any switch:
 
 | Switch | What it does |
 |---|---|
+| `KYTY_SETTINGS_FILE=<path>` or `off` (built-in default: `settings.ini` in the run folder) | Kyty 0089 (`common/hostSettings.h`, `presentation/settingsMenu.h`): where the in-game settings menu keeps the player's choices (F1, or both sticks pressed on the pad). Only what differs from the default is in the file. A variable that sets the same thing (`ASTROHYBRID_FPS_LIMIT`, `KYTY_GPU_FULLSCREEN`, `ASTROHYBRID_OVERLAY`, `ASTROHYBRID_RUMBLE_SCALE`, `ASTROHYBRID_TRIGGER_STRENGTH`) wins at the start. `off`: no file; `hybrid_smoke.sh` and `replay.sh` set it, so that measuring runs do not follow the player's settings. With `KYTY_RENDERDOC=1` F1 captures and only the pad opens the menu |
+| `KYTY_GUEST_UNLOCK_FLAG=0x40757fd` (built-in default: none) | Kyty 0089 (`videoOut.cpp`): one byte in the game's memory that is 1 while the frame-rate limit is above 60 or off. The game patch `frame_unlock_*` reads it and lets the main loop's frame timer pass without its sleep to 60 |
 | `ASTROHYBRID_PAD_PREFER=auto` (or `ps`, `xbox`, `switch`, `generic`; built-in default: off) | Which controller the game gets (`controller.cpp`). `auto`: the one last connected or used (a button; since Kyty 0068 also a stick or trigger moved half its way). Off: the first one Windows lists, for good, so an idle virtual pad of a remote desktop blocked the real one. stderr names every pad and "controller N is player 1 now"; the pad that takes over buzzes (not a PlayStation one). To test without a pad: `tools/xpad_test.py` plugs in a virtual Xbox pad that plays a list of inputs and prints the rumble it gets; `SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1` lets the game read pads without the focus |
 | `KYTY_PAD_VIEW_TOUCHPAD=1` | Kyty 0068 (`hostInput.cpp`): on a pad without a touchpad (Xbox), View/Back clicks the touchpad's left half, as Backspace does. 0: Kyty's default, tilt while held |
 | `KYTY_PRESENT_WHEN_READY` (live, built-in default 1; `=0` off) | Kyty 0063 (`videoOut.cpp`): a finished picture is shown at once, but not sooner than 1/60 s after the one before. 0: it waits for the next step of a fixed 60 Hz clock, so a frame that takes 17 ms is shown for 33. Only without a frame cap and with `KYTY_GPU_PRESENT_MODE` unset (immediate) |

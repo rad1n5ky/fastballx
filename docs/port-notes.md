@@ -2,6 +2,30 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-27 – Frame rates above 60, and an in-game settings menu (Kyty 0089, game patches `frame_unlock_*`)
+
+**What held the game at 60.** Not the picture's output: the main loop itself. Once a frame its frame timer (0x7566e0) sleeps until as many 1/60 s
+have passed as a global asks for (0x31b0060, always 1), then sets the time step from the mean of the last 15 measured frames. Fastball unlocked
+the same function on the Switch (its `docs/frame-rate.md`): with a count of 0 the timer does not sleep and the step is still the measured time,
+so the game keeps its speed at any rate.
+
+**The change.** The main loop's call of the timer (0xe109) goes through a stub that hands it a count of 0 while a byte says so and the game measures
+its step (flag 0x31bef95). Without that flag the game counts whole 1/60 s, as it does while loading: there it stays at 60. One
+trap: with a count of 0 the time to wait for is slightly negative, and this version compares it as an unsigned number, which would wait for
+ever. The two branches are signed now. The byte is Kyty's (`KYTY_GUEST_UNLOCK_FLAG`): 1 while the frame-rate limit is above 60 or off. At 60 and below
+the code runs as before.
+
+| `unl1`, unattended match, no limit | |
+|---|---|
+| title and menu | 331-413 fps |
+| match | 82-106 fps; all 12,864 frames: median 10.6 ms, 95th percentile 14.1, 99th 17.1 |
+| the game's time against real time, every 10 s | 0.995-1.005 |
+
+**The menu.** F1, or both sticks pressed on the pad (L3 + R3; Steam opens its on-screen keyboard with View and Menu), over the running game (`presentation/settingsMenu.h`). Display: frame-rate
+limit (30 to 240, the display's rate, none), performance overlay, fullscreen. Sound: the game's volume in Windows' mixer. Controller: vibration,
+trigger effects. Everything applies at once and is kept in `run-hybrid/settings.ini`. While it is open the game gets no keys, buttons or mouse. The look
+follows the in-game settings of [vodka](https://github.com/skuza-oss/vodka); the code is our own (vodka is GPL). Closed, it costs one atomic load a frame.
+
 ## 2026-12-26 – The stadium is not drawn behind "Substitutions" and "Bullpen" (game patches `pause_page_*`, `substitution_page_*`, `bullpen_page_*`)
 
 **Where.** "Substitutions" was the only menu page in a match under 60 fps (FINDINGS.md had it since December 8 with 29 ms of GPU). Its page covers

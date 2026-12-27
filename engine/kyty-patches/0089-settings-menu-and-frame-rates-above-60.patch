@@ -1,0 +1,1921 @@
+diff --git a/src/common/emulatorConfig.cpp b/src/common/emulatorConfig.cpp
+index 6e802db2..f9a4447f 100644
+--- a/src/common/emulatorConfig.cpp
++++ b/src/common/emulatorConfig.cpp
+@@ -4,6 +4,7 @@
+ #include "common/debugCounters.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <memory>
+ 
+ namespace Config {
+@@ -67,7 +68,11 @@ uint32_t GetControllerSpeakerVolume() {
+ }
+ 
+ uint32_t GetControllerVibrationIntensity() {
+-	return g_config->controller_vibration_intensity;
++	return std::atomic_ref(g_config->controller_vibration_intensity).load(std::memory_order_relaxed);
++}
++
++void SetControllerVibrationIntensity(uint32_t percent) {
++	std::atomic_ref(g_config->controller_vibration_intensity).store(std::min(percent, 100u), std::memory_order_relaxed);
+ }
+ 
+ uint32_t GetAudioMasterVolume() {
+@@ -135,6 +140,10 @@ bool HideCursorEnabled() {
+ 	return g_config->hide_cursor_enabled;
+ }
+ 
++void SetHideCursorEnabled(bool enabled) {
++	g_config->hide_cursor_enabled = enabled;
++}
++
+ bool VrEnabled() {
+ 	return g_config->vr_enabled;
+ }
+diff --git a/src/common/emulatorConfig.h b/src/common/emulatorConfig.h
+index a73356fa..0a368c28 100644
+--- a/src/common/emulatorConfig.h
++++ b/src/common/emulatorConfig.h
+@@ -125,6 +125,8 @@ const std::string& GetAudioInputDevice();
+ const std::optional<ControllerColor>& GetControllerColor();
+ uint32_t GetControllerSpeakerVolume();
+ uint32_t GetControllerVibrationIntensity();
++// Percent; the settings menu's, while the game runs.
++void     SetControllerVibrationIntensity(uint32_t percent);
+ uint32_t GetAudioMasterVolume();
+ uint32_t GetAudioMainVolume();
+ uint32_t GetAudioMusicVolume();
+@@ -143,6 +145,7 @@ int32_t GetGpuIndex();
+ bool     FullscreenEnabled();
+ bool     HdrEnabled();
+ bool     HideCursorEnabled();
++void     SetHideCursorEnabled(bool enabled); // window thread
+ bool     VrEnabled();
+ bool     AmdCpuEnabled();
+ const std::string& GetAmdCpuDecision();
+diff --git a/src/common/hostSettings.cpp b/src/common/hostSettings.cpp
+new file mode 100644
+index 00000000..4eb9d3e4
+--- /dev/null
++++ b/src/common/hostSettings.cpp
+@@ -0,0 +1,105 @@
++#include "common/hostSettings.h"
++
++#include <charconv>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <mutex>
++
++namespace HostSettings {
++
++namespace {
++
++struct Store {
++	std::mutex                                       mutex;
++	std::filesystem::path                            path; // empty: no file
++	std::map<std::string, std::string, std::less<>> values;
++	bool                                             changed = false;
++
++	Store() {
++		const char* name = std::getenv("KYTY_SETTINGS_FILE");
++		if (name != nullptr && std::string_view(name) == "off") {
++			return;
++		}
++		path = name != nullptr && name[0] != '\0' ? name : "settings.ini";
++		std::ifstream file(path);
++		for (std::string line; std::getline(file, line);) {
++			const auto equals = line.find('=');
++			if (line.empty() || line[0] == '#' || equals == std::string::npos) {
++				continue;
++			}
++			const auto end = line.find_last_not_of(" \t\r");
++			if (end > equals) {
++				values.insert_or_assign(line.substr(0, equals), line.substr(equals + 1, end - equals));
++			}
++		}
++	}
++};
++
++Store& State() {
++	static Store store;
++	return store;
++}
++
++} // namespace
++
++void Load() {
++	(void)State();
++}
++
++std::string Get(std::string_view key) {
++	auto&            store = State();
++	std::scoped_lock lock(store.mutex);
++	const auto       found = store.values.find(key);
++	return found != store.values.end() ? found->second : std::string();
++}
++
++int GetInt(std::string_view key, int fallback) {
++	const auto text  = Get(key);
++	int        value = 0;
++	const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
++	return error == std::errc() && end == text.data() + text.size() ? value : fallback;
++}
++
++void Set(std::string_view key, std::string_view value) {
++	auto&            store = State();
++	std::scoped_lock lock(store.mutex);
++	const auto       found = store.values.find(key);
++	if (value.empty()) {
++		if (found != store.values.end()) {
++			store.values.erase(found);
++			store.changed = true;
++		}
++	} else if (found == store.values.end() || found->second != value) {
++		store.values.insert_or_assign(std::string(key), std::string(value));
++		store.changed = true;
++	}
++}
++
++bool Save() {
++	auto&            store = State();
++	std::scoped_lock lock(store.mutex);
++	if (!store.changed || store.path.empty()) {
++		return true;
++	}
++	store.changed = false;
++	auto temporary = store.path;
++	temporary += ".new";
++	{
++		std::ofstream file(temporary, std::ios::trunc);
++		file << "# Written by the settings menu (F1 in the game).\n";
++		for (const auto& [key, value]: store.values) {
++			file << key << '=' << value << '\n';
++		}
++		file.flush();
++		if (!file) {
++			return false;
++		}
++	}
++	std::error_code error;
++	std::filesystem::rename(temporary, store.path, error);
++	return !error;
++}
++
++} // namespace HostSettings
+diff --git a/src/common/hostSettings.h b/src/common/hostSettings.h
+new file mode 100644
+index 00000000..06bb1ea6
+--- /dev/null
++++ b/src/common/hostSettings.h
+@@ -0,0 +1,26 @@
++#ifndef KYTY_COMMON_HOST_SETTINGS_H_
++#define KYTY_COMMON_HOST_SETTINGS_H_
++
++#include <string>
++#include <string_view>
++
++// The player's settings, as the settings menu (graphics/presentation/settingsMenu.h) keeps them: KEY=VALUE lines in
++// settings.ini of the run folder. KYTY_SETTINGS_FILE=<path> names another file, KYTY_SETTINGS_FILE=off reads and
++// writes none (measuring runs). A key that is absent has its default; the menu writes only what differs from it.
++namespace HostSettings {
++
++// Reads the file, once; every other call does it when needed. Any thread.
++void Load();
++
++// The key's value, empty when absent.
++[[nodiscard]] std::string Get(std::string_view key);
++[[nodiscard]] int         GetInt(std::string_view key, int fallback);
++
++// An empty value removes the key. Save() writes the file if anything changed since it was last written; false when it
++// could not be written.
++void Set(std::string_view key, std::string_view value);
++bool Save();
++
++} // namespace HostSettings
++
++#endif /* KYTY_COMMON_HOST_SETTINGS_H_ */
+diff --git a/src/graphics/presentation/performanceOverlay.cpp b/src/graphics/presentation/performanceOverlay.cpp
+index c2c90591..0fca4b96 100644
+--- a/src/graphics/presentation/performanceOverlay.cpp
++++ b/src/graphics/presentation/performanceOverlay.cpp
+@@ -772,6 +772,21 @@ void TogglePerformanceOverlayDetails() noexcept {
+ 	g_revision.fetch_add(1, std::memory_order_acq_rel);
+ }
+ 
++PerformanceOverlayMode GetPerformanceOverlayMode() noexcept {
++	return !PerformanceOverlayEnabled()                     ? PerformanceOverlayMode::Off
++	       : g_fps_only.load(std::memory_order_acquire)     ? PerformanceOverlayMode::FrameRate
++	       : g_details.load(std::memory_order_acquire)      ? PerformanceOverlayMode::Detailed
++	                                                        : PerformanceOverlayMode::Compact;
++}
++
++void SetPerformanceOverlayMode(PerformanceOverlayMode mode) noexcept {
++	(void)PerformanceOverlayEnabled(); // the start mode comes first
++	g_fps_only.store(mode == PerformanceOverlayMode::FrameRate, std::memory_order_release);
++	g_details.store(mode == PerformanceOverlayMode::Detailed, std::memory_order_release);
++	SetOverlayEnabled(mode != PerformanceOverlayMode::Off);
++	g_revision.fetch_add(1, std::memory_order_acq_rel);
++}
++
+ uint64_t PerformanceOverlayRevision() noexcept {
+ 	return g_revision.load(std::memory_order_acquire);
+ }
+@@ -878,9 +893,9 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
+ 		} else {
+ 			ImGui::TextDisabled("Waiting for frames");
+ 		}
+-		if (const auto* limit = VideoOut::FrameLimitLabel()) {
++		if (const auto limit = VideoOut::FrameLimitLabel(); !limit.empty()) {
+ 			ImGui::TextUnformatted("Frame-rate limit");
+-			ImGui::Text("%s  (Ctrl+F2 to change)", limit);
++			ImGui::Text("%s  (Ctrl+F2 to change)", limit.c_str());
+ 		}
+ 		DrawFrameGraph(shown.history, shown.history_count, (details ? 330.0f : 260.0f) * scale,
+ 		               46.0f * scale);
+diff --git a/src/graphics/presentation/performanceOverlay.h b/src/graphics/presentation/performanceOverlay.h
+index 8b7b318e..2ab194de 100644
+--- a/src/graphics/presentation/performanceOverlay.h
++++ b/src/graphics/presentation/performanceOverlay.h
+@@ -17,6 +17,10 @@ void               TogglePerformanceOverlay() noexcept;
+ // Switches between the compact and the detailed panel, showing the panel if it was hidden.
+ void TogglePerformanceOverlayDetails() noexcept;
+ 
++enum class PerformanceOverlayMode : uint8_t { Off, FrameRate, Compact, Detailed };
++[[nodiscard]] PerformanceOverlayMode GetPerformanceOverlayMode() noexcept;
++void                                 SetPerformanceOverlayMode(PerformanceOverlayMode mode) noexcept;
++
+ // Changes when the panel needs a repaint without a guest flip (toggled, or the guest stalled).
+ [[nodiscard]] uint64_t PerformanceOverlayRevision() noexcept;
+ 
+diff --git a/src/graphics/presentation/settingsMenu.cpp b/src/graphics/presentation/settingsMenu.cpp
+new file mode 100644
+index 00000000..bd13cbce
+--- /dev/null
++++ b/src/graphics/presentation/settingsMenu.cpp
+@@ -0,0 +1,1035 @@
++#include "graphics/presentation/settingsMenu.h"
++
++#include "common/emulatorConfig.h"
++#include "common/hostSettings.h"
++#include "common/logging/log.h"
++#include "graphics/host_gpu/graphicContext.h"
++#include "graphics/presentation/performanceOverlay.h"
++#include "graphics/presentation/systemOverlay.h"
++#include "graphics/presentation/videoOut.h"
++#include "imgui.h"
++#include "libs/controller.h"
++
++#include <SDL3/SDL.h>
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdlib>
++#include <fmt/format.h>
++#include <limits>
++#include <span>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#if defined(_WIN32)
++// clang-format off
++#include <windows.h>
++#include <audiopolicy.h>
++#include <mmdeviceapi.h>
++// clang-format on
++#endif
++
++// The look follows the in-game settings of VODKA (a leaning accent on the chosen tab, a status strip with the frame
++// rate, rows left, cards right, key hints below); code, colours and layout are our own.
++namespace Libs::Graphics::SettingsMenu {
++
++namespace {
++
++using Clock = std::chrono::steady_clock;
++
++// ---- state shared between threads
++
++std::atomic<uint64_t> g_generation {0}; // the open menu, 0 closed
++std::atomic<uint64_t> g_openings {0};
++std::atomic<uint32_t> g_display_hz {0};
++std::atomic<bool>     g_follow_display {false}; // the limit is the display's refresh rate
++std::atomic<int>      g_volume {-1};            // percent, -1 unknown
++SDL_Window*           g_window = nullptr;
++
++void OnWindowThread(SDL_MainThreadCallback callback, void* data = nullptr) {
++	(void)SDL_RunOnMainThread(callback, data, false);
++}
++
++// ---- frame-rate limit
++
++constexpr int LIMIT_DISPLAY = static_cast<int>(VideoOut::FRAME_LIMITS.size()); // after the fixed ones
++constexpr int LIMIT_COUNT   = LIMIT_DISPLAY + 1;
++constexpr int LIMIT_DEFAULT = 3;
++static_assert(VideoOut::FRAME_LIMITS[LIMIT_DEFAULT] == 60 && VideoOut::FRAME_LIMITS.back() == 0);
++
++// The guest's own rate for 60 (nothing of the limiter runs then).
++void ApplyLimit(uint32_t fps) {
++	VideoOut::SetFrameLimit(fps == 60 ? std::nullopt : std::optional<uint32_t>(fps));
++}
++
++void ApplyDisplayLimit() {
++	const auto hz = g_display_hz.load(std::memory_order_relaxed);
++	ApplyLimit(hz != 0 ? hz : 60);
++}
++
++int GetLimit() {
++	if (g_follow_display.load(std::memory_order_relaxed)) {
++		return LIMIT_DISPLAY;
++	}
++	const auto limit = VideoOut::GetFrameLimit().value_or(60);
++	if (limit == 0) {
++		return LIMIT_DISPLAY - 1;
++	}
++	// A limit from the environment that is not in the list shows as the next one below.
++	const auto fixed = VideoOut::FRAME_LIMITS.begin();
++	const auto above = std::upper_bound(fixed, fixed + LIMIT_DISPLAY - 1, limit);
++	return std::max(static_cast<int>(above - fixed) - 1, 0);
++}
++
++void SetLimit(int index) {
++	g_follow_display.store(index == LIMIT_DISPLAY, std::memory_order_relaxed);
++	if (index == LIMIT_DISPLAY) {
++		HostSettings::Set("fps_limit", "display");
++		ApplyDisplayLimit();
++		return;
++	}
++	const auto fps = VideoOut::FRAME_LIMITS[static_cast<size_t>(index)];
++	HostSettings::Set("fps_limit", index == LIMIT_DEFAULT ? "" : fps == 0 ? "none" : std::to_string(fps));
++	ApplyLimit(fps);
++}
++
++std::string LimitText(int index) {
++	if (index == LIMIT_DISPLAY) {
++		const auto hz = g_display_hz.load(std::memory_order_relaxed);
++		return hz != 0 ? fmt::format("Display ({})", hz) : std::string("Display");
++	}
++	const auto fps = VideoOut::FRAME_LIMITS[static_cast<size_t>(index)];
++	return fps == 0 ? std::string("No limit") : fmt::format("{} FPS", fps);
++}
++
++// ---- window
++
++int GetFullscreen() {
++	return g_window != nullptr && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0 ? 1 : 0;
++}
++
++void ApplyFullscreen(bool fullscreen) {
++	HostSettings::Set("fullscreen", fullscreen ? "1" : "");
++	if (!SDL_SetWindowFullscreen(g_window, fullscreen)) {
++		LOGF("Settings: fullscreen failed: %s\n", SDL_GetError());
++	}
++	// The mouse pointer hides when idle in fullscreen (hostInput.cpp), and stays in a window.
++	Config::SetHideCursorEnabled(fullscreen);
++	if (!fullscreen) {
++		(void)SDL_ShowCursor();
++	}
++}
++
++void SetFullscreen(int on) {
++	OnWindowThread([](void* data) { ApplyFullscreen(data != nullptr); }, on != 0 ? g_window : nullptr);
++}
++
++std::string SwitchText(int on) {
++	return on != 0 ? "On" : "Off";
++}
++
++// ---- performance overlay
++
++int GetOverlay() {
++	return static_cast<int>(GetPerformanceOverlayMode());
++}
++
++void SetOverlay(int mode) {
++	HostSettings::Set("overlay", mode == 0 ? "" : std::to_string(mode));
++	SetPerformanceOverlayMode(static_cast<PerformanceOverlayMode>(mode));
++}
++
++std::string OverlayText(int mode) {
++	static constexpr std::array<const char*, 4> NAMES {"Off", "Frame rate", "Compact", "Detailed"};
++	return NAMES[static_cast<size_t>(mode)];
++}
++
++// ---- sound: the process's volume in Windows' mixer, which Windows remembers for the program
++
++constexpr int PERCENT_COUNT = 101;
++constexpr int SLIDER_STEP   = 5; // with keys and buttons; the mouse sets any percent
++
++std::string PercentText(int percent) {
++	return fmt::format("{} %", percent);
++}
++
++#if defined(_WIN32)
++// Reads the volume into g_volume, or sets it (percent >= 0).
++void AccessVolume(int percent) {
++	const bool             uninitialize = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
++	IMMDeviceEnumerator*   enumerator   = nullptr;
++	IMMDevice*             device       = nullptr;
++	IAudioSessionManager*  manager      = nullptr;
++	ISimpleAudioVolume*    volume       = nullptr;
++	if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) &&
++	    SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) &&
++	    SUCCEEDED(device->Activate(__uuidof(IAudioSessionManager), CLSCTX_ALL, nullptr,
++	                               reinterpret_cast<void**>(&manager))) &&
++	    SUCCEEDED(manager->GetSimpleAudioVolume(nullptr, FALSE, &volume))) {
++		if (percent >= 0) {
++			(void)volume->SetMasterVolume(static_cast<float>(percent) / 100.0f, nullptr);
++		}
++		float level = 0.0f;
++		if (SUCCEEDED(volume->GetMasterVolume(&level))) {
++			g_volume.store(static_cast<int>(std::lround(level * 100.0f)), std::memory_order_relaxed);
++		}
++	}
++	for (IUnknown* object: {static_cast<IUnknown*>(volume), static_cast<IUnknown*>(manager),
++	                        static_cast<IUnknown*>(device), static_cast<IUnknown*>(enumerator)}) {
++		if (object != nullptr) {
++			object->Release();
++		}
++	}
++	if (uninitialize) {
++		CoUninitialize();
++	}
++}
++#else
++void AccessVolume(int) {}
++#endif
++
++int GetVolume() {
++	const auto volume = g_volume.load(std::memory_order_relaxed);
++	return volume < 0 ? 100 : std::min(volume, 100);
++}
++
++void SetVolume(int percent) {
++	g_volume.store(percent, std::memory_order_relaxed);
++	OnWindowThread([](void*) { AccessVolume(g_volume.load(std::memory_order_relaxed)); });
++}
++
++// ---- controller
++
++int GetVibration() {
++	return static_cast<int>(Config::GetControllerVibrationIntensity());
++}
++
++void SetVibration(int percent) {
++	HostSettings::Set("vibration", percent == 100 ? "" : std::to_string(percent));
++	Config::SetControllerVibrationIntensity(static_cast<uint32_t>(percent));
++}
++
++int GetTriggers() {
++	return static_cast<int>(Controller::GetTriggerStrength());
++}
++
++void SetTriggers(int percent) {
++	HostSettings::Set("triggers", percent == 100 ? "" : std::to_string(percent));
++	Controller::SetTriggerStrength(static_cast<uint32_t>(percent));
++}
++
++// ---- the rows. Every setting is a choice 0 .. count-1.
++
++enum class Control : uint8_t { Stepper, Switch, Slider };
++
++struct Row {
++	const char* heading; // starts a group, or nullptr
++	const char* label;
++	const char* about;
++	Control     control;
++	int         count;
++	int         fallback; // the default choice
++	int (*get)();
++	void (*set)(int);
++	std::string (*text)(int);
++};
++
++struct Tab {
++	const char*          name;
++	std::span<const Row> rows;
++};
++
++constexpr std::array DISPLAY_ROWS {
++    Row {"Frame rate", "Frame rate limit",
++         "The most frames a second the game may draw. It moves by real time, so it keeps its normal speed at any limit. "
++         "Loading screens stay at 60. A higher limit works the graphics card and the processor harder.",
++         Control::Stepper, LIMIT_COUNT, LIMIT_DEFAULT, GetLimit, SetLimit, LimitText},
++    Row {nullptr, "Performance overlay",
++         "Shows the frame rate in a corner of the picture; Compact adds frame times and load, Detailed everything there is. "
++         "F2 turns it on and off too.",
++         Control::Stepper, 4, 0, GetOverlay, SetOverlay, OverlayText},
++    Row {"Window", "Fullscreen", "Fills the whole display. F11 and Alt+Enter switch it too.", Control::Switch, 2, 0,
++         GetFullscreen, SetFullscreen, SwitchText},
++};
++constexpr std::array SOUND_ROWS {
++    Row {"Volume", "Game volume", "How loud the game is. This is the game's own volume in Windows' mixer; other programs keep theirs.",
++         Control::Slider, PERCENT_COUNT, PERCENT_COUNT - 1, GetVolume, SetVolume, PercentText},
++};
++constexpr std::array CONTROLLER_ROWS {
++    Row {"Feedback", "Vibration", "How strong the controller vibrates. At 0 it stays still.", Control::Slider, PERCENT_COUNT,
++         PERCENT_COUNT - 1, GetVibration, SetVibration, PercentText},
++    Row {nullptr, "Trigger effects", "How much a DualSense's triggers push back and pulse. Other controllers have no such triggers.",
++         Control::Slider, PERCENT_COUNT, PERCENT_COUNT - 1, GetTriggers, SetTriggers, PercentText},
++};
++constexpr std::array<Tab, 3> TABS {Tab {"Display", DISPLAY_ROWS}, Tab {"Sound", SOUND_ROWS}, Tab {"Controller", CONTROLLER_ROWS}};
++constexpr size_t             MOST_ROWS = 8;
++
++// ---- colours
++
++constexpr ImU32 Hex(uint32_t rgb, uint32_t alpha = 255) {
++	return IM_COL32((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, alpha);
++}
++
++constexpr ImU32 BG          = Hex(0x070f1e, 244);
++constexpr ImU32 PANEL       = Hex(0x0d1830);
++constexpr ImU32 SURFACE     = Hex(0x14233f);
++constexpr ImU32 HOVER       = Hex(0x1d3156);
++constexpr ImU32 LINE        = Hex(0x1d2f50);
++constexpr ImU32 LINE_STRONG = Hex(0x35507f);
++constexpr ImU32 FG          = Hex(0xf5f8fd);
++constexpr ImU32 MUTED       = Hex(0x9fb2d0);
++constexpr ImU32 DISABLED    = Hex(0x3b4d6e);
++constexpr ImU32 ACCENT      = Hex(0xd9213c);
++constexpr ImU32 ACCENT_TOP  = Hex(0xf0455c);
++constexpr ImU32 WARN        = Hex(0xffbf47);
++constexpr ImU32 GOOD        = Hex(0x3fd68f);
++
++// ---- layout, in design units (the panel is scaled to the picture)
++
++struct Rect {
++	float x, y, w, h;
++
++	[[nodiscard]] float  Right() const { return x + w; }
++	[[nodiscard]] float  Bottom() const { return y + h; }
++	[[nodiscard]] ImVec2 Center() const { return {x + w * 0.5f, y + h * 0.5f}; }
++	[[nodiscard]] bool   Contains(ImVec2 p) const { return p.x >= x && p.x < Right() && p.y >= y && p.y < Bottom(); }
++	[[nodiscard]] Rect   Grow(float by) const { return {x - by, y - by, w + by * 2.0f, h + by * 2.0f}; }
++};
++
++constexpr float WIDTH = 1060.0f, HEIGHT = 630.0f, EDGE = 26.0f, FOOT = 52.0f;
++constexpr Rect  LEAD {EDGE, 60.0f, WIDTH - EDGE * 2.0f, 60.0f};
++constexpr float SIDE_W = 300.0f, SIDE_X = WIDTH - EDGE - SIDE_W;
++constexpr Rect  GRAPH {SIDE_X, LEAD.y + LEAD.h + 14.0f, SIDE_W, 104.0f};
++constexpr Rect  MEMORY {SIDE_X, GRAPH.y + GRAPH.h + 10.0f, SIDE_W, 64.0f};
++constexpr float INFO_Y = MEMORY.y + MEMORY.h + 10.0f;
++constexpr float LIST_X = 14.0f, LIST_W = SIDE_X - 18.0f - LIST_X, LIST_Y = LEAD.y + LEAD.h + 10.0f;
++constexpr float ROW_H = 46.0f, HEADING_H = 38.0f, CONTROL_W = 236.0f, INSET = 18.0f;
++constexpr Rect  CLOSE {WIDTH - 118.0f, 13.0f, 102.0f, 34.0f};
++
++// ---- fonts: Windows' own (ImGui's built-in one where they are missing)
++
++struct Fonts {
++	ImFont* regular = nullptr;
++	ImFont* strong  = nullptr;
++	ImFont* italic  = nullptr;
++	bool    tried   = false;
++} g_fonts;
++
++// ---- the menu's state, present thread only
++
++struct Menu {
++	uint64_t                                          generation = 0;
++	size_t                                            tab        = 0;
++	std::array<size_t, TABS.size()>                   selected {};
++	std::array<std::array<float, MOST_ROWS>, TABS.size()> knob {}; // a switch's knob on its way
++	bool                                              pad      = false; // the last input came from a controller
++	int                                               dragging = -1;    // the slider the mouse holds
++	Clock::time_point                                 opened, last_flip, changed, sampled, button_at;
++	std::array<float, 180>                            times {}; // frame times in ms, a ring
++	size_t                                            time_next = 0, time_count = 0;
++	double                                            fps = 0.0, average = 0.0, worst = 0.0;
++	uint64_t                                          memory_used = 0, memory_budget = 0;
++	std::string                                       status;
++} g_menu;
++
++struct Painter {
++	ImDrawList* draw;
++	ImVec2      origin;
++	float       scale;
++	float       alpha;
++
++	[[nodiscard]] ImVec2 At(float x, float y) const { return {origin.x + x * scale, origin.y + y * scale}; }
++	[[nodiscard]] ImU32  Fade(ImU32 color) const {
++		const auto a = static_cast<float>((color >> IM_COL32_A_SHIFT) & 255) * alpha;
++		return (color & ~IM_COL32_A_MASK) | (static_cast<ImU32>(a) << IM_COL32_A_SHIFT);
++	}
++
++	void Fill(const Rect& r, float radius, ImU32 color, ImDrawFlags corners = 0) const {
++		draw->AddRectFilled(At(r.x, r.y), At(r.Right(), r.Bottom()), Fade(color), radius * scale, corners);
++	}
++	void Outline(const Rect& r, float radius, ImU32 color, float thickness = 1.0f) const {
++		draw->AddRect(At(r.x, r.y), At(r.Right(), r.Bottom()), Fade(color), radius * scale, 0,
++		              std::max(1.0f, thickness * scale));
++	}
++	void Circle(ImVec2 c, float radius, ImU32 color) const { draw->AddCircleFilled(At(c.x, c.y), radius * scale, Fade(color)); }
++	void Line(std::span<const ImVec2> points, ImU32 color, float thickness) const {
++		for (const auto& p: points) {
++			draw->PathLineTo(At(p.x, p.y));
++		}
++		draw->PathStroke(Fade(color), 0, thickness * scale);
++	}
++
++	// Sizes are em sizes; ImGui's are line heights, a third more with these fonts.
++	static constexpr float LINE_HEIGHT = 1.33f;
++
++	[[nodiscard]] float Measure(ImFont* font, float size, std::string_view text) const {
++		return font->CalcTextSizeA(size * LINE_HEIGHT * scale, std::numeric_limits<float>::max(), 0.0f, text.data(),
++		                           text.data() + text.size()).x / scale;
++	}
++	// `y` is the middle of the line; the width.
++	float Text(ImFont* font, float size, float x, float y, ImU32 color, std::string_view text) const {
++		const auto at = At(x, y - size * LINE_HEIGHT * 0.5f);
++		draw->AddText(font, size * LINE_HEIGHT * scale, {std::round(at.x), std::round(at.y)}, Fade(color), text.data(),
++		              text.data() + text.size());
++		return Measure(font, size, text);
++	}
++	void Right(ImFont* font, float size, float right, float y, ImU32 color, std::string_view text) const {
++		Text(font, size, right - Measure(font, size, text), y, color, text);
++	}
++	void Centered(ImFont* font, float size, ImVec2 c, ImU32 color, std::string_view text) const {
++		Text(font, size, c.x - Measure(font, size, text) * 0.5f, c.y, color, text);
++	}
++	// Word-wrapped; the y after the last line.
++	float Paragraph(ImFont* font, float size, const Rect& r, ImU32 color, std::string_view text) const {
++		constexpr float LEADING = 20.0f;
++		float           y       = r.y + LEADING * 0.5f;
++		for (size_t start = 0; start < text.size() && y < r.Bottom();) {
++			size_t end = start;
++			for (size_t next = start; next != std::string_view::npos && next < text.size();) {
++				next             = text.find(' ', next + 1);
++				const auto stop  = std::min(next, text.size());
++				if (end != start && Measure(font, size, text.substr(start, stop - start)) > r.w) {
++					break;
++				}
++				end = stop;
++			}
++			Text(font, size, r.x, y, color, text.substr(start, end - start));
++			start = std::min(text.find_first_not_of(' ', end), text.size());
++			y += LEADING;
++		}
++		return y - LEADING * 0.5f;
++	}
++};
++
++// A leaning slab with rounded corners, lighter at its top: the mark of the chosen tab.
++void Slab(const Painter& p, const Rect& r) {
++	constexpr float LEAN = 5.0f, ROUND = 5.0f;
++	const std::array<ImVec2, 4> corner {ImVec2 {r.x + LEAN, r.y}, ImVec2 {r.Right() + LEAN, r.y},
++	                                    ImVec2 {r.Right() - LEAN, r.Bottom()}, ImVec2 {r.x - LEAN, r.Bottom()}};
++	const int first = p.draw->VtxBuffer.Size;
++	for (size_t i = 0; i < corner.size(); ++i) {
++		const auto toward = [&](const ImVec2& other) {
++			const ImVec2 d {other.x - corner[i].x, other.y - corner[i].y};
++			const float  length = std::hypot(d.x, d.y);
++			return p.At(corner[i].x + d.x / length * ROUND, corner[i].y + d.y / length * ROUND);
++		};
++		p.draw->PathLineTo(toward(corner[(i + 3) % 4]));
++		p.draw->PathBezierQuadraticCurveTo(p.At(corner[i].x, corner[i].y), toward(corner[(i + 1) % 4]), 6);
++	}
++	p.draw->PathFillConvex(IM_COL32_WHITE);
++	// The vertices keep their alpha (the soft edge) and get the colour of their height.
++	for (auto& vertex: std::span(p.draw->VtxBuffer.Data + first, static_cast<size_t>(p.draw->VtxBuffer.Size - first))) {
++		const float t = std::clamp((vertex.pos.y - p.At(0, r.y).y) / (r.h * p.scale), 0.0f, 1.0f);
++		const auto  mix = [&](int shift) {
++			const auto a = static_cast<float>((ACCENT_TOP >> shift) & 255), b = static_cast<float>((ACCENT >> shift) & 255);
++			return static_cast<ImU32>(a + (b - a) * t) << shift;
++		};
++		const auto soft = static_cast<float>((vertex.col >> IM_COL32_A_SHIFT) & 255) * p.alpha;
++		vertex.col = mix(IM_COL32_R_SHIFT) | mix(IM_COL32_G_SHIFT) | mix(IM_COL32_B_SHIFT) |
++		             (static_cast<ImU32>(soft) << IM_COL32_A_SHIFT);
++	}
++}
++
++// A baseball.
++void Logo(const Painter& p, ImVec2 c, float radius) {
++	p.Circle(c, radius, FG);
++	const auto side = [&](float direction) {
++		const ImVec2    seam {c.x + direction * radius * 1.42f, c.y};
++		const float     bend  = radius * 1.0f;
++		constexpr float SWEEP = 0.70f, PI = 3.14159265f;
++		const float     middle = direction > 0.0f ? PI : 0.0f;
++		p.draw->PathArcTo(p.At(seam.x, seam.y), bend * p.scale, middle - SWEEP, middle + SWEEP, 16);
++		p.draw->PathStroke(p.Fade(ACCENT), 0, 1.1f * p.scale);
++		for (int i = -2; i <= 2; ++i) {
++			const float           angle = middle + static_cast<float>(i) * SWEEP * 0.36f;
++			const ImVec2          on {std::cos(angle), std::sin(angle)};
++			const std::array      stitch {ImVec2 {seam.x + on.x * bend * 0.84f, seam.y + on.y * bend * 0.84f},
++                                     ImVec2 {seam.x + on.x * bend * 1.16f, seam.y + on.y * bend * 1.16f}};
++			p.Line(stitch, ACCENT, 1.1f);
++		}
++	};
++	side(-1.0f);
++	side(1.0f);
++}
++
++void Chevron(const Painter& p, ImVec2 c, float direction, ImU32 color) {
++	const std::array points {ImVec2 {c.x - 2.0f * direction, c.y - 5.0f}, ImVec2 {c.x + 3.0f * direction, c.y},
++	                         ImVec2 {c.x - 2.0f * direction, c.y + 5.0f}};
++	p.Line(points, color, 2.0f);
++}
++
++// ---- key hints: a cap for a keyboard key, a round button for a controller's
++
++float Cap(const Painter& p, float x, float y, std::string_view key) {
++	constexpr float HEIGHT_ = 21.0f;
++	const bool      face    = key == "cross" || key == "circle" || key == "square";
++	if (face) {
++		const ImVec2    c {x + 11.0f, y};
++		constexpr float R = 4.3f;
++		p.Circle(c, 10.5f, SURFACE);
++		if (key == "circle") {
++			p.draw->AddCircle(p.At(c.x, c.y), R * p.scale, p.Fade(Hex(0xff8a7a)), 0, 1.6f * p.scale);
++		} else if (key == "square") {
++			p.draw->AddRect(p.At(c.x - R, c.y - R), p.At(c.x + R, c.y + R), p.Fade(Hex(0xf2a0d5)), 0.0f, 0, 1.6f * p.scale);
++		} else {
++			const std::array a {ImVec2 {c.x - R, c.y - R}, ImVec2 {c.x + R, c.y + R}};
++			const std::array b {ImVec2 {c.x + R, c.y - R}, ImVec2 {c.x - R, c.y + R}};
++			p.Line(a, Hex(0x8fb8ff), 1.7f);
++			p.Line(b, Hex(0x8fb8ff), 1.7f);
++		}
++		return 22.0f;
++	}
++	const float width = std::max(23.0f, p.Measure(g_fonts.strong, 12.0f, key) + 13.0f);
++	const Rect  cap {x, y - HEIGHT_ * 0.5f, width, HEIGHT_};
++	p.Fill(cap, 5.0f, SURFACE);
++	p.Outline(cap, 5.0f, LINE_STRONG);
++	if (key == "<" || key == ">") {
++		Chevron(p, cap.Center(), key == "<" ? -0.8f : 0.8f, FG);
++	} else {
++		p.Centered(g_fonts.strong, 12.0f, cap.Center(), FG, key);
++	}
++	return width;
++}
++
++struct Hint {
++	std::array<const char*, 2> keys;
++	const char*                action;
++};
++
++float HintWidth(const Painter& p, const Hint& hint) {
++	float width = 5.0f + p.Measure(g_fonts.regular, 14.0f, hint.action);
++	for (const char* key: hint.keys) {
++		if (key != nullptr) {
++			const std::string_view name = key;
++			const bool face = name == "cross" || name == "circle" || name == "square";
++			width += 3.0f + (face ? 22.0f : std::max(23.0f, p.Measure(g_fonts.strong, 12.0f, name) + 13.0f));
++		}
++	}
++	return width;
++}
++
++// ---- rows
++
++Rect ControlRect(const Row& row, const Rect& line) {
++	const float right = line.Right() - 12.0f, middle = line.Center().y;
++	switch (row.control) {
++		case Control::Switch: return {right - 48.0f, middle - 13.0f, 48.0f, 26.0f};
++		case Control::Slider: return {right - CONTROL_W, middle - 12.0f, CONTROL_W - 58.0f, 24.0f};
++		default: return {right - CONTROL_W, middle - 17.0f, CONTROL_W, 34.0f};
++	}
++}
++
++constexpr float ARROW_W = 34.0f, KNOB = 9.0f;
++
++void DrawStepper(const Painter& p, const Row& row, const Rect& r, int value, bool selected, ImVec2 mouse) {
++	p.Fill(r, 7.0f, selected ? Hex(0x0a1528) : SURFACE);
++	const Rect previous {r.x, r.y, ARROW_W, r.h}, next {r.Right() - ARROW_W, r.y, ARROW_W, r.h};
++	for (const auto& [part, enabled, direction]:
++	     {std::tuple {previous, value > 0, -1.0f}, std::tuple {next, value < row.count - 1, 1.0f}}) {
++		const bool hover = enabled && part.Contains(mouse);
++		if (hover) {
++			p.Fill(part, 7.0f, HOVER);
++		}
++		Chevron(p, part.Center(), direction, !enabled ? DISABLED : hover ? FG : MUTED);
++	}
++	const bool marks = row.count <= 14;
++	p.Centered(g_fonts.strong, 15.0f, {r.Center().x, r.Center().y - (marks ? 3.5f : 0.5f)}, FG, row.text(value));
++	if (marks) { // one mark a choice, the chosen one lit
++		const float room  = r.w - ARROW_W * 2.0f;
++		const float gap   = 3.0f;
++		const float width = std::min(12.0f, (room - gap * static_cast<float>(row.count - 1)) / static_cast<float>(row.count));
++		float       x     = r.Center().x - (width * static_cast<float>(row.count) + gap * static_cast<float>(row.count - 1)) * 0.5f;
++		for (int i = 0; i < row.count; ++i, x += width + gap) {
++			p.Fill({x, r.Bottom() - 8.0f, width, 3.0f}, 1.5f, i == value ? ACCENT_TOP : LINE_STRONG);
++		}
++	}
++}
++
++void DrawSwitch(const Painter& p, const Rect& r, int value, float& knob, float dt) {
++	knob += (static_cast<float>(value) - knob) * std::min(1.0f, dt * 18.0f);
++	p.Fill(r, r.h * 0.5f, value != 0 ? ACCENT : LINE_STRONG);
++	const float radius = r.h * 0.5f;
++	p.Circle({r.x + radius + (r.w - radius * 2.0f) * knob, r.Center().y}, radius - 3.0f, IM_COL32_WHITE);
++}
++
++void DrawSlider(const Painter& p, const Row& row, const Rect& r, int value) {
++	const float fraction = static_cast<float>(value) / static_cast<float>(row.count - 1);
++	const float x        = r.x + KNOB + (r.w - KNOB * 2.0f) * fraction, y = r.Center().y;
++	p.Fill({r.x, y - 2.5f, r.w, 5.0f}, 2.5f, LINE_STRONG);
++	p.Fill({r.x, y - 2.5f, x - r.x, 5.0f}, 2.5f, ACCENT_TOP);
++	p.Circle({x, y}, KNOB, FG);
++	p.Right(g_fonts.strong, 15.0f, r.Right() + 58.0f, y, FG, row.text(value));
++}
++
++int SliderChoice(const Row& row, const Rect& r, float x) {
++	const float fraction = std::clamp((x - r.x - KNOB) / (r.w - KNOB * 2.0f), 0.0f, 1.0f);
++	return static_cast<int>(std::lround(fraction * static_cast<float>(row.count - 1)));
++}
++
++void Change(const Row& row, int value) {
++	value = std::clamp(value, 0, row.count - 1);
++	if (value == row.get()) {
++		return;
++	}
++	row.set(value);
++	g_menu.changed = Clock::now();
++	g_menu.status  = fmt::format("{}: {}", row.label, row.text(value));
++}
++
++// The next choice in a direction (-1, 1); a slider goes to the next multiple of its step.
++void Step(const Row& row, int direction) {
++	const int value = row.get();
++	if (row.control != Control::Slider) {
++		Change(row, value + direction);
++	} else {
++		Change(row, direction > 0 ? (value / SLIDER_STEP + 1) * SLIDER_STEP : (value - 1) / SLIDER_STEP * SLIDER_STEP);
++	}
++}
++
++// ---- cards
++
++void Card(const Painter& p, const Rect& r) {
++	p.Fill(r, 10.0f, PANEL);
++	p.Outline(r, 10.0f, LINE);
++}
++
++void DrawGraph(const Painter& p) {
++	Card(p, GRAPH);
++	const float left = GRAPH.x + INSET, right = GRAPH.Right() - INSET;
++	p.Text(g_fonts.strong, 14.0f, left, GRAPH.y + 21.0f, FG, "Frame times");
++	p.Right(g_fonts.regular, 14.0f, right, GRAPH.y + 21.0f, MUTED, fmt::format("{:.1f} ms", g_menu.average));
++	const Rect  plot {left, GRAPH.y + 38.0f, right - left, GRAPH.h - 52.0f};
++	const auto  limit  = VideoOut::GetFrameLimit().value_or(60);
++	const float target = limit != 0 ? 1000.0f / static_cast<float>(limit) : static_cast<float>(g_menu.average);
++	const float top    = std::max(std::max(target, static_cast<float>(g_menu.average)) * 2.0f, 2.0f);
++	const float line_y = plot.Bottom() - plot.h * std::clamp(target / top, 0.0f, 1.0f);
++	const auto  shown  = std::min(g_menu.time_count, g_menu.times.size());
++	const float width  = plot.w / static_cast<float>(g_menu.times.size());
++	// Late is what stands out: against the usual frame where the limit is out of reach.
++	const float usual  = std::max(target, static_cast<float>(g_menu.average));
++	for (size_t i = 0; i < shown; ++i) {
++		const float time   = g_menu.times[(g_menu.time_next + g_menu.times.size() - shown + i) % g_menu.times.size()];
++		const float height = std::max(1.0f, plot.h * std::clamp(time / top, 0.0f, 1.0f));
++		const float x      = plot.Right() - static_cast<float>(shown - i) * width;
++		p.Fill({x, plot.Bottom() - height, width * 0.8f, height}, 0.0f,
++		       time > usual * 1.5f + 1.0f ? ACCENT_TOP : time > usual * 1.15f + 1.0f ? WARN : Hex(0x6f93d1));
++	}
++	const std::array line {ImVec2 {plot.x, line_y}, ImVec2 {plot.Right(), line_y}};
++	p.Line(line, Hex(0xf5f8fd, 90), 1.0f);
++}
++
++void DrawMemory(const Painter& p) {
++	Card(p, MEMORY);
++	const float  left = MEMORY.x + INSET, right = MEMORY.Right() - INSET;
++	constexpr double GIB = 1073741824.0;
++	p.Text(g_fonts.strong, 14.0f, left, MEMORY.y + 21.0f, FG, "Graphics memory");
++	p.Right(g_fonts.regular, 14.0f, right, MEMORY.y + 21.0f, MUTED,
++	        fmt::format("{:.1f} / {:.1f} GB", static_cast<double>(g_menu.memory_used) / GIB,
++	                    static_cast<double>(g_menu.memory_budget) / GIB));
++	const Rect  bar {left, MEMORY.y + 40.0f, right - left, 8.0f};
++	const float fraction = g_menu.memory_budget != 0
++	                           ? std::clamp(static_cast<float>(static_cast<double>(g_menu.memory_used) /
++	                                                           static_cast<double>(g_menu.memory_budget)), 0.0f, 1.0f)
++	                           : 0.0f;
++	p.Fill(bar, 4.0f, LINE_STRONG);
++	// Full is normal, the caches use what there is; over the driver's budget is not.
++	const bool over = g_menu.memory_used > g_menu.memory_budget + g_menu.memory_budget / 32;
++	p.Fill({bar.x, bar.y, std::max(8.0f, bar.w * fraction), bar.h}, 4.0f, over ? WARN : Hex(0x6f93d1));
++}
++
++// The chosen row's description; true when its reset button was clicked.
++bool DrawInfo(const Painter& p, const Row& row, ImVec2 mouse, bool clicked) {
++	const float bottom = HEIGHT - FOOT - 14.0f;
++	const Rect  card {SIDE_X, INFO_Y, SIDE_W, bottom - INFO_Y};
++	Card(p, card);
++	const float left = card.x + INSET, right = card.Right() - INSET;
++	p.Text(g_fonts.strong, 17.0f, left, card.y + 26.0f, FG, row.label);
++	p.Paragraph(g_fonts.regular, 14.0f, {left, card.y + 44.0f, card.w - INSET * 2.0f, card.h - 100.0f}, MUTED, row.about);
++	const float y = card.Bottom() - 26.0f;
++	if (row.get() == row.fallback) {
++		p.Text(g_fonts.regular, 14.0f, left, y, MUTED, "Default");
++		p.Right(g_fonts.strong, 14.0f, right, y, FG, row.text(row.fallback));
++		return false;
++	}
++	const auto label = fmt::format("Back to {}", row.text(row.fallback));
++	const Rect button {left, y - 17.0f, p.Measure(g_fonts.strong, 14.5f, label) + 28.0f, 34.0f};
++	const bool hover = button.Contains(mouse);
++	p.Fill(button, 7.0f, hover ? HOVER : SURFACE);
++	p.Centered(g_fonts.strong, 14.5f, button.Center(), FG, label);
++	return hover && clicked;
++}
++
++void DrawLead(const Painter& p) {
++	for (const float y: {LEAD.y, LEAD.Bottom()}) {
++		p.Fill({LEAD.x, y, LEAD.w, 1.0f}, 0.0f, LINE);
++	}
++	const float middle = LEAD.Center().y;
++	const auto  number = fmt::format("{:.0f}", g_menu.fps);
++	const float unit_x = LEAD.Right() - p.Measure(g_fonts.italic, 15.0f, "FPS");
++	p.Text(g_fonts.italic, 15.0f, unit_x, middle + 7.0f, MUTED, "FPS");
++	p.Right(g_fonts.italic, 35.0f, unit_x - 7.0f, middle, FG, number);
++
++	const auto  limit    = VideoOut::GetFrameLimit().value_or(60);
++	const bool  reached  = limit != 0 && g_menu.fps >= static_cast<double>(limit) * 0.97;
++	const char* headline = limit == 0   ? "As many frames as this PC can draw"
++	                       : reached    ? (limit == 60 ? "At the game's own 60 frames a second" : "At your frame rate limit")
++	                                    : "Below the frame rate limit";
++	p.Circle({LEAD.x + 5.0f, middle - 11.0f}, 4.5f, limit == 0 || reached ? GOOD : WARN);
++	p.Text(g_fonts.strong, 17.0f, LEAD.x + 19.0f, middle - 11.0f, FG, headline);
++	p.Text(g_fonts.regular, 14.0f, LEAD.x, middle + 12.0f, MUTED,
++	       fmt::format("{:.1f} ms a frame, {:.1f} ms the longest of the last {} frames", g_menu.average, g_menu.worst,
++	                   std::min(g_menu.time_count, g_menu.times.size())));
++}
++
++void DrawFooter(const Painter& p) {
++	const Rect  foot {0.0f, HEIGHT - FOOT, WIDTH, FOOT};
++	const float y = foot.Center().y;
++	p.Fill(foot, 12.0f, PANEL, ImDrawFlags_RoundCornersBottom);
++	p.Fill({0.0f, foot.y, WIDTH, 1.0f}, 0.0f, LINE);
++	const float after = EDGE + p.Text(g_fonts.strong, 13.0f, EDGE, y, MUTED, "FASTBALLX") + 22.0f;
++
++	static constexpr std::array KEYS {Hint {{"<", ">"}, "Change"}, Hint {{"Q", "E"}, "Tabs"}, Hint {{"R", nullptr}, "Default"},
++	                                  Hint {{"F1", nullptr}, "Close"}};
++	static constexpr std::array PAD {Hint {{"cross", nullptr}, "Change"}, Hint {{"L1", "R1"}, "Tabs"},
++	                                 Hint {{"square", nullptr}, "Default"}, Hint {{"circle", nullptr}, "Close"}};
++	const auto& hints = g_menu.pad ? PAD : KEYS;
++	float       x     = WIDTH - EDGE;
++	for (size_t i = hints.size(); i-- > 0;) {
++		x -= HintWidth(p, hints[i]);
++		float at = x;
++		for (const char* key: hints[i].keys) {
++			if (key != nullptr) {
++				at += Cap(p, at, y, key) + 3.0f;
++			}
++		}
++		p.Text(g_fonts.regular, 14.0f, at + 2.0f, y, MUTED, hints[i].action);
++		x -= 16.0f;
++	}
++	const float age = std::chrono::duration<float>(Clock::now() - g_menu.changed).count();
++	if (!g_menu.status.empty() && age < 4.0f) {
++		Painter faded = p;
++		faded.alpha *= std::clamp((4.0f - age) / 0.6f, 0.0f, 1.0f);
++		faded.Text(g_fonts.strong, 14.0f, after, y, FG, g_menu.status);
++	}
++}
++
++// ---- figures
++
++void Sample(const GraphicContext& graphics, Clock::time_point now) {
++	if (now - g_menu.sampled < std::chrono::milliseconds(400) && g_menu.time_count > 3) {
++		return;
++	}
++	g_menu.sampled   = now;
++	const auto shown = std::min(g_menu.time_count, g_menu.times.size());
++	double     sum   = 0.0;
++	g_menu.worst     = 0.0;
++	for (size_t i = 0; i < shown; ++i) {
++		const double time = g_menu.times[(g_menu.time_next + g_menu.times.size() - 1 - i) % g_menu.times.size()];
++		sum += time;
++		g_menu.worst = std::max(g_menu.worst, time);
++	}
++	g_menu.average       = shown != 0 ? sum / static_cast<double>(shown) : 0.0;
++	g_menu.fps           = g_menu.average > 0.0 ? 1000.0 / g_menu.average : 0.0;
++	g_menu.memory_budget = graphics.GetTotalMemoryBudget(&g_menu.memory_used);
++}
++
++[[nodiscard]] bool IsPadKey(ImGuiKey key) {
++	return key >= ImGuiKey_GamepadStart && key <= ImGuiKey_GamepadRStickDown;
++}
++
++// Steam can send keys for a pad's buttons, on top of the buttons: a key next to a button does not count.
++void NotePadButtons(Clock::time_point now) {
++	for (int key = ImGuiKey_GamepadStart; key <= ImGuiKey_GamepadRStickDown; ++key) {
++		if (ImGui::IsKeyDown(static_cast<ImGuiKey>(key))) {
++			g_menu.button_at = now;
++			return;
++		}
++	}
++}
++
++[[nodiscard]] bool Pressed(std::initializer_list<ImGuiKey> keys, bool repeat = false) {
++	const bool keyboard = Clock::now() - g_menu.button_at > std::chrono::milliseconds(200);
++	bool       pressed  = false;
++	for (const auto key: keys) {
++		if ((IsPadKey(key) || keyboard) && ImGui::IsKeyPressed(key, repeat)) {
++			pressed    = true;
++			g_menu.pad = IsPadKey(key);
++		}
++	}
++	return pressed;
++}
++
++void Close() {
++	g_generation.store(0, std::memory_order_release);
++	NotifySystemOverlayVisibility();
++	OnWindowThread([](void*) {
++		if (!HostSettings::Save()) {
++			Log::WriteToConsoleAndLog("Settings: settings.ini could not be written; the changes last until the game closes\n");
++		}
++	});
++}
++
++void Open() {
++	g_generation.store(g_openings.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_release);
++	NotifySystemOverlayVisibility();
++	OnWindowThread([](void*) { AccessVolume(-1); });
++}
++
++void ReadDisplayRate() {
++	const auto* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_window));
++	g_display_hz.store(mode != nullptr ? static_cast<uint32_t>(std::lround(mode->refresh_rate)) : 0u,
++	                   std::memory_order_relaxed);
++}
++
++} // namespace
++
++bool SavedFullscreen() {
++	return HostSettings::GetInt("fullscreen", 0) != 0;
++}
++
++void Initialize(SDL_Window* window) {
++	g_window = window;
++	ReadDisplayRate();
++	if (std::getenv("ASTROHYBRID_FPS_LIMIT") == nullptr) {
++		const auto limit = HostSettings::Get("fps_limit");
++		if (limit == "display") {
++			g_follow_display.store(true, std::memory_order_relaxed);
++			ApplyDisplayLimit();
++		} else if (limit == "none") {
++			ApplyLimit(0);
++		} else if (const int fps = HostSettings::GetInt("fps_limit", 60); fps >= 10 && fps <= 360) {
++			ApplyLimit(static_cast<uint32_t>(fps));
++		}
++	}
++	if (const int mode = HostSettings::GetInt("overlay", 0); mode > 0 && mode < 4 && std::getenv("ASTROHYBRID_OVERLAY") == nullptr) {
++		SetPerformanceOverlayMode(static_cast<PerformanceOverlayMode>(mode));
++	}
++	if (std::getenv("ASTROHYBRID_RUMBLE_SCALE") == nullptr) {
++		Config::SetControllerVibrationIntensity(static_cast<uint32_t>(std::clamp(HostSettings::GetInt("vibration", 100), 0, 100)));
++	}
++	if (std::getenv("ASTROHYBRID_TRIGGER_STRENGTH") == nullptr) {
++		Controller::SetTriggerStrength(static_cast<uint32_t>(std::clamp(HostSettings::GetInt("triggers", 100), 0, 100)));
++	}
++}
++
++void Shutdown() {
++	g_generation.store(0, std::memory_order_release);
++	(void)HostSettings::Save();
++}
++
++void DisplayChanged() {
++	ReadDisplayRate();
++	if (g_follow_display.load(std::memory_order_relaxed)) {
++		ApplyDisplayLimit();
++	}
++}
++
++void ToggleFullscreen() {
++	ApplyFullscreen(GetFullscreen() == 0);
++	(void)HostSettings::Save();
++}
++
++void Toggle() {
++	if (Generation() != 0) {
++		Close();
++	} else {
++		Open();
++	}
++}
++
++uint64_t Generation() noexcept {
++	return g_generation.load(std::memory_order_acquire);
++}
++
++void RecordFlip() {
++	if (Generation() == 0) {
++		return;
++	}
++	const auto now = Clock::now();
++	if (g_menu.last_flip != Clock::time_point {}) {
++		g_menu.times[g_menu.time_next] = std::chrono::duration<float, std::milli>(now - g_menu.last_flip).count();
++		g_menu.time_next               = (g_menu.time_next + 1) % g_menu.times.size();
++		g_menu.time_count++;
++	}
++	g_menu.last_flip = now;
++}
++
++void PrepareFonts() {
++	if (g_fonts.tried) {
++		return;
++	}
++	g_fonts.tried   = true;
++	const auto load = [](const char* path) {
++		ImFontConfig config;
++		config.Flags = ImFontFlags_NoLoadError;
++		auto* font   = ImGui::GetIO().Fonts->AddFontFromFileTTF(path, 0.0f, &config);
++		return font != nullptr ? font : ImGui::GetIO().Fonts->Fonts[0];
++	};
++	g_fonts.regular = load("C:/Windows/Fonts/segoeui.ttf");
++	g_fonts.strong  = load("C:/Windows/Fonts/seguisb.ttf");
++	g_fonts.italic  = load("C:/Windows/Fonts/segoeuiz.ttf");
++}
++
++void Draw(const GraphicContext& graphics, vk::Extent2D extent) {
++	const auto now        = Clock::now();
++	const auto generation = Generation();
++	if (generation == 0) {
++		return;
++	}
++	if (generation != g_menu.generation) { // just opened
++		g_menu.generation = generation;
++		g_menu.opened     = now;
++		g_menu.last_flip  = {};
++		g_menu.time_next = g_menu.time_count = 0;
++		g_menu.dragging                      = -1;
++		g_menu.status.clear();
++		for (size_t t = 0; t < TABS.size(); ++t) {
++			for (size_t i = 0; i < TABS[t].rows.size(); ++i) {
++				g_menu.knob[t][i] = TABS[t].rows[i].control == Control::Switch ? static_cast<float>(TABS[t].rows[i].get()) : 0.0f;
++			}
++		}
++	}
++	Sample(graphics, now);
++
++	const auto&  io    = ImGui::GetIO();
++	const float  age   = std::chrono::duration<float>(now - g_menu.opened).count();
++	const float  ease  = 1.0f - std::pow(1.0f - std::clamp(age / 0.16f, 0.0f, 1.0f), 3.0f);
++	const ImVec2 screen {static_cast<float>(extent.width), static_cast<float>(extent.height)};
++	const float  scale = std::min(screen.x / (WIDTH + 260.0f), screen.y / (HEIGHT + 150.0f));
++	const Painter p {ImGui::GetForegroundDrawList(),
++	                 {std::round((screen.x - WIDTH * scale) * 0.5f),
++	                  std::round((screen.y - HEIGHT * scale) * 0.5f + (1.0f - ease) * 14.0f * scale)},
++	                 scale, ease};
++	const ImVec2 mouse {(io.MousePos.x - p.origin.x) / scale, (io.MousePos.y - p.origin.y) / scale};
++	const bool   clicked = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
++	if (clicked || io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f) {
++		g_menu.pad = false;
++	}
++
++	// Keys and buttons.
++	NotePadButtons(now);
++	if (Pressed({ImGuiKey_Q, ImGuiKey_GamepadL1})) {
++		g_menu.tab = (g_menu.tab + TABS.size() - 1) % TABS.size();
++	}
++	if (Pressed({ImGuiKey_E, ImGuiKey_Tab, ImGuiKey_GamepadR1})) {
++		g_menu.tab = (g_menu.tab + 1) % TABS.size();
++	}
++	const auto& rows     = TABS[g_menu.tab].rows;
++	auto&       selected = g_menu.selected[g_menu.tab];
++	if (Pressed({ImGuiKey_UpArrow, ImGuiKey_W, ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadLStickUp}, true)) {
++		selected = (selected + rows.size() - 1) % rows.size();
++	}
++	if (Pressed({ImGuiKey_DownArrow, ImGuiKey_S, ImGuiKey_GamepadDpadDown, ImGuiKey_GamepadLStickDown}, true)) {
++		selected = (selected + 1) % rows.size();
++	}
++	const auto& current = rows[selected];
++	if (Pressed({ImGuiKey_LeftArrow, ImGuiKey_A, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft}, true)) {
++		Step(current, -1);
++	}
++	if (Pressed({ImGuiKey_RightArrow, ImGuiKey_D, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickRight}, true)) {
++		Step(current, 1);
++	}
++	if (Pressed({ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown})) {
++		Change(current, current.control == Control::Slider ? current.get() : (current.get() + 1) % current.count);
++	}
++	if (Pressed({ImGuiKey_R, ImGuiKey_Delete, ImGuiKey_GamepadFaceLeft})) {
++		Change(current, current.fallback);
++	}
++	bool close = Pressed({ImGuiKey_Escape, ImGuiKey_GamepadFaceRight});
++
++	// The picture behind, and the panel with its shadow.
++	p.draw->AddRectFilled({0.0f, 0.0f}, screen, p.Fade(IM_COL32(3, 7, 15, 130)));
++	const Rect panel {0.0f, 0.0f, WIDTH, HEIGHT};
++	for (int i = 6; i > 0; --i) {
++		p.Fill(panel.Grow(static_cast<float>(i) * 4.0f), 12.0f + static_cast<float>(i) * 4.0f, IM_COL32(0, 0, 0, 16));
++	}
++	p.Fill(panel, 12.0f, BG);
++
++	// Header: logo, tabs, close.
++	Logo(p, {EDGE + 15.0f, 30.0f}, 15.0f);
++	float x = EDGE + 50.0f;
++	for (size_t i = 0; i < TABS.size(); ++i) {
++		const Rect tab {x, 13.0f, p.Measure(g_fonts.italic, 17.0f, TABS[i].name) + 36.0f, 34.0f};
++		const bool hover = tab.Contains(mouse);
++		if (i == g_menu.tab) {
++			Slab(p, tab);
++		}
++		p.Centered(g_fonts.italic, 17.0f, tab.Center(), i == g_menu.tab ? IM_COL32_WHITE : hover ? FG : MUTED, TABS[i].name);
++		if (hover && clicked) {
++			g_menu.tab = i;
++		}
++		x = tab.Right() + 6.0f;
++	}
++	const bool over_close = CLOSE.Contains(mouse);
++	if (over_close) {
++		p.Fill(CLOSE, 7.0f, SURFACE);
++	}
++	const float text = p.Text(g_fonts.strong, 14.5f, CLOSE.x + 12.0f, CLOSE.Center().y, over_close ? FG : MUTED, "Close");
++	Cap(p, CLOSE.x + 21.0f + text, CLOSE.Center().y, "Esc");
++	close |= over_close && clicked;
++	DrawLead(p);
++
++	// The rows.
++	if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
++		g_menu.dragging = -1;
++	}
++	float y = LIST_Y;
++	for (size_t i = 0; i < rows.size(); ++i) {
++		const auto& row = rows[i];
++		if (row.heading != nullptr) {
++			p.Text(g_fonts.strong, 14.0f, EDGE, y + (i == 0 ? 17.0f : 22.0f), MUTED, row.heading);
++			y += i == 0 ? HEADING_H - 5.0f : HEADING_H;
++		}
++		const Rect line {LIST_X, y, LIST_W, ROW_H};
++		const Rect control = ControlRect(row, line);
++		const int  value   = row.get();
++		y += ROW_H;
++		if (line.Contains(mouse) && clicked) {
++			selected = i;
++			if (row.control == Control::Switch && control.Grow(4.0f).Contains(mouse)) {
++				Change(row, 1 - value);
++			} else if (row.control == Control::Slider && control.Contains(mouse)) {
++				g_menu.dragging = static_cast<int>(i);
++			} else if (row.control == Control::Stepper && control.Contains(mouse)) {
++				Change(row, value + (mouse.x < control.x + ARROW_W ? -1 : mouse.x >= control.Right() - ARROW_W ? 1 : 0));
++			}
++		}
++		if (g_menu.dragging == static_cast<int>(i)) {
++			Change(row, SliderChoice(row, control, mouse.x));
++		}
++		const bool chosen = i == selected;
++		if (chosen) {
++			p.Fill(line, 9.0f, SURFACE);
++			p.Fill({line.x, line.y + 11.0f, 3.0f, line.h - 22.0f}, 1.5f, ACCENT_TOP);
++		} else if (line.Contains(mouse)) {
++			p.Fill(line, 9.0f, Hex(0x14233f, 120));
++		}
++		const float width = p.Text(g_fonts.regular, 15.5f, EDGE + 2.0f, line.Center().y, FG, row.label);
++		if (row.get() != row.fallback) {
++			p.Circle({EDGE + 14.0f + width, line.Center().y + 1.0f}, 3.5f, ACCENT_TOP);
++		}
++		switch (row.control) {
++			case Control::Switch: DrawSwitch(p, control, row.get(), g_menu.knob[g_menu.tab][i], io.DeltaTime); break;
++			case Control::Slider: DrawSlider(p, row, control, row.get()); break;
++			default: DrawStepper(p, row, control, row.get(), chosen, mouse); break;
++		}
++	}
++
++	DrawGraph(p);
++	DrawMemory(p);
++	const auto& chosen = TABS[g_menu.tab].rows[g_menu.selected[g_menu.tab]];
++	if (DrawInfo(p, chosen, mouse, clicked)) {
++		Change(chosen, chosen.fallback);
++	}
++	DrawFooter(p);
++	p.Outline(panel, 12.0f, LINE_STRONG);
++	if (close) {
++		Close();
++	}
++}
++
++} // namespace Libs::Graphics::SettingsMenu
+diff --git a/src/graphics/presentation/settingsMenu.h b/src/graphics/presentation/settingsMenu.h
+new file mode 100644
+index 00000000..4d4eda05
+--- /dev/null
++++ b/src/graphics/presentation/settingsMenu.h
+@@ -0,0 +1,45 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_SETTINGSMENU_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_SETTINGSMENU_H_
++
++#include "graphics/host_gpu/vulkanCommon.h"
++
++#include <cstdint>
++
++struct SDL_Window;
++
++namespace Libs::Graphics {
++
++struct GraphicContext;
++
++// The in-game settings menu (FastballX): F1 on the keyboard, or a pad's two sticks pressed together (L3 and R3), open
++// and close it over the running game. While it is open the system overlay
++// (systemOverlay.h) takes the keyboard, mouse and pad away from the game. The values are kept by HostSettings
++// (common/hostSettings.h) and apply at once. Closed, it costs one atomic load a frame.
++namespace SettingsMenu {
++
++// The saved settings that the window needs at its creation; HostSettings only.
++[[nodiscard]] bool SavedFullscreen();
++
++// On the window thread, once the window exists: applies the saved settings. An environment variable that sets the
++// same thing wins until the player changes the row.
++void Initialize(SDL_Window* window);
++void Shutdown();
++// On the window thread: the window moved to another display (a limit that follows its refresh rate), F11.
++void DisplayChanged();
++void ToggleFullscreen();
++
++// Any thread. Generation: another number each time the menu opens, 0 while it is closed.
++void                   Toggle();
++[[nodiscard]] uint64_t Generation() noexcept;
++
++// On the present thread. RecordFlip: for each frame of the game (the menu also repaints between them). The others:
++// inside the system overlay's ImGui frame, PrepareFonts right before it.
++void RecordFlip();
++void PrepareFonts();
++void Draw(const GraphicContext& graphics, vk::Extent2D extent);
++
++} // namespace SettingsMenu
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_SETTINGSMENU_H_
+diff --git a/src/graphics/presentation/systemOverlay.cpp b/src/graphics/presentation/systemOverlay.cpp
+index c136e9ca..7d44e7bb 100644
+--- a/src/graphics/presentation/systemOverlay.cpp
++++ b/src/graphics/presentation/systemOverlay.cpp
+@@ -10,6 +10,7 @@
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/presentation/ddsImage.h"
+ #include "graphics/presentation/performanceOverlay.h"
++#include "graphics/presentation/settingsMenu.h"
+ #include "graphics/presentation/window/hostInput.h"
+ #include "imgui.h"
+ #include "imgui_impl_vulkan.h"
+@@ -123,7 +124,7 @@ bool HostQueueExternalInput(uint64_t generation, ExternalInput input) {
+ 
+ } // namespace Ime
+ 
+-enum class OverlayKind : uint8_t { None, Ime, Dialog };
++enum class OverlayKind : uint8_t { None, Ime, Dialog, Settings };
+ 
+ struct OverlaySession {
+ 	OverlayKind kind       = OverlayKind::None;
+@@ -139,6 +140,10 @@ struct OverlaySnapshot {
+ };
+ 
+ bool GetOverlaySnapshot(OverlaySnapshot* snapshot) {
++	if (const auto settings = SettingsMenu::Generation(); settings != 0) {
++		snapshot->session = {OverlayKind::Settings, settings};
++		return true;
++	}
+ 	if (SystemDialog::GetHostSnapshot(&snapshot->dialog)) {
+ 		snapshot->session = {OverlayKind::Dialog, snapshot->dialog.generation};
+ 		return true;
+@@ -200,6 +205,7 @@ enum class InputKind : uint8_t {
+ 	MousePosition,
+ 	MouseButton,
+ 	MouseWheel,
++	Key,
+ 	ResetController
+ };
+ 
+@@ -395,7 +401,7 @@ void RefreshVisibility() {
+ 	bool capture_keyboard   = false;
+ 	bool text_input         = false;
+ 	bool multiline          = false;
+-	if (snapshot.session.kind == OverlayKind::Dialog) {
++	if (snapshot.session.kind == OverlayKind::Dialog || snapshot.session.kind == OverlayKind::Settings) {
+ 		capture_controller = true;
+ 		capture_keyboard   = true;
+ 	} else if (snapshot.session.kind == OverlayKind::Ime) {
+@@ -620,6 +626,32 @@ ImGuiKey ControllerButtonToKey(int button) {
+ 		case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return ImGuiKey_GamepadDpadRight;
+ 		case SDL_GAMEPAD_BUTTON_DPAD_UP: return ImGuiKey_GamepadDpadUp;
+ 		case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return ImGuiKey_GamepadDpadDown;
++		case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return ImGuiKey_GamepadL1;
++		case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return ImGuiKey_GamepadR1;
++		default: return ImGuiKey_None;
++	}
++}
++
++// The keys of the settings menu.
++ImGuiKey KeyboardKey(SDL_Keycode key) {
++	switch (key) {
++		case SDLK_UP: return ImGuiKey_UpArrow;
++		case SDLK_DOWN: return ImGuiKey_DownArrow;
++		case SDLK_LEFT: return ImGuiKey_LeftArrow;
++		case SDLK_RIGHT: return ImGuiKey_RightArrow;
++		case SDLK_W: return ImGuiKey_W;
++		case SDLK_A: return ImGuiKey_A;
++		case SDLK_S: return ImGuiKey_S;
++		case SDLK_D: return ImGuiKey_D;
++		case SDLK_Q: return ImGuiKey_Q;
++		case SDLK_E: return ImGuiKey_E;
++		case SDLK_R: return ImGuiKey_R;
++		case SDLK_TAB: return ImGuiKey_Tab;
++		case SDLK_RETURN: return ImGuiKey_Enter;
++		case SDLK_KP_ENTER: return ImGuiKey_KeypadEnter;
++		case SDLK_SPACE: return ImGuiKey_Space;
++		case SDLK_DELETE: return ImGuiKey_Delete;
++		case SDLK_ESCAPE: return ImGuiKey_Escape;
+ 		default: return ImGuiKey_None;
+ 	}
+ }
+@@ -733,13 +765,18 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
+ 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
+ 	const bool shader_step   = g_shader_step_active.load(std::memory_order_acquire);
+ 	const auto cursor        = GetHostInputTouchPadVisualState();
+-	return {core.active || dialog.active || system.active || trophy_active || splash || shader_step ||
++	const auto settings      = SettingsMenu::Generation();
++	return {core.active || dialog.active || system.active || trophy_active || splash || shader_step || settings != 0 ||
+ 	            (cursor.enabled && cursor.cursor_visible),
+-	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
++	        core.revision + dialog.revision + system.revision + settings * 8u + (trophy_active ? 1u : 0u) +
+ 	            (splash ? 2u : 0u) + (shader_step ? 4u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
+ 	            PerformanceOverlayRevision()};
+ }
+ 
++void NotifySystemOverlayVisibility() {
++	RefreshVisibility();
++}
++
+ bool ProcessSystemOverlayInput(const SDL_Event& event) {
+ 	RetryVisibilityWakeup();
+ 	if (event.type == g_visibility_event.load(std::memory_order_acquire)) {
+@@ -790,6 +827,16 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
+ 	if (keyboard_event && !g_input_keyboard) {
+ 		return false;
+ 	}
++	if (keyboard_event && session.kind == OverlayKind::Settings) {
++		const bool key = event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP;
++		if (key && (event.key.key == SDLK_F11 || (event.key.mod & SDL_KMOD_ALT) != 0)) {
++			return false; // the window's own keys
++		}
++		if (key && !event.key.repeat && KeyboardKey(event.key.key) != ImGuiKey_None) {
++			QueueInput({InputKind::Key, session, KeyboardKey(event.key.key), event.type == SDL_EVENT_KEY_DOWN ? 1.0f : 0.0f, 0.0f});
++		}
++		return true;
++	}
+ 	if (keyboard_event && session.kind == OverlayKind::Dialog) {
+ 		if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+ 		    (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER ||
+@@ -1259,6 +1306,7 @@ struct SystemOverlay::Impl {
+ 					break;
+ 				}
+ 				case InputKind::MouseWheel: io.AddMouseWheelEvent(event.x, event.y); break;
++				case InputKind::Key: io.AddKeyEvent(static_cast<ImGuiKey>(event.id), event.x != 0.0f); break;
+ 				case InputKind::ResetController:
+ 					io.ClearEventsQueue();
+ 					io.ClearInputKeys();
+@@ -1891,6 +1939,10 @@ struct SystemOverlay::Impl {
+ 		                     : std::clamp(std::chrono::duration<float>(now - last_frame).count(),
+ 		                                  1.0f / 1000.0f, 0.1f);
+ 		last_frame     = now;
++		const bool settings_menu = snapshot.session.kind == OverlayKind::Settings;
++		if (settings_menu) {
++			SettingsMenu::PrepareFonts();
++		}
+ 		ImGui_ImplVulkan_NewFrame();
+ 		ImGui::NewFrame();
+ 		DrawSplash(frame_extent);
+@@ -1898,7 +1950,9 @@ struct SystemOverlay::Impl {
+ 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
+ 		GetOverlaySnapshot(&snapshot);
+ 		if (has_overlay && snapshot.session == prepared_session) {
+-			if (snapshot.session.kind == OverlayKind::Dialog) {
++			if (settings_menu) {
++				SettingsMenu::Draw(graphics, frame_extent);
++			} else if (snapshot.session.kind == OverlayKind::Dialog) {
+ 				DrawDialog(snapshot.dialog, frame_extent);
+ 			} else {
+ 				DrawIme(snapshot.ime, frame_extent);
+diff --git a/src/graphics/presentation/systemOverlay.h b/src/graphics/presentation/systemOverlay.h
+index f3125eba..fbe7260b 100644
+--- a/src/graphics/presentation/systemOverlay.h
++++ b/src/graphics/presentation/systemOverlay.h
+@@ -27,6 +27,8 @@ void                     HideSplashScreen();
+ void                     InitializeSystemOverlayInput(SDL_Window* window);
+ void                     ShutdownSystemOverlayInput();
+ bool                     ProcessSystemOverlayInput(const SDL_Event& event);
++// The settings menu opened or closed: input goes to it, or back to the game. Any thread.
++void                     NotifySystemOverlayVisibility();
+ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept;
+ void                     NotifyTrophyUnlocked(std::string_view name, int32_t grade,
+                                               std::span<const std::byte> icon_png);
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index f16a78e0..f03562a4 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -32,6 +32,7 @@
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/presentation/performanceOverlay.h"
++#include "graphics/presentation/settingsMenu.h"
+ #include "graphics/presentation/presenter.h"
+ #include "graphics/presentation/window/lowLatency.h"
+ #include "graphics/host_gpu/renderer/passTrace.h"
+@@ -900,42 +901,60 @@ static Live::Switch g_frame_limit_pacing("ASTROHYBRID_FPS_PACING", Live::ParseDe
+ 
+ namespace {
+ 
++// The frame-rate limit in frames per second: 0 none, FRAME_LIMIT_DISABLED the guest's own rate.
++// ASTROHYBRID_FPS_LIMIT: a whole number from 10 to 360, or "unlimited" (the launcher's frame-generation
++// target divides the on-screen rate by the multiplier, e.g. 50 on screen with 2x = 25). Ctrl+F2 cycles
++// FRAME_LIMITS; the settings menu sets any value (SetFrameLimit).
+ constexpr uint32_t FRAME_LIMIT_DISABLED = UINT32_MAX;
+-constexpr std::array<uint32_t, 10> FRAME_LIMITS {30, 35, 40, 45, 50, 55, 60, 90, 120, 0};
+-constexpr std::array<const char*, 10> FRAME_LIMIT_LABELS {"30 FPS", "35 FPS", "40 FPS", "45 FPS", "50 FPS",
+-                                                        "55 FPS", "60 FPS", "90 FPS", "120 FPS", "No limit"};
+-
+-// ASTROHYBRID_FPS_LIMIT: one of the listed values, or any whole number of frames per second from 10
+-// to 240 (the launcher's frame-generation target divides the on-screen rate by the multiplier, e.g.
+-// 50 on screen with 2x = 25). Ctrl+F2 then cycles the listed values as before.
+-constexpr uint32_t    FRAME_LIMIT_CUSTOM = 1000;
+-std::atomic<uint32_t> g_custom_frame_limit {0};
+-char                  g_custom_frame_limit_label[16] {};
+-
+-std::atomic<uint32_t>& FrameLimitChoice() {
+-	static std::atomic<uint32_t> choice {[] {
+-		const char* value = std::getenv("ASTROHYBRID_FPS_LIMIT");
+-		if (value != nullptr) {
+-			constexpr std::array<const char*, 10> options {"30", "35", "40", "45", "50", "55", "60", "90", "120", "unlimited"};
+-			for (uint32_t i = 0; i < options.size(); ++i) {
+-				if (std::strcmp(value, options[i]) == 0) {
+-					return i;
+-				}
++
++std::atomic<uint32_t>& FrameLimit() {
++	static std::atomic<uint32_t> limit {[] {
++		if (const char* value = std::getenv("ASTROHYBRID_FPS_LIMIT"); value != nullptr) {
++			if (std::strcmp(value, "unlimited") == 0) {
++				return 0u;
+ 			}
+ 			char*      end    = nullptr;
+ 			const auto custom = std::strtoul(value, &end, 10);
+-			if (end != value && *end == '\0' && custom >= 10 && custom <= 240) {
+-				g_custom_frame_limit.store(static_cast<uint32_t>(custom), std::memory_order_relaxed);
+-				std::snprintf(g_custom_frame_limit_label, sizeof(g_custom_frame_limit_label), "%lu FPS",
+-				              custom);
+-				return FRAME_LIMIT_CUSTOM;
++			if (end != value && *end == '\0' && custom >= 10 && custom <= 360) {
++				return static_cast<uint32_t>(custom);
+ 			}
+ 		}
+ 		return FRAME_LIMIT_DISABLED;
+ 	}()};
+-	return choice;
++	return limit;
+ }
+ 
++// KYTY_GUEST_UNLOCK_FLAG=<address> (FastballX, default unset): one byte of the guest's memory that says
++// whether frames may come faster than its 60 Hz clock. 1 while the limit is above 60 or off, else 0. For
++// a guest that sleeps to 60 in its own code and has a patch that reads this byte; most need nothing (they
++// wait for the flip). Written on the present thread, when the limit changes.
++class GuestUnlockFlag {
++public:
++	void Update(uint32_t limit) {
++		const uint8_t value = limit == 0 || (limit != FRAME_LIMIT_DISABLED && limit > 60) ? 1 : 0;
++		if (value == m_value || m_address == 0) {
++			return;
++		}
++		MEMORY_BASIC_INFORMATION info {};
++		if (VirtualQuery(reinterpret_cast<void*>(m_address), &info, sizeof(info)) != sizeof(info) ||
++		    info.State != MEM_COMMIT || (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE)) == 0) {
++			std::printf("Frame-rate limit: no writable memory at 0x%llx (KYTY_GUEST_UNLOCK_FLAG), ignored\n",
++			            static_cast<unsigned long long>(m_address));
++			m_address = 0;
++			return;
++		}
++		std::atomic_ref(*reinterpret_cast<uint8_t*>(m_address)).store(value, std::memory_order_release);
++		m_value = value;
++	}
++
++private:
++	uint64_t m_address = [] {
++		const char* value = std::getenv("KYTY_GUEST_UNLOCK_FLAG");
++		return value != nullptr ? std::strtoull(value, nullptr, 0) : 0ull;
++	}();
++	uint8_t m_value = 0; // the byte as the guest starts
++};
++
+ struct GameStep {
+ 	double*   fps   = nullptr;
+ 	float*    dt    = nullptr;
+@@ -1025,17 +1044,26 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+ 
+ } // namespace
+ 
+-const char* FrameLimitLabel() {
+-	const auto choice = FrameLimitChoice().load(std::memory_order_relaxed);
+-	return choice == FRAME_LIMIT_DISABLED ? nullptr
+-	       : choice == FRAME_LIMIT_CUSTOM ? g_custom_frame_limit_label
+-	                                      : FRAME_LIMIT_LABELS[choice];
++std::string FrameLimitLabel() {
++	const auto limit = FrameLimit().load(std::memory_order_relaxed);
++	return limit == FRAME_LIMIT_DISABLED ? std::string()
++	       : limit == 0                  ? std::string("No limit")
++	                                     : fmt::format("{} FPS", limit);
++}
++
++std::optional<uint32_t> GetFrameLimit() {
++	const auto limit = FrameLimit().load(std::memory_order_relaxed);
++	return limit == FRAME_LIMIT_DISABLED ? std::nullopt : std::optional(limit);
++}
++
++void SetFrameLimit(std::optional<uint32_t> limit) {
++	FrameLimit().store(limit.value_or(FRAME_LIMIT_DISABLED), std::memory_order_relaxed);
+ }
+ 
+ bool CycleFrameLimit() {
+-	auto& setting = FrameLimitChoice();
+-	const auto choice = setting.load(std::memory_order_relaxed);
+-	if (choice == FRAME_LIMIT_DISABLED) {
++	auto&      setting = FrameLimit();
++	const auto current = setting.load(std::memory_order_relaxed);
++	if (current == FRAME_LIMIT_DISABLED) {
+ 		// KYTY_FPS_LIMIT_HOTKEY=1 (default off): Ctrl+F2 also turns the limit on (30 FPS first) when
+ 		// the start set no ASTROHYBRID_FPS_LIMIT, so a limit can be tried in the middle of a run.
+ 		static const bool hotkey = [] {
+@@ -1045,11 +1073,12 @@ bool CycleFrameLimit() {
+ 		if (!hotkey) {
+ 			return false;
+ 		}
+-		setting.store(0u, std::memory_order_relaxed);
++		setting.store(FRAME_LIMITS.front(), std::memory_order_relaxed);
+ 		return true;
+ 	}
+-	setting.store(choice == FRAME_LIMIT_CUSTOM ? 0u : (choice + 1) % static_cast<uint32_t>(FRAME_LIMITS.size()),
+-	              std::memory_order_relaxed);
++	const auto next = current == 0 ? FRAME_LIMITS.begin()
++	                               : std::ranges::find_if(FRAME_LIMITS, [&](uint32_t limit) { return limit == 0 || limit > current; });
++	setting.store(*next, std::memory_order_relaxed);
+ 	return true;
+ }
+ 
+@@ -1088,6 +1117,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 	bool     previous_when_ready = false;
+ 	uint64_t next_flip = 0;
+ 
++	GuestUnlockFlag guest_unlock;
+ 	GameStep game_step;
+ 	const auto flip = [&](uint32_t limit, bool at_vblank) {
+ 		if (limit == 0) {
+@@ -1115,19 +1145,18 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 		if ((++placement_count & 7u) == 0u) {
+ 			Common::SamplePlacement(Common::ThreadRole::Host);
+ 		}
+-		const auto choice = FrameLimitChoice().load(std::memory_order_relaxed);
+-		if (choice != previous_limit) {
+-			previous_limit = choice;
++		const auto chosen_limit = FrameLimit().load(std::memory_order_relaxed);
++		if (chosen_limit != previous_limit) {
++			previous_limit = chosen_limit;
+ 			next_flip = 0;
++			guest_unlock.Update(chosen_limit);
+ 			// KYTY_PACE_LOG: where the limit changed (waits.csv "marker:fps-limit <label>").
+ 			if (PaceLog::Enabled()) {
+-				const auto* label = FrameLimitLabel();
+-				char        text[48];
+-				std::snprintf(text, sizeof(text), "fps-limit %s", label != nullptr ? label : "off");
+-				PaceLog::NoteMarker(text);
++				const auto label = FrameLimitLabel();
++				PaceLog::NoteMarker(fmt::format("fps-limit {}", label.empty() ? "off" : label).c_str());
+ 			}
+ 		}
+-		const bool limit_enabled = choice != FRAME_LIMIT_DISABLED;
++		const bool limit_enabled = chosen_limit != FRAME_LIMIT_DISABLED;
+ 		// KYTY_PRESENT_WHEN_READY: no limit chosen, so the output's own refresh is the shortest interval.
+ 		const bool when_ready = !limit_enabled && g_present_when_ready.On() &&
+ 		                        Config::GetPresentMode() == Config::PresentMode::Immediate;
+@@ -1135,9 +1164,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 			previous_when_ready = when_ready;
+ 			next_flip           = 0;
+ 		}
+-		const auto limit = limit_enabled ? (choice == FRAME_LIMIT_CUSTOM
+-		                                        ? g_custom_frame_limit.load(std::memory_order_relaxed)
+-		                                        : FRAME_LIMITS[choice])
++		const auto limit = limit_enabled ? chosen_limit
+ 		                   : when_ready  ? std::max(Config::GetVblankFrequency(), 1u)
+ 		                                 : 0u;
+ 		const bool absolute = g_present_abs_vblank.On() || when_ready ||
+@@ -1680,6 +1707,7 @@ bool FlipQueue::Flip(uint32_t micros, bool at_vblank) {
+ 	if (due) {
+ 		if (requests[0].cfg->bus == 0) {
+ 			Graphics::PerformanceOverlayRecordFlip(requests[0].cfg->width, requests[0].cfg->height);
++			Graphics::SettingsMenu::RecordFlip();
+ 		}
+ 		if (present_unlocked) {
+ 			for (size_t i = count; i != 0; i--) {
+diff --git a/src/graphics/presentation/videoOut.h b/src/graphics/presentation/videoOut.h
+index 6f61ff43..d76a2eab 100644
+--- a/src/graphics/presentation/videoOut.h
++++ b/src/graphics/presentation/videoOut.h
+@@ -7,8 +7,11 @@
+ #include "common/abi.h"
+ #include "kernel/eventQueue.h"
+ 
++#include <array>
+ #include <memory>
++#include <optional>
+ #include <span>
++#include <string>
+ #include <vector>
+ 
+ namespace Libs::Graphics {
+@@ -59,7 +62,12 @@ void                          VideoOutShutdown();
+ [[nodiscard]] std::vector<uint8_t> VideoOutReplayState();
+ [[nodiscard]] bool                 VideoOutReplayRestore(std::span<const uint8_t> state);
+ 
+-[[nodiscard]] const char* FrameLimitLabel();
++// The frame-rate limit: the guest's own rate (nullopt, an empty label), none (0), or frames per second.
++// Applies at the next frame; any thread. FRAME_LIMITS: the choices of the settings menu and of Ctrl+F2.
++inline constexpr std::array<uint32_t, 12> FRAME_LIMITS {30, 40, 50, 60, 75, 90, 100, 120, 144, 165, 240, 0};
++[[nodiscard]] std::string                 FrameLimitLabel();
++[[nodiscard]] std::optional<uint32_t>     GetFrameLimit();
++void                                      SetFrameLimit(std::optional<uint32_t> limit);
+ bool CycleFrameLimit();
+ bool ToggleFixedPhysicsStep();
+ 
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index 08dd48bd..1502b5c9 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -20,6 +20,7 @@
+ #include "graphics/presentation/performanceOverlay.h"
+ #include "graphics/presentation/presenter.h"
+ #include "graphics/presentation/renderDoc.h"
++#include "graphics/presentation/settingsMenu.h"
+ #include "graphics/presentation/systemOverlay.h"
+ #include "graphics/presentation/videoOut.h"
+ #include "graphics/presentation/window/hostInput.h"
+@@ -169,15 +170,32 @@ static void GameEventTerminate(WindowLoopState& game) {
+ }
+ 
+ static void ToggleDesktopFullscreen() {
+-	if (g_window == nullptr || g_window->window == nullptr) {
+-		return;
++	if (g_window != nullptr && g_window->window != nullptr) {
++		SettingsMenu::ToggleFullscreen();
+ 	}
++}
+ 
+-	const auto flags = static_cast<uint32_t>(SDL_GetWindowFlags(g_window->window));
+-	const bool fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0u;
+-	if (!SDL_SetWindowFullscreen(g_window->window, !fullscreen)) {
+-		LOGF("Toggle fullscreen failed: %s\n", SDL_GetError());
++// The settings menu: F1 (RenderDoc's capture key when that is on), or a pad's two sticks pressed together. Not View and
++// Menu together: Steam opens its on-screen keyboard with them.
++static bool TogglesSettingsMenu(const SDL_Event& event) {
++	if (event.type == SDL_EVENT_KEY_DOWN) {
++		return event.key.key == SDLK_F1 && !event.key.repeat && !Config::RenderDocEnabled();
++	}
++	if (event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.type != SDL_EVENT_GAMEPAD_BUTTON_UP) {
++		return false;
+ 	}
++	const uint32_t bit = event.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK    ? 1u
++	                     : event.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK ? 2u
++	                                                                              : 0u;
++	if (bit == 0) {
++		return false;
++	}
++	// From the events, not the pad's state now: with both pressed in one report that has the second at the first event
++	// too. Of whichever pad: Steam can show one twice.
++	static uint32_t held   = 0;
++	const uint32_t  before = held;
++	held                   = event.gbutton.down ? held | bit : held & ~bit;
++	return before != 3u && held == 3u;
+ }
+ 
+ static void GameEventKeyboard(const EventKeyboard& key) {
+@@ -489,6 +507,7 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
+ 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+ 			LOGF("Window %" PRIu32 " closed\n", window_event.windowID);
+ 			break;
++		case SDL_EVENT_WINDOW_DISPLAY_CHANGED: SettingsMenu::DisplayChanged(); break;
+ 		default:
+ 			LOGF("Window %" PRIu32 " got unknown event %" PRIu32 "\n", window_event.windowID,
+ 			     static_cast<uint32_t>(window_event.type));
+@@ -584,6 +603,10 @@ void WindowContext::ProcessEvent(double time_s) {
+ 			default: break;
+ 		}
+ 	}
++	if (TogglesSettingsMenu(*event)) {
++		SettingsMenu::Toggle();
++		return;
++	}
+ 	if (ProcessSystemOverlayInput(*event)) {
+ 		return;
+ 	}
+@@ -934,6 +957,7 @@ static void WindowCreate(WindowContext& context) {
+ 	SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+ 	HostInputInit(context.window);
+ 	InitializeSystemOverlayInput(context.window);
++	SettingsMenu::Initialize(context.window);
+ 	context.UpdateIcon();
+ }
+ 
+@@ -1034,6 +1058,7 @@ void WindowRun() {
+ 
+ void WindowShutdown() {
+ 	if (g_window != nullptr) {
++		SettingsMenu::Shutdown();
+ 		HostInputShutdown();
+ 		Controller::EmergencyShutdown();
+ 		g_window.reset();
+@@ -1158,7 +1183,7 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
+ 	    (has_title ? title : ""), (has_title ? ", " : ""), (has_title_id ? title_id : ""),
+ 	    (has_title_id ? ", " : ""), (has_app_ver ? app_ver : ""), (has_app_ver ? " " : ""),
+ 	    device_name, processor_name, frame_num, current_fps);
+-	if (const auto* limit = VideoOut::FrameLimitLabel()) {
++	if (const auto limit = VideoOut::FrameLimitLabel(); !limit.empty()) {
+ 		text += fmt::format(" | FPS limit: {}", limit);
+ 	}
+ 	// ASTROHYBRID_WINDOW_TITLE (default unset): a fixed window title instead of the diagnostic one.
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 1449facd..0a201096 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -25,6 +25,7 @@
+ #include "common/profiler.h"
+ #include "common/subsystems.h"
+ #include "common/threads.h"
++#include "graphics/presentation/settingsMenu.h"
+ #include "graphics/presentation/window.h"
+ #include "graphics/presentation/videoOut.h"
+ #include "kernel/eventQueue.h"
+@@ -690,8 +691,9 @@ void RendererThread() {
+ 			options.gpu_index = value >= 0 && value < 64 ? static_cast<int32_t>(value) : -1;
+ 		}
+ 		// KYTY_GPU_FULLSCREEN=1: start in desktop fullscreen with the cursor hidden (F11 or Alt+Enter
+-		// still toggles it).
+-		if (const char* fullscreen = std::getenv("KYTY_GPU_FULLSCREEN"); fullscreen != nullptr && fullscreen[0] == '1') {
++		// still toggles it). Unset: as the player left it in the settings menu.
++		if (const char* fullscreen = std::getenv("KYTY_GPU_FULLSCREEN");
++		    fullscreen != nullptr ? fullscreen[0] == '1' : Libs::Graphics::SettingsMenu::SavedFullscreen()) {
+ 			options.fullscreen_enabled  = true;
+ 			options.hide_cursor_enabled = true;
+ 		}
+diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
+index 1d630194..6be8047c 100644
+--- a/src/libs/controller.cpp
++++ b/src/libs/controller.cpp
+@@ -299,6 +299,25 @@ float GetSettingScale(Setting setting) {
+ 	return g_players[0] != nullptr ? g_players[0]->GetSettingScale(setting) : 1.0f;
+ }
+ 
++// ASTROHYBRID_TRIGGER_STRENGTH (percent, 0-100, default 100): the adaptive triggers' resistance and
++// vibration at the start (pcportastrobot #160; 0 = off).
++static std::atomic<uint32_t>& TriggerStrength() {
++	static std::atomic<uint32_t> strength {[] {
++		const char* value   = std::getenv("ASTROHYBRID_TRIGGER_STRENGTH");
++		const long  percent = value != nullptr && value[0] != '\0' ? std::strtol(value, nullptr, 10) : 100;
++		return static_cast<uint32_t>(std::clamp(percent, 0L, 100L));
++	}()};
++	return strength;
++}
++
++uint32_t GetTriggerStrength() {
++	return TriggerStrength().load(std::memory_order_relaxed);
++}
++
++void SetTriggerStrength(uint32_t percent) {
++	TriggerStrength().store(std::min(percent, 100u), std::memory_order_relaxed);
++}
++
+ void GameController::CycleSetting(Setting setting) {
+ 	VibrationRequest vib {};
+ 	DualSenseEffects effect {};
+@@ -336,14 +355,7 @@ float GameController::GetSettingScale(Setting setting) const {
+ 	if (setting == Setting::VibrationIntensity) {
+ 		return INTENSITY[step] * (Config::GetControllerVibrationIntensity() / 100.0f);
+ 	}
+-	// ASTROHYBRID_TRIGGER_STRENGTH (percent, 0-100, default 100): the adaptive triggers' resistance and
+-	// vibration, from the launcher (pcportastrobot #160; 0 = off). The in-game hotkey still cycles on top.
+-	static const float trigger_strength = [] {
+-		const char* value   = std::getenv("ASTROHYBRID_TRIGGER_STRENGTH");
+-		const long  percent = value != nullptr && value[0] != '\0' ? std::strtol(value, nullptr, 10) : 100;
+-		return static_cast<float>(std::clamp(percent, 0L, 100L)) / 100.0f;
+-	}();
+-	return INTENSITY[step] * trigger_strength;
++	return INTENSITY[step] * (static_cast<float>(GetTriggerStrength()) / 100.0f);
+ }
+ 
+ static uint8_t Scale(uint8_t value, float scale) {
+diff --git a/src/libs/controller.h b/src/libs/controller.h
+index 46f69704..58edd376 100644
+--- a/src/libs/controller.h
++++ b/src/libs/controller.h
+@@ -95,6 +95,9 @@ enum class Setting { SpeakerVolume, VibrationIntensity, TriggerEffectIntensity }
+ 
+ void  CycleSetting(Setting setting);
+ float GetSettingScale(Setting setting);
++// The adaptive triggers' strength in percent (the settings menu), on top of the setting above.
++[[nodiscard]] uint32_t GetTriggerStrength();
++void                   SetTriggerStrength(uint32_t percent);
+ // scePadGetTriggerEffectState: per trigger, the state of the game's effect at the trigger's travel.
+ void GetTriggerEffectState(int32_t* state);
+ 

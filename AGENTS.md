@@ -156,6 +156,9 @@ Needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program Files\LLVM`, 
 
 - **The user** starts `run-hybrid/play-hybrid.cmd` (logs in `run-hybrid/logs/`). Copy a log that holds evidence to
   `work/scratch/` before the next launch overwrites it.
+- **Settings menu:** F1 in the game, or both sticks pressed on the pad (L3 + R3): frame-rate limit (above 60 too), overlay,
+  fullscreen, volume, vibration. Kept in `run-hybrid/settings.ini`, the player's own file: never delete or edit it.
+  Agents' runs ignore it (`KYTY_SETTINGS_FILE=off`) and stay at 60 unless `ASTROHYBRID_FPS_LIMIT` says otherwise.
 - **Smoke run for agents:** `AFTER_MENU=120 bash tools/hybrid_smoke.sh work/scratch/hybrid-runN 400` stops that many
   seconds after the main menu and copies the logs.
 - Start every smoke or game run itself as the background task (Bash `run_in_background`) and wait for its completion

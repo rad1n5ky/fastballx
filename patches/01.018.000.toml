@@ -1562,3 +1562,58 @@ va          = 0x13514d0
 expected    = "c6875001000000c3"
 value       = "e93caf0e01cccccc"
 description = "bullpen page: its leave function goes through a stub"
+
+# ---- Frame rates above 60: the main loop's frame timer does not sleep ----
+#
+# The game does not count frames: its frame timer (0x7566e0, called once a frame with the number of 60 Hz refreshes a frame
+# should last, an int at 0x31b0060: 1) sleeps until that many have passed since the frame before, less 1/1200 s, then sets
+# the game's step in seconds (0x31befe0). With the flag at 0x31bef95 set (as shipped) the step is the mean of the last 15
+# measured frames, at least count / 60; with it clear it is the whole refreshes measured, at least the count. It is the timer
+# Fastball describes for the Switch (docs/frame-rate.md there). With a count of 0 it does not sleep and steps by the mean
+# measured frame: the game runs as fast as frames come, at its normal speed.
+#
+# The main loop's call now goes through a stub that passes 0 while the host allows more than 60 (the byte 0x3c757fd in the unused end
+# of the data segment, written by Kyty: KYTY_GUEST_UNLOCK_FLAG, 0 unless the player picks a limit above 60) and the game
+# is in its averaging mode. In the other mode a frame under 1/60 s would step by 0, so the game keeps its own 60 there. The
+# game copies that mode right before the call (0x11382c0), and the stub reads it after, so no frame is ever stepped by 0. The
+# other callers (loading loops) pass 1 themselves and stay at 60, as does a second loop at 0x1139be0 that nothing was seen to run.
+#
+# The stub replaces a library function that nothing calls or points to (0x2436220, 102 bytes).
+#   0xe109     mov edi, [0x31b0060] ; call 0x7566e0   ->   call 0x2436220 ; nop
+#   0x2436220  mov edi, [0x31b0060] ; test byte [0x3c757fd], 1 ; je out ; cmp byte [0x31bef95], 0 ; je out ; xor edi, edi ;
+#              out: jmp 0x7566e0
+[[patch]]
+name        = "frame_unlock_stub"
+target      = "eboot.elf"
+va          = 0x2436220
+expected    = "4885ff7460486387d40100004885c07e54488b8fc80000004c8b87980200004c69c8c001000031c00f1f8400000000004c63114339349074114805c00100004883c1044939c175e8eb1b488bbf60020000488b8c07900100004885c974074801c789d6ffe1c3"
+value       = "8b3d3a9ed700f605d0f5830101740b803d5f8dd80000740231ffe9a10432fecccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+description = "frame rate: stub, no sleep to 60 while the host allows more"
+
+[[patch]]
+name        = "frame_unlock_call"
+target      = "eboot.elf"
+va          = 0xe109
+expected    = "8b3d511f1a03e8cc857400"
+value       = "e812814202660f1f440000"
+description = "frame rate: the main loop's timer call goes through the stub"
+
+# With a count of 0 the time to wait for is -1/1200 s. The timer compares it unsigned, so it would wait for ever (the Switch's
+# conversion makes it 0). Both compares are signed now; for the positive times of every other call nothing changes.
+#   0x75680f  jae 0x756855   ->   jge 0x756855
+#   0x756853  jb 0x756820    ->   jl 0x756820
+[[patch]]
+name        = "frame_unlock_wait_enter"
+target      = "eboot.elf"
+va          = 0x75680f
+expected    = "7344"
+value       = "7d44"
+description = "frame rate: the frame timer's first look at the time compares signed"
+
+[[patch]]
+name        = "frame_unlock_wait_again"
+target      = "eboot.elf"
+va          = 0x756853
+expected    = "72cb"
+value       = "7ccb"
+description = "frame rate: the frame timer's wait loop compares signed"

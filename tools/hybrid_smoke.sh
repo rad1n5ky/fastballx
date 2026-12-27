@@ -15,6 +15,8 @@ cd /c/fbx/run-hybrid && mkdir -p logs && rm -f logs/anyps5.log logs/stdout.log l
 # (the launchers' order), each exported unless already set; FASTBALLX_KYTY_TUNING=0 skips them. Extra
 # VAR=value arguments still win (env below). Process priority is not raised here.
 export KYTY_LABEL_MODE=split KYTY_HANG_WATCHDOG=0
+# Runs do not follow the player's settings.ini (a frame-rate limit would change every measurement).
+export KYTY_SETTINGS_FILE="${KYTY_SETTINGS_FILE-off}"
 if [ "${FASTBALLX_KYTY_TUNING:-1}" != 0 ]; then
   # FASTBALLX_TABLE_MODE=0: hybrid-env.cmd's goto past the table-mode lines, which this parser does not follow.
   if [ "${FASTBALLX_TABLE_MODE:-1}" = 0 ]; then
