@@ -1,0 +1,87 @@
+diff --git a/src/graphics/host_gpu/gpuTouchedPages.cpp b/src/graphics/host_gpu/gpuTouchedPages.cpp
+index 3c0a0822..dbcb3c5f 100644
+--- a/src/graphics/host_gpu/gpuTouchedPages.cpp
++++ b/src/graphics/host_gpu/gpuTouchedPages.cpp
+@@ -68,6 +68,13 @@ bool On() noexcept {
+ 	return on;
+ }
+ 
++// KYTY_CAPTURE_MARKS=1: who marked each page. A map of up to a million ranges, written on the command
++// thread at every mark since launch: only on request (off, those columns stay empty).
++bool MarksOn() noexcept {
++	static const bool on = On() && PerfCapture::Option("MARKS", 0.0) != 0.0;
++	return on;
++}
++
+ // Caller holds g_mutex. A mark on the pages of [address, address + size): pages are marked whole,
+ // so a mark of other bytes of the page makes the read lockstep too. The latest mark overlapping
+ // the read's own bytes wins, else the latest one elsewhere on its pages.
+@@ -215,7 +222,7 @@ void SyncFile(uint32_t epoch) {
+ } // namespace
+ 
+ void RecordMark(uint64_t begin, uint64_t end, uint8_t source, bool fresh) noexcept {
+-	if (!On()) {
++	if (!MarksOn()) {
+ 		return;
+ 	}
+ 	const auto ns    = NowNs();
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index de26f031..d33e2be6 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -7818,17 +7818,24 @@ bool TextureCache::MayBuildAhead(uint64_t address, uint64_t size, uint64_t frame
+ 	if (m_buffer_cache.HasGpuDirtyBytes(address, size)) {
+ 		return false;
+ 	}
+-	SettleUses();
+ 	for (const auto id: FindImagesInRegion(address, size, false)) {
+ 		const auto* image = m_slot_images.try_get(id);
+ 		if (image == nullptr) {
+ 			continue;
+ 		}
+ 		// The GPU's own contents, or another texture put there and drawn since the announcement.
+-		if (image->IsGpuModified() || image->depth_id || image->info.IsDepth() ||
+-		    (image->info.data != GuestRange {address, size} && image->frame_accessed_last > frame)) {
++		if (image->IsGpuModified() || image->depth_id || image->info.IsDepth()) {
+ 			return false;
+ 		}
++		if (image->info.data != GuestRange {address, size}) {
++			// A stamp left out makes an image look older than it is: only then all are written.
++			if (image->frame_accessed_last <= frame && image->hot.MayLackStamps()) {
++				SettleUses();
++			}
++			if (image->frame_accessed_last > frame) {
++				return false;
++			}
++		}
+ 	}
+ 	return true;
+ }
+@@ -7858,15 +7865,23 @@ void TextureCache::RetireFreedTextures(uint64_t frame) {
+ 		return;
+ 	}
+ 	for (TextureAhead::Freed freed; m_ahead.TakeFreed(frame - AheadFreedFrames, freed);) {
+-		SettleUses();
+ 		for (const auto id: FindImagesInRegion(freed.address, freed.size, false)) {
+ 			// Freeing a depth image frees its stencil associations: look every image up.
+ 			const auto* image = m_slot_images.try_get(id);
+ 			if (image == nullptr || !image->usage.texture ||
+ 			    image->info.data.address < freed.address ||
+-			    image->info.data.address - freed.address + image->info.data.size > freed.size ||
+-			    image->frame_accessed_last > freed.frame + 1 ||
+-			    !IdleRetirable(*image, frame, AheadFreedFrames - 2)) {
++			    image->info.data.address - freed.address + image->info.data.size > freed.size) {
++				continue;
++			}
++			const auto unused = [&] {
++				return image->frame_accessed_last <= freed.frame + 1 &&
++				       IdleRetirable(*image, frame, AheadFreedFrames - 2);
++			};
++			// A stamp left out makes an image look older than it is, never younger.
++			if (unused() && image->hot.MayLackStamps()) {
++				SettleUses();
++			}
++			if (!unused()) {
+ 				continue;
+ 			}
+ 			const auto address = image->info.data.address;

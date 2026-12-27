@@ -29,8 +29,15 @@ if [ -n "${RENDERDOC_PASS:-}" ]; then
   export KYTY_RENDERDOC=1 ENABLE_VULKAN_RENDERDOC_CAPTURE=1 DISABLE_RTSS_LAYER=1 KYTY_TEXTURE_SPARSE_RESIDENCY=0
   mkdir -p _RenderDoc
 fi
+# PRESSURE=<MiB>:<threads> (128:2): cache_pressure.exe beside it, so the shared cache is as busy as in a match.
+if [ -n "${PRESSURE:-}" ]; then
+  [ -x /c/fbx/work/tools/cache_pressure.exe ] || { echo "work/tools/cache_pressure.exe is missing (tools/cache_pressure.cpp)"; exit 1; }
+  /c/fbx/work/tools/cache_pressure.exe "${PRESSURE%%:*}" "${PRESSURE##*:}" $((LENGTH + 120)) > /dev/null 2>&1 &
+  pressure=$!
+fi
 env "$@" /c/fbx/work/tools/kyty_replay.exe "$DLL" "$REC" > "$D/stdout.log" 2> "$D/stderr.log"
 code=$?
+[ -n "${pressure:-}" ] && kill "$pressure" 2> /dev/null
 grep -aE "FrameReplay|kyty_replay|FATAL|EXIT|Error" "$D/stdout.log" "$D/stderr.log" | cut -c1-240 | tail -20
 echo "exit code $code"
 exit $code

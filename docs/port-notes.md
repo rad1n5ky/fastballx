@@ -2,7 +2,34 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-27 – The wide view of the crowd: why a draw costs more in a match (Kyty 0091)
+
+**The question.** The same view costs the command thread 21 ms in a match and 13-15 in a replay, a draw 4.5 us instead of 3.2.
+
+**The answer.** Mostly the shared cache. A small program that reads and writes memory beside the replay (`PRESSURE=128:2`,
+`tools/cache_pressure.cpp`) brings a draw to 3.8-4.3 us; the same two threads inside their own caches to 3.4. The waits are spread over
+~60 places. Nothing tried against them gained anything, now that it can be judged (FINDINGS.md, "Dropped").
+
+**Two costs only a match had**, found by comparing the time per function:
+
+- The check before a texture is built ahead (Kyty 0060) wrote the "last used" stamps that resting textures leave out (Kyty 0076),
+  for all ~8,000 image sets each time. They matter only when another texture at that place looks unused. 0.55 ms -> 0.01 ms a frame
+  in the heavy views. The same for textures the game has freed.
+- The F12 capture's record of who marked a page (a map of up to a million ranges) was also written in normal play, and took 0.5 ms a frame here in
+  profiled matches. Now only with `KYTY_CAPTURE_MARKS=1`.
+
+| Unattended match | `catch1` (before) | `lines1` | `rel129` (release build) |
+|---|---|---|---|
+| length, fps | 1,300 s, 59.9 | 990 s, 60.0 | 990 s, 59.9 |
+| frame time: median, 95th, 99th percentile | 16.7, 16.91, 17.18 | 16.71, 17.00, 17.12 | 16.69, 16.90, 17.14 |
+| frames over 33 ms, longest | 8, 56 ms | 4, 162 ms | 2, 36 ms |
+| command thread's work at 1,100-1,300 draws | 7.48 ms | 7.51 | 7.49 |
+
+The views differ, so the frame times only show that nothing got worse. The view of 2,350 draws did not come in the last two.
+
 ## 2026-12-27 – A full video memory brought the game down to 10-30 fps: priorities, less waste (Kyty 0090)
+
+**Correction, same day: it is not gone.** `pinm1` had it once, 7 s of 50-160 ms frames (FINDINGS.md). It is rarer; the cause is still open.
 
 **What happened.** The unattended match `rec4` ran at 60 fps for 285 s and then at 10-30 until it ended. The card was 99 % busy but drew 65 W
 instead of 110-150: it waited for memory. The game had 6,929 MiB of video memory, still inside the driver's budget (~7,190), but with the other

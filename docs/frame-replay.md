@@ -68,6 +68,9 @@ Not the game's frame rate:
 
 - The game's own threads do not run, so the command thread has the caches and cores to itself. In the menu its work is
   about 15-20 % cheaper than live. Compare replay with replay, never replay with a live capture.
+- **An idea against cache misses** needs `PRESSURE=128:2` (`replay.sh`): `tools/cache_pressure.cpp` runs beside the replay and
+  keeps the shared cache as busy as a match does. Crowd view: 3.2 us a draw alone, 3.8-4.3 with it, 4.5 in a match. The control
+  is `PRESSURE=1:2`, the same processor time without the memory (3.4).
 - The player waits for the GPU after every burst. How the CPU and the GPU overlap in the game is not reproduced.
 - Images the GPU drew in the last frame are not undone when the frames start again, and refused images hold what the
   guest memory held. Neither showed in the match recording; GPU time is only roughly right.

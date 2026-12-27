@@ -29,12 +29,26 @@ Expected gain: <estimate, scene>
 Status: Open
 Found: 2026-12-27, seven unattended matches. 0.4-0.6 s of a match are lost to late frames, 1.3 with the "Fancam" view (end of an inning, 1 match in 7).
 The field right after a hit (0.3-0.6 s, 1,700-1,900 draws, 18-20 ms of command thread) comes in 5 of 6 matches
-Issue: a draw's commit takes 3.1 us while pitching, 4.1-4.7 in these views, 3.1 in a replay of one. All steps are slower alike, the memos hit as often. 8 of
-the 12 logical processors are busy then (normally 4.5), the other half of the command thread's core 50 % instead of 10. Replays beside a load:
-seven busy threads with little memory +0.7 ms, with 8 MiB each +2 ms. So it is mostly the shared cache.
-Proposed fix: none yet. Less memory touched for each draw (splitting hot from cold data and prefetching were tried: no gain), or fewer draws in these views:
-what they are needs a recording (`KYTY_FRAME_RECORD_DRAWS=2200,3`, three matches did not have the view; about 1,600 would get the one after a hit).
-Expected gain: up to 5 ms a frame in these views.
+Issue: a draw's commit takes 3.1 us while pitching, 4.1-4.7 in these views, 3.1 in a replay of one. The shared cache and memory are busy with the other
+threads' work, and a draw waits ~20 more times for memory, spread over ~60 places. A replay shows it with `PRESSURE=128:2` (docs/frame-replay.md): 3.8-4.3
+us; two threads as busy that stay in their own caches: 3.4.
+Fixed parts (2026-12-27, Kyty 0091): the texture build-ahead check settled every image set (0.55 ms a frame here), a capture record ran in play.
+Not the reason: the other half of the command thread's core (`pinm1`, which half it uses switched every 2 s: 3.38 and 3.33 us), our own helpers, a cold cache at
+the frame's start, a heap spread over 1.5 GB.
+What the "Fancam" view is (`rec-20261227-101947`, one frame): 784 draws of the shadow map, 480 stadium, 290 low-detail figures, 186 of one object kind, 444
+others; ~300 compute jobs of ~40 programs. Left out, the command thread saves at most 1.6 ms (stadium), 1.5 (figures), 0.8 (shadow map), 0.7 (objects).
+Now: in two matches of 990 s (59.9 and 60.0 fps) views of up to 2,050 draws took 12-14 ms of command thread and lost 0-0.2 s; the one with 2,350 did not come.
+Proposed fix: none that is large. Less memory touched for each draw; judge it with `PRESSURE`. Tried under pressure without a gain: see "Dropped".
+Expected gain: up to 5 ms a frame in views over 2,300 draws.
+
+### Video memory: the slowdown to 10-30 fps came back once with Kyty 0090
+Status: Open (much rarer or shorter, not gone)
+Found: 2026-12-27, 280-288 s of `work/scratch/crowd/pinm1-prof`: frames of 50-160 ms for 7 s, the card 97-98 % busy with 7,583 MiB in use, the process at
+6,840 at most, right after a view of the crowd with 2,800 draws. It recovered by itself. Once in about an hour and a half of play since the change
+Issue: Windows moves some of the game's memory out of the card although the process is inside its budget. Which memory is not known.
+Proposed fix: `work/scratch/crowd/catch.sh` plays matches that keep the time of every pass in frames over 45 ms and Windows' memory counters. The pass that
+gets slow names the memory. Two such matches (`catch1`, `rel129`, 38 minutes) did not have it.
+Expected gain: no seconds at 10 fps.
 
 ### The stadium is drawn behind the "The Show Network" wipe before the first batter
 Status: Open
@@ -640,6 +654,14 @@ command-thread time a frame.
 
 ## Dropped
 
+### Fetch the next draws' data into the command thread's cache early
+Status: Dropped (2026-12-27)
+Found: 2026-12-27: in heavy views a draw waits ~20 more times for memory than in a replay. An earlier test (no gain) had a quiet cache
+Result: hints one to three draws ahead for the prepared draw, its lists, the buffer memo and the image sets, crowd view with `PRESSURE=128:2`, one
+round of 11 s each: 15.5-16.1 ms with any of them, 15.5 without. The memo's own switch (`KYTY_CP_BINDING_MEMO_PREFETCH`): 15.7 against 15.4 (2 rounds).
+Other windows of prepared draws (a slot has 19 KB): 8, 16, 32 slots alike, 128 the same, 256 +1 ms, 1,024 +5 ms (32 is what we use).
+Why dropped: the waits are spread over too many places. Code: `work/scratch/crowd/dropped-prefetch-counters.patch`.
+
 ### Leave out the morphs of small figures (game patch)
 Status: Dropped (2026-12-27)
 Found: 2026-12-27: the "Fancam" view at the end of an inning (`work/scratch/far/vr256-prof` 424.3-426.8 s, 45 fps) has 5,000-6,000 morph jobs a frame
@@ -687,6 +709,7 @@ Result: `MEM_64K_PAGES` needs no privilege, and a chain of reads over 32 MB gets
 DLL's `operator new` memory (527 MB) in such pages the command thread is as fast as before: wide shot 13.21 -> 13.11 ms, batter 7.15 ->
 7.39 (3 alternating rounds, `work/scratch/smt/heapab`; code kept in `work/scratch/smt/pageheap/`).
 Why dropped: no gain. So the reads wait for the level 2 and 3 caches, not for page tables: only fewer or denser reads help.
+Again 2026-12-27 with the shared cache busy as in a match (`PRESSURE=128:2`, crowd view, 3 rounds): 15.4-16.1 ms against 15.6-15.9. No gain either.
 
 ### Textures finer than a 1080p picture needs
 Status: Dropped (2026-12-25)
