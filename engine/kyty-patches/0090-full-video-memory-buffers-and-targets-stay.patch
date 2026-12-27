@@ -1,0 +1,273 @@
+diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
+index 355ca2f7..e932801b 100644
+--- a/src/graphics/host_gpu/graphicContext.h
++++ b/src/graphics/host_gpu/graphicContext.h
+@@ -8,6 +8,7 @@
+ #include "graphics/host_gpu/queueSubmission.h"
+ #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
+ 
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
+@@ -68,6 +69,9 @@ struct GraphicContext {
+ 	vk::Device                         device                                = nullptr;
+ 	VmaAllocator                       allocator                             = nullptr;
+ 	bool                               memory_budget_ext_enabled             = false;
++	// KYTY_VRAM_PRIORITY: VK_EXT_memory_priority and VK_EXT_pageable_device_local_memory.
++	bool                               memory_priority_enabled               = false;
++	bool                               pageable_memory_enabled               = false;
+ 	// KYTY_SHARED_BUFFERS (BufferCache): VK_EXT_external_memory_host is enabled, so guest memory can
+ 	// back a buffer in place; imports start and end on host_import_alignment.
+ 	bool                               host_import_enabled                   = false;
+@@ -233,6 +237,12 @@ struct GraphicContext {
+ 
+ 	[[nodiscard]] bool CreateAllocator();
+ 	void               DestroyAllocator();
++	// KYTY_VRAM_PRIORITY: the allocator pool for device-local buffers and render targets. Its blocks
++	// have the highest memory priority; textures stay in the default pools at the usual one. Every
++	// draw needs the first, so when video memory runs out the system should page textures out before
++	// them, and it pages whole blocks: the two must not share one. Null: use the default pools.
++	[[nodiscard]] VmaPool PriorityPool(const VkBufferCreateInfo& info);
++	[[nodiscard]] VmaPool PriorityPool(const VkImageCreateInfo& info);
+ 	void               LogMemoryBudget() const;
+ 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
+ 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
+@@ -298,7 +308,10 @@ struct GraphicContext {
+ 
+ private:
+ 	[[nodiscard]] bool SparseImageSupported(const vk::ImageCreateInfo& info);
+-	std::mutex                                 m_sparse_mutex;
++	[[nodiscard]] VmaPool PriorityPoolOfType(uint32_t memory_type);
++	std::mutex                                 m_priority_pool_mutex;
++	std::array<VmaPool, VK_MAX_MEMORY_TYPES>   m_priority_pools {};
++	std::mutex                                m_sparse_mutex;
+ 	vk::Fence                                  m_sparse_fence = nullptr;
+ 	vk::Semaphore                              m_sparse_timeline = nullptr;
+ 	std::atomic<uint64_t>                      m_sparse_signalled {0}; // newest value a bind signals
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index 5773d55d..fb6dfbbe 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -153,6 +153,20 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 		allocation_info.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+ 	}
+ 
++	// KYTY_VRAM_BUFFERS_LOCAL (default on; =0 off): a device-local buffer must get video memory. As a mere
++	// preference, VMA put it into system memory as soon as the budget was used up, without failing: none
++	// of the steps below ran, and the GPU read the buffer over PCIe until it was freed.
++	static const bool buffers_local = [] {
++		const auto* value = std::getenv("KYTY_VRAM_BUFFERS_LOCAL");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	if (usage == MemoryUsage::DeviceLocal && !host_cached) {
++		if (buffers_local) {
++			allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++		}
++		allocation_info.pool = graphics.PriorityPool(static_cast<const VkBufferCreateInfo&>(buffer_info));
++	}
++
+ 	VmaAllocationInfo allocation_result {};
+ 	VkBuffer          native_buffer = VK_NULL_HANDLE;
+ 	// KYTY_DEBUG_FAIL_BUFFER_ALLOC=N (test): the first N attempts that prefer video memory fail as if
+@@ -213,6 +227,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 			// with ErrorOutOfDeviceMemory): place it in system memory, as images do since 1.2.2. The
+ 			// GPU reads it over PCIe, slower, but the game goes on.
+ 			allocation_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
++			allocation_info.pool           = nullptr;
+ 			allocation_info.requiredFlags  = 0;
+ 			allocation_info.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+ 			allocation_info.flags &= ~static_cast<VmaAllocationCreateFlags>(
+diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
+index af6b04d2..e68f2248 100644
+--- a/src/graphics/host_gpu/vma.cpp
++++ b/src/graphics/host_gpu/vma.cpp
+@@ -302,6 +302,16 @@ bool GraphicContext::CreateAllocator() {
+ 	info.pVulkanFunctions = &functions;
+ 	info.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
+ 	info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
++	if (memory_priority_enabled) {
++		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT;
++	}
++	// KYTY_VMA_BLOCK_MB=<n> (default 0: VMA's 256 MiB): the size of the allocator's memory blocks. A block
++	// goes back to the driver only when it is empty, so large ones keep more unused space after textures
++	// are freed.
++	if (const char* text = std::getenv("KYTY_VMA_BLOCK_MB"); text != nullptr) {
++		info.preferredLargeHeapBlockSize =
++		    std::min<uint64_t>(std::strtoull(text, nullptr, 10), 1024) * 1024ull * 1024ull;
++	}
+ 	VmaDeviceMemoryCallbacks memory_callbacks {};
+ 	if (memory_budget_ext_enabled) {
+ 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+@@ -353,6 +363,26 @@ bool GraphicContext::CreateAllocator() {
+ 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
+ 		return false;
+ 	}
++	// KYTY_VRAM_BALLAST_MB=<n> (test tool): n MiB of video memory held by this process and never used, in
++	// pieces of 128 MiB, so a small scene runs with the process over its budget as a long match does.
++	if (const char* text = std::getenv("KYTY_VRAM_BALLAST_MB"); text != nullptr) {
++		VkMemoryRequirements requirements {};
++		requirements.size           = 128ull * 1024 * 1024;
++		requirements.alignment      = 64ull * 1024;
++		requirements.memoryTypeBits = UINT32_MAX;
++		VmaAllocationCreateInfo create {};
++		create.flags         = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
++		create.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++		create.priority      = 0.5f;
++		uint64_t held = 0;
++		for (const auto wanted = std::strtoull(text, nullptr, 10); held < wanted; held += 128) {
++			VmaAllocation allocation = nullptr; // held until the process ends
++			if (vmaAllocateMemory(allocator, &requirements, &create, &allocation, nullptr) != VK_SUCCESS) {
++				break;
++			}
++		}
++		std::fprintf(stderr, "KYTY_VRAM_BALLAST_MB: %" PRIu64 " MiB of video memory held\n", held);
++	}
+ 	return true;
+ }
+ 
+@@ -370,10 +400,54 @@ void GraphicContext::DestroyAllocator() {
+ 		device.destroySemaphore(m_sparse_timeline, nullptr);
+ 		m_sparse_timeline = nullptr;
+ 	}
++	for (auto& pool: m_priority_pools) {
++		if (pool != nullptr) {
++			vmaDestroyPool(allocator, pool);
++			pool = nullptr;
++		}
++	}
+ 	vmaDestroyAllocator(allocator);
+ 	allocator = nullptr;
+ }
+ 
++VmaPool GraphicContext::PriorityPoolOfType(uint32_t memory_type) {
++	std::scoped_lock lock(m_priority_pool_mutex);
++	auto&            pool = m_priority_pools[memory_type];
++	if (pool == nullptr) {
++		VmaPoolCreateInfo info {};
++		info.memoryTypeIndex = memory_type;
++		info.priority        = 1.0f;
++		if (vmaCreatePool(allocator, &info, &pool) != VK_SUCCESS) {
++			pool = nullptr;
++		}
++	}
++	return pool;
++}
++
++VmaPool GraphicContext::PriorityPool(const VkBufferCreateInfo& info) {
++	if (!memory_priority_enabled) {
++		return nullptr;
++	}
++	VmaAllocationCreateInfo wanted {};
++	wanted.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++	uint32_t memory_type = 0;
++	return vmaFindMemoryTypeIndexForBufferInfo(allocator, &info, &wanted, &memory_type) == VK_SUCCESS
++	           ? PriorityPoolOfType(memory_type)
++	           : nullptr;
++}
++
++VmaPool GraphicContext::PriorityPool(const VkImageCreateInfo& info) {
++	if (!memory_priority_enabled) {
++		return nullptr;
++	}
++	VmaAllocationCreateInfo wanted {};
++	wanted.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++	uint32_t memory_type = 0;
++	return vmaFindMemoryTypeIndexForImageInfo(allocator, &info, &wanted, &memory_type) == VK_SUCCESS
++	           ? PriorityPoolOfType(memory_type)
++	           : nullptr;
++}
++
+ uint64_t GraphicContext::NativeImageBytes(const VulkanImage& image) const {
+ 	if (image.sparse) {
+ 		return image.sparse->bytes;
+@@ -985,10 +1059,19 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
+ 		if (CanReportMemoryUsage() && ImageSystemMemoryFallbackEnabled()) {
+ 			alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+ 		}
++		// Images the GPU can draw to (PriorityPool). Block-compressed textures cannot be attachments; the
++		// few other textures that can are counted as targets too.
++		constexpr auto target_usage =
++		    vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eDepthStencilAttachment;
++		const VmaPool priority_pool =
++		    image_info.usage & target_usage
++		        ? PriorityPool(static_cast<const VkImageCreateInfo&>(image_info))
++		        : nullptr;
+ 		auto allocate = [&] {
+ 			if (alloc_info.requiredFlags != 0 && DebugFailImageAllocation()) {
+ 				return vk::Result::eErrorOutOfDeviceMemory;
+ 			}
++			alloc_info.pool = alloc_info.requiredFlags != 0 ? priority_pool : nullptr;
+ 			Profiler::ScopedFrameWait timing(Profiler::FrameWait::NativeImageCreate);
+ 			vk::Image::CType native_image = VK_NULL_HANDLE;
+ 			VmaAllocation allocation = nullptr;
+@@ -1029,6 +1112,15 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
+ 				result = allocate();
+ 			}
+ 		}
++		if (memory_failure(result) && priority_pool != nullptr && alloc_info.flags != 0) {
++			// A target in system memory costs every pass that draws to it: past the budget first, where
++			// the system pages out textures instead.
++			const auto flags         = alloc_info.flags;
++			alloc_info.flags         = 0;
++			alloc_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++			result                   = allocate();
++			alloc_info.flags         = flags;
++		}
+ 		if (memory_failure(result) && ImageSystemMemoryFallbackEnabled()) {
+ 			// From chenxiao07/KytyPS5 86910c0d2: out of video memory, the image goes to any memory
+ 			// type the driver allows for it (NVIDIA: system memory for optimal images). Slower to
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index d508af0a..36655bb7 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1570,6 +1570,18 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		conditional_rendering.pNext = const_cast<void*>(create_info.pNext);
+ 		create_info.pNext = &conditional_rendering;
+ 	}
++	vk::PhysicalDeviceMemoryPriorityFeaturesEXT            memory_priority {};
++	vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable_memory {};
++	if (graphics.memory_priority_enabled) {
++		memory_priority.memoryPriority = VK_TRUE;
++		memory_priority.pNext          = const_cast<void*>(create_info.pNext);
++		create_info.pNext              = &memory_priority;
++	}
++	if (graphics.pageable_memory_enabled) {
++		pageable_memory.pageableDeviceLocalMemory = VK_TRUE;
++		pageable_memory.pNext                     = const_cast<void*>(create_info.pNext);
++		create_info.pNext                         = &pageable_memory;
++	}
+ 	vk::PhysicalDevicePresentIdFeaturesKHR present_id {};
+ 	if (HasExtension(device_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME)) {
+ 		present_id.presentId = VK_TRUE;
+@@ -2245,6 +2257,30 @@ void WindowContext::CreateVulkan() {
+ 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+ 			graphic_ctx.memory_budget_ext_enabled = true;
+ 		}
++		// KYTY_VRAM_PRIORITY (GraphicContext::PriorityPool, default on): the system is told which
++		// memory to page out last when other programs or the game itself fill the video memory.
++		if (const char* priority = std::getenv("KYTY_VRAM_PRIORITY");
++		    (priority == nullptr || std::strcmp(priority, "0") != 0) &&
++		    HasExtension(available_extensions, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
++			const bool pageable_extension =
++			    HasExtension(available_extensions, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
++			vk::PhysicalDeviceMemoryPriorityFeaturesEXT           priority_query {};
++			vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable_query {};
++			vk::PhysicalDeviceFeatures2                           query {};
++			query.pNext = &priority_query;
++			if (pageable_extension) {
++				priority_query.pNext = &pageable_query;
++			}
++			graphic_ctx.physical_device.getFeatures2(&query);
++			if (priority_query.memoryPriority == VK_TRUE) {
++				device_extensions.push_back(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
++				graphic_ctx.memory_priority_enabled = true;
++				if (pageable_query.pageableDeviceLocalMemory == VK_TRUE) {
++					device_extensions.push_back(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
++					graphic_ctx.pageable_memory_enabled = true;
++				}
++			}
++		}
+ 		// KYTY_SHARED_BUFFERS (BufferCache, default off): small buffers the CPU and the GPU both
+ 		// write every frame are backed by the guest memory itself (VK_EXT_external_memory_host).
+ 		if (const char* shared = std::getenv("KYTY_SHARED_BUFFERS");
