@@ -5,14 +5,15 @@ Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry s
 ## 2026-12-27 – A full video memory no longer brings the game down to 10-30 fps (Kyty 0090)
 
 **What happened.** The unattended match `rec4` ran at 60 fps for 285 s and then at 10-30 until it ended. The card was 99 % busy but drew 65 W
-instead of 110-150: it waited for memory. The game had 6,929 MiB of video memory with a budget of 6,766 from the driver. `lu1` (December 26) had
-four such seconds. Many other matches were over the budget too, by up to 285 MiB, without harm: what Windows takes away then is chance.
+instead of 110-150: it waited for memory. The game had 6,929 MiB of video memory, still inside the driver's budget (~7,190), but with the other
+programs' ~900 the card was full. `lu1` (December 26) had four such seconds. Other matches used as much without harm: what Windows takes away
+when the card is full is chance. (The log's "video memory: X of Y" compares with the caches' own target, 448 MiB below the driver's budget.)
 
-**Why.** Three things together:
+**Why.** The first point fits `rec4`; the other two were found on the way:
 
 - All memory had the same priority, so Windows could page out a render target or a buffer that every draw needs, and it pages whole blocks.
-- Video memory was only a preference for GPU buffers. Once the budget was used up, new ones went to system memory without a message, and the
-  code that makes room never ran.
+- Video memory was only a preference for GPU buffers. Past the driver's budget, new ones went to system memory without a message, and the
+  code that makes room never ran. Seen in replays, not in a match.
 - The allocator's 256 MiB blocks held 700-900 MiB of unused space: a block goes back only when it is empty.
 
 **The change.** Buffers and render targets have blocks of their own with the highest priority. A buffer must get video memory: unused textures are
@@ -30,11 +31,12 @@ The held memory is never used, so this is the kind case: something can go. The p
 | Unattended match, 320 s | 256 MiB blocks (`vr256`) | 64 MiB (`vr64`) |
 |---|---|---|
 | video memory, most | 6,846 MiB | 6,602 |
-| most over the driver's budget | 163 MiB | never |
 | unused space in blocks, mean | 726 MiB | 597 |
 | frame time: median, 95th, 99th percentile | 16.70, 16.80, 19.00 | 16.69, 16.81, 17.15 |
 
-The views of two matches differ (`vr256` had the wide view of the crowd), so the frame times only show that nothing got worse.
+The views of two matches differ (`vr256` had the wide view of the crowd), so the frame times only show that nothing got worse. A third match with
+the new defaults (`recw`, 469 s) used up to 7,071 MiB, more than `rec4`, and stayed at 59.9 fps: median 16.70 ms, 99th percentile 17.14, 3 of 28,062
+frames over 33 ms. The collapse was rare before, so only more matches can show that it is gone.
 
 ## 2026-12-27 – Frame rates above 60, and an in-game settings menu (Kyty 0089, game patches `frame_unlock_*`)
 

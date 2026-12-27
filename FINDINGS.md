@@ -33,7 +33,7 @@ Proposed fix: hide it as for the other transitions (game patches `introduction_h
 Expected gain: one second at 40 fps less at the start of a match.
 
 ### The GPU stops once for 70-220 ms in the middle of play, in one match of nine
-Status: Open (`lu1` was a full video memory, fixed by Kyty 0090; the others were inside the budget: cause unknown)
+Status: Open (`lu1` was probably a full card, see Kyty 0090; the others: cause unknown)
 Found: 2026-12-26, 387.49 s of `work/scratch/far/pg1-prof` (`pace.csv`); looking back, 6 of 53 profiled matches have one or two after 240 s
 Issue: a frame with ordinary work (873 draws, 15.8 ms of command thread, 16 command buffers) kept the GPU busy for 144 ms, the frames around it 7-15.
 The picture came 118 ms late. Nothing of the port changed at that moment in the CPU data. Others: `lu1` 311 s (215 ms), `cut2` 283 s (142), 71-78 ms in
