@@ -1,0 +1,4 @@
+#!/bin/sh
+# Refuses game data, keys, big binaries and personal paths (tools/check_content.py).
+# Turned on by tools/setup_dev.cmd: git config core.hooksPath .githooks
+exec py -3 -I tools/check_content.py --staged

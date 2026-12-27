@@ -6,10 +6,12 @@ set -euo pipefail
 ROOT=/c/fbx
 SRC=C:/fbx/engine/anyps5
 OUT=C:/fbx/build
-PY="C:/Users/Ariel Osvaldo/AppData/Local/Programs/Python/Python313/python.exe"
+PY="$(cygpath -m "$(py -3 -I -c 'import sys; print(sys.executable)' | tr -d '\r')")"
 
-export PATH="$ROOT/toolchain/mingw64/bin:$ROOT/toolchain/ninja:/c/Program Files/Git/cmd:/usr/bin:$PATH"
-export SSL_CERT_FILE="C:/Program Files/Git/mingw64/etc/ssl/certs/ca-bundle.crt"
+export PATH="$ROOT/toolchain/mingw64/bin:$ROOT/toolchain/ninja:/usr/bin:$PATH"
+# CMake's downloads need certificates: Git for Windows brings a set
+certificates="$(cygpath -m "$(git --exec-path)/../../etc/ssl/certs/ca-bundle.crt")"
+[ -f "$certificates" ] && export SSL_CERT_FILE="$certificates"
 
 want=$(cat "$ROOT/engine/ANYPS5_COMMIT")
 have=$(git -C "$ROOT/engine/anyps5" rev-parse HEAD)

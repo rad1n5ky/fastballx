@@ -84,7 +84,10 @@ def link_libs(src, dst):
             if os.path.samefile(f, target):
                 continue
             target.unlink()
-        os.link(f, target)
+        try:
+            os.link(f, target)
+        except OSError:   # another disk, or a file system without hard links
+            shutil.copy2(f, target)
         count += 1
     return count
 
@@ -98,7 +101,7 @@ def main():
     if _winapi is None:
         sys.exit("Windows only")
     app, run, libs = Path(args.app).resolve(), Path(args.run).absolute(), Path(args.libs).resolve()
-    if os.path.realpath(run).startswith(os.path.realpath(app)):
+    if (os.path.realpath(run) + os.sep).startswith(os.path.realpath(app) + os.sep):
         sys.exit("refusing: run folder is inside the dump")
     app0 = run / "app0"
     ensure_real_dir(run)

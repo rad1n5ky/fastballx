@@ -16,11 +16,12 @@ Note: a thread inside a long system call is sampled once per call (it is suspend
 
 import argparse
 import collections
+import os
 import pathlib
 import subprocess
 import sys
 
-LLVM = pathlib.Path(r"C:\Program Files\LLVM\bin\llvm-symbolizer.exe")
+LLVM = pathlib.Path(os.environ.get("FBX_LLVM") or r"C:\Program Files\LLVM") / "bin" / "llvm-symbolizer.exe"
 
 
 def read_samples(files):

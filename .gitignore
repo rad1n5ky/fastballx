@@ -36,3 +36,11 @@ __pycache__/
 
 # Downloaded build tools
 /toolchain/
+
+# An install made from the checkout, and everybody's own editor and agent settings
+/game/
+/logs/
+/launcher.ini
+/.codex/
+/.claude/
+/.vscode/

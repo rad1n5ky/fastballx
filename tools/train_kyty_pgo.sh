@@ -58,7 +58,7 @@ if want game; then
 fi
 if want merge; then
 	ls "$pgo"/r-*.profraw > /dev/null 2>&1 || { echo "nothing to merge in $pgo"; exit 1; }
-	"C:/Program Files/LLVM/bin/llvm-profdata.exe" merge -o "$pgo/kyty-new.profdata" "$pgo"/r-*.profraw || exit 1
+	"${FBX_LLVM:-C:/Program Files/LLVM}/bin/llvm-profdata.exe" merge -o "$pgo/kyty-new.profdata" "$pgo"/r-*.profraw || exit 1
 	[ -f "$pgo/kyty.profdata" ] && cp "$pgo/kyty.profdata" "$pgo/kyty-previous.profdata"
 	mv "$pgo/kyty-new.profdata" "$pgo/kyty.profdata"
 	echo "profile: $pgo/kyty.profdata ($(ls "$pgo"/r-*.profraw | wc -l) runs)"

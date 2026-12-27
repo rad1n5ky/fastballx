@@ -2,6 +2,22 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-27 – The players' download: what its first real installs showed
+
+The release zip was unpacked to a folder with accents and spaces, installed (11.5 s, `mlb26.exe` identical to the development one),
+given a converted Switch save and played by the scripted pad: first-run setup, batting practice in Chase Field at 60 fps with an empty
+shader cache, main menu, the Switch save's Road to the Show at its date. Closing the window ends the game with code 0.
+
+- **Stripped libraries.** `strip` made two of AnyPS5's 416 libraries unloadable (`libSceHttp2`, `libSceLibreSsl`; error 193, seen as exit
+  code 0xC0000135 at a random point of the log, which lags behind). `nid_patcher` appends `.nidimp` behind their debug sections; without
+  those the addresses have a hole. `tools/make_release.py` asks Windows' loader about every file and keeps such a one whole.
+- **Intel processors.** The game has 23 `insertq` (SSE4A), which Intel processors do not have. The setup now relinks with `--to-intel` unless
+  the processor is an AMD Zen: 92 places converted, the rest being reciprocal estimates that differ between the makers. That form
+  was played on the AMD development PC; an Intel PC has not been tested.
+- **Patches in git.** `core.autocrlf` had changed the CR LF lines inside Kyty patches 0001 and 0058 when they were committed: a fresh
+  clone got two source files with other line endings. `.gitattributes` keeps patches as they are; both queues, taken from git, now give
+  exactly the checkouts.
+
 ## 2026-12-27 – The wide view of the crowd: why a draw costs more in a match (Kyty 0091)
 
 **The question.** The same view costs the command thread 21 ms in a match and 13-15 in a replay, a draw 4.5 us instead of 3.2.

@@ -21,9 +21,15 @@ run folder `run/` was deleted on 2026-12-25).
 | [docs/frame-replay.md](docs/frame-replay.md) | Replaying recorded frames with the game closed |
 | [docs/fps-measurement-plan.md](docs/fps-measurement-plan.md) | How frame-rate costs are found |
 | [PLAN.md](PLAN.md) | Roadmap and design (memory: section 3b) |
+| [docs/building.md](docs/building.md) | Setting up a PC to build this: tools, checkouts, the game, first build |
+| [docs/release.md](docs/release.md) | The players' download: launcher, setup, how a release is made and checked |
 
-Sister project: **Fastball** (https://github.com/sam110411/fastball, here `C:\Users\Ariel Osvaldo\Documents\mlbts-native`),
-the same game for Switch, recompiled from ARM64. Its game-level findings apply here (offline services, walk-up freeze,
+**Paths.** Nothing here depends on whose PC it is, and it stays so: `C:\fbx` is a junction to the checkout, wherever that
+is (`tools\setup_dev.cmd` makes it), `tools/dev-env.cmd` finds the build tools, and everything else is relative to the
+checkout. Write no user folder (`C:\Users\<name>`) into a tracked file; the commit hook refuses it.
+Measurements in these documents are from the development PC (Ryzen 5 5600X, RTX 3060 Ti 8 GB, 32 GB, Windows 11).
+
+Sister project: **Fastball** (https://github.com/sam110411/fastball), the same game for Switch, recompiled from ARM64. Its game-level findings apply here (offline services, walk-up freeze,
 Packages server, settings; `docs/frame-rate.md` for the engine's frame); its addresses do not.
 
 ## How the user works (read first)
@@ -67,7 +73,8 @@ Packages server, settings; `docs/frame-rate.md` for the engine's frame); its add
 
 ## Layout
 
-Tracked: `engine/` (without checkouts), `patches/`, `tools/`, `docs/` and the root `.md` files. Everything else is not.
+Tracked: `engine/` (without checkouts), `patches/`, `launcher/`, `installer/`, `tools/`, `docs/`, `.githooks/` and the root
+files. Everything else is not.
 
 | Path | What |
 |---|---|
@@ -76,6 +83,8 @@ Tracked: `engine/` (without checkouts), `patches/`, `tools/`, `docs/` and the ro
 | `refs/kyty-int21/` | The hybrid's GPU stack: Kyty int21 + AstroHybrid series (branch `hybrid-mlb`) + our queue, uncommitted on top |
 | `refs/` (the rest) | Reference checkouts, see below |
 | `patches/` | Game byte patches for the relinker (TOML, one file per game version) |
+| `launcher/` | `FastballX.exe`, the players' window (C++, Dear ImGui, looks like the in-game settings menu) |
+| `installer/` | What the launcher runs: finding the game, building it, converting Switch saves, starting it, reports, updates (Python, standard library only) |
 | `tools/` | Our scripts; `tools/data/expected-<version>.json` holds input hashes |
 | `docs/` | Notes and designs; `recon-report.md` has the binary's facts, tagged [C]/[I]/[H] |
 | `run-hybrid/` | The hybrid's run folder: `mlb26.exe`, `app0/`, `libs/`, launchers and switches, `logs/`, `captures/`, `profiles/` |
@@ -83,7 +92,9 @@ Tracked: `engine/` (without checkouts), `patches/`, `tools/`, `docs/` and the ro
 | `work/` | Unwrapped ELFs, analysis output, `scratch/`, `recordings/`; Kyty's build tree `kyty-build/` and the built `kyty_gpu.dll` in `kyty-gpu/` |
 | `toolchain/` | WinLibs GCC 15.2.0 r7 (`mingw64/`), Ninja 1.13.2 |
 
-Worth knowing in `refs/`: **pcportastrobot** (Astro Bot; the hybrid's design and base series), **KytyPS5-chenxiao07**
+Only `kyty-int21` and `pcportastrobot` are needed to build (`tools/setup_kyty.sh` fetches both). The rest of `refs/` is
+whatever public projects a developer cloned to read; a path into it in these documents means that project's own repository.
+Worth knowing: **pcportastrobot** (Astro Bot; the hybrid's design and base series), **KytyPS5-chenxiao07**
 (DemonsSoulsPC's engine; read `.claude/skills/ps5-emu-optimization/references/general.md` for measured wins and dead ends
 before any memory or GPU work), **larp** (Xbox Series layer on D3D12; `docs/command-processor-rework.md`), **VIctory-xmem**
 (UMA pager on patched RADV), **show26-pc** and **anykyty** (another port of this game and its runtime;
@@ -121,7 +132,7 @@ before any memory or GPU work), **larp** (Xbox Series layer on D3D12; `docs/comm
 - AnyPS5 with its own GPU path (only to check something without Kyty): `tools/relink.sh` checks the game hashes and
   makes `run/` again (`tools/make_run.py`).
 - Switches: `ANYPS5_LOG_FILE=<path>`, `APS5_LOG_SYNC=1` for ordered logs, `--trace-imports` at relink time; full list in
-  `refs/AnyPS5/docs/`.
+  `engine/anyps5/docs/dev/ENVIRONMENT.md`.
 
 ## Kyty hybrid (the current path)
 
@@ -133,8 +144,8 @@ kernel hand guest memory to Kyty (AnyPS5 patch 0002, which also adds `libKytyGpu
 
 ### Build
 
-Needs Visual Studio 2022 Build Tools, LLVM clang-cl in `C:\Program Files\LLVM`, glslang 16.6 in
-`C:\Users\Ariel Osvaldo\tools\glslang-16.6.0`.
+Needs Visual Studio 2022 Build Tools, LLVM (clang-cl) and glslang 16.6. `tools/dev-env.cmd` finds them in their usual
+places; `FBX_VCVARS`, `FBX_LLVM` and `FBX_GLSLANG` point it elsewhere ([docs/building.md](docs/building.md)).
 
 1. `tools/setup_kyty.sh` once, if `refs/kyty-int21` is missing; then `cmd //c "tools\\build_kyty.cmd configure"`.
 2. After each Kyty change: `cmd //c "tools\\kyty_ninja.cmd -k 0"` (compile), then `cmd //c "tools\\build_kyty.cmd dll"`
@@ -220,7 +231,7 @@ ReBAR on, no `VK_EXT_map_memory_placed`.
   load, ~1950 MHz here): a trace that terminates its program can leave the GPU locked at the base clock (1410), which
   slows the game and every measurement. To release it, launch a session (`mode` launch, `terminate_after_session` false),
   detach it and let the program end by itself.
-- **Wrong picture:** RenderDoc 1.43 (`C:\Users\Ariel Osvaldo\tools\renderdoc-1.43`) with the renderdoc MCP server. Trace a
+- **Wrong picture:** RenderDoc 1.43 (`%RENDERDOC_DIR%`, or where `tools/renderdoc-hybrid.cmd` looks) with the renderdoc MCP server. Trace a
   wrong pixel to its draw before changing anything. The user starts `run-hybrid/renderdoc-hybrid.cmd` and takes the
   captures (F1, two flips, `run-hybrid/_RenderDoc/`); agents only analyze them. **Always close RenderDoc when you
   finish**: close the capture and stop the `renderdoc-mcp.exe` replay process you started (check `tasklist`) before ending

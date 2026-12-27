@@ -1,5 +1,5 @@
 @echo off
-rem Builds Kyty int21 + the AstroHybrid series (refs\kyty-int21) for the FastballX feasibility test.
+rem Builds kyty_gpu.dll from refs\kyty-int21 (Kyty int21 + the AstroHybrid series + our queue; tools\setup_kyty.sh).
 rem Usage: build_kyty.cmd [configure|build|dll]
 rem Optimized like Kyty's releases: x86-64-v3 (AVX2), link-time optimization, and profile-guided
 rem optimization when work\pgo\kyty.profdata exists (measured: command-thread work per gameplay frame
@@ -12,7 +12,6 @@ setlocal
 set "SRC=C:/fbx/refs/kyty-int21"
 set "OUT=C:\fbx\work\kyty-build"
 set "DLL=C:\fbx\work\kyty-gpu"
-set "LLVM=C:/Program Files/LLVM/bin"
 rem Ninja does not see the profile's contents, only the compiler options: the compiler gets a copy named after
 rem its hash, so a new profile rebuilds every file (files built with two profiles do not link together).
 set "PGO=-DKYTY_PGO_USE="
@@ -24,8 +23,8 @@ if defined HASH (
     copy /y "%PROFILE%" "C:\fbx\work\pgo\use\kyty-%HASH:~0,12%.profdata" >nul || exit /b 9
     set "PGO=-DKYTY_PGO_USE=C:/fbx/work/pgo/use/kyty-%HASH:~0,12%.profdata -DKYTY_PGO_IR=ON"
 )
-call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 10
-set "PATH=C:\Program Files\LLVM\bin;C:\Users\Ariel Osvaldo\tools\glslang-16.6.0\bin;C:\fbx\toolchain\ninja;%PATH%"
+call "%~dp0dev-env.cmd" || exit /b 10
+set "LLVM=%FBX_LLVM:\=/%/bin"
 if "%1"=="build" goto build
 if "%1"=="dll" goto dll
 cmake -S "%SRC%" -B "%OUT%" -G Ninja ^

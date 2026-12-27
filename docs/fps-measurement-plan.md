@@ -16,7 +16,7 @@ first. Goal: find where the frame time goes in a match and remove the biggest co
 
 ## Method (from Fastball, same game code)
 
-Fastball (`C:\Users\Ariel Osvaldo\Documents\mlbts-native`) measured this engine on Switch. Read its
+Fastball (https://github.com/sam110411/fastball) measured this engine on Switch. Read its
 `docs/frame-rate.md` and the "Logs" and "diagnostic keys" parts of its `AGENTS.md`. What carries over:
 
 - **The frame is a chain, not parallel work.** There, a frame = game code (5–7 ms) + GPU command replay (7–10 ms) +

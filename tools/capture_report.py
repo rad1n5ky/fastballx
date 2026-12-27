@@ -46,7 +46,7 @@ import statistics
 import subprocess
 import sys
 
-LLVM = pathlib.Path(r"C:\Program Files\LLVM\bin\llvm-symbolizer.exe")
+LLVM = pathlib.Path(os.environ.get("FBX_LLVM") or r"C:\Program Files\LLVM") / "bin" / "llvm-symbolizer.exe"
 MINGW = pathlib.Path(r"C:\fbx\toolchain\mingw64\bin")
 OUT = []
 

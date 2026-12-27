@@ -22,10 +22,9 @@ if "%STEP%"=="" set "STEP=all"
 set "SRC=C:/fbx/refs/kyty-int21"
 set "OUT=C:\fbx\work\kyty-build-%NAME%"
 set "DLL=C:\fbx\work\kyty-gpu-%NAME%"
-set "LLVM=C:/Program Files/LLVM/bin"
 set "EXTRA=%KYTY_VARIANT_OPTIONS%"
-call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 10
-set "PATH=C:\Program Files\LLVM\bin;C:\Users\Ariel Osvaldo\tools\glslang-16.6.0\bin;C:\fbx\toolchain\ninja;%PATH%"
+call "%~dp0dev-env.cmd" || exit /b 10
+set "LLVM=%FBX_LLVM:\=/%/bin"
 if "%STEP%"=="build" goto build
 if "%STEP%"=="dll" goto dll
 cmake -S "%SRC%" -B "%OUT%" -G Ninja ^

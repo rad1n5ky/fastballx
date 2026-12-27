@@ -45,7 +45,7 @@ KYTY_GPU = ROOT / "work" / "kyty-gpu"
 HISTORY = ROOT / "work" / "kyty-gpu-history"
 NIDS = ROOT / "refs" / "kyty-int21" / "src" / "hybrid" / "kytyGpuNids.inc"
 KYTY_PRESET = ROOT / "refs" / "kyty-int21" / "tools" / "u59-preset.json"
-LLVM = pathlib.Path(r"C:\Program Files\LLVM\bin")
+LLVM = pathlib.Path(os.environ.get("FBX_LLVM") or r"C:\Program Files\LLVM") / "bin"   # as in tools/dev-env.cmd
 SHIMS = ("libSceAgc.prx", "libSceAgcDriver.prx", "libSceVideoOut.prx")
 HOST_FORWARDS = {
     "libSceAgcDriver.prx": {
@@ -112,8 +112,13 @@ def junction(link_path, target):
     subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(target)], check=True, stdout=subprocess.DEVNULL)
 
 
-def build_shim(library, nids, out):
-    work = OUT / "_shims"
+def shim_nids():
+    """{library: its exports' NIDs}, from Kyty's table."""
+    rows = [re.match(r'KYTY_GPU_NID\(\d+, "([^"]+)", "([^"]+)"', line) for line in NIDS.read_text(encoding="utf-8").splitlines()]
+    return {name: [m.group(1) for m in rows if m and m.group(2) == name] for name in SHIMS}
+
+
+def build_shim(library, nids, out, work=OUT / "_shims"):
     work.mkdir(exist_ok=True)
     empty = work / "empty.c"
     empty.write_text("int fastballx_kyty_shim;\n", encoding="ascii")
@@ -181,9 +186,7 @@ def main():
     copy(ROOT / "tools" / "renderdoc-hybrid.cmd", OUT / "renderdoc-hybrid.cmd")
     copy(ROOT / "tools" / "hybrid-env.cmd", OUT / "hybrid-env.cmd")
     preset_count = write_preset(OUT / "kyty-preset.cmd")
-    rows = [re.match(r'KYTY_GPU_NID\(\d+, "([^"]+)", "([^"]+)"', line) for line in NIDS.read_text(encoding="utf-8").splitlines()]
-    per_library = {name: [m.group(1) for m in rows if m and m.group(2) == name] for name in SHIMS}
-    shims = {name: build_shim(name, nids, libs / name) for name, nids in per_library.items()}
+    shims = {name: build_shim(name, nids, libs / name) for name, nids in shim_nids().items()}
     print(f"run-hybrid: {linked} libs linked, {preset_count} preset switches, shims "
           + ", ".join(f"{k} {v} exports" for k, v in shims.items()))
 
