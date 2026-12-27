@@ -25,6 +25,16 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### The GPU stops once for 70-220 ms in the middle of play, in one match of nine
+Status: Open (cause unknown)
+Found: 2026-12-26, 387.49 s of `work/scratch/far/pg1-prof` (`pace.csv`); looking back, 6 of 53 profiled matches have one or two after 240 s
+Issue: a frame with ordinary work (873 draws, 15.8 ms of command thread, 16 command buffers) kept the GPU busy for 144 ms, the frames around it 7-15.
+The picture came 118 ms late. Nothing of the port changed at that moment in the CPU data. Others: `lu1` 311 s (215 ms), `cut2` 283 s (142), 71-78 ms in
+`cut2`, `ops1`, `place2`, `vat4`.
+Proposed fix: none yet. First find which command buffer it is (its GPU time stamps, kept only for a frame over 60 ms), and whether it also happens with
+the programs closed that read the card's sensors (HWiNFO, MSI Afterburner), which ran in `pg1`.
+Expected gain: one long stutter less, in one match of nine.
+
 ### A few seconds of most matches wait for the graphics card: 15-20 ms of GPU a frame, 46-55 fps
 Status: Open (parts fixed 2026-12-26: Kyty 0078, lighting the introduced player 2.5 -> 0.8-1.1 ms; Kyty 0081, hair strands 2.35 times faster; game
 patches `portrait_hair_*`, `hair_sums_*`, the 60-80 ms frames after a cut, which were the light in hair baked in one frame;

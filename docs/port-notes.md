@@ -2,6 +2,24 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – Speed profile retrained after the day's changes (Kyty 0076-0088)
+
+`tools/train_kyty_pgo.sh`: the recordings, then an unattended match (20 pitches). Old and new profile on the same code, three alternating replays each:
+
+| command thread a frame | old profile | new profile | difference | spread of the runs |
+|---|---|---|---|---|
+| wide shot (`20261223-025058`) | 12.22 ms | 12.00 ms | -0.23 ms | 0.12-0.18 ms |
+| `20261225-141122` | 6.82 ms | 6.72 ms | -0.11 ms | 0.11-0.30 ms |
+| pitcher close up (`20261226-112130`) | 7.38 ms | 7.16 ms | -0.22 ms | 0.05-0.12 ms |
+
+Small, in the same direction in all three; only the first and last are clear of the spread. In a match (`pg1`: 59.9 fps, 99th percentile 17.15 ms,
+pictures right) the gain cannot be told from the difference between matches: with 1,250-1,500 draws the median is 7.54 ms, in three earlier ones 7.48-8.07.
+
+**What is still late.** In `in1`, `ip1` and `ip2` 105 of ~74,000 pictures took over 20 ms: ~40 in the first second after a ball is hit (the
+field view, 1,650-2,000 draws, 20-24 ms of command thread for the first 0.2-0.3 s, then 17-18), ~35 in half-second stretches with ~20 ms of GPU (a new
+view behind the "Show Network" logo, or a new view while hair light is baked, ~3.9 ms a frame), the rest single ones. `pg1` had more hits and more of
+them, of the same kinds, and one GPU stall of its own (FINDINGS.md, "The GPU stops once for 70-220 ms").
+
 ## 2026-12-26 – The stadium is not drawn behind a player's introduction (game patch `introduction_hide_*`)
 
 **Where.** In nine profiled matches of the day an ordinary second needs 8-9 ms of GPU and 7-8 ms of command thread a frame. What was left of
