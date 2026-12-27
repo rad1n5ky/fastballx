@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Apply engine/anyps5-patches/NNNN-*.patch, in order, to engine/anyps5 at the pinned commit.
-# A patch that is already applied is skipped, so the script can run again after a new patch is added.
-# It never resets or cleans the checkout: a patch that neither applies nor is applied stops it.
+# It can run again after a new patch was added: it finds how many of the patches the checkout already has (its files equal
+# the pinned commit plus the first N patches) and applies the rest. It never resets or cleans the checkout: when the files
+# equal none of those states, somebody's work is in them, and it stops.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/engine/anyps5"
@@ -9,19 +10,25 @@ PIN="$(tr -d '[:space:]' < "$ROOT/engine/ANYPS5_COMMIT")"
 HEAD="$(git -C "$SRC" rev-parse HEAD)"
 [ "$HEAD" = "$PIN" ] || { echo "engine/anyps5 is at $HEAD, not the pinned $PIN" >&2; exit 1; }
 shopt -s nullglob
-applied=0 skipped=0
-for p in "$ROOT"/engine/anyps5-patches/[0-9][0-9][0-9][0-9]-*.patch; do
-    name="$(basename "$p")"
-    if git -C "$SRC" apply --check "$p" 2>/dev/null; then
-        git -C "$SRC" apply "$p"
-        echo "applied  $name"
-        applied=$((applied + 1))
-    elif git -C "$SRC" apply -R --check "$p" 2>/dev/null; then
-        echo "present  $name"
-        skipped=$((skipped + 1))
-    else
-        echo "CONFLICT $name: it neither applies nor is already applied" >&2
-        exit 1
-    fi
+patches=("$ROOT"/engine/anyps5-patches/[0-9][0-9][0-9][0-9]-*.patch)
+
+# The states are built in an index of their own, so neither the checkout nor its index changes
+index="$(mktemp)"; rm -f "$index"
+trap 'rm -f "$index"' EXIT
+state() { GIT_INDEX_FILE="$index" git -C "$SRC" "$@"; }
+state read-tree HEAD
+have=-1
+for ((n = 0; ; n++)); do
+    if state diff --quiet --ignore-submodules 2>/dev/null; then have=$n; fi
+    [ "$n" -lt "${#patches[@]}" ] || break
+    state apply --cached --whitespace=nowarn "${patches[n]}" || { echo "$(basename "${patches[n]}") does not apply" >&2; exit 1; }
 done
-echo "$applied applied, $skipped already present"
+if [ "$have" -lt 0 ]; then
+    echo "engine/anyps5 holds changes that are not in engine/anyps5-patches: put them into a patch or take them out first" >&2
+    exit 1
+fi
+for ((n = have; n < ${#patches[@]}; n++)); do
+    git -C "$SRC" apply --whitespace=nowarn "${patches[n]}"
+    echo "applied  $(basename "${patches[n]}")"
+done
+echo "$((${#patches[@]} - have)) applied, $have already present"

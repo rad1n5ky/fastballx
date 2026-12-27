@@ -1,0 +1,11 @@
+# Every checkout gets the endings the programs need, whatever git's core.autocrlf says there.
+* text=auto
+*.sh text eol=lf
+.githooks/* text eol=lf
+engine/ANYPS5_COMMIT text eol=lf
+engine/KYTY_BASE text eol=lf
+*.cmd text eol=crlf
+# Patches exactly as they are: some of their lines end in CR LF, and git apply compares them
+*.patch -text
+*.png binary
+*.ico binary

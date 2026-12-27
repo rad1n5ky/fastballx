@@ -1,0 +1,32 @@
+diff --git a/tools/hybrid/build_kyty_gpu.py b/tools/hybrid/build_kyty_gpu.py
+index 5b0a5927..bf8f81ed 100644
+--- a/tools/hybrid/build_kyty_gpu.py
++++ b/tools/hybrid/build_kyty_gpu.py
+@@ -8,6 +8,7 @@ build directory is only read. Runs inside the Visual Studio x64 environment (vcv
+ Usage: python tools/hybrid/build_kyty_gpu.py <kyty build dir> <out dir>
+ """
+ 
++import os
+ import pathlib
+ import re
+ import subprocess
+@@ -33,7 +34,10 @@ def cache_value(build, name):
+ 
+ 
+ def vs_environment():
+-    output = subprocess.run(f'cmd /s /c ""{VCVARS}" >nul && set"', capture_output=True, text=True, shell=True, check=True).stdout
++    if os.environ.get("VSCMD_VER") and "INCLUDE" in os.environ and "LIB" in os.environ:
++        return dict(os.environ)  # started from a Visual Studio x64 prompt, as the docstring asks
++    vcvars = os.environ.get("FBX_VCVARS") or VCVARS
++    output = subprocess.run(f'cmd /s /c ""{vcvars}" >nul && set"', capture_output=True, text=True, shell=True, check=True).stdout
+     env = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+     if "INCLUDE" not in env or "LIB" not in env:
+         sys.exit("vcvars64.bat did not provide INCLUDE and LIB")
+@@ -104,6 +108,7 @@ def main():
+ 
+     response = out / "kyty_gpu.link.rsp"
+     lines = ["/NOLOGO", "/DLL", "/MACHINE:X64", "/INCREMENTAL:NO", "/DEBUG:FULL", "/OPT:REF", "/OPT:ICF",
++             "/PDBALTPATH:%_PDB%",  # only the PDB's name goes into the DLL, not the builder's folders
+              f'/OUT:"{out / "kyty_gpu.dll"}"', f'/IMPLIB:"{out / "kyty_gpu.lib"}"', f'/PDB:"{out / "kyty_gpu.pdb"}"',
+              f'/DEF:"{ROOT / "src/hybrid/kyty_gpu.def"}"', f'"{bridge_obj}"']
+     lines += [f'"{build / o}"' for o in objects]
