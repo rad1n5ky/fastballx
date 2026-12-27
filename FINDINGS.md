@@ -25,9 +25,21 @@ Expected gain: <estimate, scene>
 
 ## Open
 
+### Wide views cost the command thread a third more a draw in the game than in a replay
+Status: Open
+Found: 2026-12-27, seven unattended matches. 0.4-0.6 s of a match are lost to late frames, 1.3 with the "Fancam" view (end of an inning, 1 match in 7).
+The field right after a hit (0.3-0.6 s, 1,700-1,900 draws, 18-20 ms of command thread) comes in 5 of 6 matches
+Issue: a draw's commit takes 3.1 us while pitching, 4.1-4.7 in these views, 3.1 in a replay of one. All steps are slower alike, the memos hit as often. 8 of
+the 12 logical processors are busy then (normally 4.5), the other half of the command thread's core 50 % instead of 10. Replays beside a load:
+seven busy threads with little memory +0.7 ms, with 8 MiB each +2 ms. So it is mostly the shared cache.
+Proposed fix: none yet. Less memory touched for each draw (splitting hot from cold data and prefetching were tried: no gain), or fewer draws in these views:
+what they are needs a recording (`KYTY_FRAME_RECORD_DRAWS=2200,3`, three matches did not have the view; about 1,600 would get the one after a hit).
+Expected gain: up to 5 ms a frame in these views.
+
 ### The stadium is drawn behind the "The Show Network" wipe before the first batter
 Status: Open
-Found: 2026-12-27, 142.3-143.1 s of `work/scratch/far/vr64-prof`: 26 frames of 25-35 ms, 20-24 ms of GPU, 1,490 draws
+Found: 2026-12-27, 142.3-143.1 s of `work/scratch/far/vr64-prof`: 26 frames of 25-35 ms, 20-24 ms of GPU, 1,490 draws; ~10 frames of
+20-31 ms in `recw3` (160.3 s) and `mf448` (134.3 s)
 Issue: a logo covers the whole screen for about a second, and the stadium behind it is drawn in full.
 Proposed fix: hide it as for the other transitions (game patches `introduction_hide_*`), if the wipe says when it covers everything.
 Expected gain: one second at 40 fps less at the start of a match.
@@ -628,6 +640,12 @@ command-thread time a frame.
 
 ## Dropped
 
+### Leave out the morphs of small figures (game patch)
+Status: Dropped (2026-12-27)
+Found: 2026-12-27: the "Fancam" view at the end of an inning (`work/scratch/far/vr256-prof` 424.3-426.8 s, 45 fps) has 5,000-6,000 morph jobs a frame
+Why dropped: the ceiling is nothing. Two recordings with every such job left out, two rounds each: command thread 12.05 -> 12.44 ms (wide shot) and
+10.45 -> 10.09 (after a hit). Runs and batches (Kyty 0001, 0041) already made them cheap.
+
 ### One draw for several parts of a player (game patch and renderer)
 Status: Dropped (2026-12-26)
 Found: 2026-12-26: the slow second after a camera cut has 1,700-2,700 draws, many of them the parts of figures, one draw each.
@@ -822,3 +840,5 @@ KYTY_CP_RECORDER_SPIN_US=5 KYTY_DRAW_PREP_SPIN_US=2 KYTY_DRAW_PREP_COLD_SPIN_US=
 6.27 / 6.52 vs 6.19 / 6.28 cores (no real saving: parked threads wake often), game frame p95 18.4 / 18.6 vs
 20.0 / 19.7 ms, double-vblank frames 8 / 12 vs 67 / 45. Spinning is what keeps the hand-offs fast; the threads go
 away only with the command-processor rework's recorders (`docs/command-processor-rework.md`).
+Again 2026-12-27 with a full processor (wide replay beside 5 / 7 busy threads, `work/scratch/vram/loadrep.sh`): command thread 14.4 / 15.0 ms,
+with 5 us spins 14.8 / 14.9.

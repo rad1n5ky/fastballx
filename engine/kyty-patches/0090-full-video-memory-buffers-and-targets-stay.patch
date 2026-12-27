@@ -1,5 +1,5 @@
 diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
-index 355ca2f7..e932801b 100644
+index 355ca2f7..33674585 100644
 --- a/src/graphics/host_gpu/graphicContext.h
 +++ b/src/graphics/host_gpu/graphicContext.h
 @@ -8,6 +8,7 @@
@@ -20,7 +20,7 @@ index 355ca2f7..e932801b 100644
  	// KYTY_SHARED_BUFFERS (BufferCache): VK_EXT_external_memory_host is enabled, so guest memory can
  	// back a buffer in place; imports start and end on host_import_alignment.
  	bool                               host_import_enabled                   = false;
-@@ -233,6 +237,12 @@ struct GraphicContext {
+@@ -233,9 +237,19 @@ struct GraphicContext {
  
  	[[nodiscard]] bool CreateAllocator();
  	void               DestroyAllocator();
@@ -33,12 +33,20 @@ index 355ca2f7..e932801b 100644
  	void               LogMemoryBudget() const;
  	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
  	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
-@@ -298,7 +308,10 @@ struct GraphicContext {
++	// The highest GetDeviceMemoryUsage since the last call (the caches ask several times a frame).
++	[[nodiscard]] uint64_t TakeDeviceMemoryPeak() const {
++		return m_memory_peak.exchange(0, std::memory_order_relaxed);
++	}
+ 	// The part of it that is free space inside the allocator's blocks (KYTY_VRAM_GC_REUSABLE).
+ 	[[nodiscard]] uint64_t GetReusableDeviceMemory() const;
+ 	// Optionally return usage from the same heap-budget snapshot.
+@@ -298,7 +312,11 @@ struct GraphicContext {
  
  private:
  	[[nodiscard]] bool SparseImageSupported(const vk::ImageCreateInfo& info);
 -	std::mutex                                 m_sparse_mutex;
 +	[[nodiscard]] VmaPool PriorityPoolOfType(uint32_t memory_type);
++	mutable std::atomic<uint64_t>              m_memory_peak {0};
 +	std::mutex                                 m_priority_pool_mutex;
 +	std::array<VmaPool, VK_MAX_MEMORY_TYPES>   m_priority_pools {};
 +	std::mutex                                m_sparse_mutex;
@@ -78,8 +86,25 @@ index 5773d55d..fb6dfbbe 100644
  			allocation_info.requiredFlags  = 0;
  			allocation_info.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
  			allocation_info.flags &= ~static_cast<VmaAllocationCreateFlags>(
+diff --git a/src/graphics/host_gpu/renderer/dispatchAhead.cpp b/src/graphics/host_gpu/renderer/dispatchAhead.cpp
+index d5798f38..e707c4ac 100644
+--- a/src/graphics/host_gpu/renderer/dispatchAhead.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchAhead.cpp
+@@ -391,8 +391,10 @@ RenderExecutor::AheadKind RenderExecutor::ConsiderDispatchAhead(const ShaderComp
+ 		if (s.Report()) {
+ 			uint64_t   usage  = 0;
+ 			const auto budget = m_context.GetGraphics().GetTotalMemoryBudget(&usage);
+-			std::printf("  video memory: %.0f of %.0f MiB\n", static_cast<double>(usage) / 1048576.0,
+-			            static_cast<double>(budget) / 1048576.0);
++			// The budget is the caches' target (GetTotalMemoryBudget), below the driver's own.
++			std::printf("  video memory: %.0f of %.0f MiB, at most %.0f\n",
++			            static_cast<double>(usage) / 1048576.0, static_cast<double>(budget) / 1048576.0,
++			            static_cast<double>(m_context.GetGraphics().TakeDeviceMemoryPeak()) / 1048576.0);
+ 			std::fflush(stdout);
+ 		}
+ 	}
 diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
-index af6b04d2..e68f2248 100644
+index af6b04d2..654c586f 100644
 --- a/src/graphics/host_gpu/vma.cpp
 +++ b/src/graphics/host_gpu/vma.cpp
 @@ -302,6 +302,16 @@ bool GraphicContext::CreateAllocator() {
@@ -181,7 +206,17 @@ index af6b04d2..e68f2248 100644
  uint64_t GraphicContext::NativeImageBytes(const VulkanImage& image) const {
  	if (image.sparse) {
  		return image.sparse->bytes;
-@@ -985,10 +1059,19 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
+@@ -865,6 +939,9 @@ uint64_t GraphicContext::GetDeviceMemoryUsage() const {
+ 			usage += budgets[heap].usage;
+ 		}
+ 	}
++	for (auto peak = m_memory_peak.load(std::memory_order_relaxed);
++	     usage > peak && !m_memory_peak.compare_exchange_weak(peak, usage, std::memory_order_relaxed);) {
++	}
+ 	return usage;
+ }
+ 
+@@ -985,10 +1062,19 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
  		if (CanReportMemoryUsage() && ImageSystemMemoryFallbackEnabled()) {
  			alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
  		}
@@ -201,7 +236,7 @@ index af6b04d2..e68f2248 100644
  			Profiler::ScopedFrameWait timing(Profiler::FrameWait::NativeImageCreate);
  			vk::Image::CType native_image = VK_NULL_HANDLE;
  			VmaAllocation allocation = nullptr;
-@@ -1029,6 +1112,15 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
+@@ -1029,6 +1115,15 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
  				result = allocate();
  			}
  		}

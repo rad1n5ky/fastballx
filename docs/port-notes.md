@@ -2,7 +2,7 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
-## 2026-12-27 – A full video memory no longer brings the game down to 10-30 fps (Kyty 0090)
+## 2026-12-27 – A full video memory brought the game down to 10-30 fps: priorities, less waste (Kyty 0090)
 
 **What happened.** The unattended match `rec4` ran at 60 fps for 285 s and then at 10-30 until it ended. The card was 99 % busy but drew 65 W
 instead of 110-150: it waited for memory. The game had 6,929 MiB of video memory, still inside the driver's budget (~7,190), but with the other
@@ -34,9 +34,23 @@ The held memory is never used, so this is the kind case: something can go. The p
 | unused space in blocks, mean | 726 MiB | 597 |
 | frame time: median, 95th, 99th percentile | 16.70, 16.80, 19.00 | 16.69, 16.81, 17.15 |
 
-The views of two matches differ (`vr256` had the wide view of the crowd), so the frame times only show that nothing got worse. A third match with
-the new defaults (`recw`, 469 s) used up to 7,071 MiB, more than `rec4`, and stayed at 59.9 fps: median 16.70 ms, 99th percentile 17.14, 3 of 28,062
-frames over 33 ms. The collapse was rare before, so only more matches can show that it is gone.
+The views of two matches differ (`vr256` had the wide view of the crowd), so the frame times only show that nothing got worse.
+
+**The priorities alone are not enough.** Two more matches had them with the old 256 MiB blocks (the run folder's copy of the switches was old).
+`recw` used up to 7,071 MiB and stayed at 59.9 fps. `recw2` ran at 95 ms a frame for 3.5 s and at 40 for 1.3 s with 6,956 MiB (the card: 7,700 of
+8,192), then recovered by itself.
+
+**With the priorities and 64 MiB blocks** (`vr64`, `mf448`, `recw3`; 20 minutes of play) it has not happened. `recw3`, 554 s: 59.9 fps, 99th percentile
+17.15 ms, 1 of 33,168 frames over 33 ms, and Windows never moved memory of the game out (365 MiB in system memory throughout, 245 of a replay's
+is normal). In `mf448` another program held 459 MiB: the driver lowers the budget by as much and the caches follow. It was rare before (3 of
+~28 matches), so 20 minutes are no proof.
+
+**Tried, not taken:** 768 MiB below the driver's budget instead of 448 (`mf768`): 270 MiB further from it, but textures freed and needed
+again go from 44 to 114 MiB every 10 s.
+
+**If it comes back:** `work/scratch/vram/vramwatch2.py` writes Windows' own counters twice a second: how much of the process is in system memory,
+and who else uses the card. The log's "video memory" line now has the highest use since the last one. Why Windows moves memory out while
+the process is ~200 MiB inside its budget is not known.
 
 ## 2026-12-27 – Frame rates above 60, and an in-game settings menu (Kyty 0089, game patches `frame_unlock_*`)
 
