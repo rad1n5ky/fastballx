@@ -5,8 +5,6 @@ program. The game's own x86-64 code runs directly on the PC; its system librarie
 translated to Vulkan while it runs. It is not an emulator with a console inside, and it contains nothing of the game: you
 bring your own copy.
 
-![The launcher](docs/img/launcher.png)
-
 > **Fan project.** Not affiliated with, endorsed by or connected to Sony Interactive Entertainment, San Diego Studio, MLB
 > or Nintendo. This repository and its downloads hold no game code, game data, saves or keys. You need your own legally
 > obtained copy of the game.
