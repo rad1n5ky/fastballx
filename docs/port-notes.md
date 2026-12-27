@@ -2,6 +2,39 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – The stadium is not drawn behind "Substitutions" and "Bullpen" (game patches `pause_page_*`, `substitution_page_*`, `bullpen_page_*`)
+
+**Where.** "Substitutions" was the only menu page in a match under 60 fps (FINDINGS.md had it since December 8 with 29 ms of GPU). Its page covers
+the whole screen, but ~1,100 of its 1,578 draws were the stadium behind it. The other full-screen pages (batting order, player stats, quick manage,
+player card) hide it: their scripts send the menu's command "hide" when they open and "draw" when they close. "Substitutions" and "Bullpen"
+(which also shows the opponent's bullpen) do neither.
+
+**The change.** Both pages now call the same two commands. A byte remembers who hid the stadium, for three cases a plain hide and show gets wrong
+(each seen in a test match):
+
+- Confirming a substitution goes straight back to play and the page is closed only at the next pause. So the end of the pause shows the stadium too.
+- "Bullpen" leaves the game's pause state right after it opens, so for it the end of the next state (substitution) does that.
+- A player card opened on top of these pages sends "draw" when it closes. That is ignored while one of the two pages hides the stadium.
+
+The pages of a mound visit keep the stadium (they open outside the pause state).
+
+| medians, unattended matches | before (`sub1`) | after (`sub6`) |
+|---|---|---|
+| Substitutions: fps | 55.1 | 60.0 |
+| draws a frame | 1,578 | ~450 |
+| GPU busy a frame | 21-24 ms | 10.7 ms |
+| command thread a frame | 14.4 ms | 4.4 ms |
+| Bullpen: draws, command thread | 1,344, 12.1 ms | 335, 3.5 ms |
+| Opponent's bullpen: draws | 1,208 | 191 |
+
+`sub1` also timed the passes of one frame a second. Tried in `sub6`, with the byte logged from outside and a picture of each step: open and
+cancel, player card on both pages, a confirmed substitution, warming up a reliever and the pitching change (the stadium is there while the new pitcher
+walks in), a mound visit from the bullpen page and its own bullpen page, quick manage, the opponent's bullpen. The stadium was back
+each time. The mound visit's "Defensive Substitution" was not opened. Pictures every ~45 ms (`sub5`) show no flash when the pages open or close.
+
+**A trap.** The table of menu commands holds C++ member function pointers: an odd address there means "virtual function" and the game jumps to
+nothing. A stub used as such an entry needs an even address.
+
 ## 2026-12-26 – Speed profile retrained after the day's changes (Kyty 0076-0088)
 
 `tools/train_kyty_pgo.sh`: the recordings, then an unattended match (20 pitches). Old and new profile on the same code, three alternating replays each:
