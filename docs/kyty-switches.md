@@ -61,8 +61,8 @@ early. While capturing a frame costs ~1 ms more. The folder `run-hybrid/captures
   a frame of at least that much GPU time (Kyty 0080);
 - lockstep-reads.csv: sequencer stops on GPU-touched memory, with what first marked the page;
 - slow-faults.csv: page faults that took `KYTY_CAPTURE_SLOW_FAULT_US` (500) or more: time, thread, address, the game code
-  and its callers, how it waited, and the last GPU mark of those bytes with the compute shader before it (section 8 of
-  `run_report.py`).
+  and its callers (from 3 ms on the whole path, `more_callers`), how it waited, and the last GPU mark of those bytes with the
+  compute shader before it (section 8 of `run_report.py`).
 
 `py -3 -I tools/capture_report.py <folder or latest>` explains the slow frames (stages, cadence, what grows).
 `KYTY_CAPTURE_AT=<s>` starts one capture unattended (agents' smoke runs). Spec: Kyty `src/common/perfCapture.h`.

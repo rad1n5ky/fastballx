@@ -1408,3 +1408,37 @@ va          = 0x2435cb0
 expected    = "4885ff7460486387d40100004885c07e54488b8fc80000004c8b87980200004c69c8c001000031c00f1f8400000000004c63114339349074114805c00100004883c1044939c175e8eb1b488bbf60020000488b8c07880100004885c974074801c789d6ffe1c3"
 value       = "9c80bb7425000000754280b8841f000001753980b8c1290000017530c68374250000014881ec4005000048b809000000da000000488904244889e6bfda020000e88b3e3afe4881c4400500009d4c8b25ac904d01c3cccccccccccccccccccccccccccccccccc"
 description = "full-screen graphics: stub, the world is drawn again when a waiting graphic is deleted"
+
+# ---- The stadium is not drawn behind a player's introduction ----
+#
+# The introduction ("Vladimir Guerrero Jr." with his number, on a wall in the team's colours) is itself a transition (*0x38ff658)
+# of kind +0x64 = 1 ("Transitions\TransPlayer", 0x1ec22e8). It covers the screen for 2.8 s, not 0.5 s like the others, and
+# draws a scene of its own. All that time the stadium was drawn behind it, from the camera it had before: 1,250 draws and
+# 25 ms of GPU a frame, and 115 of 149 pictures came late. The new view starts only when the transition opens (state +0x58
+# = 3), so nothing is made ready back there.
+#
+# Now the manager's tick (0x151b680) hides the world while a transition of kind 1 is in state 2 (it covers), and shows it in the
+# tick that state ends. Its byte +0x2574 (the world is drawn) is only ever compared with 0; the value 2 says "drawn as far as
+# the game knows, hidden by this patch". So a graphic that hides the world for its own reasons keeps its say.
+#
+#   0x151b894  mov rax, [0x3008100] ; mov rax, [rax]   ->   call 0x2434ab0 ; nop
+[[patch]]
+name        = "introduction_hide_call"
+target      = "eboot.elf"
+va          = 0x151b894
+expected    = "488b0565c8ae01488b00"
+value       = "e81792f1000f1f440000"
+description = "player introduction: the end of the graphics manager's tick goes through a stub"
+
+# The stub replaces the start of a library function that nothing calls or points to (0x2434ab0, 233 bytes). rbx: the manager.
+#   movzx ecx, byte [rbx+0x2574] ; xor edx, edx ; mov rax, [0x38ff658] ; test rax, rax ; je l ; cmp dword [rax+0x64], 1 ; jne l ;
+#   cmp dword [rax+0x58], 2 ; jne l ; inc edx ; l: lea eax, [rdx+1] ; test ecx, ecx ; je out ; cmp ecx, eax ; je out ;
+#   mov [rbx+0x2574], al ; add eax, 8 (9: draw the world, 10: hide it) ; sub rsp, 0x548 ; mov [rsp], eax ; mov dword [rsp+4], 0xda ;
+#   mov rsi, rsp ; mov edi, 0x2da ; call 0x7d9b80 (post) ; add rsp, 0x548 ; out: mov rax, [0x3008100] ; mov rax, [rax] ; ret ; int3
+[[patch]]
+name        = "introduction_hide_stub"
+target      = "eboot.elf"
+va          = 0x2434ab0
+expected    = "4885ff0f84ad00000083fe0189f189f083d10084d27816488bb770020000448d41ff42f604c6010f85b900000083e27f0f848300000083fa02742e83fa0175768b4f0883f80183d0004889c20f1f40004839ca7361488bb770020000ffc0f604d601488d520174e8c38d41ff89c2eb0689c875f489d0ffca7826488bb7700200"
+value       = "0fb68b7425000031d2488b0598ab4c014885c0740e837864017508837858027502ffc28d420185c9743339c1742f88837425000083c0084881ec48050000890424c7442404da0000004889e6bfda020000e87a503afe4881c448050000488b05ec35bd00488b00c3cccccccccccccccccccccccccccccccccccccccccccccccc"
+description = "player introduction: stub, the world is hidden while the introduction covers the screen"

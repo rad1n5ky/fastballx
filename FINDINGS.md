@@ -27,7 +27,10 @@ Expected gain: <estimate, scene>
 
 ### A few seconds of most matches wait for the graphics card: 15-20 ms of GPU a frame, 46-55 fps
 Status: Open (parts fixed 2026-12-26: Kyty 0078, lighting the introduced player 2.5 -> 0.8-1.1 ms; Kyty 0081, hair strands 2.35 times faster; game
-patches `portrait_hair_*`, `hair_sums_*`, the 60-80 ms frames after a cut, which were the light in hair baked in one frame)
+patches `portrait_hair_*`, `hair_sums_*`, the 60-80 ms frames after a cut, which were the light in hair baked in one frame;
+`introduction_hide_*`, the stadium drawn behind an introduction for 2.8 s, 115 of 149 pictures late -> 0 of 170)
+Left 2026-12-26 (`gh1`, `ip2`): 1-2 s of a batter close up in front of the crowd at 17-20 ms (Ohtani, 241-243 s of `gh1`), spread over many jobs, and
+half a second behind the "Show Network" logo (15-21 ms in some matches), where the new view is made ready
 Found: 2026-12-26, `work/scratch/far/<match>-prof`: sprotlive1 320.5-324 s (17.4 of 18.9 ms busy; the 23-34 ms given here first came from pairs of
 frames whose work is counted in one of them), linematch1 351-353 s (20 ms), hs1 179 s, split2 171 s, ops1 357-359 s, 2-4 s each. The
 command thread also has more compute jobs then (4.4-6.4 ms, normally 2.2)
@@ -42,6 +45,17 @@ The pitcher's 15.8 ms with a timer at each draw are spread: main picture 7.1 (3D
 Proposed fix: none for the steady scenes, no large item is left. After a cut 8-13 frames of 20-33 ms are left where a hair light bake falls into a heavy
 close-up: spend fewer steps on it in frames that are already late, or bake the looks of the players on the field ahead, in quiet frames.
 Expected gain: the longest drops of a match.
+
+### Hair setup waits 10-30 ms for a head the GPU has just shaped, 1-3 times a match
+Status: Open (small: two pictures of 20-25 ms each time)
+Found: 2026-12-26, `work/scratch/far/rd1-prof` 159.9 and 261.5 s (`slow-faults.csv`, `more_callers`), `far/rd2` with `KYTY_GPU_WRITE_WATCH`
+Issue: when a player's look is built, `cs:0xe45d120adcf49158` writes the shape of the head once (0x14754 bytes). The hair setup of the same or the
+next frame reads position, normal, tangent and texture place of the corners a strand sits on (0x1e02820, from 0x16c8020 <- 0x16c5650 <-
+0x16cd450) on the main thread. When the GPU is done the read costs 0.2 ms, otherwise it waits for everything queued before. The values
+are needed: an old head puts the roots of the hair in the wrong place, so the read cannot be served early.
+Proposed fix: let 0x16cd450 put off the first setup of a look (its flag +0xbfe) until the GPU has written the head, as the countdown for the
+body grids does (game patch `body_grid_*`). What the hair looks like in the frame or two before must be checked.
+Expected gain: two late pictures, 1-3 times a match.
 
 ### A scene's first lighting bake still stops the game for 330-440 ms
 Status: Open

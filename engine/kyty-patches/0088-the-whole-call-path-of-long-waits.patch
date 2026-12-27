@@ -1,0 +1,74 @@
+diff --git a/src/graphics/host_gpu/gpuTouchedPages.cpp b/src/graphics/host_gpu/gpuTouchedPages.cpp
+index 4c3475fd..3c0a0822 100644
+--- a/src/graphics/host_gpu/gpuTouchedPages.cpp
++++ b/src/graphics/host_gpu/gpuTouchedPages.cpp
+@@ -126,7 +126,7 @@ void SyncFaultFile(uint32_t epoch) {
+ 		if (g_fault_file != nullptr) {
+ 			std::fprintf(g_fault_file, "t_us,us,command_us,rw,thread,address,path,code,caller1,caller2,caller3,"
+ 			             "mark_source,mark_overlaps,mark_begin,mark_end,mark_age_ms,mark_shader,"
+-			             "page_gpu_bytes,byte_gpu\n");
++			             "page_gpu_bytes,byte_gpu,more_callers\n");
+ 		}
+ 	}
+ }
+@@ -152,7 +152,8 @@ void CodeName(uint64_t address, char* out, size_t size) noexcept {
+ // The first return addresses into the executable (the game's code) above `stack`: words that
+ // point behind a call instruction. Memory is copied through the system, which reports an unreadable
+ // address instead of faulting. Old values left on the stack can appear among them.
+-void Callers(uint64_t stack, uint64_t (&out)[3]) noexcept {
++constexpr int kMaxCallers = 24;
++void Callers(uint64_t stack, uint64_t (&out)[kMaxCallers], int wanted) noexcept {
+ #if defined(_WIN32)
+ 	static const auto     base  = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+ 	static const uint64_t image = [] {
+@@ -164,7 +165,8 @@ void Callers(uint64_t stack, uint64_t (&out)[3]) noexcept {
+ 	const auto process = GetCurrentProcess();
+ 	int        found   = 0;
+ 	uint64_t   words[64];
+-	for (uint64_t at = stack & ~uint64_t {7}; at < stack + 4096 && found < 3; at += sizeof(words)) {
++	const uint64_t window = wanted > 3 ? 16384 : 4096;
++	for (uint64_t at = stack & ~uint64_t {7}; at < stack + window && found < wanted; at += sizeof(words)) {
+ 		SIZE_T got = 0;
+ 		if (stack == 0 || ReadProcessMemory(process, reinterpret_cast<const void*>(at), words, sizeof(words), &got) == 0) {
+ 			return;
+@@ -179,7 +181,7 @@ void Callers(uint64_t stack, uint64_t (&out)[3]) noexcept {
+ 			const auto indirect = [&code](size_t length) {
+ 				return code[7 - length] == 0xff && (code[8 - length] & 0x38u) == 0x10u;
+ 			};
+-			if ((code[2] == 0xe8 || indirect(2) || indirect(3) || indirect(6) || indirect(7)) && found < 3) {
++			if ((code[2] == 0xe8 || indirect(2) || indirect(3) || indirect(6) || indirect(7)) && found < wanted) {
+ 				out[found++] = word;
+ 			}
+ 		}
+@@ -288,9 +290,10 @@ bool WantsSlowFault(uint64_t handler_ns) noexcept {
+ void NoteSlowFault(const SlowFault& fault) noexcept {
+ 	char     code[160];
+ 	char     caller[3][160] {};
+-	uint64_t callers[3] {};
++	uint64_t callers[kMaxCallers] {};
+ 	CodeName(fault.code, code, sizeof(code));
+-	Callers(fault.stack, callers);
++	// The rare waits that cost a picture get the whole call path.
++	Callers(fault.stack, callers, fault.handler_ns >= 3'000'000u ? kMaxCallers : 3);
+ 	for (int i = 0; i < 3; i++) {
+ 		if (callers[i] != 0) {
+ 			CodeName(callers[i], caller[i], sizeof(caller[i]));
+@@ -328,10 +331,16 @@ void NoteSlowFault(const SlowFault& fault) noexcept {
+ 			std::fprintf(g_fault_file, ",,,,,");
+ 		}
+ 		if (fault.page_bytes >= 0) {
+-			std::fprintf(g_fault_file, ",%d,%d\n", fault.page_bytes, fault.byte_owned ? 1 : 0);
++			std::fprintf(g_fault_file, ",%d,%d,", fault.page_bytes, fault.byte_owned ? 1 : 0);
+ 		} else {
+-			std::fprintf(g_fault_file, ",,\n");
++			std::fprintf(g_fault_file, ",,,");
+ 		}
++		for (int i = 3; i < kMaxCallers && callers[i] != 0; i++) {
++			char name[160];
++			CodeName(callers[i], name, sizeof(name));
++			std::fprintf(g_fault_file, "%s%s", i > 3 ? ";" : "", name);
++		}
++		std::fputc('\n', g_fault_file);
+ 		static uint32_t rows = 0;
+ 		if (++rows % 64u == 0) {
+ 			std::fflush(g_fault_file);

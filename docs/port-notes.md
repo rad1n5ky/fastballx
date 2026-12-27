@@ -2,6 +2,32 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-26 – The stadium is not drawn behind a player's introduction (game patch `introduction_hide_*`)
+
+**Where.** In nine profiled matches of the day an ordinary second needs 8-9 ms of GPU and 7-8 ms of command thread a frame. What was left of
+slow stretches were 1-3 s a match with 16-24 ms of GPU. The longest (`rd2`, 364.8 s) was a player's introduction: name and number on a wall in
+the team's colours, 115 of its 149 pictures late.
+
+**Why.** The introduction is a transition like the team logo (kind 1, "TransPlayer"), but covers the screen for 2.8 s, not 0.5, and has a scene
+of its own. The stadium was drawn behind it all that time, from the camera it had before; the new view starts when the transition opens.
+
+**The change** (game patch): the graphics manager hides the stadium while a transition of this kind covers the screen, and shows it in the tick
+the cover ends. The byte that says whether the stadium is drawn gets the value 2 for that, so only this patch's own hiding is undone.
+
+| the 2.8 s of the introduction | before (`rd2`) | after (`ip2`, 485.7 s) |
+|---|---|---|
+| late pictures (over 18.5 ms) | 115 of 149 | 0 of 170 |
+| draws a frame | 1,253 | 137 |
+| GPU a frame | 17.4 ms | 6.6 ms |
+
+One introduction on each side, of different players. The matches with the patch: 60.0 and 59.9 fps, 99th percentile 17.13 and 17.14 ms (`ip1`,
+`ip2`). Pictures of the introduction and of the batter after it look right; the stadium is drawn again 18 frames before the cover is gone. No
+picture was taken in the first 0.17 s of the cover: that it is closed then is the game's own word (its state 2, which the lineup patch
+trusts too).
+
+**Tools.** `slow-faults.csv` names the whole call path of waits from 3 ms on (Kyty 0088). That showed that one of the last long reads, the
+hair setup's, is needed as it is (FINDINGS.md, "Hair setup waits"). `work/scratch/join/covers.py` lists every covering transition with its cost.
+
 ## 2026-12-26 – The stadium is not drawn behind the "Starting lineup" transition (game patch `fullscreen_graphic_*`)
 
 **Which late frames are seen.** A command-thread frame over 16.7 ms is often not a late picture: the frames queued before the display
