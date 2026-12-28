@@ -1,0 +1,230 @@
+diff --git a/src/graphics/host_gpu/deviceCompat.h b/src/graphics/host_gpu/deviceCompat.h
+index c654e80..c8dd9ff 100644
+--- a/src/graphics/host_gpu/deviceCompat.h
++++ b/src/graphics/host_gpu/deviceCompat.h
+@@ -164,6 +164,7 @@ enum class NvidiaArchitecture : uint8_t {
+ };
+ 
+ constexpr uint32_t NvidiaVendorId = 0x10deu;
++constexpr uint32_t AmdVendorId    = 0x1002u;
+ 
+ constexpr NvidiaArchitecture GuessNvidiaArchitecture(uint32_t vendor_id, uint32_t device_id) {
+ 	if (vendor_id != NvidiaVendorId) {
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 36655bb..5e914a3 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1264,6 +1264,15 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		                                            (fixed_32 || required_32));
+ 		ShaderRecompiler::SetHostComputeSharedMemoryLimit(
+ 		    graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
++		const bool amd = graphics.GetPhysicalDeviceProperties().vendorID == DeviceCompat::AmdVendorId;
++		ShaderRecompiler::SetHostMovrelCases(!amd);
++		if (amd) {
++			std::printf("Kyty relative moves on AMD: writes %s (KYTY_MOVREL_WRITE_SWITCH), reads %s "
++			            "(KYTY_MOVREL_READ_CASES)\n",
++			            ShaderRecompiler::MovrelWriteSwitchOn() ? "as cases" : "as selects",
++			            ShaderRecompiler::MovrelReadCasesOn() ? "as cases" : "as selects");
++			std::fflush(stdout);
++		}
+ 	}
+ 	{
+ 		// KYTY_WAVE32_CLUSTERS: the stages whose wave32 programs can share a host subgroup with a
+diff --git a/src/graphics/shader/recompiler/CodegenFingerprint.cpp b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+index bae036b..a2e456a 100644
+--- a/src/graphics/shader/recompiler/CodegenFingerprint.cpp
++++ b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+@@ -196,6 +196,7 @@ std::vector<uint8_t> CodegenFingerprint() {
+ 	b.U8(wave_clusters.vertex ? 1u : 0u);
+ 	b.U8(wave_clusters.pixel ? 1u : 0u);
+ 	b.U8(wave_clusters.mesh ? 1u : 0u);
++	b.U8(GetHostMovrelCases() ? 1u : 0u);
+ 
+ 	// Outside the source set: ExtractResourcePlan's flow aliases, and the page constants the
+ 	// BDA page-table walk bakes into SPIR-V (spirvEmitterMemory.cpp).
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.cpp b/src/graphics/shader/recompiler/CodegenOptions.cpp
+index f6de04b..54e6416 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.cpp
++++ b/src/graphics/shader/recompiler/CodegenOptions.cpp
+@@ -27,6 +27,8 @@ CodegenOptions FromEnvironment() {
+ 	options.movrel_write_switch =
+ 	    EnvFlag("KYTY_MOVREL_WRITE_SWITCH", options.movrel_write_switch);
+ 	options.movrel_read_cases = EnvFlag("KYTY_MOVREL_READ_CASES", options.movrel_read_cases);
++	options.movrel_write_switch_set = EnvFlag("KYTY_MOVREL_WRITE_SWITCH", false);
++	options.movrel_read_cases_set   = EnvFlag("KYTY_MOVREL_READ_CASES", false);
+ 	options.indexed_vgprs = EnvFlag("KYTY_INDEXED_VGPRS", options.indexed_vgprs);
+ 	options.indexed_vgpr_window =
+ 	    EnvFlag("KYTY_INDEXED_VGPR_WINDOW", options.indexed_vgpr_window);
+@@ -193,6 +195,30 @@ uint32_t GetHostComputeSharedMemoryLimit() {
+ 	return g_host_compute_shared_memory_limit.load(std::memory_order_relaxed);
+ }
+ 
++namespace {
++std::atomic<bool> g_host_movrel_cases {true};
++} // namespace
++
++void SetHostMovrelCases(bool wanted) {
++	g_host_movrel_cases.store(wanted, std::memory_order_relaxed);
++}
++
++bool GetHostMovrelCases() {
++	return g_host_movrel_cases.load(std::memory_order_relaxed);
++}
++
++bool MovrelWriteSwitchOn() {
++	const auto& options = Storage();
++	return options.movrel_switch && options.movrel_write_switch &&
++	       (options.movrel_write_switch_set || GetHostMovrelCases());
++}
++
++bool MovrelReadCasesOn() {
++	const auto& options = Storage();
++	return options.movrel_switch && options.movrel_read_cases &&
++	       (options.movrel_read_cases_set || GetHostMovrelCases());
++}
++
+ namespace {
+ std::atomic<bool> g_host_uniform_buffer_robust {false};
+ } // namespace
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.h b/src/graphics/shader/recompiler/CodegenOptions.h
+index 7c40797..fc0cf3c 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.h
++++ b/src/graphics/shader/recompiler/CodegenOptions.h
+@@ -99,6 +99,9 @@ struct CodegenOptions {
+ 	// bucket of a V_MOVRELS read chain is a second OpSwitch on M0 & 15 whose merge phi picks the
+ 	// register, instead of a compare and select per value: two uniform branches a read. Exact.
+ 	bool movrel_read_cases = true;
++	// The variable asks for it (=1): on for every device. Unset, both are off on AMD (SetHostMovrelCases).
++	bool movrel_write_switch_set = false;
++	bool movrel_read_cases_set   = false;
+ 	// KYTY_INDEXED_VGPRS (FastballX, default on; =0 off): give compute shaders' relative VGPR
+ 	// accesses an addressable register file in workgroup memory, with a private slot for each
+ 	// guest lane, instead of select chains over every register. MLB's cs 0x17052baf522a6f1b:
+@@ -490,6 +493,15 @@ void               SetHostComputeSubgroups32(bool fixed_32);
+ [[nodiscard]] bool GetHostComputeSubgroups32();
+ void               SetHostComputeSharedMemoryLimit(uint32_t bytes);
+ [[nodiscard]] uint32_t GetHostComputeSharedMemoryLimit();
++// movrel_write_switch and movrel_read_cases give every register a relative move can reach a case, a block of
++// its own. AMD's shader compiler takes minutes and gigabytes over a program with thousands of them (MLB's cs
++// 0x17052baf522a6f1b: 28,000 blocks), where a compare and a select for each register takes it seconds. The
++// device layer sets once whether the host's compiler gets cases; it does until then.
++void               SetHostMovrelCases(bool wanted);
++[[nodiscard]] bool GetHostMovrelCases();
++// The two options as they apply on this host.
++[[nodiscard]] bool MovrelWriteSwitchOn();
++[[nodiscard]] bool MovrelReadCasesOn();
+ // KYTY_UNIFORM_BUFFERS needs a device that reads 0 for a uniform dword past the bound range
+ // (Spirv::HostBufferRobustness::uniform_dword_loads_return_zero, mirrored here by
+ // Spirv::SetHostBufferRobustness for IR::UniformBufferResources).
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+index 8113ea9..9b7a47a 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+@@ -797,7 +797,7 @@ void FindIndexedSelects(EmitterState& state) {
+ 			}
+ 		}
+ 	}
+-	if (GetCodegenOptions().movrel_write_switch) {
++	if (MovrelWriteSwitchOn()) {
+ 		FindIndexedWrites(state);
+ 	}
+ }
+@@ -887,8 +887,7 @@ bool EmitIndexedSelect(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 	// KYTY_MOVREL_READ_CASES: a bucket of two or more values is a second OpSwitch on index & 15
+ 	// whose cases only branch, and its merge phi picks the value: two uniform branches a read
+ 	// instead of a compare and a select per value of the bucket.
+-	const bool inner_cases   = GetCodegenOptions().movrel_read_cases &&
+-	                         MovrelReadCasesFor(state.program.shader_hash);
++	const bool inner_cases   = MovrelReadCasesOn() && MovrelReadCasesFor(state.program.shader_hash);
+ 	const auto lane_selector = inner_cases ? EmitBinaryU32(state, spv::OpBitwiseAnd, selector,
+ 	                                                       ConstantU32(state, (1u << BucketBits) - 1u))
+ 	                                       : 0u;
+diff --git a/tests/ShaderCodegenTests.inc b/tests/ShaderCodegenTests.inc
+index e9fc908..f557504 100644
+--- a/tests/ShaderCodegenTests.inc
++++ b/tests/ShaderCodegenTests.inc
+@@ -297,6 +297,60 @@ void CheckMoveRelWriteSwitch(VulkanHarness *vulkan) {
+   std::printf("[codegen] %-32s ok\n", test.name);
+ }
+ 
++// Compile only, needs no GPU. AMD's shader compiler gets no case for each register: there the module is the one
++// that both switches off give, unless their variables ask for the cases (SetHostMovrelCases).
++void CheckMoveRelHostCases() {
++  using O = ShaderOpcode;
++  constexpr const char *name = "CodegenMoveRelHostCases";
++  constexpr u32 Base = 40, Registers = 33, Lanes = 64;
++  TestCase test;
++  test.name = name;
++  test.compute_info.threads_num[0] = Lanes;
++  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
++  test.compute_info.thread_ids_num = 1;
++  test.compute_info.wave_size = 64;
++  test.has_compute_info = true;
++  test.initial = {0u};
++  for (u32 i = 0; i < Registers; ++i) {
++    AppendVMovLiteral(&test.code, Base + i, 0x12340000u + i);
++  }
++  AppendSmemLoadOpcode(&test.code, 0x08, 33, 0);
++  test.code.push_back(EncodeSopp(0x0c, 0));
++  test.code.push_back(EncodeSMovB32(124, 33));               // M0 from the first input word
++  test.code.push_back(EncodeVop1(0x42, Base, Vgpr(0)));      // v_movreld
++  test.code.push_back(EncodeVop1(0x43, 10, Vgpr(Base)));     // v_movrels
++  AppendStoreVgprAtLaneDwordOffset(&test.code, 10, 0, 1);
++  for (u32 i = 0; i < Registers; ++i) {
++    AppendStoreVgprAtLaneDwordOffset(&test.code, Base + i, 0, 1 + (i + 1) * Lanes);
++  }
++  AppendEnd(&test.code);
++  test.opcodes = {O::V_MOV_B32, O::S_BUFFER_LOAD_DWORD, O::S_WAITCNT, O::S_MOV_B32, O::V_MOVRELD_B32,
++                  O::V_MOVRELS_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
++  const auto compile = [&](bool host_cases, bool switches, bool asked) {
++    auto options = GetCodegenOptions();
++    options.indexed_vgprs = false; // the registers would go to workgroup memory
++    options.movrel_switch = true;
++    options.movrel_write_switch = options.movrel_read_cases = switches;
++    options.movrel_write_switch_set = options.movrel_read_cases_set = asked;
++    ScopedCodegenOptions scope(options);
++    ShaderRecompiler::SetHostMovrelCases(host_cases);
++    auto spirv = CompileCase(test).spirv;
++    ShaderRecompiler::SetHostMovrelCases(true);
++    ValidateSpirv(name, spirv);
++    return spirv;
++  };
++  const auto cases = compile(true, true, false);
++  const auto selects = compile(true, false, false);
++  Require(name, "cases", CountSpirv(cases, "OpSwitch") > CountSpirv(selects, "OpSwitch"),
++          "the relative moves have no case for each register to begin with");
++  Require(name, "AMD", compile(false, true, false) == selects,
++          "the module is not the one of both switches off");
++  Require(name, "AMD, asked for", compile(false, true, true) == cases,
++          "KYTY_MOVREL_WRITE_SWITCH=1 and KYTY_MOVREL_READ_CASES=1 did not give the cases");
++  std::printf("[codegen] %-32s ok (OpLabel %zu -> %zu, words %zu -> %zu)\n", name,
++              CountSpirv(cases, "OpLabel"), CountSpirv(selects, "OpLabel"), cases.size(), selects.size());
++}
++
+ void CheckIndexedVgprs(VulkanHarness *vulkan) {
+   constexpr u32 Base = 40, Lanes = 64, Output = 1;
+   TestCase test;
+@@ -2540,6 +2594,7 @@ void RunAll(VulkanHarness *vulkan) {
+   CheckMoveRelValueSet(vulkan);
+   CheckMoveRelKnownZeros(vulkan);
+   CheckMoveRelWriteSwitch(vulkan);
++  CheckMoveRelHostCases();
+   CheckUniformLaneReads(vulkan);
+   CheckFloatMinMax(vulkan);
+   CheckShortF32Helpers(vulkan);
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index cbf89eb..6ac736a 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -60889,6 +60889,11 @@ int main(int argc, char **argv) {
+     CodegenTests::CheckIndexedVgprWindow(&vulkan);
+     return 0;
+   }
++  // CPU only: relative moves as cases or as selects, by the host's compiler.
++  if (argc == 2 && std::strcmp(argv[1], "--movrel-codegen-only") == 0) {
++    CodegenTests::CheckMoveRelHostCases();
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--indexed-vgpr-bench") == 0) {
+     VulkanHarness vulkan;
+     CodegenTests::BenchmarkIndexedVgprs(&vulkan);
