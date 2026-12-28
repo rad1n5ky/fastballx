@@ -10,6 +10,7 @@ No part of MLB The Show 26 is in this repository or in a release.
 | `engine/anyps5-patches/` | changes to [AnyPS5](https://github.com/boykopovar/AnyPS5) | GPL-2.0, as AnyPS5 |
 | `engine/kyty-patches/` | changes to [KytyPS5](https://github.com/Jetsku/KytyPS5) (int21) with the AstroHybrid series of [pcportastrobot](https://github.com/imnotsharingmyname/pcportastrobot) | GPL-2.0, as KytyPS5; the original Kyty by InoriRus is MIT |
 | parts of `installer/` (finding files, updating, making a release) | after [Fastball](https://github.com/sam110411/fastball)'s setup | MIT, below |
+| `tools/button_icons/fastball_draw.py` and the look of the Xbox button icons | [Fastball](https://github.com/sam110411/fastball)'s `tools/make_prompts.py` | MIT, `tools/button_icons/LICENSE-fastball.txt` |
 | the look of `launcher/` | after the in-game menu of this project, inspired by VODKA | own code |
 
 The files under `engine/` are differences: the projects themselves are fetched from their own repositories by

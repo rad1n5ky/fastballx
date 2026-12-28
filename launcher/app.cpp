@@ -795,6 +795,8 @@ const std::vector<Setting>& Settings() {
 	    {"Controller", "Vibration", "How strong the controller vibrates. At 0 it stays still.", Kind::Slider, false, "vibration", {}, {}, 100},
 	    {nullptr, "Trigger effects", "How much a DualSense's triggers push back. Other controllers have no such triggers.", Kind::Slider, false, "triggers",
 	     {}, {}, 100},
+	    {nullptr, "Button icons", "Whose buttons the game shows. Automatic follows the controller you play with. The tutorial films always show a PS5 controller.",
+	     Kind::Stepper, false, "button_icons", {"", "playstation", "xbox"}, {"Automatic", "PlayStation", "Xbox"}, 0},
 	    {"Launcher", "Start the game straight away",
 	     "FastballX.exe starts the game without this window. Hold Shift while you start it to see the window.", Kind::Switch, true, "start_now", {"", "1"},
 	     {"Off", "On"}, 0},
@@ -839,8 +841,8 @@ void App::DrawSettings(const Painter& p, Ui& ui) {
 			p.Text(g_fonts.strong, 14.0f, EDGE, y + (i == 0 ? 15.0f : 21.0f), MUTED, s.heading);
 			y += i == 0 ? 30.0f : 36.0f;
 		}
-		const Rect line {EDGE - 12.0f, y, LIST_W + 12.0f, 46.0f};
-		y += 46.0f;
+		const Rect line {EDGE - 12.0f, y, LIST_W + 12.0f, 43.0f};
+		y += 43.0f;
 		const auto id  = std::string("set") + s.key;
 		const auto hit = ui.Control(id.c_str(), line, true, enabled);
 		if (hit.focus || (hit.hover && ui.clicked)) {

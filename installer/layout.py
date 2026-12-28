@@ -4,7 +4,7 @@
     engine/python/          runs this package
     engine/installer/       this package
     engine/tools/           relinker.exe, unwrap_self.py (AnyPS5), make_run.py
-    engine/runtime/         kyty_gpu.dll, kyty_gpu_host.dll
+    engine/runtime/         kyty_gpu.dll, kyty_gpu_host.dll, xbox-buttons.pack
     engine/runtime/libs/    AnyPS5's system libraries and the three forwarders to kyty_gpu.dll
     engine/data/            expected-<version>.json, patches-<version>.toml, environment.json
     VERSION                 the release, one line
@@ -52,6 +52,6 @@ def release():
 def missing():
     """What the setup needs of the release and does not find: an incomplete unpack, or a virus scanner."""
     need = [TOOLS / 'relinker.exe', TOOLS / 'unwrap_self.py', TOOLS / 'make_run.py', RUNTIME / 'kyty_gpu.dll',
-            RUNTIME / 'kyty_gpu_host.dll', LIBS / 'libwinpthread-1.dll', LIBS / 'libkernel.prx', LIBS / 'libSceAgc.prx',
-            LIBS / 'libSceAgcDriver.prx', LIBS / 'libSceVideoOut.prx', EXPECTED, PATCHES, ENVIRONMENT]
+            RUNTIME / 'kyty_gpu_host.dll', RUNTIME / 'xbox-buttons.pack', LIBS / 'libwinpthread-1.dll', LIBS / 'libkernel.prx',
+            LIBS / 'libSceAgc.prx', LIBS / 'libSceAgcDriver.prx', LIBS / 'libSceVideoOut.prx', EXPECTED, PATCHES, ENVIRONMENT]
     return [str(p.relative_to(ROOT)) for p in need if not p.is_file()]
