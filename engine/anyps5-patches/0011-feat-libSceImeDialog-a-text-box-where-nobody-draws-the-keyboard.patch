@@ -1,0 +1,1033 @@
+feat(libSceImeDialog): a text box of its own where nobody draws the keyboard (APS5_GPU_ENGINE=kyty)
+
+The dialog's keyboard is drawn by AnyPS5's GPU driver (KeyboardOverlay) and fed by its window (ImePublishInput,
+ImePublishPad). With Kyty's GPU stack both are replaced and nobody calls either side: the entry stayed "running" for ever,
+invisible, and a title that waits for it was stuck.
+
+- HostTextBox: with APS5_GPU_ENGINE=kyty an entry opens a Windows text box with the title, the present text and the length
+  limit of the request. Enter or A confirms, Esc or B cancels, the key hints can be clicked. The title gets the result
+  from sceImeDialogGetStatus and sceImeDialogGetResult as before; if the box cannot open, the entry counts as cancelled.
+  Unset (the default), nothing changes.
+- The box is over the game only while the game is the program in front, gives the focus back to the game when it closes,
+  and waits until the key or button that ended it is let go, so the game does not see it.
+- CharacterRule: the characters of the request's type, and of the title's text filter where it has one. The filter is asked
+  once per entry, on the title's thread; what it would replace cannot be typed or pasted.
+- HostTextBoxLook: drawn with GDI+ in the look of Kyty's settings menu.
+
+diff --git a/core/libs/prx/libSceImeDialog/CMakeLists.txt b/core/libs/prx/libSceImeDialog/CMakeLists.txt
+index 1aae949..cdda5f5 100644
+--- a/core/libs/prx/libSceImeDialog/CMakeLists.txt
++++ b/core/libs/prx/libSceImeDialog/CMakeLists.txt
+@@ -1,6 +1,13 @@
+ add_library(libSceImeDialog SHARED EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/PadKeyboard.cpp)
+ target_include_directories(libSceImeDialog PRIVATE ${LIBS_INCLUDE_DIR})
+ target_link_libraries(libSceImeDialog PRIVATE libSceIme)
++if(WIN32)
++    target_sources(libSceImeDialog PRIVATE
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/CharacterRule.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/HostTextBox.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/src/HostTextBoxLook.cpp)
++    target_link_libraries(libSceImeDialog PRIVATE user32 gdi32 gdiplus)
++endif()
+ configure_windows_unwind(libSceImeDialog)
+ 
+ if(BUILD_TESTING)
+@@ -12,6 +19,13 @@ if(BUILD_TESTING)
+     endif()
+     add_test(NAME ime_dialog_pad_keyboard COMMAND ime_dialog_pad_keyboard_tests)
+ 
++    add_test_executable(ime_dialog_character_rule_tests tests/CharacterRule.cpp src/CharacterRule.cpp)
++    target_include_directories(ime_dialog_character_rule_tests PRIVATE ${LIBS_INCLUDE_DIR})
++    if(MINGW)
++        target_link_options(ime_dialog_character_rule_tests PRIVATE -static -static-libgcc -static-libstdc++)
++    endif()
++    add_test(NAME ime_dialog_character_rule COMMAND ime_dialog_character_rule_tests)
++
+     add_test_executable(guest_ime_dialog_tests ${LIBS_INCLUDE_DIR}/tests/GuestImeDialog.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/../libSceVideoOut/src/ImeTextInput.cpp)
+     target_include_directories(guest_ime_dialog_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
+diff --git a/core/libs/prx/libSceImeDialog/Export.cpp b/core/libs/prx/libSceImeDialog/Export.cpp
+index 7db11c4..63e8dce 100644
+--- a/core/libs/prx/libSceImeDialog/Export.cpp
++++ b/core/libs/prx/libSceImeDialog/Export.cpp
+@@ -1,5 +1,8 @@
+ #include "prx/libSceImeDialog/include/Api.hpp"
+ #include "prx/libSceImeDialog/include/PadKeyboard.hpp"
++#ifdef _WIN32
++#include "prx/libSceImeDialog/include/HostTextBox.hpp"
++#endif
+ #include <algorithm>
+ #include <cerrno>
+ #include <chrono>
+@@ -63,6 +66,11 @@ struct Dialog {
+     std::size_t caret = 0;
+     ImeDialog::PadKeyboardState keyboard;
+     ImeComposition composition;
++#ifdef _WIN32
++    std::uint32_t box = 0;            // the text box that shows this entry instead of the keyboard
++    bool boxAnswered = false;
++    bool boxConfirmed = false;
++#endif
+ };
+ 
+ std::mutex g_mutex;
+@@ -86,6 +94,9 @@ void ReleaseInput() {
+     ImeSetHostPreeditSink_nid_no_patch(nullptr);
+     ImeSetHostPadSink_nid_no_patch(nullptr);
+     ImeSetKeyboardViewProvider_nid_no_patch(nullptr);
++#ifdef _WIN32
++    if (ImeDialog::HostTextBox::Wanted()) ImeDialog::HostTextBox::Close();
++#endif
+ }
+ 
+ void Finish(std::uint32_t endStatus) {
+@@ -245,11 +256,60 @@ ImeDialog::PadKeyboardOptions KeyboardOptions(const Param& param, const Extended
+     return options;
+ }
+ 
++#ifdef _WIN32
++constexpr std::uint32_t MaxTitleLength = 128;
++
++std::u16string ReadLine(const void* address, std::uint32_t maxLength) {
++    std::u16string line;
++    for (std::uint32_t i = 0; address != nullptr && i < maxLength; ++i) {
++        char16_t unit = u'\0';
++        if (!CopyInPreservingErrno(&unit, static_cast<const char16_t*>(address) + i, sizeof(unit)) || unit == u'\0') break;
++        line.push_back(unit);
++    }
++    return line;
++}
++
++void ReceiveBox(std::uint32_t box, bool confirmed, const std::u16string& text) {
++    std::lock_guard lock(g_mutex);
++    if (g_dialog.status != StatusRunning || g_dialog.box != box) return;
++    g_dialog.boxAnswered = true;
++    g_dialog.boxConfirmed = confirmed;
++    if (confirmed) g_dialog.text = text;
++}
++
++// The box's answer takes effect when the title asks, so the title's own thread writes its buffer. g_mutex is held.
++void SettleBox() {
++    if (g_dialog.status != StatusRunning || !g_dialog.boxAnswered) return;
++    Apply(g_dialog, g_dialog.boxConfirmed ? ImeHostInputKind::Enter : ImeHostInputKind::Escape, nullptr, 0);
++}
++
++ImeDialog::CharacterRule BoxRule(const Param* param) {
++    Param localParam{};
++    if (!ImeDialog::HostTextBox::Wanted() || param == nullptr || !CopyInPreservingErrno(&localParam, param, sizeof(localParam))) return {};
++    return ImeDialog::AskCharacterRule(localParam.type, localParam.filter);
++}
++
++void OpenBox(const Param& param, const ImeDialog::CharacterRule& rule) {
++    if (!ImeDialog::HostTextBox::Wanted()) return;
++    ImeDialog::HostTextBox::Request request;
++    request.title = ReadLine(param.arg, MaxTitleLength);        // the dialog's param has the title here, the placeholder in work
++    if (request.title.empty()) request.title = ReadLine(param.work, MaxTitleLength);
++    request.text = rule.Clean(g_dialog.text, g_dialog.maxLength);
++    request.maxLength = g_dialog.maxLength;
++    request.rule = rule;
++    g_dialog.box = ImeDialog::HostTextBox::Open(request, &ReceiveBox);
++    if (g_dialog.box == 0) Finish(EndStatusUserCanceled);       // never an entry that nobody can end
++}
++#endif
++
+ }
+ 
+ namespace {
+ 
+ int OpenDialog(const Param* param, const ExtendedParam* extended, bool withSubInfo, const void* subInfo) {
++#ifdef _WIN32
++    const ImeDialog::CharacterRule rule = BoxRule(param);
++#endif
+     std::lock_guard lock(g_mutex);
+     if (g_dialog.status != StatusNone) return ErrorBusy;
+     if (param == nullptr) return ErrorInvalidAddress;
+@@ -283,6 +343,9 @@ int OpenDialog(const Param* param, const ExtendedParam* extended, bool withSubIn
+     ImeSetHostPreeditSink_nid_no_patch(&ReceivePreedit);
+     ImeSetHostPadSink_nid_no_patch(&ReceivePad);
+     ImeSetKeyboardViewProvider_nid_no_patch(&ProvideView);
++#ifdef _WIN32
++    OpenBox(localParam, rule);
++#endif
+     return 0;
+ }
+ 
+@@ -358,6 +421,9 @@ int APS5_VABI sceImeDialogGetResult(Result* result) {
+     Result res{};
+     {
+         std::lock_guard lock(g_mutex);
++#ifdef _WIN32
++        SettleBox();
++#endif
+         if (result != nullptr && g_dialog.status == StatusNone) return ErrorNotInUse;
+         if (result == nullptr || g_dialog.status != StatusFinished) return ErrorNotOpened;
+         res.endstatus = g_dialog.endStatus;
+@@ -368,6 +434,9 @@ int APS5_VABI sceImeDialogGetResult(Result* result) {
+ 
+ int APS5_VABI sceImeDialogGetStatus(void) {
+     std::lock_guard lock(g_mutex);
++#ifdef _WIN32
++    SettleBox();
++#endif
+     return g_dialog.status;
+ }
+ 
+diff --git a/core/libs/prx/libSceImeDialog/include/CharacterRule.hpp b/core/libs/prx/libSceImeDialog/include/CharacterRule.hpp
+new file mode 100644
+index 0000000..1c7ae07
+--- /dev/null
++++ b/core/libs/prx/libSceImeDialog/include/CharacterRule.hpp
+@@ -0,0 +1,28 @@
++#ifndef CORE_LIBS_PRX_LIBSCEIMEDIALOG_INCLUDE_CHARACTERRULE_HPP
++#define CORE_LIBS_PRX_LIBSCEIMEDIALOG_INCLUDE_CHARACTERRULE_HPP
++
++#include <bitset>
++#include <cstdint>
++#include <string>
++#include "SceTypes.hpp"
++
++namespace ImeDialog {
++
++// Which characters an entry takes: by the request's type and, where the title gives one, by its text filter.
++struct CharacterRule {
++    std::uint32_t type = 0;
++    bool filtered = false;
++    std::bitset<0x2000> accepted;   // with `filtered`: every character the filter leaves as it is
++
++    [[nodiscard]] bool Allows(char16_t unit) const;
++    [[nodiscard]] std::u16string Clean(const std::u16string& text, std::size_t maxLength) const;
++};
++
++// The console hands the finished text to the title's filter, which writes something else where a character is not allowed.
++// This asks it about every Latin letter and sign beforehand, so that the others can be refused while typing. It runs the
++// title's code: call it on the title's thread, without a lock.
++CharacterRule AskCharacterRule(std::uint32_t type, ImeTextFilter filter);
++
++}
++
++#endif
+diff --git a/core/libs/prx/libSceImeDialog/include/HostTextBox.hpp b/core/libs/prx/libSceImeDialog/include/HostTextBox.hpp
+new file mode 100644
+index 0000000..67d291e
+--- /dev/null
++++ b/core/libs/prx/libSceImeDialog/include/HostTextBox.hpp
+@@ -0,0 +1,29 @@
++#ifndef CORE_LIBS_PRX_LIBSCEIMEDIALOG_INCLUDE_HOSTTEXTBOX_HPP
++#define CORE_LIBS_PRX_LIBSCEIMEDIALOG_INCLUDE_HOSTTEXTBOX_HPP
++
++#include <cstdint>
++#include <string>
++#include "prx/libSceImeDialog/include/CharacterRule.hpp"
++
++// The dialog as a window of its own. AnyPS5's keyboard is drawn by its GPU driver and fed by its window; where another
++// renderer has taken the place of both (APS5_GPU_ENGINE=kyty), nobody shows it or passes input on, and a title would wait
++// for its answer for ever.
++namespace ImeDialog::HostTextBox {
++
++struct Request {
++    std::u16string title;
++    std::u16string text;
++    std::uint32_t maxLength = 0;
++    CharacterRule rule;
++};
++
++// Called once on the box's own thread, unless Close came first.
++using Answer = void (*)(std::uint32_t id, bool confirmed, const std::u16string& text);
++
++bool Wanted();
++std::uint32_t Open(const Request& request, Answer answer);   // 0: no box
++void Close();
++
++}
++
++#endif
+diff --git a/core/libs/prx/libSceImeDialog/src/CharacterRule.cpp b/core/libs/prx/libSceImeDialog/src/CharacterRule.cpp
+new file mode 100644
+index 0000000..370fa86
+--- /dev/null
++++ b/core/libs/prx/libSceImeDialog/src/CharacterRule.cpp
+@@ -0,0 +1,61 @@
++#include "prx/libSceImeDialog/include/CharacterRule.hpp"
++
++#include <array>
++
++namespace ImeDialog {
++
++namespace {
++
++constexpr std::uint32_t TypeBasicLatin = 1;
++constexpr std::uint32_t TypeUrl = 2;
++constexpr std::uint32_t TypeMail = 3;
++constexpr std::uint32_t TypeNumber = 4;
++
++struct Range {
++    char16_t first;
++    char16_t last;
++};
++constexpr std::array<Range, 3> Asked{{{0x20, 0x7e}, {0xa0, 0x24f}, {0x1e00, 0x1eff}}};
++
++}
++
++bool CharacterRule::Allows(char16_t unit) const {
++    if (unit < 0x20 || (unit >= 0x7f && unit <= 0x9f)) return false;
++    if (filtered) return unit < accepted.size() && accepted[unit];
++    if (type == TypeNumber) return (unit >= u'0' && unit <= u'9') || unit == u'.' || unit == u',' || unit == u'-';
++    if (type == TypeBasicLatin || type == TypeUrl || type == TypeMail) return unit < 0x7f;
++    return true;
++}
++
++std::u16string CharacterRule::Clean(const std::u16string& text, std::size_t maxLength) const {
++    std::u16string result;
++    for (const char16_t unit : text) {
++        if (result.size() == maxLength) break;
++        if (Allows(unit)) result.push_back(unit);
++    }
++    if (!result.empty() && result.back() >= 0xd800 && result.back() <= 0xdbff) result.pop_back();
++    return result;
++}
++
++CharacterRule AskCharacterRule(std::uint32_t type, ImeTextFilter filter) {
++    CharacterRule rule;
++    rule.type = type;
++    if (filter == nullptr) return rule;
++    for (const Range& range : Asked) {
++        for (std::uint32_t next = range.first; next <= range.last;) {
++            std::array<char16_t, 33> source{};
++            std::array<char16_t, 33> result{};
++            std::uint32_t count = 0;
++            for (; count < 32 && next <= range.last; ++next) source[count++] = static_cast<char16_t>(next);
++            std::uint32_t length = count;
++            filter(result.data(), &length, source.data(), count);
++            for (std::uint32_t i = 0; i < count; ++i) {
++                if (result[i] == source[i]) rule.accepted.set(source[i]);
++            }
++        }
++    }
++    rule.filtered = rule.accepted.any();   // a filter that takes nothing at all had no rule to give
++    return rule;
++}
++
++}
+diff --git a/core/libs/prx/libSceImeDialog/src/HostTextBox.cpp b/core/libs/prx/libSceImeDialog/src/HostTextBox.cpp
+new file mode 100644
+index 0000000..11ce7b2
+--- /dev/null
++++ b/core/libs/prx/libSceImeDialog/src/HostTextBox.cpp
+@@ -0,0 +1,394 @@
++#include "prx/libSceImeDialog/include/HostTextBox.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <windows.h>
++#include <xinput.h>
++#include "HostTextBoxLook.hpp"
++
++namespace ImeDialog::HostTextBox {
++
++namespace {
++
++constexpr wchar_t BoxClass[] = L"AnyPS5TextBox";
++constexpr wchar_t ShadeClass[] = L"AnyPS5TextBoxShade";
++constexpr int EditId = 100;
++constexpr UINT KeepPlace = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
++constexpr WORD PadConfirm = XINPUT_GAMEPAD_A;
++constexpr WORD PadCancel = XINPUT_GAMEPAD_B;
++
++// Which entry is open. Only this is shared between the title's threads and a box's own.
++std::mutex g_mutex;
++std::uint32_t g_id = 0;
++bool g_open = false;
++HWND g_window = nullptr;
++
++struct Box {
++    std::uint32_t id = 0;
++    Answer answer = nullptr;
++    std::wstring title;
++    std::u16string text;
++    std::uint32_t maxLength = 0;
++    CharacterRule rule;
++
++    HWND window = nullptr;
++    HWND shade = nullptr;
++    HWND edit = nullptr;
++    HWND game = nullptr;
++    HFONT font = nullptr;
++    HBRUSH field = nullptr;
++    HostTextBoxLook look;
++    bool done = false;
++    bool confirmed = false;
++    bool armed = false;    // the controller was let go since the box opened
++    bool behind = false;   // another program is in front
++    bool pad = false;
++    int hover = 0;
++    ULONGLONG openedAt = 0;
++    ULONGLONG doneAt = 0;
++};
++
++HINSTANCE Module() {
++    HMODULE module = nullptr;
++    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&Module), &module);
++    return module;
++}
++
++std::u16string ReadEdit(HWND edit) {
++    std::wstring text(static_cast<std::size_t>(GetWindowTextLengthW(edit)) + 1, L'\0');
++    text.resize(static_cast<std::size_t>(GetWindowTextW(edit, text.data(), static_cast<int>(text.size()))));
++    return {text.begin(), text.end()};
++}
++
++// The controller straight from XInput: the renderer's window gets no controller input while the box has the focus.
++WORD PadButtons(bool& present) {
++    using GetState = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
++    static const auto getState = [] {
++        const HMODULE library = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++        return library != nullptr ? reinterpret_cast<GetState>(reinterpret_cast<void*>(GetProcAddress(library, "XInputGetState"))) : nullptr;
++    }();
++    WORD buttons = 0;
++    present = false;
++    for (DWORD user = 0; getState != nullptr && user < XUSER_MAX_COUNT; ++user) {
++        XINPUT_STATE state{};
++        if (getState(user, &state) != ERROR_SUCCESS) continue;
++        buttons |= state.Gamepad.wButtons;
++        present = true;
++    }
++    return buttons;
++}
++
++bool InFront() {
++    DWORD process = 0;
++    const HWND front = GetForegroundWindow();
++    if (front != nullptr) GetWindowThreadProcessId(front, &process);
++    return process == GetCurrentProcessId();
++}
++
++// Keys and controller go to the foreground window only: the box while it is open, the game right after it.
++void ToFront(HWND window) {
++    SetForegroundWindow(window);
++    const HWND front = GetForegroundWindow();
++    if (front == nullptr || front == window || !InFront()) return;
++    const DWORD own = GetCurrentThreadId();
++    const DWORD other = GetWindowThreadProcessId(front, nullptr);
++    if (other != own && AttachThreadInput(own, other, TRUE)) {   // refused: ask as the thread that has it
++        SetForegroundWindow(window);
++        AttachThreadInput(own, other, FALSE);
++    }
++}
++
++void Finish(Box& box, bool confirmed) {
++    if (box.done) return;
++    box.done = true;
++    box.confirmed = confirmed;
++    box.doneAt = GetTickCount64();
++    box.text = ReadEdit(box.edit);
++}
++
++void Leave(Box& box) {
++    const bool ours = InFront() || GetForegroundWindow() == nullptr;
++    if (ours && box.game != nullptr) ToFront(box.game);
++    if (box.shade != nullptr) ShowWindow(box.shade, SW_HIDE);
++    DestroyWindow(box.window);
++    if (ours && box.game != nullptr && GetForegroundWindow() != box.game) ToFront(box.game);
++}
++
++// Pasted text comes in as a whole.
++void Changed(Box& box) {
++    const std::u16string text = ReadEdit(box.edit);
++    const std::u16string clean = box.rule.Clean(text, box.maxLength);
++    if (clean != text) {
++        SetWindowTextW(box.edit, std::wstring(clean.begin(), clean.end()).c_str());
++        SendMessageW(box.edit, EM_SETSEL, clean.size(), static_cast<LPARAM>(clean.size()));
++    }
++    InvalidateRect(box.window, nullptr, FALSE);
++}
++
++// Above everything only while the game is the program in front. Otherwise the box lies right on the game, under the other
++// windows, and is gone while the game is minimized.
++void Place(Box& box, bool behind) {
++    const bool shown = !(behind && box.game != nullptr && IsIconic(box.game));
++    if (shown != (IsWindowVisible(box.window) != FALSE)) {
++        if (box.shade != nullptr) ShowWindow(box.shade, shown ? SW_SHOWNOACTIVATE : SW_HIDE);
++        ShowWindow(box.window, shown ? SW_SHOWNOACTIVATE : SW_HIDE);
++    }
++    if (box.behind == behind) return;
++    box.behind = behind;
++    if (!behind) {
++        if (box.shade != nullptr) SetWindowPos(box.shade, HWND_TOPMOST, 0, 0, 0, 0, KeepPlace);
++        SetWindowPos(box.window, HWND_TOPMOST, 0, 0, 0, 0, KeepPlace);
++        return;
++    }
++    SetWindowPos(box.window, HWND_NOTOPMOST, 0, 0, 0, 0, KeepPlace);
++    if (box.shade != nullptr) SetWindowPos(box.shade, HWND_NOTOPMOST, 0, 0, 0, 0, KeepPlace);
++    HWND above = box.game;   // the window that lies on the game
++    do {
++        above = above != nullptr ? GetWindow(above, GW_HWNDPREV) : nullptr;
++    } while (above != nullptr && (above == box.window || above == box.shade || !IsWindowVisible(above)));
++    if (above != nullptr && (GetWindowLongW(above, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) SetWindowPos(box.window, above, 0, 0, 0, 0, KeepPlace);
++    if (box.shade != nullptr) SetWindowPos(box.shade, box.window, 0, 0, 0, 0, KeepPlace);
++}
++
++void Tick(Box& box) {
++    bool present = false;
++    const WORD pad = PadButtons(present) & (PadConfirm | PadCancel);
++    if (present != box.pad) {
++        box.pad = present;
++        InvalidateRect(box.window, nullptr, FALSE);
++    }
++    if (box.done) {   // the keys are let go first, so that the game does not see them
++        const bool held = pad != 0 || (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0 || (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
++        if (!held || GetTickCount64() - box.doneAt > 1500) Leave(box);
++        return;
++    }
++    if (const HWND front = GetForegroundWindow(); front != nullptr) {
++        Place(box, !InFront());
++        if (!box.behind && front != box.window) ToFront(box.window);
++    } else if (GetTickCount64() - box.openedAt < 1000) {
++        ToFront(box.window);
++    }
++    if (box.behind) box.armed = false;   // the controller belongs to the other program
++    else if (pad == 0) box.armed = true;
++    else if (box.armed) Finish(box, (pad & PadCancel) == 0);
++}
++
++int HintAt(const Box& box, LPARAM position) {
++    const POINT point{static_cast<short>(LOWORD(position)), static_cast<short>(HIWORD(position))};
++    return PtInRect(&box.look.ok, point) ? IDOK : PtInRect(&box.look.cancel, point) ? IDCANCEL : 0;
++}
++
++void Hover(Box& box, int hint) {
++    if (box.hover == hint) return;
++    box.hover = hint;
++    InvalidateRect(box.window, nullptr, FALSE);
++}
++
++LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wide, LPARAM lng) {
++    auto* const found = reinterpret_cast<Box*>(GetWindowLongPtrW(window, GWLP_USERDATA));
++    if (found == nullptr) return DefWindowProcW(window, message, wide, lng);
++    Box& box = *found;
++    switch (message) {
++        case WM_COMMAND:
++            if (reinterpret_cast<HWND>(lng) == box.edit && HIWORD(wide) == EN_CHANGE) Changed(box);
++            return 0;
++        case WM_CLOSE:
++            Finish(box, false);
++            return 0;
++        case WM_SETFOCUS:
++            SetFocus(box.edit);
++            return 0;
++        case WM_ERASEBKGND:
++            return 1;
++        case WM_PAINT: {
++            PAINTSTRUCT paint;
++            const HDC dc = BeginPaint(window, &paint);
++            box.look.Paint(dc, {box.title.c_str(), GetWindowTextLengthW(box.edit), static_cast<int>(box.maxLength), box.hover, box.pad});
++            EndPaint(window, &paint);
++            return 0;
++        }
++        case WM_CTLCOLOREDIT:
++            SetTextColor(reinterpret_cast<HDC>(wide), HostTextBoxLook::Text);
++            SetBkColor(reinterpret_cast<HDC>(wide), HostTextBoxLook::Field);
++            return reinterpret_cast<LRESULT>(box.field);
++        case WM_MOUSEMOVE: {
++            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
++            TrackMouseEvent(&track);
++            Hover(box, HintAt(box, lng));
++            return 0;
++        }
++        case WM_MOUSELEAVE:
++            Hover(box, 0);
++            return 0;
++        case WM_LBUTTONUP:
++            if (const int hint = HintAt(box, lng); hint != 0) Finish(box, hint == IDOK);
++            return 0;
++        case WM_TIMER:
++            Tick(box);
++            return 0;
++        case WM_DESTROY:
++            PostQuitMessage(0);
++            return 0;
++        default:
++            return DefWindowProcW(window, message, wide, lng);
++    }
++}
++
++BOOL CALLBACK FindGame(HWND window, LPARAM result) {
++    DWORD process = 0;
++    RECT client;
++    GetWindowThreadProcessId(window, &process);
++    if (process != GetCurrentProcessId() || !IsWindowVisible(window) || !GetClientRect(window, &client) || client.right < 320) return TRUE;
++    *reinterpret_cast<HWND*>(result) = window;
++    return FALSE;
++}
++
++// The title can end an entry before its box is up.
++bool StillOpen(const Box& box, HWND window) {
++    std::lock_guard lock(g_mutex);
++    if (!g_open || g_id != box.id) return false;
++    if (window != nullptr) g_window = window;
++    return true;
++}
++
++bool Show(Box& box) {
++    const HINSTANCE module = Module();
++    WNDCLASSW windowClass{};
++    windowClass.lpfnWndProc = Procedure;
++    windowClass.hInstance = module;
++    windowClass.lpszClassName = BoxClass;
++    windowClass.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
++    RegisterClassW(&windowClass);   // it stays registered; a second time fails harmlessly
++    windowClass.lpfnWndProc = DefWindowProcW;
++    windowClass.lpszClassName = ShadeClass;
++    RegisterClassW(&windowClass);
++
++    EnumWindows(FindGame, reinterpret_cast<LPARAM>(&box.game));
++    MONITORINFO monitor{};
++    monitor.cbSize = sizeof(monitor);
++    GetMonitorInfoW(MonitorFromWindow(box.game, MONITOR_DEFAULTTOPRIMARY), &monitor);
++    RECT screen = monitor.rcMonitor;
++    if (box.game != nullptr) {   // over the game's picture only
++        RECT client;
++        POINT origin{};
++        GetClientRect(box.game, &client);
++        ClientToScreen(box.game, &origin);
++        OffsetRect(&client, origin.x, origin.y);
++        if (!IntersectRect(&screen, &monitor.rcMonitor, &client)) screen = monitor.rcMonitor;
++    }
++    if (!box.look.Start(screen.right - screen.left, screen.bottom - screen.top)) return false;
++    const HostTextBoxLook& look = box.look;
++    RECT panel{(screen.left + screen.right - look.width) / 2, (screen.top + screen.bottom - look.height) / 2, 0, 0};
++    panel.right = panel.left + look.width;
++    panel.bottom = panel.top + look.height;
++
++    // The shade draws everything with soft edges; the box over it paints inside the panel and holds the edit control.
++    box.shade = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, ShadeClass, L"", WS_POPUP, screen.left, screen.top,
++                                screen.right - screen.left, screen.bottom - screen.top, nullptr, nullptr, module, nullptr);
++    box.window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, BoxClass, box.title.c_str(), WS_POPUP | WS_CLIPCHILDREN, panel.left, panel.top,
++                                 look.width, look.height, box.shade, nullptr, module, nullptr);
++    if (box.window == nullptr) return false;
++    SetWindowRgn(box.window, look.Region(), FALSE);
++    box.font = CreateFontW(-static_cast<int>(HostTextBoxLook::TextSize * look.scale + 0.5f), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
++    box.field = CreateSolidBrush(HostTextBoxLook::Field);
++    box.edit = CreateWindowExW(0, L"EDIT", std::wstring(box.text.begin(), box.text.end()).c_str(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, look.edit.left, look.edit.top,
++                               look.edit.right - look.edit.left, look.edit.bottom - look.edit.top, box.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(EditId)), module, nullptr);
++    if (box.edit == nullptr) return false;
++    SendMessageW(box.edit, WM_SETFONT, reinterpret_cast<WPARAM>(box.font), 0);
++    SendMessageW(box.edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
++    SendMessageW(box.edit, EM_LIMITTEXT, box.maxLength, 0);
++    SetWindowLongPtrW(box.window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&box));
++    if (!StillOpen(box, box.window)) {
++        DestroyWindow(box.window);
++        return true;
++    }
++    if (box.shade != nullptr) {
++        look.Shade(box.shade, screen, panel);
++        ShowWindow(box.shade, SW_SHOWNOACTIVATE);
++    }
++    ShowWindow(box.window, SW_SHOW);
++    UpdateWindow(box.window);
++    box.openedAt = GetTickCount64();
++    ToFront(box.window);
++    SetFocus(box.edit);
++    SendMessageW(box.edit, EM_SETSEL, 0, -1);   // typing replaces the old text
++    return SetTimer(box.window, 1, 30, nullptr) != 0;
++}
++
++DWORD WINAPI Run(void* argument) {
++    const std::unique_ptr<Box> box(static_cast<Box*>(argument));
++    if (!StillOpen(*box, nullptr)) return 0;
++    if (Show(*box)) {
++        MSG message;
++        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
++            if (box->done && message.message >= WM_KEYFIRST && message.message <= WM_KEYLAST) continue;
++            if (message.message == WM_KEYDOWN && (message.wParam == VK_RETURN || message.wParam == VK_ESCAPE)) {
++                Finish(*box, message.wParam == VK_RETURN);
++                continue;
++            }
++            const bool text = message.message == WM_CHAR && message.hwnd == box->edit && (message.wParam >= 0x20 || message.wParam == '\t' || message.wParam == '\r');
++            if (text && !box->rule.Allows(static_cast<char16_t>(message.wParam))) continue;
++            TranslateMessage(&message);
++            DispatchMessageW(&message);
++        }
++    } else {
++        std::fprintf(stderr, "libSceImeDialog: the text box did not open (error %lu), the entry counts as cancelled\n", GetLastError());
++        if (box->window != nullptr) DestroyWindow(box->window);
++    }
++    bool wanted = false;
++    {
++        std::lock_guard lock(g_mutex);
++        wanted = g_open && g_id == box->id;
++        if (wanted) {
++            g_open = false;
++            g_window = nullptr;
++        }
++    }
++    if (wanted) box->answer(box->id, box->done && box->confirmed, box->rule.Clean(box->text, box->maxLength));
++    if (box->shade != nullptr) DestroyWindow(box->shade);
++    if (box->font != nullptr) DeleteObject(box->font);
++    if (box->field != nullptr) DeleteObject(box->field);
++    return 0;
++}
++
++}
++
++bool Wanted() {
++    static const bool wanted = [] {
++        const char* engine = std::getenv("APS5_GPU_ENGINE");
++        return engine != nullptr && std::strcmp(engine, "kyty") == 0;
++    }();
++    return wanted;
++}
++
++std::uint32_t Open(const Request& request, Answer answer) {
++    auto box = std::make_unique<Box>();
++    box->answer = answer;
++    box->title.assign(request.title.begin(), request.title.end());
++    if (box->title.empty()) box->title = L"Enter text";
++    box->text = request.text;
++    box->maxLength = request.maxLength;
++    box->rule = request.rule;
++    std::lock_guard lock(g_mutex);
++    if (++g_id == 0) ++g_id;
++    const std::uint32_t id = box->id = g_id;
++    g_window = nullptr;
++    const HANDLE thread = CreateThread(nullptr, 0, Run, box.get(), 0, nullptr);
++    g_open = thread != nullptr;
++    if (thread == nullptr) return 0;
++    static_cast<void>(box.release());   // Run's
++    CloseHandle(thread);
++    return id;
++}
++
++void Close() {
++    std::lock_guard lock(g_mutex);
++    if (g_open && g_window != nullptr) PostMessageW(g_window, WM_CLOSE, 0, 0);
++    g_open = false;
++    g_window = nullptr;
++}
++
++}
+diff --git a/core/libs/prx/libSceImeDialog/src/HostTextBoxLook.cpp b/core/libs/prx/libSceImeDialog/src/HostTextBoxLook.cpp
+new file mode 100644
+index 0000000..ae13921
+--- /dev/null
++++ b/core/libs/prx/libSceImeDialog/src/HostTextBoxLook.cpp
+@@ -0,0 +1,223 @@
++#include "HostTextBoxLook.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <objidl.h>
++using std::max;
++using std::min;
++#include <gdiplus.h>
++
++namespace ImeDialog {
++
++namespace {
++
++using namespace Gdiplus;
++
++constexpr ARGB Hex(UINT32 rgb, UINT32 alpha = 255) { return alpha << 24 | rgb; }
++constexpr ARGB BG = Hex(0x070f1e), PANEL = Hex(0x0d1830), SURFACE = Hex(0x14233f), HOVER = Hex(0x1d3156), LINE = Hex(0x1d2f50),
++               LINE_STRONG = Hex(0x35507f), FG = Hex(0xf5f8fd), MUTED = Hex(0x9fb2d0), ACCENT = Hex(0xd9213c),
++               ACCENT_TOP = Hex(0xf0455c), WARN = Hex(0xffbf47), WHITE = Hex(0xffffff), BUTTON_A = Hex(0x3fd68f), BUTTON_B = Hex(0xff8a7a);
++constexpr float WIDTH = 560, HEIGHT = 204, EDGE = 26, FOOT = 52;
++constexpr float FIELD_Y = 62, FIELD_H = 48;
++
++enum Face { REGULAR, STRONG, ITALIC };
++
++struct Painter {
++    Graphics& g;
++    float s;
++
++    void Round(GraphicsPath& path, RectF r, float radius) const {
++        const float d = min(radius * 2, min(r.Width, r.Height));
++        if (d <= 0) { path.AddRectangle(r); return; }
++        path.AddArc(r.X, r.Y, d, d, 180, 90);
++        path.AddArc(r.GetRight() - d, r.Y, d, d, 270, 90);
++        path.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0, 90);
++        path.AddArc(r.X, r.GetBottom() - d, d, d, 90, 90);
++        path.CloseFigure();
++    }
++    RectF Px(float x, float y, float w, float h) const { return {x * s, y * s, w * s, h * s}; }
++    void Fill(float x, float y, float w, float h, float radius, ARGB c) const {
++        GraphicsPath path; Round(path, Px(x, y, w, h), radius * s);
++        SolidBrush b{Color(c)}; g.FillPath(&b, &path);
++    }
++    void Outline(float x, float y, float w, float h, float radius, ARGB c) const {
++        GraphicsPath path; Round(path, Px(x, y, w, h), radius * s);
++        Pen pen(Color(c), max(1.0f, s)); g.DrawPath(&pen, &path);
++    }
++    void Circle(float x, float y, float r, ARGB c) const { SolidBrush b{Color(c)}; g.FillEllipse(&b, Px(x - r, y - r, r * 2, r * 2)); }
++
++    // `y` is the middle of the line; returns the width. No colour: only measured.
++    float Text(Face face, float size, float x, float y, ARGB c, const WCHAR* text, float room = 1000) const {
++        const FontFamily family(face == STRONG ? L"Segoe UI Semibold" : L"Segoe UI");
++        const Font font(&family, size * s, face == ITALIC ? FontStyleItalic : FontStyleRegular, UnitPixel);
++        StringFormat f(StringFormat::GenericTypographic());
++        f.SetFormatFlags(f.GetFormatFlags() | StringFormatFlagsNoWrap | StringFormatFlagsMeasureTrailingSpaces);
++        f.SetTrimming(StringTrimmingEllipsisCharacter);
++        const RectF at = Px(x, y - size * 0.665f, room, size * 1.4f);
++        RectF box; g.MeasureString(text, -1, &font, at, &f, &box);
++        if (c) { SolidBrush b{Color(c)}; g.DrawString(text, -1, &font, at, &f, &b); }
++        return box.Width / s;
++    }
++    float Measure(Face face, float size, const WCHAR* text, float room = 1000) const { return Text(face, size, 0, 0, 0, text, room); }
++
++    void Slab(float x, float y, float w, float h) const {   // the leaning red slab of the chosen tab
++        constexpr float LEAN = 5, ROUND = 5;
++        const PointF c[4] {{x + LEAN, y}, {x + w + LEAN, y}, {x + w - LEAN, y + h}, {x - LEAN, y + h}};
++        const auto toward = [&](int i, int j) {
++            const float dx = c[j].X - c[i].X, dy = c[j].Y - c[i].Y, l = std::hypot(dx, dy);
++            return PointF((c[i].X + dx / l * ROUND) * s, (c[i].Y + dy / l * ROUND) * s);
++        };
++        GraphicsPath path;
++        for (int i = 0; i < 4; ++i) {
++            const PointF a = toward(i, (i + 3) % 4), b = toward(i, (i + 1) % 4), m(c[i].X * s, c[i].Y * s);
++            path.AddBezier(a, PointF(a.X + (m.X - a.X) * 2 / 3, a.Y + (m.Y - a.Y) * 2 / 3),
++                           PointF(b.X + (m.X - b.X) * 2 / 3, b.Y + (m.Y - b.Y) * 2 / 3), b);
++        }
++        path.CloseFigure();
++        LinearGradientBrush brush(PointF(0, y * s - 1), PointF(0, (y + h) * s + 1), Color(ACCENT_TOP), Color(ACCENT));
++        g.FillPath(&brush, &path);
++    }
++    void Logo(float x, float y, float r) const {   // a baseball
++        Circle(x, y, r, FG);
++        const Pen pen(Color(ACCENT), 1.1f * s);
++        for (const float side : {-1.0f, 1.0f}) {
++            const float sx = x + side * r * 1.42f, middle = side > 0 ? 3.14159265f : 0.0f;
++            g.DrawArc(&pen, Px(sx - r, y - r, r * 2, r * 2), (middle - 0.7f) * 57.29578f, 1.4f * 57.29578f);
++            for (int i = -2; i <= 2; ++i) {
++                const float a = middle + static_cast<float>(i) * 0.7f * 0.36f, dx = std::cos(a) * r, dy = std::sin(a) * r;
++                g.DrawLine(&pen, (sx + dx * 0.84f) * s, (y + dy * 0.84f) * s, (sx + dx * 1.16f) * s, (y + dy * 1.16f) * s);
++            }
++        }
++    }
++    float Cap(float x, float y, const WCHAR* key) const {   // a keyboard key
++        const float text = Measure(STRONG, 12, key), w = max(23.0f, text + 13);
++        Fill(x, y - 10.5f, w, 21, 5, SURFACE);
++        Outline(x, y - 10.5f, w, 21, 5, LINE_STRONG);
++        Text(STRONG, 12, x + (w - text) / 2, y, FG, key);
++        return w;
++    }
++    float Face(float x, float y, const WCHAR* key, ARGB c) const {   // a controller button
++        Circle(x + 11, y, 10.5f, SURFACE);
++        const float text = Measure(STRONG, 13, key);
++        Text(STRONG, 13, x + 11 - text / 2, y, c, key);
++        return 22;
++    }
++};
++
++struct Hint { const WCHAR *key, *face, *action; ARGB color; };
++
++void Panel(const Painter& p) {
++    p.Fill(0, 0, WIDTH, HEIGHT, 12, BG);
++    p.g.SetClip(p.Px(0, HEIGHT - FOOT, WIDTH, FOOT));
++    p.Fill(0, 0, WIDTH, HEIGHT, 12, PANEL);
++    p.g.ResetClip();
++    p.Fill(0, HEIGHT - FOOT, WIDTH, 1, 0, LINE);
++}
++
++void Quality(Graphics& g) {
++    g.SetSmoothingMode(SmoothingModeAntiAlias);
++    g.SetPixelOffsetMode(PixelOffsetModeHalf);
++    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
++}
++
++}
++
++bool HostTextBoxLook::Start(int screenWidth, int screenHeight) {
++    // Once, and never shut down: GDI+ keeps shared objects (StringFormat::GenericTypographic) that do not outlive a shutdown.
++    static const bool started = [] {
++        ULONG_PTR token = 0;
++        const GdiplusStartupInput input;
++        return GdiplusStartup(&token, &input, nullptr) == Ok;
++    }();
++    if (!started) return false;
++    scale = max(0.6f, min(static_cast<float>(screenWidth) / 1320, static_cast<float>(screenHeight) / 780));
++    width = static_cast<int>(std::ceil(WIDTH * scale));
++    height = static_cast<int>(std::ceil(HEIGHT * scale));
++    constexpr float line = TextSize * 1.36f;
++    edit = {static_cast<LONG>((EDGE + 14) * scale), static_cast<LONG>((FIELD_Y + (FIELD_H - line) / 2) * scale),
++            static_cast<LONG>((WIDTH - EDGE - 14) * scale), static_cast<LONG>((FIELD_Y + (FIELD_H + line) / 2) * scale)};
++    return true;
++}
++
++HRGN HostTextBoxLook::Region() const {   // a little inside the shade's soft corners, so that no hard edge shows
++    const int d = static_cast<int>(26 * scale);
++    return CreateRoundRectRgn(1, 1, width, height, d, d);
++}
++
++void HostTextBoxLook::Shade(HWND shade, const RECT& screen, const RECT& panel) const {
++    const int w = screen.right - screen.left, h = screen.bottom - screen.top;
++    BITMAPINFO bi {};
++    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
++    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
++    void* bits = nullptr;
++    HDC to = GetDC(nullptr), dc = CreateCompatibleDC(to);
++    HBITMAP bitmap = CreateDIBSection(to, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
++    if (bitmap) {
++        HGDIOBJ old = SelectObject(dc, bitmap);
++        {
++            Bitmap image(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
++            Graphics g(&image);
++            Quality(g);
++            g.Clear(Color(130, 3, 7, 15));
++            g.TranslateTransform(static_cast<float>(panel.left - screen.left), static_cast<float>(panel.top - screen.top));
++            const Painter p {g, scale};
++            for (int i = 6; i > 0; --i) {
++                const float by = static_cast<float>(i) * 4;
++                p.Fill(-by, -by, WIDTH + by * 2, HEIGHT + by * 2, 12 + by, Hex(0, 16));
++            }
++            Panel(p);
++            g.Flush(FlushIntentionSync);
++        }
++        POINT at {screen.left, screen.top}, from {0, 0};
++        SIZE size {w, h};
++        BLENDFUNCTION blend {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
++        UpdateLayeredWindow(shade, to, &at, &size, dc, &from, 0, &blend, ULW_ALPHA);
++        SelectObject(dc, old);
++        DeleteObject(bitmap);
++    }
++    DeleteDC(dc);
++    ReleaseDC(nullptr, to);
++}
++
++void HostTextBoxLook::Paint(HDC dc, const State& state) {
++    Bitmap image(width, height, PixelFormat32bppPARGB);
++    {
++        Graphics g(&image);
++        Quality(g);
++        const Painter p {g, scale};
++        SolidBrush back{Color(BG)};
++        g.FillRectangle(&back, 0, 0, width, height);
++        Panel(p);
++
++        p.Logo(EDGE + 15, 30, 15);
++        const float room = WIDTH - EDGE * 2 - 50 - 36, text = min(room, p.Measure(ITALIC, 17, state.title, room));
++        p.Slab(EDGE + 50, 13, text + 36, 34);
++        p.Text(ITALIC, 17, EDGE + 68, 30, WHITE, state.title, room + 1);
++
++        p.Fill(EDGE, FIELD_Y, WIDTH - EDGE * 2, FIELD_H, 7, Hex(0x0a1528));
++        p.Outline(EDGE, FIELD_Y, WIDTH - EDGE * 2, FIELD_H, 7, LINE_STRONG);
++        WCHAR line[64];
++        wsprintfW(line, L"%d of %d characters", state.count, state.maxCount);
++        p.Text(REGULAR, 14, EDGE + 2, FIELD_Y + FIELD_H + 20, state.count >= state.maxCount ? WARN : MUTED, line);
++
++        const float y = HEIGHT - FOOT / 2;
++        const Hint hints[] {{L"Enter", L"A", L"OK", BUTTON_A}, {L"Esc", L"B", L"Cancel", BUTTON_B}};
++        float x = WIDTH - EDGE;
++        for (int i = 1; i >= 0; --i) {
++            const Hint& hint = hints[i];
++            const float w = max(23.0f, p.Measure(STRONG, 12, hint.key) + 13) + 3 + (state.pad ? 25.0f : 0.0f) + 2 + p.Measure(REGULAR, 14, hint.action);
++            x -= w;
++            const bool over = state.hover == (i ? IDCANCEL : IDOK);
++            if (over) p.Fill(x - 8, y - 17, w + 16, 34, 7, HOVER);
++            float at = x + p.Cap(x, y, hint.key) + 3;
++            if (state.pad) at += p.Face(at, y, hint.face, hint.color) + 3;
++            p.Text(REGULAR, 14, at + 2, y, over ? FG : MUTED, hint.action);
++            const RectF r = p.Px(x - 8, y - 17, w + 16, 34);
++            (i ? cancel : ok) = RECT{static_cast<LONG>(r.X), static_cast<LONG>(r.Y), static_cast<LONG>(r.GetRight()), static_cast<LONG>(r.GetBottom())};
++            x -= 22;
++        }
++    }
++    Graphics(dc).DrawImage(&image, 0, 0, width, height);
++}
++
++}
+diff --git a/core/libs/prx/libSceImeDialog/src/HostTextBoxLook.hpp b/core/libs/prx/libSceImeDialog/src/HostTextBoxLook.hpp
+new file mode 100644
+index 0000000..a1f065e
+--- /dev/null
++++ b/core/libs/prx/libSceImeDialog/src/HostTextBoxLook.hpp
+@@ -0,0 +1,38 @@
++#ifndef CORE_LIBS_PRX_LIBSCEIMEDIALOG_SRC_HOSTTEXTBOXLOOK_HPP
++#define CORE_LIBS_PRX_LIBSCEIMEDIALOG_SRC_HOSTTEXTBOXLOOK_HPP
++
++#include <windows.h>
++
++// How the text box looks: the colours, fonts, sizes and scale of the in-game settings menu (Kyty's
++// presentation/settingsMenu.cpp).
++namespace ImeDialog {
++
++struct HostTextBoxLook {
++    static constexpr COLORREF Field = RGB(0x0a, 0x15, 0x28);
++    static constexpr COLORREF Text = RGB(0xf5, 0xf8, 0xfd);
++    static constexpr int TextSize = 22;
++
++    struct State {
++        const wchar_t* title;
++        int count;
++        int maxCount;
++        int hover;   // IDOK, IDCANCEL or 0
++        bool pad;
++    };
++
++    float scale = 1.0f;
++    int width = 0;      // the panel, in pixels
++    int height = 0;
++    RECT edit{};
++    RECT ok{};          // the key hints, which are buttons too; Paint sets them
++    RECT cancel{};
++
++    bool Start(int screenWidth, int screenHeight);
++    [[nodiscard]] HRGN Region() const;
++    void Shade(HWND shade, const RECT& screen, const RECT& panel) const;   // the dimmed picture, the shadow, the panel
++    void Paint(HDC dc, const State& state);
++};
++
++}
++
++#endif
+diff --git a/core/libs/prx/libSceImeDialog/tests/CharacterRule.cpp b/core/libs/prx/libSceImeDialog/tests/CharacterRule.cpp
+new file mode 100644
+index 0000000..187c77d
+--- /dev/null
++++ b/core/libs/prx/libSceImeDialog/tests/CharacterRule.cpp
+@@ -0,0 +1,44 @@
++#include "prx/libSceImeDialog/include/CharacterRule.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++
++namespace {
++
++void Require(bool value, const char* what) {
++    if (value) return;
++    std::fprintf(stderr, "ime character rule: %s\n", what);
++    std::exit(1);
++}
++
++// A title's filter for names: letters, space, apostrophe, hyphen and an accent; it writes X for the rest.
++std::int32_t APS5_VABI Names(char16_t* out, std::uint32_t* outLength, const char16_t* source, std::uint32_t length) {
++    bool replaced = false;
++    for (std::uint32_t i = 0; i < length; ++i) {
++        const char16_t unit = source[i];
++        const bool good = (unit >= u'A' && unit <= u'Z') || (unit >= u'a' && unit <= u'z') || unit == u' ' || unit == u'\'' || unit == u'-' || unit == u'\u00e9';
++        out[i] = good ? unit : u'X';
++        replaced |= !good;
++    }
++    *outLength = length;
++    return replaced ? -1 : 0;
++}
++
++std::int32_t APS5_VABI Silent(char16_t*, std::uint32_t*, const char16_t*, std::uint32_t) { return -1; }
++
++}
++
++int main() {
++    const auto names = ImeDialog::AskCharacterRule(0, &Names);
++    Require(names.filtered, "a filter's rule is taken");
++    Require(names.Clean(u"O'Neil-Jos\u00e9 9_X", 64) == u"O'Neil-Jos\u00e9 X", "only what the filter leaves");
++    Require(!names.Allows(u'\u6f22') && !names.Allows(u'\n'), "nothing it was not asked about");
++    Require(names.Clean(u"abcdef", 4) == u"abcd", "the length");
++
++    const auto silent = ImeDialog::AskCharacterRule(0, &Silent);
++    Require(!silent.filtered && silent.Allows(u'9') && silent.Allows(u'\u6f22'), "a filter that says nothing limits nothing");
++    Require(ImeDialog::AskCharacterRule(4, nullptr).Clean(u"a1b2.5", 64) == u"12.5", "numbers");
++    Require(ImeDialog::AskCharacterRule(1, nullptr).Clean(u"J\u00e9o", 64) == u"Jo", "basic Latin");
++    Require(ImeDialog::AskCharacterRule(0, nullptr).Clean(u"a\U0001f600", 2) == u"a", "no half of a pair");
++    return 0;
++}
