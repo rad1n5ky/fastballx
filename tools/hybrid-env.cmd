@@ -31,6 +31,10 @@ rem connected or used plays (also ps, xbox, switch, generic; 0 would be auto too
 if not defined ASTROHYBRID_PAD_PREFER set "ASTROHYBRID_PAD_PREFER=auto"
 rem On a pad without a touchpad (Xbox), View clicks the touchpad.
 if not defined KYTY_PAD_VIEW_TOUCHPAD set "KYTY_PAD_VIEW_TOUCHPAD=1"
+rem Xbox button icons over the game's PlayStation ones (Kyty patch 0093), while a pad with Xbox labels plays or the
+rem settings menu says so. The file (tools/data/, made by tools/button_icons/) lies in the run folder; 0 or a file
+rem that is not there: the game's own icons.
+if not defined KYTY_TEXTURE_PACK set "KYTY_TEXTURE_PACK=xbox-buttons.pack"
 rem The player's settings (frame-rate limit, fullscreen, overlay, vibration, ...) are in settings.ini here, written by
 rem the in-game settings menu: F1, or the pad's two sticks pressed together (L3 + R3). A variable set before the start wins
 rem over the file: ASTROHYBRID_FPS_LIMIT=30 (10-360, or unlimited), KYTY_GPU_FULLSCREEN, ASTROHYBRID_OVERLAY, ...

@@ -39,6 +39,21 @@ shader cache, main menu, the Switch save's Road to the Show at its date. Closing
   clone got two source files with other line endings. `.gitattributes` keeps patches as they are; both queues, taken from git, now give
   exactly the checkouts.
 
+## 2026-12-27 – Xbox button icons while a pad with Xbox labels plays (Kyty 0093)
+
+**Where the buttons are.** Text holds codes (`^b0^`), each a cell of one 1024x1024 BC7 sheet, `symbols` in `PS5/UI/ART/FONTS/FONTS.TEX`. The play HUD, the
+training modes and the menus draw one 128x128 texture per button (`button_x`, `button_l1`, ...), the same bytes in every pack. `controller_ps4dualshock` and
+13 stills beside the control settings show a DualSense. 28 textures, 76 copies. The game holds no Xbox art and no switch for it. The tutorial films are left alone.
+
+**The change.** After an upload from guest memory the texture cache copies blocks of `xbox-buttons.pack` over a texture it knows by checksum. The dump and guest memory
+stay as they are. When the choice changes (settings menu, launcher, another pad), the known textures are uploaded again. `tools/button_icons/make_pack.py` draws the icons after
+Fastball's prompts and writes the pack; nothing of the game is in it.
+
+**Cost.** Of 3,510 textures of a known size in the UI packs, 79 are read whole; for the others 256 bytes decide. Before that check a whole texture was read each time: about 0.15 ms of the
+command thread in a match recording. With it, the pack on against off in the same DLL (6 pairs of 35 s, frame replay): -0.003 ms of 7.2 ms, pairs between -0.22 and +0.19 ms.
+
+**Seen in play:** the pitch list with either set, changed in the settings menu during a match.
+
 ## 2026-12-27 – The wide view of the crowd: why a draw costs more in a match (Kyty 0091)
 
 **The question.** The same view costs the command thread 21 ms in a match and 13-15 in a replay, a draw 4.5 us instead of 3.2.

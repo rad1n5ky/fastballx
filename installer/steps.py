@@ -31,7 +31,8 @@ BUILT_FROM = (('eboot.bin', 'eboot.elf'), ('sce_module/libc.prx', 'sce_module/li
               ('PS5/SCE_MODULE/LIBC.PRX', 'PS5/SCE_MODULE/LIBC.PRX'),
               ('PS5/SCE_MODULE/LIBSCEJOBMANAGER.PRX', 'PS5/SCE_MODULE/LIBSCEJOBMANAGER.PRX'),
               ('PS5/SCE_MODULE/LIBSCENPCPPWEBAPI.PRX', 'PS5/SCE_MODULE/LIBSCENPCPPWEBAPI.PRX'))
-RUNTIME_FILES = ('kyty_gpu.dll', 'kyty_gpu_host.dll')   # beside mlb26.exe, where the forwarders in libs/ look
+# beside mlb26.exe, where the forwarders in libs/ and KYTY_TEXTURE_PACK look
+RUNTIME_FILES = ('kyty_gpu.dll', 'kyty_gpu_host.dll', 'xbox-buttons.pack')
 NO_WINDOW = files.NO_WINDOW
 
 

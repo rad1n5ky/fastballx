@@ -171,6 +171,7 @@ def main():
     for name in ("kyty_gpu.dll", "kyty_gpu.pdb"):
         if (KYTY_GPU / name).exists():
             copy(KYTY_GPU / name, OUT / name)
+    copy(ROOT / "tools" / "data" / "xbox-buttons.pack", OUT / "xbox-buttons.pack")   # KYTY_TEXTURE_PACK
     archive_build(OUT / "kyty_gpu.dll", OUT / "kyty_gpu.pdb")
     # The F12 performance capture runs it from <exe dir>/tools (Kyty common/perfCapture.h).
     sampler = ROOT / "work" / "tools" / "thread_sampler.exe"

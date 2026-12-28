@@ -172,6 +172,7 @@ def build(out, version):
     with ThreadPoolExecutor(max(2, (os.cpu_count() or 4) // 2)) as pool:
         list(pool.map(strip, jobs))
     copy(ROOT / "work" / "kyty-gpu" / "kyty_gpu.dll", runtime / "kyty_gpu.dll")
+    copy(ROOT / "tools" / "data" / "xbox-buttons.pack", runtime / "xbox-buttons.pack")
     WORK.mkdir(parents=True, exist_ok=True)
     for name, nids in make_run_hybrid.shim_nids().items():
         make_run_hybrid.build_shim(name, nids, libs / name, WORK)
