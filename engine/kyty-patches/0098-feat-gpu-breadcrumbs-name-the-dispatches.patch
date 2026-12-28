@@ -1,0 +1,211 @@
+diff --git a/src/graphics/host_gpu/diagnosticCheckpoints.cpp b/src/graphics/host_gpu/diagnosticCheckpoints.cpp
+index a473c72..78b5f38 100644
+--- a/src/graphics/host_gpu/diagnosticCheckpoints.cpp
++++ b/src/graphics/host_gpu/diagnosticCheckpoints.cpp
+@@ -47,6 +47,10 @@ const char* OpName(uint32_t op) {
+ 		case GpuBreadcrumbs::OpSideReadbackEnd: return "SideReadbackEnd";
+ 		case GpuBreadcrumbs::OpUploadDma: return "UploadDma";
+ 		case GpuBreadcrumbs::OpUploadDmaEnd: return "UploadDmaEnd";
++		case GpuBreadcrumbs::OpDispatchGroup: return "DispatchGroup(jobs,groups,-,-,program)";
++		case GpuBreadcrumbs::OpDispatchBatch: return "DispatchBatch(jobs,groups,-,-,program)";
++		case GpuBreadcrumbs::OpDispatchAhead: return "DispatchAhead(jobs,groups,-,-,program)";
++		case GpuBreadcrumbs::OpHostDispatch: return "HostDispatch(jobs,groups,-,-,program)";
+ 		default: return "Unknown";
+ 	}
+ }
+diff --git a/src/graphics/host_gpu/gpuBreadcrumbs.cpp b/src/graphics/host_gpu/gpuBreadcrumbs.cpp
+index b9453bb..012cfd5 100644
+--- a/src/graphics/host_gpu/gpuBreadcrumbs.cpp
++++ b/src/graphics/host_gpu/gpuBreadcrumbs.cpp
+@@ -302,6 +302,14 @@ void PrintState(const char* when, bool loss) {
+ 		LOGF("  %s: began #%" PRIu64 ", everything before #%" PRIu64 " completed, newest recorded #%" PRIu64
+ 		     "\n",
+ 		     QueueName(q), begun, done, recorded);
++		if (done > begun && begun != 0) {
++			// Command buffers do not run in the order they are recorded in: a prologue (dispatchAhead.cpp)
++			// goes first. The one with the last completed breadcrumb may be the one that is stuck.
++			DiagnosticCheckpoint c {};
++			if (LookupDiagnosticCheckpoint(done, &c)) {
++				PrintCheckpoint("last with everything before it completed", c);
++			}
++		}
+ 		const auto flight = Breadcrumbs::QueueInFlight(begun, done);
+ 		if (flight.Empty()) {
+ 			continue;
+diff --git a/src/graphics/host_gpu/gpuBreadcrumbs.h b/src/graphics/host_gpu/gpuBreadcrumbs.h
+index 7a0c0f3..ae414ef 100644
+--- a/src/graphics/host_gpu/gpuBreadcrumbs.h
++++ b/src/graphics/host_gpu/gpuBreadcrumbs.h
+@@ -30,6 +30,13 @@ inline constexpr uint32_t OpSideReadback     = 101;
+ inline constexpr uint32_t OpSideReadbackEnd  = 102;
+ inline constexpr uint32_t OpUploadDma        = 103;
+ inline constexpr uint32_t OpUploadDmaEnd     = 104;
++// Right before a host dispatch (CommandBuffer::NoteHostDispatch): a group (dispatchGroup.cpp) or batch
++// (dispatchBatch.cpp) of guest dispatches, one recorded ahead (dispatchAhead.cpp), or a guest dispatch itself,
++// whose own breadcrumb comes before the groups it makes the renderer record.
++inline constexpr uint32_t OpDispatchGroup    = 105;
++inline constexpr uint32_t OpDispatchBatch    = 106;
++inline constexpr uint32_t OpDispatchAhead    = 107;
++inline constexpr uint32_t OpHostDispatch     = 108;
+ 
+ // Whether the switch asks for breadcrumbs on a device with these extensions (device creation).
+ [[nodiscard]] bool Requested(bool has_amd_buffer_marker, bool has_nv_checkpoints);
+diff --git a/src/graphics/host_gpu/renderer/context.cpp b/src/graphics/host_gpu/renderer/context.cpp
+index efa4d76..97b2e68 100644
+--- a/src/graphics/host_gpu/renderer/context.cpp
++++ b/src/graphics/host_gpu/renderer/context.cpp
+@@ -1165,6 +1165,18 @@ int32_t CommandBuffer::PushDescriptors(vk::PipelineBindPoint point, vk::Pipeline
+ 	return result;
+ }
+ 
++// KYTY_GPU_BREADCRUMBS: a state-like command (it orders nothing the batcher tracks), so it neither
++// flushes pending barriers nor ends the rendering instance.
++template <typename Sink>
++static void WriteBreadcrumb(const Sink& sink, const DiagnosticCheckpoint& checkpoint) {
++	constexpr auto Queue  = GpuBreadcrumbs::Queue::Graphics;
++	const auto     marker = GpuBreadcrumbs::Note(Queue, checkpoint);
++	sink.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eTopOfPipe, GpuBreadcrumbs::Buffer(),
++	                          GpuBreadcrumbs::TopOffset(Queue), marker);
++	sink.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eBottomOfPipe, GpuBreadcrumbs::Buffer(),
++	                          GpuBreadcrumbs::BottomOffset(Queue), marker);
++}
++
+ void CommandBuffer::SetDebugInfo(uint32_t op, uint64_t submit_id, uint32_t arg0, uint32_t arg1,
+                                  uint32_t arg2, uint32_t arg3, uint64_t arg4) {
+ 	m_debug_op        = op;
+@@ -1195,18 +1207,22 @@ void CommandBuffer::SetDebugInfo(uint32_t op, uint64_t submit_id, uint32_t arg0,
+ 			}
+ 		}
+ 		if (breadcrumbs) {
+-			// KYTY_GPU_BREADCRUMBS: a state-like command (it orders nothing the batcher tracks), so it
+-			// neither flushes pending barriers nor ends the rendering instance.
+-			const auto marker = GpuBreadcrumbs::Note(GpuBreadcrumbs::Queue::Graphics, checkpoint);
+-			const auto sink   = StateSink();
+-			sink.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eTopOfPipe, GpuBreadcrumbs::Buffer(),
+-			                          GpuBreadcrumbs::TopOffset(GpuBreadcrumbs::Queue::Graphics), marker);
+-			sink.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eBottomOfPipe, GpuBreadcrumbs::Buffer(),
+-			                          GpuBreadcrumbs::BottomOffset(GpuBreadcrumbs::Queue::Graphics), marker);
++			WriteBreadcrumb(StateSink(), checkpoint);
+ 		}
+ 	}
+ }
+ 
++void CommandBuffer::NoteHostDispatch(uint32_t op, uint64_t program_hash, uint32_t jobs, uint64_t groups) const {
++	if (GpuBreadcrumbs::Active() && m_buffer) {
++		WriteBreadcrumb(StateSink(), {.op        = op,
++		                              .submit_id = m_debug_submit_id,
++		                              .arg0      = jobs,
++		                              .arg1      = static_cast<uint32_t>(groups),
++		                              .arg4      = program_hash,
++		                              .tick      = m_context.GetCommandScheduler().CurrentTick()});
++	}
++}
++
+ // The same rendering: the size, the layers, the depth/stencil attachment and the color attachments
+ // up to the count (those past it are no part of a rendering; the defaulted comparison read all eight
+ // at every draw; chenxiao07/KytyPS5 7bce89917).
+diff --git a/src/graphics/host_gpu/renderer/dispatchAhead.cpp b/src/graphics/host_gpu/renderer/dispatchAhead.cpp
+index e707c4a..fe7cc15 100644
+--- a/src/graphics/host_gpu/renderer/dispatchAhead.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchAhead.cpp
+@@ -4,6 +4,7 @@
+ #include "common/alignment.h"
+ #include "common/assert.h"
+ #include "common/liveSwitch.h"
++#include "graphics/host_gpu/gpuBreadcrumbs.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+@@ -865,6 +866,8 @@ bool RenderExecutor::RecordDispatchAhead(AheadKind kind, const ShaderComputeInpu
+ 	PreparedBindings* stage = &bindings;
+ 	CommitBindings(prologue, vk::PipelineBindPoint::eCompute, pipeline, std::span {&stage, 1u});
+ 	prologue.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
++	prologue.NoteHostDispatch(GpuBreadcrumbs::OpDispatchAhead, program.shader_hash, 1,
++	                          uint64_t {groups_x} * groups_y * groups_z);
+ 	prologue.Sink().dispatch(groups_x, groups_y, groups_z);
+ 
+ 	const auto flip = CommandStream::g_cp_flips.load(std::memory_order_relaxed);
+diff --git a/src/graphics/host_gpu/renderer/dispatchBatch.cpp b/src/graphics/host_gpu/renderer/dispatchBatch.cpp
+index 993d5a9..4e1cad3 100644
+--- a/src/graphics/host_gpu/renderer/dispatchBatch.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchBatch.cpp
+@@ -4,6 +4,7 @@
+ #include "common/assert.h"
+ #include "common/emulatorConfig.h"
+ #include "gpu_mesh_shaders/gpu_morph_batch_spv.h"
++#include "graphics/host_gpu/gpuBreadcrumbs.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+@@ -622,6 +623,9 @@ void RenderExecutor::FlushDispatchBatchLocked(CommandBuffer& buffer) {
+ 	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, kernel.pipeline);
+ 	(void)buffer.PushDescriptors(vk::PipelineBindPoint::eCompute, kernel.layout, 0,
+ 	                             static_cast<uint32_t>(writes.size()), writes.data());
++	buffer.NoteHostDispatch(GpuBreadcrumbs::OpDispatchBatch,
++	                        static_cast<const ShaderRecompiler::IR::CompiledShaderInfo*>(batch.program)->shader_hash,
++	                        push.job_count, batch.groups);
+ 	{
+ 		auto sink = buffer.Sink();
+ 		sink.pushConstants(kernel.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+diff --git a/src/graphics/host_gpu/renderer/dispatchGroup.cpp b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+index 3af4e73..cd2142a 100644
+--- a/src/graphics/host_gpu/renderer/dispatchGroup.cpp
++++ b/src/graphics/host_gpu/renderer/dispatchGroup.cpp
+@@ -3,6 +3,7 @@
+ #include "common/alignment.h"
+ #include "common/assert.h"
+ #include "common/liveSwitch.h"
++#include "graphics/host_gpu/gpuBreadcrumbs.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/rangeMaxMap.h"
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+@@ -2690,6 +2691,7 @@ void RenderExecutor::FlushDispatchGroup(CommandBuffer& buffer, uint32_t index) {
+ 	}
+ 	t.ordered_groups += g.ordered ? 1u : 0u;
+ 	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
++	buffer.NoteHostDispatch(GpuBreadcrumbs::OpDispatchGroup, batched.shader_hash, g.jobs, g.total_groups);
+ 	buffer.Sink().dispatch(static_cast<uint32_t>(g.total_groups), 1, 1);
+ 	ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
+ 	buffer.NoteGuestDispatch(false);
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 4263d7b..022a780 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -269,6 +269,8 @@ public:
+ 
+ 	void SetDebugInfo(uint32_t op, uint64_t submit_id, uint32_t arg0 = 0, uint32_t arg1 = 0,
+ 	                  uint32_t arg2 = 0, uint32_t arg3 = 0, uint64_t arg4 = 0);
++	// KYTY_GPU_BREADCRUMBS: right before a host dispatch (GpuBreadcrumbs::OpDispatchGroup and on).
++	void NoteHostDispatch(uint32_t op, uint64_t program_hash, uint32_t jobs, uint64_t groups) const;
+ 	// Begins (or continues) the rendering instance for the draw recorded next. Pending batched
+ 	// barriers are recorded outside rendering first, unless they can be sunk (see above).
+ 	void BeginRendering(const RenderState& state) const;
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 16c7fe3..50a234f 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -15,6 +15,7 @@
+ #include "graphics/guest_gpu/pm4.h"
+ #include "graphics/host_gpu/coherenceLog.h"
+ #include "graphics/host_gpu/faultCost.h"
++#include "graphics/host_gpu/gpuBreadcrumbs.h"
+ #include "graphics/host_gpu/gpuTouchedPages.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+@@ -1407,6 +1408,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	}
+ 	buffer.BindPipeline(vk::PipelineBindPoint::eCompute,
+ 	                    split.pipeline != nullptr ? split.pipeline->pipeline : pipeline.pipeline);
++	buffer.NoteHostDispatch(GpuBreadcrumbs::OpHostDispatch, program.shader_hash, 1,
++	                        uint64_t {thread_group_x} * thread_group_y * thread_group_z);
+ 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
+ 	                               std::max(input_info.threads_num[1], 1u) *
+ 	                               std::max(input_info.threads_num[2], 1u);
+@@ -1667,6 +1670,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+ 		                                0, nullptr, 0, nullptr);
+ 	}
+ 	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
++	buffer.NoteHostDispatch(GpuBreadcrumbs::OpHostDispatch, program.shader_hash, 1, 0);
+ 	buffer.Sink().dispatchIndirect(args_buffer->Handle(), args_offset);
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+ 	ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);

@@ -36,23 +36,18 @@ if errorlevel 1 goto failed
 if exist amd-build\out rmdir /s /q amd-build\out
 mkdir amd-build\out
 set "KYTY_FRAME_TIMES_LOG=%~dp0amd-build\out\frametimes.csv"
-rem F12: 15 seconds of GPU times (one beep at the start, two at the end)
-set "KYTY_CAPTURE_KEY=1"
-set "KYTY_CAPTURE_GPU_OPS=1"
-set "KYTY_CAPTURE_SECONDS=15"
-set "KYTY_CAPTURE_CP_SAMPLE_US=0"
-set "KYTY_CAPTURE_THREAD_SAMPLE_MS=0"
-set "KYTY_CAPTURE_COUNTERS=0"
-set "KYTY_CAPTURE_DIR=%~dp0amd-build\out"
+rem The game notes what the graphics card is working on. If the card stops answering, stdout.log names that work.
+set "KYTY_DEVICE_FAULT_DIAGNOSTICS=1"
 rem Nothing of the add-on (capture-shader.bat) in this run: the library has to do it alone
 set "VK_INSTANCE_LAYERS="
 set "VK_ADD_LAYER_PATH="
 set "SHADER_READS="
 echo 1. Start the game from the FastballX window. The first start takes longer: "Compiling shaders" has to do all of them
 echo    again. Let it finish.
-echo 2. At the uniforms, wait until a player stands there, then press F12 once. One beep, then two beeps 15 seconds later.
-echo 3. Play. While you bat or pitch, press F12 once more.
-echo 4. Close the game and FastballX, but not this window. The same after a crash.
+echo 2. Play a game.
+echo 3. Close the game and FastballX, but not this window. The same if the game stops by itself.
+echo.
+echo After this one, start with play-with-notes.cmd. The new library stays.
 start "" /wait FastballX.exe
 
 copy /y game\logs\stderr.log amd-build\out\stderr.log >nul
