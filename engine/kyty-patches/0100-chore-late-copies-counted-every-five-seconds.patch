@@ -1,0 +1,73 @@
+diff --git a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
+index cbc1707..681c5d0 100644
+--- a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
++++ b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
+@@ -86,6 +86,10 @@ bool UploadDmaLateAuditEnabled() {
+ 	return enabled;
+ }
+ 
++UploadDmaLateAuditTotals GetUploadDmaLateAudit() {
++	return {g_late_checks.load(std::memory_order_relaxed), g_late_changes.load(std::memory_order_relaxed)};
++}
++
+ bool UploadDmaWriteDrainEnabled() {
+ 	return g_write_drain.On();
+ }
+diff --git a/src/graphics/host_gpu/renderer/cache/uploadDma.h b/src/graphics/host_gpu/renderer/cache/uploadDma.h
+index d3eefef..9fd96be 100644
+--- a/src/graphics/host_gpu/renderer/cache/uploadDma.h
++++ b/src/graphics/host_gpu/renderer/cache/uploadDma.h
+@@ -84,6 +84,12 @@ class Buffer;
+ // in between (from a writer the drain does not order: guest CPU threads, other emulator threads).
+ // Counted (UploadDma late audit line), first ones logged with their guest address.
+ [[nodiscard]] bool UploadDmaLateAuditEnabled();
++// Its totals so far: host copies compared, and those whose bytes had changed.
++struct UploadDmaLateAuditTotals {
++	uint64_t checks  = 0;
++	uint64_t changes = 0;
++};
++[[nodiscard]] UploadDmaLateAuditTotals GetUploadDmaLateAudit();
+ 
+ // A copy of host bytes into a staging buffer's mapping that the DMA worker performs before it
+ // submits the transfer reading them (KYTY_UPLOAD_DMA_HOST_COPY). `guest`: the guest address the
+diff --git a/src/graphics/host_gpu/renderer/commandRecorder.cpp b/src/graphics/host_gpu/renderer/commandRecorder.cpp
+index d2400a2..605649d 100644
+--- a/src/graphics/host_gpu/renderer/commandRecorder.cpp
++++ b/src/graphics/host_gpu/renderer/commandRecorder.cpp
+@@ -7,6 +7,7 @@
+ #include "common/profiler.h"
+ #include "common/threads.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/cache/uploadDma.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/renderer/drawPrep/runStats.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+@@ -272,7 +273,27 @@ namespace {
+ void StreamDeferCheckCopy(const void* destination, const void* fresh, uint64_t source, uint64_t size) {
+ 	static std::atomic<uint64_t> copies {0};
+ 	static std::atomic<uint64_t> changed {0};
+-	copies.fetch_add(1, std::memory_order_relaxed);
++	const auto                   total = copies.fetch_add(1, std::memory_order_relaxed) + 1;
++	if ((total & 0xffu) == 0) {
++		// Every 5 s, also the upload DMA's host copies (KYTY_UPLOAD_DMA_LATE_AUDIT).
++		static auto     last       = std::chrono::steady_clock::now();
++		static uint64_t last_total = 0, last_changed = 0;
++		static UploadDmaLateAuditTotals last_dma;
++		const auto now = std::chrono::steady_clock::now();
++		if (now - last >= std::chrono::seconds(5)) {
++			const auto dma   = GetUploadDmaLateAudit();
++			const auto after = changed.load(std::memory_order_relaxed);
++			std::printf("StreamDeferCheck %.1f s: %" PRIu64 " of %" PRIu64 " deferred copies changed; upload DMA %" PRIu64
++			            " of %" PRIu64 "\n",
++			            std::chrono::duration<double>(now - last).count(), after - last_changed, total - last_total,
++			            dma.changes - last_dma.changes, dma.checks - last_dma.checks);
++			std::fflush(stdout);
++			last         = now;
++			last_total   = total;
++			last_changed = after;
++			last_dma     = dma;
++		}
++	}
+ 	if (std::memcmp(destination, fresh, static_cast<size_t>(size)) == 0) {
+ 		return;
+ 	}

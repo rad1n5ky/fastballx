@@ -38,17 +38,27 @@ mkdir amd-build\out
 set "KYTY_FRAME_TIMES_LOG=%~dp0amd-build\out\frametimes.csv"
 rem The game notes what the graphics card is working on. If the card stops answering, stdout.log names that work.
 set "KYTY_DEVICE_FAULT_DIAGNOSTICS=1"
+rem It counts the copies of a frame's data that come too late (Kyty 0099), and the fix goes off and on every 15 seconds.
+set "KYTY_STREAM_DEFER_CHECK=1"
+set "KYTY_UPLOAD_DMA_LATE_AUDIT=1"
+rem Only that fix changes in this run: pipelines are built as before (Kyty 0101 off)
+set "KYTY_PIPELINE_AHEAD=0"
+set "KYTY_LIVE_FILE=%~dp0amd-build\out\live.txt"
+start "The fix goes off and on" /min powershell -NoProfile -ExecutionPolicy Bypass -Command "$n = 0; while (-not (Test-Path 'amd-build\out\stop.txt') -and $n -lt 960) { $n++; Set-Content -LiteralPath 'amd-build\out\live.txt' -Encoding ascii -Value ('KYTY_EOP_AHEAD_COPIES=' + ($n %% 2)), ('KYTY_LIVE_SEQ=' + $n); Start-Sleep -Seconds 15 }"
 rem Nothing of the add-on (capture-shader.bat) in this run: the library has to do it alone
 set "VK_INSTANCE_LAYERS="
 set "VK_ADD_LAYER_PATH="
 set "SHADER_READS="
+echo In this run the new fix is off half of the time, to compare. The game may stop by itself again. That is fine.
+echo.
 echo 1. Start the game from the FastballX window. The first start takes longer: "Compiling shaders" has to do all of them
 echo    again. Let it finish.
-echo 2. Play a game.
+echo 2. Play a game, or let CPU play against CPU, for at least 5 minutes.
 echo 3. Close the game and FastballX, but not this window. The same if the game stops by itself.
 echo.
-echo After this one, start with play-with-notes.cmd. The new library stays.
+echo After this one, start with play-with-notes.cmd. There the fix is always on.
 start "" /wait FastballX.exe
+echo stop> amd-build\out\stop.txt
 
 copy /y game\logs\stderr.log amd-build\out\stderr.log >nul
 copy /y game\logs\stdout.log amd-build\out\stdout.log >nul
