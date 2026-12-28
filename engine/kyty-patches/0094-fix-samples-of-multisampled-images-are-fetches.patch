@@ -1,0 +1,181 @@
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp
+index ed5c5b6..8206b20 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterImage.cpp
+@@ -295,6 +295,61 @@ uint32_t ResultVector(ValueEmitContext& ctx, uint32_t value,
+ 	return result;
+ }
+ 
++// A sample of a multisampled image. SPIR-V has no sampling instruction for one (NVIDIA accepts it anyway,
++// AMD's pipeline compiler faults), so sample 0 of the texel under the coordinate is fetched instead: the
++// address is scaled by the image size and clamped to the image. The sampler's filter and wrap mode are not
++// used.
++uint32_t FetchMultisampled(EmitterState& state, uint32_t sampled, const IR::ImageResource& image,
++                           uint32_t result_type, uint32_t coord, uint32_t const_offset) {
++	const auto& info       = ImageDimensionInfoFor(image.dimension);
++	const auto  components = info.coordinate_components;
++	const auto  texel_type = TypeI32Vector(state, components);
++	const auto  handle     = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpImage, ImageType(state, image), handle, sampled);
++	state.builder.RequireCapability(spv::CapabilityImageQuery);
++	const auto size = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpImageQuerySize, texel_type, size, handle);
++	uint32_t texel[3] = {};
++	for (uint32_t index = 0; index < components; index++) {
++		const bool layer  = index >= info.spatial_components;
++		const auto extent = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpCompositeExtract, TypeI32(state), extent, size, index);
++		auto value = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), value, coord, index);
++		if (!layer) {
++			const auto extent_f = state.builder.AllocateId();
++			state.builder.AddFunction(spv::OpConvertSToF, TypeF32(state), extent_f, extent);
++			value = Binary(state, spv::OpFMul, TypeF32(state), value, extent_f);
++		}
++		const auto rounded = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpExtInst, TypeF32(state), rounded, GlslStd450(state),
++		                          layer ? GLSLstd450RoundEven : GLSLstd450Floor, value);
++		auto integer = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpConvertFToS, TypeI32(state), integer, rounded);
++		if (!layer && const_offset != 0u) {
++			const auto offset = state.builder.AllocateId();
++			state.builder.AddFunction(spv::OpCompositeExtract, TypeI32(state), offset, const_offset,
++			                          index);
++			integer = Binary(state, spv::OpIAdd, TypeI32(state), integer, offset);
++		}
++		const auto last = Binary(state, spv::OpISub, TypeI32(state), extent, ConstantI32(state, 1));
++		texel[index]    = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpExtInst, TypeI32(state), texel[index], GlslStd450(state),
++		                          GLSLstd450SClamp, integer, ConstantI32(state, 0), last);
++	}
++	const auto position = state.builder.AllocateId();
++	if (components == 2u) {
++		state.builder.AddFunction(spv::OpCompositeConstruct, texel_type, position, texel[0], texel[1]);
++	} else {
++		state.builder.AddFunction(spv::OpCompositeConstruct, texel_type, position, texel[0], texel[1],
++		                          texel[2]);
++	}
++	const auto sample = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpImageFetch, result_type, sample, handle, position,
++	                          spv::ImageOperandsSampleMask, ConstantU32(state, 0));
++	return sample;
++}
++
+ uint32_t QueryDimensions(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
+                          const IR::Inst& address) {
+ 	const auto  dimension = ctx.state.program.info.images.at(mem.resource).dimension;
+@@ -1240,7 +1295,9 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 			    CoordF32(ctx, mem, *address, layout.coord,
+ 			             ImageDimensionInfoFor(candidate.dimension).coordinate_components,
+ 			             candidate.cube);
+-			if (sample_offset.dynamic) {
++			const bool multisampled =
++			    !dref && ImageDimensionInfoFor(candidate.dimension).multisampled != 0u;
++			if (sample_offset.dynamic && !multisampled) {
+ 				uint32_t level = ZeroF32(state);
+ 				if (explicit_lod_value != 0u) {
+ 					level = explicit_lod_value;
+@@ -1263,21 +1320,27 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 				                                 sample_offset.packed, level);
+ 			}
+ 			const auto sampled = MakeSampledImage(state, resource, sampler_id, 0u, array_index);
+-			const auto            sample  = state.builder.AllocateId();
+-			std::vector<uint32_t> sample_operands {result_type, sample, sampled, coord};
+-			if (dref) {
+-				sample_operands.push_back(dref_value);
+-			}
+-			if (operand_mask != 0u) {
+-				sample_operands.push_back(operand_mask);
+-				sample_operands.insert(sample_operands.end(), operands.begin(), operands.end());
++			uint32_t sample = 0;
++			if (multisampled) {
++				sample = FetchMultisampled(state, sampled, candidate, result_type, coord,
++				                           sample_offset.const_offset);
++			} else {
++				sample = state.builder.AllocateId();
++				std::vector<uint32_t> sample_operands {result_type, sample, sampled, coord};
++				if (dref) {
++					sample_operands.push_back(dref_value);
++				}
++				if (operand_mask != 0u) {
++					sample_operands.push_back(operand_mask);
++					sample_operands.insert(sample_operands.end(), operands.begin(), operands.end());
++				}
++				state.builder.AddFunction(opcode, sample_operands);
+ 			}
+-			state.builder.AddFunction(opcode, sample_operands);
+ 			if (state.mip_stats_variable != 0 && state.mip_stats_records) {
+ 				const auto sample_lod = [&](uint32_t sampled_image) {
+ 					uint32_t lod = ZeroF32(state);
+-					if (HasFlag(mem, Decoder::ImageSampleFlagLevelZero)) {
+-						// Level 0 explicitly.
++					if (multisampled || HasFlag(mem, Decoder::ImageSampleFlagLevelZero)) {
++						// Level 0 explicitly, or the only level there is.
+ 					} else if (HasFlag(mem, Decoder::ImageSampleFlagLod) &&
+ 					           layout.lod != NoImageComponent) {
+ 						lod = AddressF32(ctx, mem, *address, layout.lod);
+diff --git a/tests/ShaderCodegenTests.inc b/tests/ShaderCodegenTests.inc
+index 75ea0f0..e9fc908 100644
+--- a/tests/ShaderCodegenTests.inc
++++ b/tests/ShaderCodegenTests.inc
+@@ -1333,6 +1333,40 @@ void CheckLodStatsGate() {
+               gated_spirv.size());
+ }
+ 
++// A sample of a multisampled image becomes a fetch of sample 0: SPIR-V has no sampling instruction for
++// one (NVIDIA's driver takes it all the same, AMD's pipeline compiler faults). Compile-only, needs no
++// GPU (--lod-stats-codegen-only).
++void CheckMultisampledSample() {
++  constexpr const char *name = "CodegenMultisampledSample";
++  for (const u32 opcode : {0x20u, 0x27u}) { // image_sample, image_sample_lz
++    GraphicsCase test;
++    test.name = name;
++    AppendVMovLiteral(&test.fragment_code, 20, 0x3f000000u);
++    AppendVMovLiteral(&test.fragment_code, 21, 0x3f000000u);
++    test.fragment_code.push_back(EncodeMimg0(opcode, 0xf)); // v[0:3], v[20:21]
++    test.fragment_code.push_back(EncodeMimg1(0, 20));
++    test.fragment_code.push_back(EncodeExp0(0, 0xf, true, false, true));
++    test.fragment_code.push_back(EncodeExp1(0, 1, 2, 3));
++    AppendEnd(&test.fragment_code);
++    test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k32Float);
++    // The same image with four samples: the type, and log2 of the samples in place of the last level.
++    test.user_data[3] = (test.user_data[3] & ~((0xfu << 28u) | (0xfu << 16u))) |
++                        (static_cast<u32>(Prospero::ImageType::kColor2DMsaa) << 28u) | (2u << 16u);
++    test.user_data[5] = 2u << 4u; // the last mip says the same
++    test.has_user_data = true;
++    test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE, ShaderOpcode::EXP,
++                    ShaderOpcode::S_ENDPGM};
++    const auto spirv = CompileFragmentCase(test).spirv; // validated there
++    Require(name, "fetch of sample 0",
++            CountSpirv(spirv, "OpImageFetch") == 1u && CountSpirv(spirv, "OpImageQuerySize") == 1u &&
++                CountSpirv(spirv, "OpImageSampleImplicitLod") == 0u &&
++                CountSpirv(spirv, "OpImageSampleExplicitLod") == 0u &&
++                CountSpirv(spirv, "OpImageQueryLod") == 0u,
++            "a sample of a multisampled image is not a fetch");
++    std::printf("[codegen] %-32s ok (opcode 0x%02x, SPIR-V %zu words)\n", name, opcode, spirv.size());
++  }
++}
++
+ #include "ShaderIndirectImageCode.inc"
+ 
+ // A bindless sample (the guest picks one of several images from a descriptor table by a key
+@@ -2500,6 +2534,7 @@ void RunAll(VulkanHarness *vulkan) {
+   CheckMadPositionSlice();
+   CheckMadModes(vulkan);
+   CheckLodStatsGate();
++  CheckMultisampledSample();
+   CheckLodStatsPlainVariant();
+   CheckIndirectImageLodStats();
+   CheckMoveRelValueSet(vulkan);
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index e031bff..cbf89eb 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -60919,6 +60919,7 @@ int main(int argc, char **argv) {
+   // CPU only: compiles and validates the GET_LOD_STATS instrumentation.
+   if (argc == 2 && std::strcmp(argv[1], "--lod-stats-codegen-only") == 0) {
+     CodegenTests::CheckLodStatsGate();
++    CodegenTests::CheckMultisampledSample();
+     CodegenTests::CheckLodStatsPlainVariant();
+     CodegenTests::CheckIndirectImageLodStats();
+     return 0;
