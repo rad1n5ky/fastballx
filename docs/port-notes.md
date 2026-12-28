@@ -2,6 +2,43 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-28 – Large shaders are translated in a fraction of the time (Kyty 0096)
+
+**What was slow.** Kyty translates every shader on the processor: all of them at the start after an update that changes the translator
+("Compiling shaders"), and each new one in play, where the game stands still for it. A few large programs took seconds each.
+
+**Why.** Two steps whose work grows much faster than the program:
+
+- **The control flow graph** (`ShaderCFG.cpp`). The blocks that dominate a block were found by intersecting whole sets until nothing
+  changed. Sorted sets were searched from front to back. And behind every loop header that got a block of its own, all analyses
+  started over.
+- **`ExecSelectElimination.cpp`.** One map held the verdicts for all pairs of an instruction and a condition, a million in a large
+  program, and each pass filled it anew.
+
+**The change.** Dominators come from the algorithm of Cooper, Harvey and Kennedy, sorted sets are searched by halves, and all loop
+headers get their block at once, with one analysis behind the last. Each condition has a small table of its own, and what one pass
+found to be observed stays so in the next: a later pass assumes less, so it can only find more of it. The shaders that come out are the
+same.
+
+| | before | after |
+|---|---:|---:|
+| cs `b90542dcd1436f20`, as an NVIDIA card gets it | 3.1 s | 0.3 s |
+| cs `f7c13e41bbf5bd08`, as an NVIDIA card gets it | 2.8 s | 0.3 s |
+| the 622 shaders recorded on a PC with an RX 9070 XT, as an NVIDIA card gets them | 49.2 s | 15.9 s |
+| the same 622, as that card gets them | 55.5 s | 33.9 s |
+| in the game there: "Compiling shaders" after an update (Ryzen 5 9600X, 11 threads) | 12.0 s | 2.5 s |
+| in the game there, empty caches: the two standstills at the title | 5.2 + 7.8 s | 2.5 + 2.9 s |
+
+The first four lines are one thread on another PC, with nothing but this patch between the two; the sums are medians of three
+alternating rounds. The two in the game are one start each, with libraries that GitHub built and that also differ in other patches for
+AMD cards. What is left of the standstills at the title is AMD's own compiler.
+
+**Checks.** The modules are the same byte for byte: 757 as an NVIDIA card gets them (135 of them grouped variants) and 920 as an
+AMD card gets them, with and without Kyty 0095. 200,000 random graphs gave the same analyses and the same structure as before. New in
+`shaderCfgTests.cpp`: `TestControlFlowAnalyses` holds dominators, post-dominators and loop bodies of 600 programs with random jumps against
+their definitions. Two sessions on the RX 9070 XT, 21 minutes, without an error in the logs. No NVIDIA card has been tried
+in play.
+
 ## 2026-12-28 – Text entry: the game waited for ever for a keyboard nobody showed (AnyPS5 0011)
 
 **What was wrong.** Editing a name in the player editor hid the menu and left the game waiting: no key or button did anything, at
