@@ -303,6 +303,9 @@ rem pipelines older builds recorded with today's shaders (1,844 instead of 475).
 rem compute shader nobody recorded yet in the background instead of stopping the command thread (cloth: ~7 s once).
 rem Set any of them to 0 to turn it off.
 if not defined KYTY_SHADER_STEP set "KYTY_SHADER_STEP=1"
+rem The step goes on without a shader after this many seconds without progress. Kyty's 60 are too few on AMD: its compiler
+rem took ~3 minutes for the cloth shader (RX 9070 XT). The step gave up, and Team Select froze when it needed that shader.
+if not defined KYTY_SHADER_STEP_STALL_S set "KYTY_SHADER_STEP_STALL_S=600"
 if not defined KYTY_PIPELINE_JOURNAL_RETARGET set "KYTY_PIPELINE_JOURNAL_RETARGET=1"
 if not defined KYTY_DISPATCH_GROUP_ASYNC set "KYTY_DISPATCH_GROUP_ASYNC=1"
 rem Shared exit copies (Kyty's KYTY_CFG_CLONE_EXITS): a small end block (export, s_endpgm) entered from inside

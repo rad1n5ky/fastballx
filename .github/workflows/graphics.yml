@@ -1,0 +1,158 @@
+name: Graphics library
+
+# Builds kyty_gpu.dll on GitHub's Windows machines: Kyty, the AstroHybrid series and engine/kyty-patches, as
+# docs/building.md does it on a PC. The result is a kit that puts the library into an installed FastballX, to test a patch
+# on a graphics card that the developer does not have. Nothing of the game is needed for it, and nothing of it is in there.
+
+on:
+  push:
+    branches: ['amd**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: graphics-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      FBX_LLVM: C:\LLVM-22.1.3
+    steps:
+      - name: Git settings
+        shell: bash
+        run: |
+          # git am and git apply compare the patches byte for byte
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.longpaths true
+          git config --global --add safe.directory '*'
+
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Put the checkout where the build scripts look for it
+        shell: cmd
+        run: |
+          mklink /J C:\fbx "%GITHUB_WORKSPACE%" || exit /b 1
+          mkdir C:\fbx\work
+
+      # glslang and LLVM as in Kyty's own release workflow
+      - name: Locate vcpkg
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Split-Path (Get-Command vcpkg).Source
+          $portHash = (Get-FileHash "$vcpkgRoot\ports\glslang\vcpkg.json" -Algorithm SHA256).Hash
+          "root=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "port_hash=$($portHash.ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Cache glslang
+        id: glslang_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.vcpkg.outputs.root }}\installed\x64-windows
+          key: glslang-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.port_hash }}-tools-opt
+
+      - name: Install glslang
+        shell: pwsh
+        run: |
+          $vcpkgRoot = "${{ steps.vcpkg.outputs.root }}"
+          if ("${{ steps.glslang_cache.outputs.cache-hit }}" -ne "true") {
+            vcpkg install glslang[tools,opt]:x64-windows
+            if ($LASTEXITCODE -ne 0) { throw "vcpkg could not build glslang" }
+          }
+          "$vcpkgRoot\installed\x64-windows\tools\glslang" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install LLVM 22.1.3
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'LLVM-22.1.3-win64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.3/LLVM-22.1.3-win64.exe' -OutFile $installer
+          $process = Start-Process -FilePath $installer -ArgumentList '/S', "/D=$env:FBX_LLVM" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "the LLVM installer ended with $($process.ExitCode)" }
+          & "$env:FBX_LLVM\bin\clang-cl.exe" --version
+          foreach ($tool in 'clang-cl.exe', 'lld-link.exe', 'llvm-lib.exe') {
+            if (-not (Test-Path -LiteralPath "$env:FBX_LLVM\bin\$tool")) { throw "$tool is missing" }
+          }
+
+      - name: Fetch Kyty and apply the patches
+        shell: bash
+        run: |
+          bash tools/setup_kyty.sh 2>&1 | tee work/setup.log
+          git -C refs/kyty-int21 submodule update --init --recursive --jobs 8 2>&1 | tee work/submodules.log
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmd /d /c "C:\fbx\.github\amd-build\ci.cmd configure" 2>&1 | Tee-Object -FilePath work\configure.log
+          exit $LASTEXITCODE
+
+      - name: Build (about an hour)
+        shell: pwsh
+        run: |
+          cmd /d /c "C:\fbx\.github\amd-build\ci.cmd build" 2>&1 | Tee-Object -FilePath work\build.log
+          exit $LASTEXITCODE
+
+      - name: Link kyty_gpu.dll
+        shell: pwsh
+        run: |
+          cmd /d /c "C:\fbx\.github\amd-build\ci.cmd link" 2>&1 | Tee-Object -FilePath work\link.log
+          exit $LASTEXITCODE
+
+      - name: Pack the test kit
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path work\kit\amd-build | Out-Null
+          Copy-Item .github\amd-build\kit\*.cmd work\kit
+          Copy-Item work\kyty-gpu\kyty_gpu.dll work\kit\amd-build
+          Copy-Item LICENSE work\kit\amd-build\LICENSE.txt
+          @("kyty_gpu.dll, built from https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA",
+            "Build: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID",
+            "Last patch: $((Get-ChildItem engine\kyty-patches\*.patch | Sort-Object Name | Select-Object -Last 1).Name)",
+            "SHA-256: $((Get-FileHash work\kyty-gpu\kyty_gpu.dll -Algorithm SHA256).Hash)") |
+            Set-Content -LiteralPath work\kit\amd-build\SOURCE.txt -Encoding ascii
+          Get-Content work\kit\amd-build\SOURCE.txt
+
+      - name: Upload the test kit
+        uses: actions/upload-artifact@v4
+        with:
+          name: FastballX-amd-test
+          path: work/kit
+          if-no-files-found: error
+
+      # Needed to read a crash report of this build
+      - name: Upload the debug symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: kyty_gpu-symbols
+          path: work/kyty-gpu/kyty_gpu.pdb
+          retention-days: 30
+
+      - name: Show the first errors
+        if: failure()
+        shell: pwsh
+        run: |
+          # Reading a job's log takes a GitHub sign-in, reading its annotations does not
+          $pattern = '\b(error|fatal)( \w+)*:|FAILED:|CMake Error|refusing|does not apply|differs|moved$|CalledProcessError|is missing|not found'
+          $found = @()
+          $last = $null
+          foreach ($log in 'setup', 'submodules', 'configure', 'build', 'link') {
+            $file = "work\$log.log"
+            if (-not (Test-Path -LiteralPath $file)) { continue }
+            $last = $log
+            $found += @(Get-Content -LiteralPath $file | Select-String -Pattern $pattern | Select-Object -First 8 | ForEach-Object { "${log}: $_" })
+          }
+          if ($last) { $found += @(Get-Content -LiteralPath "work\$last.log" -Tail 4 | ForEach-Object { "end of ${last}: $_" }) }
+          foreach ($line in $found) { Write-Host ('::error::' + $line.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')) }
+
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: work/*.log
