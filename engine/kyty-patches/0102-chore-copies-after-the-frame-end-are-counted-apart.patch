@@ -1,0 +1,476 @@
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 1dc736e..c0e9329 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -4354,6 +4354,7 @@ void CommandProcessor::EopAheadTryDeliver() {
+ 		return;
+ 	}
+ 	m_eop_ahead_held.valid = false;
++	StreamCopyDefer::NoteFrameEnd(held.tick);
+ 	TraceCpLabel("label-ahead", reinterpret_cast<void*>(held.address), held.value, held.size);
+ 	gpu.RemoveDeferredLabel(held.address, held.tick);
+ 	m_eop_ahead_last_tick = held.tick;
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 87caa74..4d0ae94 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -2031,6 +2031,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 	if (m_upload_dma != nullptr) {
+ 		g_write_drain_dma = m_upload_dma.get(); // KYTY_UPLOAD_DMA_WRITE_DRAIN
+ 	}
++	StreamDeferCheck::SetRing(m_stream_buffer.Mapped());
+ 	m_relaxed_queries = RelaxedQueriesEnabled();
+ 	m_bda_dirty_log   = m_bda_hot_sync && BdaDirtyLogEnabled();
+ 	if (m_bda_dirty_log) {
+@@ -2282,6 +2283,7 @@ BufferCache::~BufferCache() {
+ 	if (g_defer_cache == this) {
+ 		g_defer_cache = nullptr;
+ 	}
++	StreamDeferCheck::SetRing({});
+ 	if (m_upload_dma != nullptr && g_write_drain_dma == m_upload_dma.get()) {
+ 		g_write_drain_dma = nullptr;
+ 	}
+@@ -8517,7 +8519,7 @@ bool BufferCache::TryDeferStreamCopy(uint8_t* mapped, uint64_t vaddr, uint64_t s
+ 	}
+ 	if (StreamDeferCheck::Enabled()) [[unlikely]] {
+ 		// The recorder compares these CP-time bytes with the ones it copies.
+-		if (!Libs::LibKernel::Memory::TryReadBackingDirect(vaddr, mapped, size)) {
++		if (!Libs::LibKernel::Memory::TryReadBackingDirect(vaddr, StreamDeferCheck::Kept(mapped), size)) {
+ 			return false;
+ 		}
+ 	}
+@@ -8532,6 +8534,15 @@ bool BufferCache::TryDeferStreamCopy(uint8_t* mapped, uint64_t vaddr, uint64_t s
+ 	return true;
+ }
+ 
++void StreamCopyDefer::NoteFrameEnd(uint64_t tick) {
++	if (StreamDeferCheck::Enabled()) [[unlikely]] {
++		if (auto* dma = g_write_drain_dma; dma != nullptr) {
++			dma->NoteFrameEnd(tick);
++		}
++		StreamDeferCheck::NoteFrameEnd(tick);
++	}
++}
++
+ void StreamCopyDefer::NoteGpuOnlyWrite(uint64_t address, uint64_t size) {
+ 	if (auto* dma = g_write_drain_dma; dma != nullptr && size != 0 && UploadDmaWriteDrainEnabled() &&
+ 	                                   GuestGpu::IsGpuThread()) {
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 262cfab..613c38f 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -68,6 +68,9 @@ void NoteGuestWrite(uint64_t address, uint64_t size);
+ // host copies that read the same bytes. NoteGuestWrite (labels written at CP time, WRITE_DATA,
+ // flip labels) makes every queued host copy first.
+ void NoteGpuOnlyWrite(uint64_t address, uint64_t size);
++// GPU thread (KYTY_STREAM_DEFER_CHECK): the game has heard that the frame whose last commands are in `tick`
++// is over.
++void NoteFrameEnd(uint64_t tick);
+ // The stream-copy part both share (internal).
+ void NoteGuestWriteStream(uint64_t address, uint64_t size);
+ } // namespace StreamCopyDefer
+diff --git a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
+index 681c5d0..d453e97 100644
+--- a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
++++ b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
+@@ -79,6 +79,19 @@ uint64_t HashBytes(const uint8_t* data, uint64_t size) noexcept {
+ }
+ std::atomic<uint64_t> g_late_checks {0};
+ std::atomic<uint64_t> g_late_changes {0};
++std::atomic<uint64_t> g_end_checks {0};
++std::atomic<uint64_t> g_end_changes {0};
++
++// 64 bytes of every 4 KiB and the last ones.
++uint64_t HashSamples(const uint8_t* data, uint64_t size) noexcept {
++	constexpr uint64_t Sample = 64, Every = 4096;
++	uint64_t           hash = 0;
++	for (uint64_t at = 0; at < size; at += Every) {
++		hash = hash * 0x9e3779b97f4a7c15ull ^ HashBytes(data + at, std::min(Sample, size - at));
++	}
++	const auto tail = std::min(Sample, size);
++	return (hash * 0x9e3779b97f4a7c15ull ^ HashBytes(data + size - tail, tail)) | 1u;
++}
+ } // namespace
+ 
+ bool UploadDmaLateAuditEnabled() {
+@@ -87,7 +100,8 @@ bool UploadDmaLateAuditEnabled() {
+ }
+ 
+ UploadDmaLateAuditTotals GetUploadDmaLateAudit() {
+-	return {g_late_checks.load(std::memory_order_relaxed), g_late_changes.load(std::memory_order_relaxed)};
++	return {g_late_checks.load(std::memory_order_relaxed), g_late_changes.load(std::memory_order_relaxed),
++	        g_end_checks.load(std::memory_order_relaxed), g_end_changes.load(std::memory_order_relaxed)};
+ }
+ 
+ bool UploadDmaWriteDrainEnabled() {
+@@ -249,6 +263,7 @@ std::optional<uint64_t> UploadDma::Stage(vk::Buffer source, uint64_t source_offs
+ 	if (!copies.empty()) {
+ 		ticket        = std::make_shared<HostCopyTicket>();
+ 		ticket->value = m_enqueued + 1;
++		ticket->tick  = m_scheduler.CurrentTick();
+ 		for (const auto& copy: copies) {
+ 			if (copy.guest != 0) {
+ 				ticket->lo = std::min(ticket->lo, copy.guest);
+@@ -297,7 +312,16 @@ bool UploadDma::ClaimAndCopy(HostCopyTicket& ticket, bool cp) {
+ 		PageManager::ApplyProtects(ticket.protects, false);
+ 	}
+ 	uint64_t copied = 0;
+-	for (const auto& copy: ticket.copies) {
++	for (auto& copy: ticket.copies) {
++		if (const auto hash = std::atomic_ref(copy.end_hash).load(std::memory_order_acquire); hash != 0) [[unlikely]] {
++			g_end_checks.fetch_add(1, std::memory_order_relaxed);
++			if (HashSamples(copy.source, copy.size) != hash && g_end_changes.fetch_add(1, std::memory_order_relaxed) < 32) {
++				std::printf("StreamDeferCheck: upload DMA, guest [0x%016" PRIx64 ", +0x%" PRIx64
++				            ") changed after its frame's end, before the host copy\n",
++				            copy.guest, copy.size);
++				std::fflush(stdout);
++			}
++		}
+ 		if (copy.stage_hash != 0) {
+ 			g_late_checks.fetch_add(1, std::memory_order_relaxed);
+ 			if (HashBytes(copy.source, copy.size) != copy.stage_hash) {
+@@ -323,6 +347,17 @@ bool UploadDma::ClaimAndCopy(HostCopyTicket& ticket, bool cp) {
+ 	return true;
+ }
+ 
++void UploadDma::NoteFrameEnd(uint64_t tick) {
++	for (const auto& ticket: m_tickets) {
++		if (ticket->tick > tick || ticket->state.load(std::memory_order_acquire) != 0) {
++			continue;
++		}
++		for (auto& copy: ticket->copies) {
++			std::atomic_ref(copy.end_hash).store(HashSamples(copy.source, copy.size), std::memory_order_release);
++		}
++	}
++}
++
+ bool UploadDma::DrainHostCopies(uint64_t address, uint64_t size, bool all) {
+ 	const auto mode = g_write_drain.Get();
+ 	if (mode == 0 || size == 0) {
+diff --git a/src/graphics/host_gpu/renderer/cache/uploadDma.h b/src/graphics/host_gpu/renderer/cache/uploadDma.h
+index 9fd96be..256f239 100644
+--- a/src/graphics/host_gpu/renderer/cache/uploadDma.h
++++ b/src/graphics/host_gpu/renderer/cache/uploadDma.h
+@@ -84,10 +84,13 @@ class Buffer;
+ // in between (from a writer the drain does not order: guest CPU threads, other emulator threads).
+ // Counted (UploadDma late audit line), first ones logged with their guest address.
+ [[nodiscard]] bool UploadDmaLateAuditEnabled();
+-// Its totals so far: host copies compared, and those whose bytes had changed.
++// Its totals so far: host copies compared, and those whose bytes had changed. `late`: the ones still to be
++// made when the game heard that their frame is over (NoteFrameEnd), and those whose bytes changed after it.
+ struct UploadDmaLateAuditTotals {
+-	uint64_t checks  = 0;
+-	uint64_t changes = 0;
++	uint64_t checks       = 0;
++	uint64_t changes      = 0;
++	uint64_t late         = 0;
++	uint64_t late_changes = 0;
+ };
+ [[nodiscard]] UploadDmaLateAuditTotals GetUploadDmaLateAudit();
+ 
+@@ -100,6 +103,7 @@ struct UploadHostCopy {
+ 	uint64_t       size        = 0;
+ 	uint64_t       guest       = 0;
+ 	uint64_t       stage_hash  = 0; // KYTY_UPLOAD_DMA_LATE_AUDIT: the source bytes at Stage()
++	uint64_t       end_hash    = 0; // KYTY_STREAM_DEFER_CHECK: samples of them at NoteFrameEnd()
+ };
+ 
+ class UploadDma final: public SubmitDependency {
+@@ -133,6 +137,10 @@ public:
+ 	// queued host copy still reads: makes every queued host copy (KYTY_UPLOAD_DMA_WRITE_DRAIN=labels;
+ 	// =1 only the overlapping ones; =all every one always). Copies are taken from the worker.
+ 	bool DrainHostCopies(uint64_t address, uint64_t size, bool all = false);
++	// KYTY_STREAM_DEFER_CHECK, recording thread: the game has heard that the frame whose last commands are in
++	// `tick` is over. Host copies of it that are still queued note some of their bytes, to be compared when
++	// they are made.
++	void NoteFrameEnd(uint64_t tick);
+ 	struct DrainStats {
+ 		uint64_t checks = 0; // writes that overlapped the queued host-copy bounds
+ 		uint64_t waits  = 0; // writes that made (or waited for) queued host copies first
+@@ -173,6 +181,7 @@ private:
+ 	// guest may observe, or one over the same bytes). state: 0 queued, 1 being copied, 2 copied.
+ 	struct HostCopyTicket {
+ 		uint64_t                     value = 0;
++		uint64_t                     tick  = 0; // the recording that needs them
+ 		std::vector<UploadHostCopy>  copies;
+ 		PageManager::PendingProtects protects; // the job's deferred protections (CP copies)
+ 		uint64_t                     lo    = UINT64_MAX;
+diff --git a/src/graphics/host_gpu/renderer/commandRecorder.cpp b/src/graphics/host_gpu/renderer/commandRecorder.cpp
+index 605649d..f6100b3 100644
+--- a/src/graphics/host_gpu/renderer/commandRecorder.cpp
++++ b/src/graphics/host_gpu/renderer/commandRecorder.cpp
+@@ -21,6 +21,7 @@
+ #include <array>
+ #include <atomic>
+ #include <functional>
++#include <memory>
+ #include <mutex>
+ #include <thread>
+ #include <unordered_map>
+@@ -262,69 +263,130 @@ bool CommandRecorder::VerifyExits() {
+ 	return exits;
+ }
+ 
+-bool StreamDeferCheck::Enabled() {
++namespace StreamDeferCheck {
++namespace {
++std::span<uint8_t>       g_ring;
++std::unique_ptr<uint8_t[]> g_kept; // as large as the ring
++std::atomic<uint64_t>    g_ended_tick {0};
++std::atomic<uint64_t>    g_ended_ns {0};
++
++struct Counters {
++	std::atomic<uint64_t> copies {0}, changed {0}, late {0}, late_changed {0}, latest_ns {0};
++} g_counters;
++
++uint64_t NowNs() {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++	                                 std::chrono::steady_clock::now().time_since_epoch())
++	                                 .count());
++}
++} // namespace
++
++bool Enabled() {
+ 	static const bool enabled = EnvFlag("KYTY_STREAM_DEFER_CHECK");
+ 	return enabled;
+ }
+ 
+-namespace {
+-// KYTY_STREAM_DEFER_CHECK: `destination` holds the bytes the CP copied at its draw; `fresh` the
+-// bytes the recorder reads now.
+-void StreamDeferCheckCopy(const void* destination, const void* fresh, uint64_t source, uint64_t size) {
+-	static std::atomic<uint64_t> copies {0};
+-	static std::atomic<uint64_t> changed {0};
+-	const auto                   total = copies.fetch_add(1, std::memory_order_relaxed) + 1;
+-	if ((total & 0xffu) == 0) {
+-		// Every 5 s, also the upload DMA's host copies (KYTY_UPLOAD_DMA_LATE_AUDIT).
+-		static auto     last       = std::chrono::steady_clock::now();
+-		static uint64_t last_total = 0, last_changed = 0;
+-		static UploadDmaLateAuditTotals last_dma;
+-		const auto now = std::chrono::steady_clock::now();
+-		if (now - last >= std::chrono::seconds(5)) {
+-			const auto dma   = GetUploadDmaLateAudit();
+-			const auto after = changed.load(std::memory_order_relaxed);
+-			std::printf("StreamDeferCheck %.1f s: %" PRIu64 " of %" PRIu64 " deferred copies changed; upload DMA %" PRIu64
+-			            " of %" PRIu64 "\n",
+-			            std::chrono::duration<double>(now - last).count(), after - last_changed, total - last_total,
+-			            dma.changes - last_dma.changes, dma.checks - last_dma.checks);
+-			std::fflush(stdout);
+-			last         = now;
+-			last_total   = total;
+-			last_changed = after;
+-			last_dma     = dma;
++void SetRing(std::span<uint8_t> ring) {
++	if (!Enabled()) {
++		return;
++	}
++	g_ring = ring;
++	g_kept = ring.empty() ? nullptr : std::make_unique<uint8_t[]>(ring.size());
++}
++
++uint8_t* Kept(const void* destination) {
++	const auto at = reinterpret_cast<uintptr_t>(destination) - reinterpret_cast<uintptr_t>(g_ring.data());
++	return at < g_ring.size() ? g_kept.get() + at : nullptr;
++}
++
++void NoteFrameEnd(uint64_t tick) {
++	if (Enabled()) {
++		g_ended_ns.store(NowNs(), std::memory_order_relaxed);
++		g_ended_tick.store(tick, std::memory_order_release);
++	}
++}
++
++bool FrameEndedAfter(uint64_t tick) {
++	return g_ended_tick.load(std::memory_order_acquire) > tick;
++}
++
++Totals GetTotals() {
++	const auto get = [](const std::atomic<uint64_t>& value) { return value.load(std::memory_order_relaxed); };
++	return {get(g_counters.copies), get(g_counters.changed), get(g_counters.late), get(g_counters.late_changed),
++	        get(g_counters.latest_ns)};
++}
++
++// Every 5 s (recorder thread).
++static void Report() {
++	static auto                     last = std::chrono::steady_clock::now();
++	static Totals                   before;
++	static UploadDmaLateAuditTotals dma_before;
++	const auto                      now = std::chrono::steady_clock::now();
++	if (now - last < std::chrono::seconds(5)) {
++		return;
++	}
++	const auto t   = GetTotals();
++	const auto dma = GetUploadDmaLateAudit();
++	std::printf("StreamDeferCheck %.1f s: %" PRIu64 " of %" PRIu64 " deferred copies changed; after their frame's end %" PRIu64
++	            " copies, %" PRIu64 " changed, latest %.2f ms; upload DMA after it %" PRIu64 " copies, %" PRIu64
++	            " changed; upload DMA %" PRIu64 " of %" PRIu64 "\n",
++	            std::chrono::duration<double>(now - last).count(), t.changed - before.changed, t.copies - before.copies,
++	            t.late - before.late, t.late_changed - before.late_changed,
++	            static_cast<double>(g_counters.latest_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
++	            dma.late - dma_before.late, dma.late_changes - dma_before.late_changes, dma.changes - dma_before.changes,
++	            dma.checks - dma_before.checks);
++	std::fflush(stdout);
++	last       = now;
++	before     = t;
++	dma_before = dma;
++}
++
++// `kept`: the bytes the CP copied at its draw; `fresh`: the ones the recorder reads now, of the tick after
++// `recorded_tick`.
++static void Compare(const uint8_t* kept, const uint8_t* fresh, uint64_t source, uint64_t size, uint64_t recorded_tick) {
++	const bool late = FrameEndedAfter(recorded_tick);
++	uint64_t   late_ns = 0;
++	if (late) {
++		late_ns = NowNs() - g_ended_ns.load(std::memory_order_relaxed);
++		g_counters.late.fetch_add(1, std::memory_order_relaxed);
++		if (late_ns > g_counters.latest_ns.load(std::memory_order_relaxed)) {
++			g_counters.latest_ns.store(late_ns, std::memory_order_relaxed); // this thread alone writes it
+ 		}
+ 	}
+-	if (std::memcmp(destination, fresh, static_cast<size_t>(size)) == 0) {
++	if (((g_counters.copies.fetch_add(1, std::memory_order_relaxed) + 1) & 0xffu) == 0) {
++		Report();
++	}
++	if (std::memcmp(kept, fresh, static_cast<size_t>(size)) == 0) {
+ 		return;
+ 	}
+-	const auto n = changed.fetch_add(1, std::memory_order_relaxed) + 1;
+-	if (n <= 64) {
+-		const auto* a     = static_cast<const uint8_t*>(destination);
+-		const auto* b     = static_cast<const uint8_t*>(fresh);
+-		uint64_t    first = 0;
+-		while (first < size && a[first] == b[first]) {
+-			first++;
+-		}
+-		uint64_t last = size;
+-		while (last > first && a[last - 1] == b[last - 1]) {
+-			last--;
+-		}
+-		const auto word = first & ~uint64_t {3};
+-		uint32_t   was  = 0;
+-		uint32_t   now  = 0;
+-		std::memcpy(&was, a + word, static_cast<size_t>(std::min<uint64_t>(4, size - word)));
+-		std::memcpy(&now, b + word, static_cast<size_t>(std::min<uint64_t>(4, size - word)));
+-		std::printf("StreamDeferCheck: copy [0x%016" PRIx64 ", +0x%" PRIx64 ") changed after the CP's "
+-		            "draw: bytes +0x%" PRIx64 "..+0x%" PRIx64 ", dword +0x%" PRIx64 " %08x -> %08x\n",
+-		            source, size, first, last, word, was, now);
+-		std::fflush(stdout);
+-	} else if (n % 1000 == 0) {
+-		std::printf("StreamDeferCheck: %" PRIu64 " of %" PRIu64 " deferred copies changed\n", n,
+-		            copies.load(std::memory_order_relaxed));
+-		std::fflush(stdout);
++	g_counters.changed.fetch_add(1, std::memory_order_relaxed);
++	static uint64_t in_frame = 0;
++	if (late ? g_counters.late_changed.fetch_add(1, std::memory_order_relaxed) >= 64u : ++in_frame > 16u) {
++		return;
+ 	}
++	uint64_t first = 0;
++	while (first < size && kept[first] == fresh[first]) {
++		first++;
++	}
++	uint64_t last = size;
++	while (last > first && kept[last - 1] == fresh[last - 1]) {
++		last--;
++	}
++	const auto word = first & ~uint64_t {3};
++	uint32_t   was  = 0;
++	uint32_t   now  = 0;
++	std::memcpy(&was, kept + word, static_cast<size_t>(std::min<uint64_t>(4, size - word)));
++	std::memcpy(&now, fresh + word, static_cast<size_t>(std::min<uint64_t>(4, size - word)));
++	std::printf("StreamDeferCheck: copy [0x%016" PRIx64 ", +0x%" PRIx64 ") changed after the CP's draw%s: bytes +0x%" PRIx64
++	            "..+0x%" PRIx64 ", dword +0x%" PRIx64 " %08x -> %08x",
++	            source, size, late ? " and after its frame's end" : "", first, last, word, was, now);
++	if (late) {
++		std::printf(", %.2f ms after it", static_cast<double>(late_ns) / 1e6);
++	}
++	std::printf("\n");
++	std::fflush(stdout);
+ }
+-} // namespace
++} // namespace StreamDeferCheck
+ 
+ // ------------------------------------------------------------------------------------------------
+ // Native executor: replays packets into the guest command buffer (recorder thread, or the CP in
+@@ -692,10 +754,12 @@ struct CommandRecorder::NativeExecutor {
+ 	// KYTY_STREAM_COPY_DEFER (BufferCache::ObtainBufferNow): the stream copy the CP reserved.
+ 	void hostCopy(void* destination, uint64_t source, uint64_t size) {
+ 		if (StreamDeferCheck::Enabled()) [[unlikely]] {
++			const auto*                       kept = StreamDeferCheck::Kept(destination);
+ 			thread_local std::vector<uint8_t> fresh;
+ 			fresh.resize(static_cast<size_t>(size));
+-			if (Libs::LibKernel::Memory::TryReadBackingDirect(source, fresh.data(), size)) {
+-				StreamDeferCheckCopy(destination, fresh.data(), source, size);
++			if (kept != nullptr && Libs::LibKernel::Memory::TryReadBackingDirect(source, fresh.data(), size)) {
++				StreamDeferCheck::Compare(kept, fresh.data(), source, size,
++				                          owner.m_recorded_tick.load(std::memory_order_relaxed));
+ 				std::memcpy(destination, fresh.data(), static_cast<size_t>(size));
+ 				return;
+ 			}
+diff --git a/src/graphics/host_gpu/renderer/commandRecorder.h b/src/graphics/host_gpu/renderer/commandRecorder.h
+index 8491e33..af72ab2 100644
+--- a/src/graphics/host_gpu/renderer/commandRecorder.h
++++ b/src/graphics/host_gpu/renderer/commandRecorder.h
+@@ -28,6 +28,7 @@
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
++#include <span>
+ #include <thread>
+ #include <unordered_map>
+ 
+@@ -41,10 +42,28 @@ class GpuTimestampRing;
+ // also copies a deferred stream copy's bytes at its draw, and the recorder compares them with
+ // the bytes it copies later. A difference means the guest rewrote memory a draw reads between
+ // the CP's draw and the recorder's copy, so the GPU reads newer bytes than the CP's preparation
+-// (activity proof, specialization) saw. A "StreamDeferCheck" line per changed copy (first 64),
+-// a total every 1,000 changes.
++// (activity proof, specialization) saw. Most changes are the game's own way: it updates some buffers in
++// place every frame, while the frame before is still drawn. What must not happen is a copy after the game
++// heard that the frame is over (KYTY_EOP_AHEAD): it may then reuse all of the frame's memory. Those are
++// counted apart. A "StreamDeferCheck" line per changed copy (first 16, first 64 after the frame's end),
++// totals every 5 s.
+ namespace StreamDeferCheck {
+ [[nodiscard]] bool Enabled();
++// The stream ring whose copies are checked (empty: none any more). The CP's bytes are kept beside it in
++// ordinary memory: reading them back from the ring, the card's memory, took 14 us a copy.
++void SetRing(std::span<uint8_t> ring);
++// Where the CP keeps the bytes of the copy to `destination`, or null (not in the ring).
++[[nodiscard]] uint8_t* Kept(const void* destination);
++// The game has heard that the frame whose last commands are in `tick` is over (GPU thread).
++void NoteFrameEnd(uint64_t tick);
++// Whether it heard so of a tick after `tick`.
++[[nodiscard]] bool FrameEndedAfter(uint64_t tick);
++struct Totals {
++	uint64_t copies = 0, changed = 0;
++	uint64_t late = 0, late_changed = 0; // of them made after the game heard of their frame's end
++	uint64_t latest_ns = 0;              // the longest time after it
++};
++[[nodiscard]] Totals GetTotals();
+ } // namespace StreamDeferCheck
+ 
+ class CommandRecorder {
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index feead86..21863ef 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -21286,6 +21286,20 @@ public:
+         Libs::LibKernel::Memory::TryReadBacking(address, &stored[frame], sizeof(u32));
+       }
+     });
++    if (StreamDeferCheck::Enabled()) {
++      // KYTY_STREAM_DEFER_CHECK=1 has to see what the constants below show.
++      const auto totals = StreamDeferCheck::GetTotals();
++      u32 wrong = 0;
++      for (u32 frame = 0; frame <= frames; frame++) {
++        wrong += stored[frame] != value(frame) ? 1u : 0u;
++      }
++      std::printf("[gpu]     %-32s %llu copies after their frame's end, %llu changed, latest %.1f ms\n", name,
++                  static_cast<unsigned long long>(totals.late), static_cast<unsigned long long>(totals.late_changed),
++                  static_cast<double>(totals.latest_ns) / 1e6);
++      Require(name, "check", totals.late_changed == wrong && totals.late >= wrong,
++              std::to_string(wrong) + " frames took a wrong constant, the check counted " +
++                  std::to_string(totals.late_changed));
++    }
+     for (u32 frame = 0; frame <= frames; frame++) {
+       Require(name, "constants", stored[frame] == value(frame),
+               "frame " + std::to_string(frame) + " stored " + Hex(stored[frame]) + ", expected " +
