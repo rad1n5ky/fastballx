@@ -79,6 +79,29 @@ command thread in a match recording. With it, the pack on against off in the sam
 
 The views differ, so the frame times only show that nothing got worse. The view of 2,350 draws did not come in the last two.
 
+## 2026-12-27 – AMD graphics cards: the game died within two minutes of its start (Kyty 0094)
+
+**What was wrong.** On a Radeon RX 9070 XT (Ryzen 5 9600X, Windows 11, Adrenalin 26.11.2 and 26.12.1) release 0.1.0 crashed in 9 of 9 runs,
+40 to 120 s after the start: `0xc0000005` on Thread_Gpu inside `amdvlk64.dll`, in `vkCreateGraphicsPipelines`.
+
+**Why.** The pixel shader of a pass that only writes depth samples a multisampled image. Kyty's emitter had no case for that and wrote an ordinary
+`OpImageSampleImplicitLod`, which SPIR-V does not allow (spirv-val: "Sampling operation is invalid for multisample image"). NVIDIA's driver takes
+it all the same, AMD's shader compiler crashes. The Khronos validation layer reported nothing. A small Vulkan layer that saves the pipeline being
+built when the game dies gave the shader away.
+
+**The change.** A sample of a multisampled image is an `OpImageFetch` of sample 0 at the texel under the coordinate, clamped to the image. Gathers and
+depth comparisons of such an image, which SPIR-V does not allow either, stay as they were. The first start after it compiles every shader again.
+
+| RX 9070 XT | Runs | Crashed |
+|---|---|---|
+| Release 0.1.0 | 9 | 9 |
+| The same rewrite, done to the SPIR-V by a Vulkan layer | 17 | 0 |
+| `kyty_gpu.dll` with 0094 | 1 (12 minutes, 42 pitches, 59.5 fps) | 0 |
+
+**Tests.** Seven forms of `image_sample` on a 4-sample image through the recompiler: spirv-val refuses all seven without the change and accepts all
+seven with it. On ordinary images the SPIR-V is the same, byte for byte. New in `shader_recompiler_compute_tests`: `CheckMultisampledSample`
+(`--lod-stats-codegen-only`, needs no graphics card). That test program as a whole has not been run with it yet, and no NVIDIA card has been tried.
+
 ## 2026-12-27 – A full video memory brought the game down to 10-30 fps: priorities, less waste (Kyty 0090)
 
 **Correction, same day: it is not gone.** `pinm1` had it once, 7 s of 50-160 ms frames (FINDINGS.md). It is rarer; the cause is still open.
