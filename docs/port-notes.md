@@ -2,6 +2,27 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-28 – Text entry: the game waited for ever for a keyboard nobody showed (AnyPS5 0011)
+
+**What was wrong.** Editing a name in the player editor hid the menu and left the game waiting: no key or button did anything, at
+60 fps, until the window was closed. The last screen in the log was `Keyboard->Keyboard`.
+
+**Why.** The game opens the console's keyboard with `sceImeDialogInit` and asks `sceImeDialogGetStatus` until it has ended. AnyPS5
+has the whole keyboard, but its GPU driver draws it and its window feeds it. In the hybrid both are Kyty's: of all shipped libraries
+only `libSceIme` and its backend contain `ImePublishInput`, `ImePublishPad` and `ImeReadKeyboardView`, and nothing calls them.
+
+**The fix.** With `APS5_GPU_ENGINE=kyty` the dialog opens a text box of its own, in the look of the settings menu.
+
+- **Characters.** The game sends a filter with each request (guest `0x140c0`) that writes X for what a field does not take. The box
+  asks it beforehand: name fields take letters, accents, space and `' , - .`, no digits, which have no picture on the jersey.
+- **Focus.** SDL drops a pad's input while another window has the focus, so the game must get the focus back when the box closes;
+  otherwise the controller is dead until a click.
+- **GDI+ stays started.** MinGW's `StringFormat::GenericTypographic` keeps an object that does not outlive `GdiplusShutdown`: with a
+  shutdown after each box the second one crashed. Idle it costs 0.8 MB and no processor time.
+
+**Tests.** `tests/CharacterRule.cpp` (AnyPS5's tests), and a program that plays the game's part against the built library: confirm,
+cancel, abort, length, characters, paste, another program in front, minimized, focus back.
+
 ## 2026-12-27 – The players' download: what its first real installs showed
 
 The release zip was unpacked to a folder with accents and spaces, installed (11.5 s, `mlb26.exe` identical to the development one),
