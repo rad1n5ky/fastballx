@@ -1,0 +1,718 @@
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 5e914a3..3a3eced 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1266,9 +1266,11 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		    graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
+ 		const bool amd = graphics.GetPhysicalDeviceProperties().vendorID == DeviceCompat::AmdVendorId;
+ 		ShaderRecompiler::SetHostMovrelCases(!amd);
++		ShaderRecompiler::SetHostMovrelArrays(amd);
+ 		if (amd) {
+-			std::printf("Kyty relative moves on AMD: writes %s (KYTY_MOVREL_WRITE_SWITCH), reads %s "
+-			            "(KYTY_MOVREL_READ_CASES)\n",
++			std::printf("Kyty relative moves on AMD: register arrays %s (KYTY_MOVREL_ARRAYS); without them writes %s "
++			            "(KYTY_MOVREL_WRITE_SWITCH), reads %s (KYTY_MOVREL_READ_CASES)\n",
++			            ShaderRecompiler::MovrelArraysOn() ? "on" : "off",
+ 			            ShaderRecompiler::MovrelWriteSwitchOn() ? "as cases" : "as selects",
+ 			            ShaderRecompiler::MovrelReadCasesOn() ? "as cases" : "as selects");
+ 			std::fflush(stdout);
+diff --git a/src/graphics/shader/recompiler/CodegenFingerprint.cpp b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+index a2e456a..7fb8a16 100644
+--- a/src/graphics/shader/recompiler/CodegenFingerprint.cpp
++++ b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+@@ -197,6 +197,7 @@ std::vector<uint8_t> CodegenFingerprint() {
+ 	b.U8(wave_clusters.pixel ? 1u : 0u);
+ 	b.U8(wave_clusters.mesh ? 1u : 0u);
+ 	b.U8(GetHostMovrelCases() ? 1u : 0u);
++	b.U8(GetHostMovrelArrays() ? 1u : 0u);
+ 
+ 	// Outside the source set: ExtractResourcePlan's flow aliases, and the page constants the
+ 	// BDA page-table walk bakes into SPIR-V (spirvEmitterMemory.cpp).
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.cpp b/src/graphics/shader/recompiler/CodegenOptions.cpp
+index 54e6416..84b0ae1 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.cpp
++++ b/src/graphics/shader/recompiler/CodegenOptions.cpp
+@@ -29,6 +29,8 @@ CodegenOptions FromEnvironment() {
+ 	options.movrel_read_cases = EnvFlag("KYTY_MOVREL_READ_CASES", options.movrel_read_cases);
+ 	options.movrel_write_switch_set = EnvFlag("KYTY_MOVREL_WRITE_SWITCH", false);
+ 	options.movrel_read_cases_set   = EnvFlag("KYTY_MOVREL_READ_CASES", false);
++	options.movrel_arrays           = EnvFlag("KYTY_MOVREL_ARRAYS", options.movrel_arrays);
++	options.movrel_arrays_set       = EnvFlag("KYTY_MOVREL_ARRAYS", false);
+ 	options.indexed_vgprs = EnvFlag("KYTY_INDEXED_VGPRS", options.indexed_vgprs);
+ 	options.indexed_vgpr_window =
+ 	    EnvFlag("KYTY_INDEXED_VGPR_WINDOW", options.indexed_vgpr_window);
+@@ -197,6 +199,7 @@ uint32_t GetHostComputeSharedMemoryLimit() {
+ 
+ namespace {
+ std::atomic<bool> g_host_movrel_cases {true};
++std::atomic<bool> g_host_movrel_arrays {false};
+ } // namespace
+ 
+ void SetHostMovrelCases(bool wanted) {
+@@ -219,6 +222,19 @@ bool MovrelReadCasesOn() {
+ 	       (options.movrel_read_cases_set || GetHostMovrelCases());
+ }
+ 
++void SetHostMovrelArrays(bool wanted) {
++	g_host_movrel_arrays.store(wanted, std::memory_order_relaxed);
++}
++
++bool GetHostMovrelArrays() {
++	return g_host_movrel_arrays.load(std::memory_order_relaxed);
++}
++
++bool MovrelArraysOn() {
++	const auto& options = Storage();
++	return options.movrel_switch && options.movrel_arrays && (options.movrel_arrays_set || GetHostMovrelArrays());
++}
++
+ namespace {
+ std::atomic<bool> g_host_uniform_buffer_robust {false};
+ } // namespace
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.h b/src/graphics/shader/recompiler/CodegenOptions.h
+index fc0cf3c..323ea3a 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.h
++++ b/src/graphics/shader/recompiler/CodegenOptions.h
+@@ -102,6 +102,15 @@ struct CodegenOptions {
+ 	// The variable asks for it (=1): on for every device. Unset, both are off on AMD (SetHostMovrelCases).
+ 	bool movrel_write_switch_set = false;
+ 	bool movrel_read_cases_set   = false;
++	// KYTY_MOVREL_ARRAYS (FastballX, default on for AMD; =1 for every device, =0 off): the V_MOVRELS and V_MOVRELD of a
++	// compute program without a register file (KYTY_INDEXED_VGPRS) go through an array of 16 for each block of 16
++	// registers. AMD's compiler makes its own V_MOVRELS / V_MOVRELD of such an array, which is what the guest runs; of
++	// a larger one it does not. So that a move needs few blocks, the program is there twice (BuildWindowRerun): in the
++	// first copy a move reaches the registers of its array only (RegisterArrayEnds), and a wave with an index beyond
++	// it writes no memory and runs the second copy instead, where moves reach every register with selects. Only for a
++	// program without a relative move after a memory write, whose wave is a host subgroup (WaveCanRestart).
++	bool movrel_arrays     = true;
++	bool movrel_arrays_set = false;
+ 	// KYTY_INDEXED_VGPRS (FastballX, default on; =0 off): give compute shaders' relative VGPR
+ 	// accesses an addressable register file in workgroup memory, with a private slot for each
+ 	// guest lane, instead of select chains over every register. MLB's cs 0x17052baf522a6f1b:
+@@ -502,6 +511,10 @@ void               SetHostMovrelCases(bool wanted);
+ // The two options as they apply on this host.
+ [[nodiscard]] bool MovrelWriteSwitchOn();
+ [[nodiscard]] bool MovrelReadCasesOn();
++// Whether the host's compiler turns a small array in a function into its own indexed register moves (AMD).
++void               SetHostMovrelArrays(bool wanted);
++[[nodiscard]] bool GetHostMovrelArrays();
++[[nodiscard]] bool MovrelArraysOn();
+ // KYTY_UNIFORM_BUFFERS needs a device that reads 0 for a uniform dword past the bound range
+ // (Spirv::HostBufferRobustness::uniform_dword_loads_return_zero, mirrored here by
+ // Spirv::SetHostBufferRobustness for IR::UniformBufferResources).
+diff --git a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+index 0506b22..a4a698a 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+@@ -463,7 +463,8 @@ Emitter::SpirvRequirements Emitter::AnalyzeProgramRequirements(const IR::Program
+ 			switch (inst.GetOpcode()) {
+ 				case IR::ValueOpcode::StoreCompletion: requirements.subgroup_barrier = true; break;
+ 				case IR::ValueOpcode::Ballot:
+-				case IR::ValueOpcode::AnyLane: requirements.subgroup_ballot = true; break;
++				case IR::ValueOpcode::AnyLane:
++				case IR::ValueOpcode::RelativeIndex: requirements.subgroup_ballot = true; break;
+ 				case IR::ValueOpcode::IsHelperInvocation:
+ 					if (program.stage != ShaderType::Pixel) {
+ 						Fail(program, "helper-invocation query outside a pixel shader");
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp
+index 3f45e6b..7f7a60f 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterFlow.cpp
+@@ -944,6 +944,20 @@ uint32_t EmitAnyLane(ValueEmitContext& ctx, IR::Value predicate) {
+ 	return any;
+ }
+ 
++// KYTY_MOVREL_ARRAYS: the number of the register that a relative move names (its other operands are the first register the
++// move reaches and the end). It is the same in every lane (M0), and the guest wave is the host subgroup
++// (Frontend::WaveCanRestart), so this returns it unchanged. The host compiler takes it for uniform, which its indexed
++// moves need, and cannot look through it: of an index that is one of a few constants LLVM would make a choice between
++// pointers into the array, and then the array stays in memory.
++uint32_t EmitRelativeIndex(ValueEmitContext& ctx, const IR::Inst& inst) {
++	auto&      state  = ctx.state;
++	const auto index  = ctx.Def(inst.Arg(0));
++	const auto result = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpGroupNonUniformBroadcastFirst, TypeU32(state), result,
++	                          ConstantU32(state, spv::ScopeSubgroup), index);
++	return result;
++}
++
+ // KYTY_UNIFORM_LANE_READS (from BryanKAdams/KytyPS5 d514872): after a shuffle by a uniform lane
+ // every invocation holds the same value, so OpGroupNonUniformBroadcastFirst of it returns it
+ // unchanged. It tells the host compiler that the value is uniform: AMD compiles the shuffle alone
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h
+index e3e2c9c..8925458 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h
+@@ -241,6 +241,7 @@ uint32_t              EmitWqmU64(EmitterState& state, uint32_t value);
+ uint32_t              EmitLaneId(EmitterState& state);
+ uint32_t              EmitBallot(ValueEmitContext& ctx, IR::Value predicate);
+ uint32_t              EmitAnyLane(ValueEmitContext& ctx, IR::Value predicate);
++uint32_t              EmitRelativeIndex(ValueEmitContext& ctx, const IR::Inst& inst);
+ uint32_t              EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst);
+ uint32_t              EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst);
+ uint32_t              EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst);
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+index 06f1402..a55588f 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+@@ -157,6 +157,9 @@ struct EmitterState {
+ 	uint32_t                                         lane_count              = 1;
+ 	uint32_t                                         lane_half               = 0;
+ 	uint32_t                                         indexed_vgpr_variable   = 0;
++	// KYTY_MOVREL_ARRAYS: relative moves go through this function variable, an array of 16 (ThroughArrays).
++	bool                                             register_arrays         = false;
++	uint32_t                                         register_array_variable = 0;
+ 	std::optional<GatheredWrites>                    gathered; // KYTY_GATHER_WRITES
+ 	// KYTY_WAVE64_WARPS (split wave): a wave64 compute workgroup of one wave runs as two 32-wide
+ 	// host subgroups, one guest lane per invocation (lane_count 1). Cross-lane operations
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+index 9b7a47a..5f4bd66 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+@@ -581,6 +581,15 @@ const IR::Inst* NextIndexedSelect(const IR::Inst& inst, const IndexedSelectLink&
+ // Shorter chains stay selects.
+ constexpr size_t MinIndexedSelects = 16;
+ 
++// KYTY_MOVREL_ARRAYS: a chain on the index of a relative move (IR::ValueOpcode::RelativeIndex) goes through an array for
++// each block of 16 registers from `low` to `high`, unless its links are so few that a compare and a select for each
++// costs less.
++bool ThroughArrays(const IR::Value& index, size_t links, uint32_t low, uint32_t high) {
++	const auto* inst = index.TryInstruction();
++	return inst != nullptr && inst->GetOpcode() == IR::ValueOpcode::RelativeIndex &&
++	       links > 2u * ((high >> 4u) - (low >> 4u) + 1u);
++}
++
+ // KYTY_MOVREL_WRITE_SWITCH. A link of a V_MOVRELD write (Translator::V_MOVRELD_B32): register =
+ // select(exec && index == constant, value, register), one per register from the destination up
+ // to the program's highest VGPR, all on one uniform index (M0 & 0xff), exec and value.
+@@ -656,7 +665,10 @@ void FindIndexedWrites(EmitterState& state) {
+ 	std::unordered_map<const IR::Inst*, size_t> defined_at;
+ 	size_t                                      position = 0;
+ 	const auto close = [&](Open& group) {
+-		if (group.links.size() < MinIndexedSelects) {
++		const auto [low, high] = std::ranges::minmax(group.constants);
++		if (ThroughArrays(group.index, group.links.size(), low, high)) {
++			state.register_arrays = true;
++		} else if (!MovrelWriteSwitchOn() || group.links.size() < MinIndexedSelects) {
+ 			return;
+ 		}
+ 		for (const auto* link: group.links) {
+@@ -766,6 +778,8 @@ void FindIndexedSelects(EmitterState& state) {
+ 				continue;
+ 			}
+ 			members.clear();
++			uint32_t low  = link.constant;
++			uint32_t high = link.constant;
+ 			for (const auto* current = &inst;;) {
+ 				const auto* rest = NextIndexedSelect(*current, link, next);
+ 				if (rest == nullptr) {
+@@ -774,8 +788,12 @@ void FindIndexedSelects(EmitterState& state) {
+ 				members.push_back(rest);
+ 				current = rest;
+ 				link    = next;
++				low     = std::min(low, link.constant);
++				high    = std::max(high, link.constant);
+ 			}
+-			if (members.size() + 1u >= MinIndexedSelects) {
++			const bool arrays = ThroughArrays(link.index, members.size() + 1u, low, high);
++			state.register_arrays |= arrays;
++			if (arrays || members.size() + 1u >= MinIndexedSelects) {
+ 				state.indexed_select_heads.insert(&inst);
+ 				state.indexed_select_members.insert(members.begin(), members.end());
+ 			}
+@@ -797,11 +815,66 @@ void FindIndexedSelects(EmitterState& state) {
+ 			}
+ 		}
+ 	}
+-	if (MovrelWriteSwitchOn()) {
++	if (MovrelWriteSwitchOn() || MovrelArraysOn()) {
+ 		FindIndexedWrites(state);
+ 	}
+ }
+ 
++// An array of 16 with these values, in the function's one variable for them; the pointer to its element `low`.
++uint32_t StoreRegisterArray(EmitterState& state, const std::array<uint32_t, 16>& values, uint32_t low) {
++	const auto            type  = state.builder.Type(spv::OpTypeArray, TypeU32(state), ConstantU32(state, 16u));
++	const auto            array = state.builder.AllocateId();
++	std::vector<uint32_t> words {spv::OpCompositeConstruct, type, array};
++	words.insert(words.end(), values.begin(), values.end());
++	state.builder.AddFunction(words);
++	state.builder.AddFunction(spv::OpStore, state.register_array_variable, array);
++	const auto pointer = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
++	                          pointer, state.register_array_variable, low);
++	return pointer;
++}
++
++using RegisterBuckets = std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>>; // index >> 4 -> index, value
++
++// KYTY_MOVREL_ARRAYS: a read by a relative index (`selector`). Every block is read at index & 15, and the block the index
++// names gives the value; no branch. An index outside the reach of the move gives any of its registers: what the lane
++// computes from there on is thrown away (Frontend::BuildWindowRerun).
++uint32_t EmitArrayRead(EmitterState& state, const IR::Inst& relative, uint32_t selector, const RegisterBuckets& buckets,
++                       uint32_t fallback) {
++	const auto first  = buckets.begin()->first;
++	const auto last   = buckets.rbegin()->first;
++	const auto low    = EmitBinaryU32(state, spv::OpBitwiseAnd, selector, ConstantU32(state, 15u));
++	const auto select = [&](uint32_t end, uint32_t below, uint32_t otherwise) {
++		const auto in_reach = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpULessThan, TypeBool(state), in_reach, selector, ConstantU32(state, end));
++		const auto value = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpSelect, TypeU32(state), value, in_reach, below, otherwise);
++		return value;
++	};
++	uint32_t result = 0;
++	for (auto bucket = first; bucket <= last; bucket++) {
++		std::array<uint32_t, 16> values;
++		values.fill(fallback);
++		if (const auto found = buckets.find(bucket); found != buckets.end()) {
++			for (const auto& [constant, value]: found->second) {
++				values[constant & 15u] = value;
++			}
++		}
++		const auto pointer = StoreRegisterArray(state, values, low);
++		const auto value   = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
++		result = bucket == first ? value : select(bucket * 16u, result, value);
++	}
++	// Registers of the reach that lost their link, because they hold the fallback or because the index cannot name them.
++	if (relative.Arg(1).U32() < first * 16u) {
++		result = select(first * 16u, fallback, result);
++	}
++	if (relative.Arg(2).U32() > (last + 1u) * 16u) {
++		result = select((last + 1u) * 16u, result, fallback);
++	}
++	return result;
++}
++
+ // Diagnostics of KYTY_MOVREL_READ_CASES (read once; nothing happens when both are unset):
+ // KYTY_MOVREL_READ_CASES_SKIP=<hex hash>,... keeps those programs' read buckets as select chains,
+ // KYTY_MOVREL_READ_CASES_LOG=1 prints each program the first time a read bucket becomes cases.
+@@ -882,6 +955,12 @@ bool EmitIndexedSelect(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 		ctx.Define(inst, fallback);
+ 		return true;
+ 	}
++	if (state.register_array_variable != 0u &&
++	    ThroughArrays(link.index, cases.size(), buckets.begin()->first << BucketBits,
++	                  buckets.rbegin()->first << BucketBits)) {
++		ctx.Define(inst, EmitArrayRead(state, *link.index.TryInstruction(), selector, buckets, fallback));
++		return true;
++	}
+ 	const auto bucket_selector =
+ 	    EmitBinaryU32(state, spv::OpShiftRightLogical, selector, ConstantU32(state, BucketBits));
+ 	// KYTY_MOVREL_READ_CASES: a bucket of two or more values is a second OpSwitch on index & 15
+@@ -1008,6 +1087,43 @@ bool EmitIndexedWrite(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 
+ 	const auto bucket_selector =
+ 	    EmitBinaryU32(state, spv::OpShiftRightLogical, selector, ConstantU32(state, BucketBits));
++	if (state.register_array_variable != 0u &&
++	    ThroughArrays(head.index, entries.size(), buckets.begin()->first << BucketBits,
++	                  buckets.rbegin()->first << BucketBits)) {
++		// KYTY_MOVREL_ARRAYS: every block takes the value at index & 15 if the lane is on and the index names the
++		// block, and its own value there otherwise; no branch.
++		const auto type = state.builder.Type(spv::OpTypeArray, TypeU32(state), ConstantU32(state, 16u));
++		const auto low  = EmitBinaryU32(state, spv::OpBitwiseAnd, selector, ConstantU32(state, BucketMask));
++		for (const auto& [bucket, members]: buckets) {
++			std::array<uint32_t, 16> values;
++			values.fill(ConstantU32(state, 0u));
++			for (const auto entry: members) {
++				values[entries[entry].constant & BucketMask] = entries[entry].old;
++			}
++			const auto pointer = StoreRegisterArray(state, values, low);
++			const auto old     = state.builder.AllocateId();
++			state.builder.AddFunction(spv::OpLoad, TypeU32(state), old, pointer);
++			const auto named = state.builder.AllocateId();
++			state.builder.AddFunction(spv::OpIEqual, TypeBool(state), named, bucket_selector,
++			                          ConstantU32(state, bucket));
++			const auto writes = state.builder.AllocateId();
++			state.builder.AddFunction(spv::OpLogicalAnd, TypeBool(state), writes, exec, named);
++			const auto written = state.builder.AllocateId();
++			state.builder.AddFunction(spv::OpSelect, TypeU32(state), written, writes, value, old);
++			state.builder.AddFunction(spv::OpStore, pointer, written);
++			const auto array = state.builder.AllocateId();
++			state.builder.AddFunction(spv::OpLoad, type, array, state.register_array_variable);
++			for (const auto entry: members) {
++				entries[entry].written = state.builder.AllocateId();
++				state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), entries[entry].written, array,
++				                          entries[entry].constant & BucketMask);
++			}
++		}
++		for (const auto& entry: entries) {
++			ctx.Define(*entry.link, entry.written);
++		}
++		return true;
++	}
+ 	const auto low_bits =
+ 	    EmitBinaryU32(state, spv::OpBitwiseAnd, selector, ConstantU32(state, BucketMask));
+ 	const auto lane_selector = state.builder.AllocateId();
+@@ -1794,6 +1910,14 @@ void EmitProgram(EmitterState& state) {
+ 	if (state.gathered) {
+ 		DefineGatheredWriteLocals(state);
+ 	}
++	if (!state.indexed_selects_found) {
++		FindIndexedSelects(state);
++	}
++	if (state.register_arrays) {
++		state.register_array_variable = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpVariable, TypeU32ArrayPointer(state, spv::StorageClassFunction, 16u),
++		                          state.register_array_variable, spv::StorageClassFunction);
++	}
+ 	for (uint32_t half = 0; half < state.lane_count; half++) {
+ 		auto& lane = half == 0 ? ctx : high;
+ 		if (state.program.dispatcher_fallback) {
+diff --git a/src/graphics/shader/recompiler/frontend/translate/Control.cpp b/src/graphics/shader/recompiler/frontend/translate/Control.cpp
+index 3d4a137..c278b03 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/Control.cpp
++++ b/src/graphics/shader/recompiler/frontend/translate/Control.cpp
+@@ -478,6 +478,18 @@ void Translator::NoteOutsideIndexedVgprs(IR::U32 index, IR::U1 in_file) {
+ 	                   ir.LogicalOr(ir.GetGotoVariable(indexed_vgprs.outside_variable), outside));
+ }
+ 
++std::pair<IR::U32, uint32_t> Translator::ArrayIndex(uint32_t base, IR::U32 m0) {
++	// (The registers go by their own number, so that all moves share the same blocks of 16.)
++	const auto     number = [](uint32_t reg) { return IR::U32(IR::Value(reg)); };
++	const uint32_t end    = indexed_vgprs.array_ends->at(base);
++	const auto     index  = IR::U32(
++	    ir.Emit(IR::ValueOpcode::RelativeIndex, {ir.IAdd(number(base), m0), number(base), number(end)}));
++	const auto outside = ir.LogicalAnd(ir.GetExec(), ir.LogicalNot(ir.ULessThan(index, number(end))));
++	ir.SetGotoVariable(indexed_vgprs.outside_variable,
++	                   ir.LogicalOr(ir.GetGotoVariable(indexed_vgprs.outside_variable), outside));
++	return {index, end};
++}
++
+ IR::U32 Translator::SelectAboveIndexedVgprs(IR::U32 index, uint32_t first, IR::U32 otherwise) {
+ 	if (first >= current_vector_limit) {
+ 		return otherwise;
+@@ -501,8 +513,12 @@ IR::U32 Translator::SelectAboveIndexedVgprs(IR::U32 index, uint32_t first, IR::U
+ }
+ 
+ void Translator::TranslateWindowWrite(const Decoder::Instruction& inst) {
+-	const auto exec = ir.GetExec();
+-	ir.SetExec(ir.LogicalAnd(exec, ir.LogicalNot(ir.GetGotoVariable(indexed_vgprs.outside_variable))));
++	const auto exec    = ir.GetExec();
++	auto       outside = ir.GetGotoVariable(indexed_vgprs.outside_variable);
++	if (indexed_vgprs.reach == IndexedVgprFile::Reach::Array) {
++		outside = ir.AnyLane(outside); // the whole wave runs the second copy
++	}
++	ir.SetExec(ir.LogicalAnd(exec, ir.LogicalNot(outside)));
+ 	TranslateInstruction(inst);
+ 	ir.SetExec(exec);
+ }
+@@ -533,6 +549,22 @@ void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
+ 		WriteOperand(DestinationOperand(inst), loaded);
+ 		return;
+ 	}
++	if (indexed_vgprs.reach == IndexedVgprFile::Reach::All) {
++		const auto index = ir.IAdd(IR::U32(IR::Value(base)), m0);
++		WriteOperand(DestinationOperand(inst),
++		             SelectAboveIndexedVgprs(index, base, ir.GetVectorReg(static_cast<IR::VectorReg>(0))));
++		return;
++	}
++	if (indexed_vgprs.reach == IndexedVgprFile::Reach::Array) {
++		const auto [index, end] = ArrayIndex(base, m0);
++		auto value              = ir.GetVectorReg(static_cast<IR::VectorReg>(base));
++		for (uint32_t reg = base + 1u; reg < end; reg++) {
++			value = ir.Select(ir.IEqual(index, IR::U32(IR::Value(reg))),
++			                  ir.GetVectorReg(static_cast<IR::VectorReg>(reg)), value);
++		}
++		WriteOperand(DestinationOperand(inst), value);
++		return;
++	}
+ 	auto       selected = ir.GetVectorReg(static_cast<IR::VectorReg>(base));
+ 	for (uint32_t index = base + 1u; index < current_vector_limit; index++) {
+ 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
+@@ -585,6 +617,15 @@ void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
+ 		}
+ 		return;
+ 	}
++	if (indexed_vgprs.reach == IndexedVgprFile::Reach::Array) {
++		const auto [index, end] = ArrayIndex(base, m0);
++		for (uint32_t i = base; i < end; i++) {
++			const auto reg   = static_cast<IR::VectorReg>(i);
++			const auto write = ir.LogicalAnd(ir.GetExec(), ir.IEqual(index, IR::U32(IR::Value(i))));
++			ir.SetVectorReg(reg, ir.Select(write, value, ir.GetVectorReg(reg)));
++		}
++		return;
++	}
+ 	for (uint32_t index = base; index < current_vector_limit; index++) {
+ 		const auto reg   = static_cast<IR::VectorReg>(index);
+ 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
+diff --git a/src/graphics/shader/recompiler/frontend/translate/Translate.cpp b/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
+index 6c16282..e6e6991 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
++++ b/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
+@@ -1267,12 +1267,17 @@ std::optional<WindowRerun> BuildWindowRerun(const Decoder::Program& decoded, con
+ 
+ // The state at the end of `entry`, the program's entry block, again in `check`: the second copy
+ // starts from it, with only the noted lanes on. (Values of the entry block reach every block.)
+-void RestartProgram(IR::Block* entry, IR::Block* check, uint32_t outside_variable, uint32_t indexed_vgprs) {
++// whole_wave: with every lane on, when any was noted.
++void RestartProgram(IR::Block* entry, IR::Block* check, uint32_t outside_variable, uint32_t indexed_vgprs,
++                    bool whole_wave) {
+ 	using IR::ValueOpcode;
+ 	IR::IREmitter ir(check, indexed_vgprs);
+ 	const IR::U32 zero(IR::Value(0u));
+ 	const IR::U1  no(IR::Value(false));
+-	const auto    noted = ir.GetGotoVariable(outside_variable);
++	auto          noted = ir.GetGotoVariable(outside_variable);
++	if (whole_wave) {
++		noted = ir.AnyLane(noted);
++	}
+ 	for (uint32_t index = 0; index < IR::NumScalarRegs; index++) {
+ 		const auto reg = static_cast<IR::ScalarReg>(index);
+ 		ir.SetScalarReg(reg, zero);
+@@ -1311,6 +1316,50 @@ void RestartProgram(IR::Block* entry, IR::Block* check, uint32_t outside_variabl
+ 	ir.FlushIndexedVgprs();
+ }
+ 
++// KYTY_MOVREL_ARRAYS: where the arrays end that a program indexes with relative moves, for each register a move starts
++// from. The program does not say so. Moves from bases close together (the parts of an element, an unrolled loop) are taken
++// for one array, which ends where the next one begins; the last one is as long as the longest other one. The end is
++// rounded up to a whole block of 16 registers, since a move reads whole blocks (ThroughArrays), and lies at most eight
++// blocks on. A wrong guess costs speed, not correctness: a wave whose index goes beyond runs the second copy.
++std::array<uint8_t, 256> RegisterArrayEnds(std::vector<uint32_t> bases, uint32_t vector_limit) {
++	constexpr uint32_t MaxStride = 8;
++	std::ranges::sort(bases);
++	std::vector<uint32_t> starts;
++	for (size_t i = 0; i < bases.size(); i++) {
++		if (i == 0 || bases[i] - bases[i - 1u] > MaxStride) {
++			starts.push_back(bases[i]);
++		}
++	}
++	uint32_t longest = 0;
++	for (size_t i = 1; i < starts.size(); i++) {
++		longest = std::max(longest, starts[i] - starts[i - 1u]);
++	}
++	const auto last_end = longest != 0u ? std::max(starts.back() + longest, bases.back() + 1u) : vector_limit;
++	std::array<uint8_t, 256> ends {};
++	for (const auto base: bases) {
++		const auto next      = std::ranges::upper_bound(starts, base);
++		const auto array_end = next != starts.end() ? *next : last_end;
++		const auto end       = std::min((array_end + 15u) & ~15u, (base & ~15u) + 128u);
++		ends.at(base)        = static_cast<uint8_t>(std::min({end, vector_limit, 255u}));
++	}
++	return ends;
++}
++
++// KYTY_MOVREL_ARRAYS: whether a wave of this program can run it a second time on its own: a compute program whose
++// wave is a host subgroup, with no other wave to meet at a barrier.
++bool WaveCanRestart(const Decoder::Program& decoded, const TranslateOptions& options) {
++	const auto* cs = options.stage == ShaderType::Compute ? options.input_info.compute : nullptr;
++	if (cs == nullptr || cs->host_subgroup_size != options.wave_size) {
++		return false;
++	}
++	const auto threads = std::max(cs->threads_num[0], 1u) * std::max(cs->threads_num[1], 1u) *
++	                     std::max(cs->threads_num[2], 1u);
++	return threads <= options.wave_size ||
++	       std::ranges::none_of(decoded.instructions, [](const Decoder::Instruction& inst) {
++		       return inst.opcode == Decoder::Opcode::S_BARRIER;
++	       });
++}
++
+ } // namespace
+ 
+ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& source_cfg,
+@@ -1418,6 +1467,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ 	}
+ 	IndexedVgprFile            vgpr_file {result.indexed_vgpr_count};
+ 	IndexedVgprFile            rerun_vgpr_file = vgpr_file; // of every block but the first copy's
++	std::array<uint8_t, 256>   array_ends {};
+ 	std::optional<WindowRerun> rerun;
+ 	if (GetCodegenOptions().indexed_vgpr_window && result.lane_local && result.indexed_vgpr_count != 0u &&
+ 	    result.scratch_dwords == 0u) {
+@@ -1431,6 +1481,15 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ 			result.indexed_vgpr_count = window;
+ 		}
+ 	}
++	if (!rerun.has_value() && result.indexed_vgpr_count == 0u && MovrelArraysOn() && !relative_bases.empty() &&
++	    !result.dispatcher_fallback && result.scratch_dwords == 0u && WaveCanRestart(decoded, options)) {
++		rerun = BuildWindowRerun(decoded, source_cfg);
++		if (rerun.has_value()) {
++			array_ends      = RegisterArrayEnds(std::move(relative_bases), vector_limit);
++			vgpr_file       = {0u, rerun->outside_variable, IndexedVgprFile::Reach::Array, &array_ends};
++			rerun_vgpr_file = {0u, UINT32_MAX, IndexedVgprFile::Reach::All};
++		}
++	}
+ 	const auto& cfg = rerun.has_value() ? rerun->graph : source_cfg;
+ 
+ 	result.block_storage.reserve(cfg.blocks.size() + 1u);
+@@ -1771,7 +1830,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ 		entry_ir.FlushIndexedVgprs();
+ 		if (rerun.has_value()) {
+ 			RestartProgram(result.blocks.front(), result.blocks[block_indices.at(rerun->check_block)],
+-			               rerun->outside_variable, rerun_vgpr_file.count);
++			               rerun->outside_variable, rerun_vgpr_file.count,
++			               vgpr_file.reach == IndexedVgprFile::Reach::Array);
+ 		}
+ 	}
+ 	const bool flush_f32_inputs = options.stage == ShaderType::Compute &&
+diff --git a/src/graphics/shader/recompiler/frontend/translate/Translator.h b/src/graphics/shader/recompiler/frontend/translate/Translator.h
+index 18d1121..8b6fbdb 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/Translator.h
++++ b/src/graphics/shader/recompiler/frontend/translate/Translator.h
+@@ -12,6 +12,11 @@ struct IndexedVgprFile {
+ 	uint32_t count = 0; // registers in it, from VGPR0 up; zero: none
+ 	// The goto variable that notes a lane whose relative move named a register above the file.
+ 	uint32_t outside_variable = UINT32_MAX;
++	// KYTY_MOVREL_ARRAYS, a program in two copies without a file. In the first one a relative move reaches the registers
++	// of its array (RegisterArrayEnds) and notes a lane with any other index; a wave with such a lane writes no memory
++	// and runs the second copy, with all its lanes, where relative moves reach every register with selects.
++	enum class Reach : uint8_t { File, Array, All } reach = Reach::File;
++	const std::array<uint8_t, 256>* array_ends = nullptr; // Reach::Array: the end of what a move from this base reaches
+ };
+ 
+ class Translator {
+@@ -36,6 +41,9 @@ public:
+ 
+ private:
+ 	void NoteOutsideIndexedVgprs(IR::U32 index, IR::U1 in_file);
++	// Reach::Array: the register number base + M0 of a relative move, and the end of what it reaches; the lanes with
++	// a number beyond are noted.
++	std::pair<IR::U32, uint32_t> ArrayIndex(uint32_t base, IR::U32 m0);
+ 	// The register `index` names when it is `first` or above, else `otherwise`.
+ 	IR::U32 SelectAboveIndexedVgprs(IR::U32 index, uint32_t first, IR::U32 otherwise);
+ 	const Decoder::Operand& SourceAt(const Decoder::Instruction& inst, uint32_t index);
+diff --git a/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.inc b/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.inc
+index 001b25e..b571ee2 100644
+--- a/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.inc
++++ b/src/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.inc
+@@ -228,6 +228,7 @@ VALUE_OPCODE(FPFract64, F64, F64)
+ VALUE_OPCODE(LaneId, U32)
+ VALUE_OPCODE(Ballot, U32x4, U1)
+ VALUE_OPCODE(AnyLane, U1, U1)
++VALUE_OPCODE(RelativeIndex, U32, U32, U32, U32)
+ VALUE_OPCODE(ReadFirstLane, U32, U32, U1)
+ VALUE_OPCODE(ReadLane, U32, U32, U32)
+ VALUE_OPCODE(WriteLane, U32, U32, U32, U32)
+diff --git a/src/graphics/shader/recompiler/ir/passes/ConstantPropagation.cpp b/src/graphics/shader/recompiler/ir/passes/ConstantPropagation.cpp
+index 2b8448f..f11a14c 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ConstantPropagation.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ConstantPropagation.cpp
+@@ -250,6 +250,7 @@ private:
+ 			// One lane's value of the source (a waterfall loop's key): the source's bits hold for it,
+ 			// and for ReadFirstLane those of the value an EXEC-masked write left in the active lane.
+ 			case ValueOpcode::ReadFirstLane: return KnownZeros(ActiveLaneValue(inst), depth);
++			case ValueOpcode::RelativeIndex: return zeros(0);
+ 			case ValueOpcode::ReadLane: return zeros(0);
+ 			// One of the operands.
+ 			case ValueOpcode::UMin32:
+@@ -342,6 +343,7 @@ private:
+ 				}
+ 				return Submasks(mask);
+ 			}
++			case ValueOpcode::RelativeIndex: return arg(0);
+ 			case ValueOpcode::BitwiseAnd32: {
+ 				const auto a = arg(0);
+ 				const auto b = arg(1);
+@@ -643,6 +645,11 @@ void FoldInstruction(Block& block, Block::iterator instruction,
+                       std::unordered_set<Inst*>& lowered_ancillary, ValueSetAnalysis* sets) {
+ 	auto& inst = *instruction;
+ 	switch (inst.GetOpcode()) {
++		case ValueOpcode::RelativeIndex:
++			if (IsImmediate(Arg(inst, 0), Type::U32)) {
++				Replace(inst, Arg(inst, 0));
++			}
++			return;
+ 		case ValueOpcode::StoreBufferU32: {
+ 			const auto data = ResolveActiveU32(Arg(inst, 4), Arg(inst, 5));
+ 			if (!data.IsEmpty() && data != inst.Arg(4)) inst.SetArg(4, data);
+diff --git a/tests/ShaderCodegenTests.inc b/tests/ShaderCodegenTests.inc
+index f557504..c980701 100644
+--- a/tests/ShaderCodegenTests.inc
++++ b/tests/ShaderCodegenTests.inc
+@@ -351,6 +351,75 @@ void CheckMoveRelHostCases() {
+               CountSpirv(cases, "OpLabel"), CountSpirv(selects, "OpLabel"), cases.size(), selects.size());
+ }
+ 
++// Compile only, needs no GPU. KYTY_MOVREL_ARRAYS (AMD): relative moves through arrays of 16 registers, in a program that
++// holds a second copy for the indices beyond them; a program that moves registers after a memory write keeps one copy.
++void CheckMoveRelArrays() {
++  using O = ShaderOpcode;
++  constexpr const char *name = "CodegenMoveRelArrays";
++  constexpr u32 Base = 40, Registers = 70, Lanes = 64;
++  const auto program = [&](bool write_first) {
++    TestCase test;
++    test.name = name;
++    test.compute_info.threads_num[0] = Lanes;
++    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
++    test.compute_info.thread_ids_num = 1;
++    test.compute_info.wave_size = 64;
++    test.has_compute_info = true;
++    test.initial = {0u};
++    for (u32 i = 0; i < Registers; ++i) {
++      AppendVMovLiteral(&test.code, Base + i, 0x12340000u + i);
++    }
++    if (write_first) {
++      AppendStoreVgprAtLaneDwordOffset(&test.code, Base, 0, 1);
++    }
++    AppendSmemLoadOpcode(&test.code, 0x08, 33, 0);
++    test.code.push_back(EncodeSopp(0x0c, 0));
++    test.code.push_back(EncodeSMovB32(124, 33));               // M0 from the first input word
++    test.code.push_back(EncodeVopc(0xd4, 168, 0));             // v_cmpx_gt_u32 40, v0: lanes 0-39 stay on
++    test.code.push_back(EncodeVop1(0x42, Base + 3, Vgpr(0)));  // v_movreld
++    test.code.push_back(EncodeVop1(0x43, 10, Vgpr(Base + 5))); // v_movrels
++    test.code.push_back(EncodeSop1(0x04, 126, 193));           // s_mov_b64 exec, -1
++    AppendStoreVgprAtLaneDwordOffset(&test.code, 10, 0, 1);
++    for (u32 i = 0; i < Registers; ++i) {
++      AppendStoreVgprAtLaneDwordOffset(&test.code, Base + i, 0, 1 + (i + 1) * Lanes);
++    }
++    AppendEnd(&test.code);
++    test.opcodes = {O::V_MOV_B32, O::S_BUFFER_LOAD_DWORD, O::S_WAITCNT, O::S_MOV_B32, O::V_CMPX_GT_U32,
++                    O::V_MOVRELD_B32, O::V_MOVRELS_B32, O::S_MOV_B64, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
++    return test;
++  };
++  const auto compile = [&](const TestCase &test, bool host_arrays, bool arrays) {
++    auto options = GetCodegenOptions();
++    options.indexed_vgprs = false;
++    options.movrel_switch = true;
++    options.movrel_write_switch_set = options.movrel_read_cases_set = options.movrel_arrays_set = false;
++    options.movrel_arrays = arrays;
++    ScopedCodegenOptions scope(options);
++    ShaderRecompiler::SetHostMovrelCases(false);
++    ShaderRecompiler::SetHostMovrelArrays(host_arrays);
++    auto spirv = CompileCase(test).spirv;
++    ShaderRecompiler::SetHostMovrelArrays(false);
++    ShaderRecompiler::SetHostMovrelCases(true);
++    ValidateSpirv(name, spirv);
++    return spirv;
++  };
++  const auto test = program(false);
++  const auto selects = compile(test, false, true);
++  const auto arrays = compile(test, true, true);
++  // The first copy: two blocks for the read and two for the write, and no branch among the registers.
++  Require(name, "arrays", CountSpirv(arrays, "OpCompositeConstruct") >= CountSpirv(selects, "OpCompositeConstruct") + 4u,
++          "the relative moves do not go through arrays");
++  Require(name, "arrays", CountSpirv(arrays, "OpSwitch") == 0u, "a relative move still branches over the registers");
++  Require(name, "second copy", CountSpirv(arrays, "OpStore") > 2u * CountSpirv(selects, "OpStore"),
++          "there is no second copy of the program");
++  Require(name, "off", compile(test, true, false) == selects, "KYTY_MOVREL_ARRAYS=0 is not the program without them");
++  const auto late = program(true);
++  Require(name, "a write first", compile(late, true, true) == compile(late, false, true),
++          "a program that moves registers after a memory write was run twice");
++  std::printf("[codegen] %-32s ok (OpLabel %zu -> %zu, words %zu -> %zu)\n", name, CountSpirv(selects, "OpLabel"),
++              CountSpirv(arrays, "OpLabel"), selects.size(), arrays.size());
++}
++
+ void CheckIndexedVgprs(VulkanHarness *vulkan) {
+   constexpr u32 Base = 40, Lanes = 64, Output = 1;
+   TestCase test;
+@@ -2595,6 +2664,7 @@ void RunAll(VulkanHarness *vulkan) {
+   CheckMoveRelKnownZeros(vulkan);
+   CheckMoveRelWriteSwitch(vulkan);
+   CheckMoveRelHostCases();
++  CheckMoveRelArrays();
+   CheckUniformLaneReads(vulkan);
+   CheckFloatMinMax(vulkan);
+   CheckShortF32Helpers(vulkan);
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 6ac736a..1d77b9d 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -60892,6 +60892,7 @@ int main(int argc, char **argv) {
+   // CPU only: relative moves as cases or as selects, by the host's compiler.
+   if (argc == 2 && std::strcmp(argv[1], "--movrel-codegen-only") == 0) {
+     CodegenTests::CheckMoveRelHostCases();
++    CodegenTests::CheckMoveRelArrays();
+     return 0;
+   }
+   if (argc == 2 && std::strcmp(argv[1], "--indexed-vgpr-bench") == 0) {
