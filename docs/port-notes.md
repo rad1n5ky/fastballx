@@ -2,6 +2,57 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-29 – AMD graphics cards: the uniforms take a fifth of the time (Kyty 0099)
+
+**What was wrong.** A cloth step (cs `17052baf522a6f1b`, 18 groups), which moves the uniforms, took 0.6 ms on a Radeon RX 9070 XT, against
+68 µs on the RTX 3060 Ti. At the uniform selection that is ten steps a frame, 6 of the 13 ms of GPU work.
+
+**Why.** Its 162 `V_MOVRELS` and 21 `V_MOVRELD` are a compare and a select for each register they can reach (Kyty 0095), because the
+register file that NVIDIA cards get (Kyty 0042) does not fit AMD's 32 KB of workgroup memory.
+
+**The change (`KYTY_MOVREL_ARRAYS`, on for AMD).** AMD's compiler turns an array of 16 values in a function, read or written at a uniform
+index, into its own `v_movrels` and `v_movreld`: the instructions the console runs. A larger array goes to memory, and so do arrays of 16
+when more than four of them live on. So a relative move fills one array for each block of 16 registers it can reach, moves by the index in
+each, and takes the block that the index names.
+
+- **The program is there twice**, as in the window form of Kyty 0042 (`BuildWindowRerun`). In the first copy a move reaches only the array
+  it belongs to. A wave with an index beyond it writes no memory and runs the second copy with all its lanes, where moves reach every
+  register with selects.
+- **Where an array ends** the program does not say. `RegisterArrayEnds` takes it from the registers the moves start from (here v0, v24, v48
+  and v72). A wrong guess costs speed, not correctness.
+- **The index goes through `OpGroupNonUniformBroadcastFirst`** (new IR opcode `RelativeIndex`). LLVM could otherwise see that it is one of a
+  few constants, make a choice of pointers of it, and leave the array in memory.
+- **For which programs.** Compute programs whose wave is a host subgroup and that make no relative move after a memory write:
+  `17052baf522a6f1b` and `f7c13e41bbf5bd08`. `b90542dcd1436f20` moves registers after LDS operations and keeps its selects, as three pixel
+  programs do.
+
+| RX 9070 XT, F12 at the uniform selection, a player on the screen | 0095 | 0099 |
+|---|---:|---:|
+| A cloth step (median of 120 and 240) | 616 µs | 122 µs |
+| cs `f7c13e41bbf5bd08`, four dispatches a frame together | 0.89 ms | 0.66 ms |
+| GPU work of a frame | 13.3 ms | 7.2 ms |
+
+The card ran at the same clock: two programs that did not change took 200 and 201 µs (cs `72b7c147cb9e3c99`) and 42 µs both times (cs
+`e2b0a639ae0b6a49`). While batting or pitching a step took 116 µs and a frame 10.8 ms.
+
+**What it costs.** AMD's offline compiler (RGA 2.14, gfx1201) needs 11.8 s for the cloth program, as before, and 6.3 s instead of 2.1 for the
+other one. On that PC, with empty caches, the command thread waited 4.1 s for the seven compute programs of the title, this one among them.
+
+**Tests.** About an hour of play in seven sessions on that PC with this patch in the library: 60 fps, and the uniforms look right. The 622
+shaders recorded there: on AMD only these two programs change, and what an NVIDIA card gets is the same byte for byte. 24 made-up programs
+that move registers by random indices, inside and beyond their arrays, give the same results as the cases on Mesa's CPU driver. New in
+`shader_recompiler_compute_tests`: `CheckMoveRelArrays` (`--movrel-codegen-only`, needs no graphics card). The program's 138 other GPU checks
+end as before on that driver. No NVIDIA card has been tried, nor another AMD one: for an RX 7900 (gfx1100) the offline compiler makes the
+same indexed moves, RX 6000 cards have not been looked at.
+
+**The hang in the entry of Kyty 0097** came with this patch in the library. Nothing points to it: the loops of its two programs run by values
+that no relative move touches. In the 42 minutes of play since then, with Kyty 0097 as well, there was none. If an AMD card hangs,
+`KYTY_MOVREL_ARRAYS=0` rules this patch out.
+
+**Found on the way, not changed.** The second copy of Kyty 0042's window form starts with only the noted lanes on. A program that sets EXEC
+to -1 turns the others on again, and they write what they read from the wrong registers: 8 of 12 made-up programs gave other results on
+Mesa's CPU driver, none when EXEC came back from a saved copy. The cloth program saves it, so the game does not meet this.
+
 ## 2026-12-29 – Menus ran too fast above 60 fps: a held direction repeated by frames (game patches `menu_repeat_*`)
 
 **What was wrong.** With the frame-rate limit above 60, holding a direction ran through a menu up to four times too fast. The game repeats a
