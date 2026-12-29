@@ -283,7 +283,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 		ImGui_ImplDX11_NewFrame();
 		ImGui_ImplWin32_NewFrame();
 		ImGui::NewFrame();
-		app->Draw(MakePainter(io.DisplaySize), ui);
+		// A window without an area would scale every text to 0, where Dear ImGui stops the program.
+		if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f) {
+			app->Draw(MakePainter(io.DisplaySize), ui);
+		}
 		ImGui::Render();
 		Clear(g_graphics.target.Get());
 		ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
