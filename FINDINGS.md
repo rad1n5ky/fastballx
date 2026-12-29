@@ -210,6 +210,8 @@ The dumps do name it (2026-12-24, `docs/kyty-switches.md`, "After a device loss"
 Lead (2026-12-25): a hang with the same look (one vertex program, hundreds of waves) was an indirect draw whose record held a
 matrix instead of its counts (`docs/port-notes.md`, Kyty 0065). There the frame replay was at fault, not the port, and the
 program is not the same (11,264 bytes), but such a draw needs no loop in the shader.
+Lead (2026-12-28): until Kyty 0097 a frame's uploads could take the bytes of a later frame (`docs/port-notes.md`). A shader whose
+loops run by such bytes can hang any card. Whether this vertex program is one of those is not known.
 Proposed fix: at the next loss run with `KYTY_INDIRECT_VALIDATE=2` and `KYTY_GPU_BREADCRUMBS=1`, which name the draw. Else
 extend `KYTY_FIND_DRIVER_SHADER` to graphics pipelines, which gives the vertex program's name (if the driver still makes the
 same code for it).

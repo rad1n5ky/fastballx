@@ -1,0 +1,424 @@
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 5937507..1dc736e 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -577,7 +577,8 @@ bool GuestGpu::WriteDeferredLabelsAhead(uint64_t tick) {
+ 	if (writes.empty()) {
+ 		return true;
+ 	}
+-	// Every queued host copy that reads guest memory goes first (a record-time write).
++	// The host copies of these ticks are made (EopAheadTryDeliver); a later one that reads the same bytes
++	// goes first, as for a record-time write.
+ 	StreamCopyDefer::NoteGuestWrite(writes.front().address, writes.front().size);
+ 	for (const auto& write: writes) {
+ 		std::memcpy(reinterpret_cast<void*>(write.address), &write.value, write.size);
+@@ -4214,8 +4215,8 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
+ // that interrupt raised when the GPU finished, every frame cost the command processor's translation
+ // plus the GPU's tail in series. Here the label is written and its interrupt raised once the command
+ // processor has recorded it and finished its submission (the game then rewrites that command
+-// memory; every queued host copy that reads guest memory is made first, as for a record-time
+-// label), but at most one such event ahead of the GPU: the next one is held until the previous
++// memory) and every host copy that reads guest memory for it is made (EopAheadWaitCopies), but at
++// most one such event ahead of the GPU: the next one is held until the previous
+ // one's tick has completed. The game then builds and submits frame N+1 while the GPU
+ // finishes frame N, as on the console, whose command processor is hardware. What the GPU still runs
+ // reads copies of guest memory, and the game's reads of GPU-written pages still fault and wait for
+@@ -4248,8 +4249,14 @@ struct EopAheadTotals {
+ 	uint64_t held           = 0; // also held until the previous one's tick completed
+ 	uint64_t shared_pending = 0; // a shared buffer had a GPU write pending
+ 	uint64_t deferred       = 0; // left to the completion path (strict, pending writes, held slot)
++	uint64_t waits          = 0; // host copies were still to be made, 5 us or more (since the last line)
++	uint64_t wait_ns        = 0;
++	uint64_t wait_max_ns    = 0;
+ };
+ EopAheadTotals g_eop_ahead; // GPU thread
++
++// KYTY_EOP_AHEAD_COPIES=0 (live, for comparison): the interrupt does not wait for the host copies.
++Live::Switch g_eop_ahead_copies("KYTY_EOP_AHEAD_COPIES", Live::ParseDefaultOn);
+ } // namespace
+ 
+ static void PrintEopAhead() {
+@@ -4257,9 +4264,12 @@ static void PrintEopAhead() {
+ 	if (((t.immediate + t.held + t.deferred) % 3600u) == 1u) {
+ 		std::printf("Kyty EOP ahead: %" PRIu64 " raised at their submission's end, %" PRIu64
+ 		            " held for the GPU's previous one, %" PRIu64 " left to completion; %" PRIu64
+-		            " with shared-buffer GPU writes pending\n",
+-		            t.immediate, t.held, t.deferred, t.shared_pending);
++		            " with shared-buffer GPU writes pending; %" PRIu64
++		            " waited for host copies since the last line (%.1f ms, longest %.2f ms)\n",
++		            t.immediate, t.held, t.deferred, t.shared_pending, t.waits,
++		            static_cast<double>(t.wait_ns) / 1e6, static_cast<double>(t.wait_max_ns) / 1e6);
+ 		std::fflush(stdout);
++		g_eop_ahead.waits = g_eop_ahead.wait_ns = g_eop_ahead.wait_max_ns = 0;
+ 	}
+ }
+ 
+@@ -4306,6 +4316,25 @@ bool CommandProcessor::TryEopAhead(void* dst, uint64_t value, uint32_t size,
+ 	return true;
+ }
+ 
++// The game rewrites a frame's memory as soon as it has the frame's interrupt. The command processor leaves
++// some of the copies that the GPU reads in its place to other threads (the recorder's stream copies,
++// KYTY_STREAM_COPY_DEFER; the upload DMA worker's; texture bytes), so they are waited for: a late one took
++// the next frame's bytes, and a shader whose loops run by such constants could hang the GPU.
++static void EopAheadWaitCopies(CommandScheduler& scheduler, uint64_t tick) {
++	const auto& progress = scheduler.GetMasterSemaphore().GetSubmissionProgress();
++	if (!g_eop_ahead_copies.On() || progress == nullptr ||
++	    progress->dispatched_tick.load(std::memory_order_acquire) >= tick) {
++		return;
++	}
++	const auto begin = std::chrono::steady_clock::now();
++	scheduler.WaitHostCopies(tick);
++	const auto ns = static_cast<uint64_t>(
++	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count());
++	g_eop_ahead.waits += ns >= 5'000u ? 1u : 0u;
++	g_eop_ahead.wait_ns += ns;
++	g_eop_ahead.wait_max_ns = std::max(g_eop_ahead.wait_max_ns, ns);
++}
++
+ // GPU thread: delivers the held label once its submission is complete and the previous delivered
+ // label's tick has completed.
+ void CommandProcessor::EopAheadTryDeliver() {
+@@ -4318,8 +4347,9 @@ void CommandProcessor::EopAheadTryDeliver() {
+ 	// The frame's earlier labels first, then this one, as hardware writes them before the
+ 	// interrupt: the game reuses their memory once it has it (a late write landed in the next
+ 	// frame's commands). A pending GDS snapshot waits for its tick (retried at each completion).
+-	// Each write is made after every queued host copy that reads guest memory; a label a later
++	// Each write is made after every host copy that reads guest memory for these ticks; a label a later
+ 	// CP write replaced stays unwritten, as on the completion path.
++	EopAheadWaitCopies(GetScheduler(), held.tick);
+ 	if (!gpu.WriteDeferredLabelsAhead(held.tick)) {
+ 		return;
+ 	}
+diff --git a/src/graphics/host_gpu/queueSubmission.cpp b/src/graphics/host_gpu/queueSubmission.cpp
+index a4b87f1..5fa7fbd 100644
+--- a/src/graphics/host_gpu/queueSubmission.cpp
++++ b/src/graphics/host_gpu/queueSubmission.cpp
+@@ -328,10 +328,10 @@ void QueueSubmissionBroker::DrainReadyForPresentLocked() {
+ 	}
+ }
+ 
+-void QueueSubmissionBroker::WaitPendingDependencies(const SubmissionProgress* progress,
++bool QueueSubmissionBroker::WaitPendingDependencies(const SubmissionProgress* progress,
+                                                     uint64_t                  tick) {
+ 	if (!m_enabled) {
+-		return;
++		return false;
+ 	}
+ 	// Per dependency, the newest value a pending record names: values only grow along the queue.
+ 	SubmitInfo needs;
+@@ -362,10 +362,11 @@ void QueueSubmissionBroker::WaitPendingDependencies(const SubmissionProgress* pr
+ 		}
+ 	}
+ 	if (!found) {
+-		return; // the worker has taken that tick meanwhile
++		return false; // the worker has taken that tick meanwhile
+ 	}
+ 	// The dependencies outlive the records (SubmitInfo), which the worker may submit meanwhile.
+ 	needs.WaitHostDependencies();
++	return true;
+ }
+ 
+ void QueueSubmissionBroker::SubmitInOrder(const QueuedSubmission* records, size_t count) {
+diff --git a/src/graphics/host_gpu/queueSubmission.h b/src/graphics/host_gpu/queueSubmission.h
+index ed91072..a367dcf 100644
+--- a/src/graphics/host_gpu/queueSubmission.h
++++ b/src/graphics/host_gpu/queueSubmission.h
+@@ -167,8 +167,8 @@ public:
+ 	void DrainThroughLocked(const SubmissionProgress* progress, uint64_t tick);
+ 	// Without queue_mutex: waits for the host dependencies of the records pending now (or of those
+ 	// up to `progress`'s record of `tick`), so a drain under queue_mutex that follows rarely waits
+-	// while holding it.
+-	void WaitPendingDependencies(const SubmissionProgress* progress = nullptr, uint64_t tick = 0);
++	// while holding it. False when that record is not pending any more: nothing was waited for.
++	bool WaitPendingDependencies(const SubmissionProgress* progress = nullptr, uint64_t tick = 0);
+ 	// The caller MUST own queue_mutex. For presentation: submits the pending records that can be
+ 	// submitted now, in order, and never waits. A record whose host dependencies are not ready stays
+ 	// queued with every later record of its scheduler; other schedulers' records (the presenter's
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index 3fd4bbe..19fcb33 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -970,6 +970,18 @@ void CommandScheduler::WaitRecorded(uint64_t tick, bool from_producer) {
+ 	}
+ }
+ 
++void CommandScheduler::WaitHostCopies(uint64_t tick) {
++	WaitRecorded(tick);
++	const auto& progress = m_master.GetSubmissionProgress();
++	if (progress == nullptr || progress->dispatched_tick.load(std::memory_order_acquire) >= tick) {
++		return;
++	}
++	if (!m_graphics.submission_queue.WaitPendingDependencies(progress.get(), tick)) {
++		// A thread has taken the batch out of the queue, and may be waiting for its copies.
++		m_master.WaitSubmitted(tick);
++	}
++}
++
+ void CommandScheduler::BeginNext() {
+ 	KYTY_PROFILER_DETAIL_BLOCK("CommandScheduler::BeginNext");
+ 	const CpGaps::Scope gap(CpGaps::Cat::Flush);
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.h b/src/graphics/host_gpu/renderer/commandScheduler.h
+index e49a0b3..44dca93 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.h
++++ b/src/graphics/host_gpu/renderer/commandScheduler.h
+@@ -153,6 +153,11 @@ public:
+ 	// the recording thread (the recorder is then woken first). Never call it while holding
+ 	// GraphicContext::queue_mutex: the recorder may need it to submit.
+ 	void WaitRecorded(uint64_t tick, bool from_producer = true);
++	// The recording thread: returns once all that the batches up to `tick` (recordings that have ended) read of
++	// guest memory was copied: stream copies by the recorder thread (CommandStream::Op::HostCopy), uploads by the
++	// upload DMA's worker, texture bytes by host workers (SubmitDependency). The guest may then rewrite it.
++	// Neither the driver nor a present is waited for.
++	void WaitHostCopies(uint64_t tick);
+ 
+ private:
+ 	class CommandPool {
+diff --git a/src/graphics/host_gpu/renderer/masterSemaphore.cpp b/src/graphics/host_gpu/renderer/masterSemaphore.cpp
+index ceb109c..45dcf84 100644
+--- a/src/graphics/host_gpu/renderer/masterSemaphore.cpp
++++ b/src/graphics/host_gpu/renderer/masterSemaphore.cpp
+@@ -65,6 +65,24 @@ void MasterSemaphore::Refresh() {
+ 	}
+ }
+ 
++void MasterSemaphore::WaitSubmitted(uint64_t tick) const {
++	if (!m_submission_progress) {
++		return; // the thread that records submits as well
++	}
++	auto submitted = m_submission_progress->dispatched_tick.load(std::memory_order_acquire);
++	if (submitted >= tick) {
++		return;
++	}
++	HangWatchdog::Scope dispatch(
++	    "master-dispatch", reinterpret_cast<uint64_t>(static_cast<VkSemaphore>(m_semaphore)), tick,
++	    submitted, 0, HangWatchdog::Enabled() ? CurrentTick() : 0);
++	while (submitted < tick) {
++		m_submission_progress->dispatched_tick.wait(submitted, std::memory_order_acquire);
++		submitted = m_submission_progress->dispatched_tick.load(std::memory_order_acquire);
++		dispatch.Observed(submitted);
++	}
++}
++
+ void MasterSemaphore::Wait(uint64_t tick) {
+ 	if (IsFree(tick)) {
+ 		return;
+@@ -81,17 +99,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
+ 	if (GuestGpu::IsGpuThread() && Profiler::AggregateEnabled()) {
+ 		frame_wait.emplace(Profiler::CurrentGpuWaitReason());
+ 	}
+-	if (m_submission_progress) {
+-		auto submitted = m_submission_progress->dispatched_tick.load(std::memory_order_acquire);
+-		HangWatchdog::Scope dispatch(
+-		    "master-dispatch", reinterpret_cast<uint64_t>(static_cast<VkSemaphore>(m_semaphore)),
+-		    tick, submitted, 0, HangWatchdog::Enabled() ? CurrentTick() : 0);
+-		while (submitted < tick) {
+-			m_submission_progress->dispatched_tick.wait(submitted, std::memory_order_acquire);
+-			submitted = m_submission_progress->dispatched_tick.load(std::memory_order_acquire);
+-			dispatch.Observed(submitted);
+-		}
+-	}
++	WaitSubmitted(tick);
+ 	if (IsFree(tick)) {
+ 		return;
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/masterSemaphore.h b/src/graphics/host_gpu/renderer/masterSemaphore.h
+index 4164e64..9d1dc78 100644
+--- a/src/graphics/host_gpu/renderer/masterSemaphore.h
++++ b/src/graphics/host_gpu/renderer/masterSemaphore.h
+@@ -45,6 +45,8 @@ public:
+ 
+ 	void Refresh();
+ 	void Wait(uint64_t tick);
++	// Returns once every batch up to `tick` (recordings that have ended) has reached the driver.
++	void WaitSubmitted(uint64_t tick) const;
+ 
+ private:
+ 	GraphicContext&       m_graphics;
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 1d77b9d..58dfa81 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -21149,6 +21149,163 @@ public:
+                 deferred ? ", deferred labels" : "");
+   }
+ 
++  // KYTY_EOP_AHEAD: the game rewrites a frame's memory once it has the frame's end-of-pipe event, so that must
++  // not come before everything the frame reads of guest memory was copied. Each frame dispatches a shader that
++  // stores a constant, whose stream copy is left to the recorder thread (KYTY_STREAM_COPY_DEFER), and writes a
++  // label with an interrupt. The recorder is held for a while; "the game" writes the next frame's constant over
++  // this one as soon as it sees the label. Every frame must store its own constant. The label of a last frame must
++  // come while the queue is taken, as by a present that waits for the screen.
++  void CheckEopAheadHostCopies() {
++    constexpr const char *name = "EopAheadHostCopies";
++    constexpr uintptr_t base = 0x0000000206c00000ull;
++    constexpr uint64_t allocation_size = 0x40000;
++    constexpr uint64_t allocation_alignment = 0x10000;
++    constexpr uint64_t code_offset = 0x1000;
++    constexpr uint64_t constant_offset = 0x10000;
++    constexpr uint64_t label_offset = 0x20000;
++    constexpr uint64_t output_offset = 0x30000;
++    constexpr uint32_t frames = 8;
++    constexpr auto hold = std::chrono::milliseconds(20);
++
++    std::vector<u32> code;
++    code.push_back(EncodeSmem0(0x08u, 8, 2)); // s_buffer_load_dword s8, s[4:7], 0
++    code.push_back(EncodeSmem1(0, 0x7d));
++    code.push_back(EncodeSopp(0x0c, 0));      // s_waitcnt
++    code.push_back(EncodeVop1(0x01u, 1, 8u)); // v_mov_b32 v1, s8
++    code.push_back(EncodeMubuf0(0x1cu, 0, false, false)); // buffer_store_dword v1, s[0:3]
++    code.push_back(EncodeMubuf1(1, 0, 0));
++    code.push_back(EncodeSopp(0x0c, 0));
++    AppendEnd(&code);
++
++    EnsureRuntimeContext();
++    int64_t direct_offset = -1;
++    Require(name, "direct allocation",
++            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
++                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
++                allocation_alignment, 0, &direct_offset) == 0,
++            "allocation failed");
++    void *mapped = reinterpret_cast<void *>(base);
++    Require(name, "direct mapping",
++            Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
++                                                           direct_offset,
++                                                           allocation_alignment) == 0 &&
++                mapped == reinterpret_cast<void *>(base),
++            "mapping failed");
++    auto *memory = static_cast<uint8_t *>(mapped);
++    std::memset(memory, 0, allocation_size);
++    std::memcpy(memory + code_offset, code.data(), code.size() * sizeof(u32));
++    ShaderMapUserData(base + code_offset,
++                      {.type = Prospero::ShaderBinaryType::kCs,
++                       .code_size_bytes = static_cast<uint32_t>(code.size() * sizeof(u32))});
++    auto *constant = reinterpret_cast<volatile u32 *>(memory + constant_offset);
++    auto *label = reinterpret_cast<volatile uint64_t *>(memory + label_offset);
++    const auto value = [](u32 frame) { return 0x51000000u + frame; };
++    const auto stream_for = [&](u32 frame) {
++      std::vector<u32> words;
++      const auto program = (base + code_offset) >> 8u;
++      const auto shader_register = [&](u32 index, u32 data) {
++        words.insert(words.end(), {KYTY_PM4(3, Pm4::IT_SET_SH_REG, Pm4::R_ZERO), index, data});
++      };
++      shader_register(Pm4::COMPUTE_PGM_LO, static_cast<u32>(program));
++      shader_register(Pm4::COMPUTE_PGM_HI, static_cast<u32>(program >> 32u));
++      shader_register(Pm4::COMPUTE_PGM_RSRC2, 8u << Pm4::COMPUTE_PGM_RSRC2_USER_SGPR_SHIFT);
++      shader_register(Pm4::COMPUTE_NUM_THREAD_X, 1);
++      shader_register(Pm4::COMPUTE_NUM_THREAD_Y, 1);
++      shader_register(Pm4::COMPUTE_NUM_THREAD_Z, 1);
++      words.insert(words.end(), {KYTY_PM4(10, Pm4::IT_SET_SH_REG, Pm4::R_ZERO), Pm4::COMPUTE_USER_DATA_0});
++      for (const auto address : {base + output_offset + frame * 4u, base + constant_offset}) {
++        ShaderBufferResource descriptor{};
++        descriptor.UpdateAddress48(address);
++        descriptor.fields[2] = 4;
++        descriptor.fields[3] = DstSel(4, 5, 6, 7) |
++                               (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
++        words.insert(words.end(), std::begin(descriptor.fields), std::end(descriptor.fields));
++      }
++      words.insert(words.end(), {KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, Pm4::R_ZERO), 1u, 1u, 1u, 0x41u});
++      const auto address = base + label_offset;
++      // Data select 2 (a 64-bit value), interrupt select 2.
++      words.insert(words.end(), {KYTY_PM4(8, Pm4::IT_NOP, Pm4::R_RELEASE_MEM), 0x28u | (5u << 8u),
++                                 (2u << 29u) | (2u << 24u), static_cast<u32>(address),
++                                 static_cast<u32>(address >> 32u), frame + 1u, 0u, 0u});
++      return words;
++    };
++
++    const auto context_owner = MakeRenderContext();
++    auto &context = *context_owner;
++    context.InitializeGpu(nullptr);
++    LibKernel::Memory::InstallGpuResources(&context);
++    auto &gpu = context.GetGpu();
++    CommandRecorder *recorder = nullptr;
++    gpu.SendCommandSync([&] {
++      GraphicsInitJmpTables();
++      context.MapMemory(base, allocation_size);
++      recorder = context.GetCommandScheduler().Recorder();
++    });
++    Require(name, "recorder", recorder != nullptr && recorder->GetMode() == CommandRecorder::Mode::Thread,
++            "the check needs the recorder thread (KYTY_CP_RECORDER=1)");
++    *constant = value(0);
++    uint32_t early = 0;
++    for (u32 frame = 0; frame < frames; frame++) {
++      const auto stream = stream_for(frame);
++      std::atomic<bool> released{false};
++      recorder->SetTestStall(true);
++      gpu.Submit(stream, {});
++      std::jthread release([&] {
++        std::this_thread::sleep_for(hold);
++        released = true;
++        recorder->SetTestStall(false);
++      });
++      const auto start = std::chrono::steady_clock::now();
++      while (*label != frame + 1u) {
++        Require(name, "label", std::chrono::steady_clock::now() - start < std::chrono::seconds(20),
++                "the frame's label did not come");
++        std::this_thread::yield();
++      }
++      early += released.load() ? 0u : 1u;
++      *constant = value(frame + 1u);
++      release.join();
++    }
++    gpu.SendCommandSync([&] { context.GetCommandScheduler().Finish(); }); // no label is held for the last one
++    {
++      Common::LockGuard queue(context.GetGraphics().queue_mutex);
++      const auto stream = stream_for(frames);
++      gpu.Submit(stream, {});
++      const auto start = std::chrono::steady_clock::now();
++      while (*label != frames + 1u) {
++        Require(name, "label", std::chrono::steady_clock::now() - start < std::chrono::seconds(20),
++                "the frame's label waits for the queue");
++        std::this_thread::yield();
++      }
++    }
++    std::vector<u32> stored(frames + 1u);
++    gpu.SendCommandSync([&] {
++      context.GetCommandScheduler().Finish();
++      for (u32 frame = 0; frame <= frames; frame++) {
++        const auto address = base + output_offset + frame * 4u;
++        context.GetBufferCache().ReadMemory(address, 4);
++        Libs::LibKernel::Memory::TryReadBacking(address, &stored[frame], sizeof(u32));
++      }
++    });
++    for (u32 frame = 0; frame <= frames; frame++) {
++      Require(name, "constants", stored[frame] == value(frame),
++              "frame " + std::to_string(frame) + " stored " + Hex(stored[frame]) + ", expected " +
++                  Hex(value(frame)) + ": the game overwrote its constant before it was copied (" +
++                  std::to_string(early) + " labels came while the recorder was held)");
++    }
++    gpu.SendCommandSync([&] {
++      context.UnmapMemory(base, allocation_size);
++      context.GetCommandScheduler().Finish();
++    });
++    LibKernel::Memory::InstallGpuResources(nullptr);
++    context.ShutdownGpu();
++    Require(name, "unmap direct backing",
++            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0, "mapping release failed");
++    Require(name, "release direct backing",
++            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
++            "allocation release failed");
++    std::printf("[gpu]     %-32s ok\n", name);
++  }
++
+   // KYTY_SRT_VARIANT_READS skips a program that calls a function through S_SWAPPC_B64, through
+   // the real pipeline cache. With the shader dump on, it also saves the callee next to the
+   // program's dump: the callee address comes from the dispatch's user data (s[4:5], copied into
+@@ -60009,6 +60166,18 @@ int main(int argc, char **argv) {
+     vulkan.CheckSchedulerReadyOperations();
+     return 0;
+   }
++  if (argc == 2 && std::strcmp(argv[1], "--eop-ahead-only") == 0) {
++    // As FastballX runs MLB (tools/hybrid-env.cmd).
++    SetEnvironment("KYTY_EOP_AHEAD", "1");
++    SetEnvironment("KYTY_LABEL_MODE", "split");
++    SetEnvironment("KYTY_CP_RECORDER", "1");
++    SetEnvironment("KYTY_CP_COMMIT", "all");
++    SetEnvironment("KYTY_STREAM_COPY_DEFER", "1");
++    SetEnvironment("KYTY_SUBMISSION_MODE", "queued");
++    VulkanHarness vulkan;
++    vulkan.CheckEopAheadHostCopies();
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--gpu-op-profile-only") == 0) {
+     // Captures every 1 ms at a flip, two at most, per-op then pass stamps, into a fresh directory
+     // (kept when KYTY_GPU_OP_PROFILE_DIR names one).
