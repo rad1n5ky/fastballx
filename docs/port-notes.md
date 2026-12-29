@@ -2,6 +2,27 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-29 – Menus ran too fast above 60 fps: a held direction repeated by frames (game patches `menu_repeat_*`)
+
+**What was wrong.** With the frame-rate limit above 60, holding a direction ran through a menu up to four times too fast. The game repeats a
+held d-pad or stick direction by counting frames in its pad update (0x18a0120): 20 frames until the first repeat, then one every 2.
+Fastball had the same on the Switch (its commit `8bb7285`) and holds the countdowns back in its controller code.
+
+**The change.** Here the game's own code is patched: a frame takes a step of the countdowns only when 1/60 s has gone by for it, by the frame
+timer's measured step. Only while the limit is above 60 or off (the byte of `frame_unlock_*`); at 60 and below the code counts as shipped.
+What each instruction does is in `patches/01.018.000.toml`.
+
+| Held direction | first repeat | then |
+|---|---:|---:|
+| as shipped, 60 fps | 367 ms | 20 a second |
+| as shipped, 120 / 240 fps | 183 / 92 ms | 40 / 80 a second |
+| patched, 60 to 400 fps | 367-383 ms | 20 a second |
+| patched, frames of 60 to 240 fps mixed | 373 ms | 20 a second |
+
+**Tests.** The table is the game's own code, run outside the game with a made-up pad record (`work/scratch/menu-repeat/test_menu_repeat.py`). With the
+limit at 60 or below it repeats at the same frames as shipped. Not yet tried in the game. With the limit above 60 and fewer than 60
+fps, a repeat is slower than at 60, as shipped.
+
 ## 2026-12-28 – The game overwrote a frame's data before it was copied (Kyty 0097, 0098)
 
 **What was wrong.** With `KYTY_EOP_AHEAD` (Kyty 0001, 2026-12-05) the game hears of a frame's end as soon as the command thread has

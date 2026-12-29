@@ -1617,3 +1617,81 @@ va          = 0x756853
 expected    = "72cb"
 value       = "7ccb"
 description = "frame rate: the frame timer's wait loop compares signed"
+
+# ---- Frame rates above 60: a held direction moves through the menus at the speed of 60 ----
+#
+# The game repeats a held d-pad or stick direction by counting frames, not time. Its pad update (0x18a0120, once a frame for each
+# pad; the records are 0x790 bytes, their address at 0x399c438) keeps in each record:
+#   +0x1a4 the delay          +0x1a8 its countdown       +0x1b8 the buttons that repeat
+#   +0x1ac the interval       +0x1b4 its countdown       +0x1b0 a copy of the interval, made while nothing is held
+# Every frame with such a button held takes one off the delay's countdown, then off the interval's, and at 0 the button counts as
+# pressed again. So at 240 fps a menu ran four times as fast. Fastball had the same on the Switch (its commit 8bb7285, in the port's
+# controller code, as nothing there patches the game).
+#
+# Now a frame takes a step only when 1/60 s has gone by for it: each frame adds its own length (the timer's step, 0x31befe0, times 60)
+# to the time left over from the steps before, and a step takes 1 of it; at most one more step is kept. A frame without a step leaves
+# the countdowns alone and reports the buttons as the game does between two repeats: those newly pressed during the delay (esi),
+# the ones that do not repeat after it (already stored). All of it only while the host allows more than 60 (the byte
+# 0x3c757fd, see frame_unlock_stub); at 60 and below every frame takes a step, as shipped.
+#
+# The time left over is a float in +0x1b0. That field always equals +0x1ac where the update reads it (both are set together at
+# 0x18a1410 and at each release), so its four readers take +0x1ac. What a release writes there, a small integer, is 0 as a float.
+# The registers used (xmm1, xmm2) are written again before they are read.
+#
+# The stub replaces a second copy of the same block that nothing calls or points to (0x18a0c20, 178 bytes).
+#   0x18a02c9  mov edi, [rbx+0x1a8] ; test edi, edi   ->   jmp 0x18a0c20
+#   0x18a0c20  mov edi, [rbx+0x1a8] ; test byte [0x3c757fd], 1 ; je step ; vmovss xmm1, [0x31befe0] ; vmulss xmm1, [60.0] ;
+#              vaddss xmm1, [rbx+0x1b0] ; vmovss xmm2, [1.0] ; vucomiss xmm1, xmm2 ; jb wait ; vsubss xmm1, xmm2 ;
+#              vminss xmm1, xmm2 ; vmovss [rbx+0x1b0], xmm1 ; step: test edi, edi ; jmp 0x18a02d1 ;
+#              wait: vmovss [rbx+0x1b0], xmm1 ; test edi, edi ; je 0x18a033a ; mov [rbx+0x14], esi ; jmp 0x18a033a
+[[patch]]
+name        = "menu_repeat_stub"
+target      = "eboot.elf"
+va          = 0x18a0c20
+expected    = "8b8fa401000085c974498b97b80100008b470c4189d041f7d04421471421c274338b8fa801000085c9744cc4e248f2d08957148bb7b40100003bb7b001000075068987bc01000085c97408ffc9898fa8010000c3898fa80100008b87ac0100008987b00100008987b4010000c787bc01000000000000c38bb7b401000085f67412ffce89b7b40100003bb7b001000075b6ebae8bb7b001000089b7b40100002397bc0100008957143bb7b00100007491eb95"
+value       = "8bbba8010000f605d04b3d02017436c5fa100da9e39101c5f2590d69044401c5f2588bb0010000c5fa1015cdf44301c5f82eca7217c5f25ccac5f25dcac5fa118bb001000085ffe965f6ffffc5fa118bb001000085ff0f84bef6ffff897314e9b6f6ffffcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+description = "menu repeat: stub, a held button's countdowns step 60 times a second at any frame rate"
+
+[[patch]]
+name        = "menu_repeat_jump"
+target      = "eboot.elf"
+va          = 0x18a02c9
+expected    = "8bbba801000085ff"
+value       = "e952090000cccccc"
+description = "menu repeat: the pad update's countdowns go through the stub"
+
+#   0x18a02dc  cmp esi, [rbx+0x1b0]   ->   cmp esi, [rbx+0x1ac]
+[[patch]]
+name        = "menu_repeat_interval_delay"
+target      = "eboot.elf"
+va          = 0x18a02dc
+expected    = "3bb3b0010000"
+value       = "3bb3ac010000"
+description = "menu repeat: the interval is read from its own field (1 of 4)"
+
+#   0x18a0320  cmp esi, [rbx+0x1b0]   ->   cmp esi, [rbx+0x1ac]
+[[patch]]
+name        = "menu_repeat_interval_count"
+target      = "eboot.elf"
+va          = 0x18a0320
+expected    = "3bb3b0010000"
+value       = "3bb3ac010000"
+description = "menu repeat: the interval is read from its own field (2 of 4)"
+
+#   0x18a0444  mov esi, [rbx+0x1b0]   ->   mov esi, [rbx+0x1ac]
+[[patch]]
+name        = "menu_repeat_interval_restart"
+target      = "eboot.elf"
+va          = 0x18a0444
+expected    = "8bb3b0010000"
+value       = "8bb3ac010000"
+description = "menu repeat: the interval is read from its own field (3 of 4)"
+
+#   0x18a045b  cmp esi, [rbx+0x1b0]   ->   cmp esi, [rbx+0x1ac]
+[[patch]]
+name        = "menu_repeat_interval_check"
+target      = "eboot.elf"
+va          = 0x18a045b
+expected    = "3bb3b0010000"
+value       = "3bb3ac010000"
+description = "menu repeat: the interval is read from its own field (4 of 4)"
