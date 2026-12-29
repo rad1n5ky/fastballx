@@ -2,6 +2,52 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-28 – The game overwrote a frame's data before it was copied (Kyty 0097, 0098)
+
+**What was wrong.** With `KYTY_EOP_AHEAD` (Kyty 0001, 2026-12-05) the game hears of a frame's end as soon as the command thread has
+gone through the frame, and fills the frame's memory anew. Not all of it was copied by then: the command thread leaves uploads to the
+upload DMA's worker, small constant buffers to the recorder thread (`KYTY_STREAM_COPY_DEFER`) and texture bytes to host workers. A copy
+that was still waiting took the bytes of a later frame. The code is the same for every graphics card.
+
+**Seen as.** Twenty minutes on a Radeon RX 9070 XT, the fix off and on every 15 s (`KYTY_EOP_AHEAD_COPIES`, live), counted by Kyty 0098:
+
+| | off | on |
+|---|---:|---:|
+| Copies still to be made when the game heard of the frame's end | 55 | 0 |
+| Of them overwritten before they were made | 12 | 0 |
+| In play: frame time, median / p95 / p99 | 16.68 / 17.06 / 17.27 ms | 16.68 / 17.06 / 17.32 ms |
+| In play: frames over 20 ms | 85 of 31,101 | 76 of 31,460 |
+| In play: command thread, a frame | 5.48 ms | 5.54 ms |
+
+The 12 came in two moments, 2 and 10 uploads. Nine of the 10 are pages of the double-buffered frame heaps (`0x2_0af6_8000` to
+`0x2_0afe_8000`, `0x13_8641_8000` to `0x13_8642_c000`; see `docs/command-processor-rework.md`), which the game had begun to fill for
+the frame after next. That was seconds after a ball was put in play.
+
+At such a moment the card of that PC had hung the same day: "Kick event queue did not respond for 210 ms", then a lost device, for
+which `VK_EXT_device_fault` gave no address. The hair program cs `af6fd29828468902` had just run for the first time in that session. It
+takes the bounds of its loops straight from a constant buffer, so one wrong word is up to four billion rounds. That this was the cause
+is likely, not proven.
+
+**Why it was missed.** The code said that every queued copy goes first. `StreamCopyDefer::NoteGuestWrite` does that only for copies
+that overlap the label it is called for (for all of them only with `KYTY_UPLOAD_DMA_WRITE_DRAIN=labels`; the preset is 1).
+
+**The fix (0097).** Before it writes the label and raises the interrupt, the command thread waits until the copies of the frame's data
+are made (`CommandScheduler::WaitHostCopies`): for the recorder to replay the frame's commands, then for what the frame's batches need
+of the upload DMA and the host workers (`SubmitDependency`). It waits neither for the driver nor for a present that holds the queue
+until the screen is ready. In twelve minutes with the fix on, first launch included, that took 11 to 35 ms in 3,600 frames; the
+longest wait was 11.8 ms. `KYTY_EOP_AHEAD_COPIES=0` (live) leaves it out, for comparisons.
+
+**The count (0098, diagnostics).** `KYTY_STREAM_DEFER_CHECK=1` counts apart what is copied after the game heard of the frame's end, also
+the upload DMA's host copies. It keeps the command thread's bytes in ordinary memory now: reading them back from the stream ring, in the
+card's memory, cost 14 µs a copy and made a match run at 25 to 60 ms a frame. Most changes it finds are the game's own way: it
+updates some small buffers in place every frame, while the frame before is still drawn (2026-12-21, Kyty 0025).
+
+**Tests.** New in `shader_recompiler_compute_tests`: `CheckEopAheadHostCopies` (`--eop-ahead-only`). It plays the game's part and
+overwrites a constant as soon as it sees the frame's label, while the recorder is held for 20 ms. Without the fix 4 to 7 of 8 frames
+store the next frame's constant, with it none (Mesa's CPU driver). With `KYTY_STREAM_DEFER_CHECK=1` the count has to match. The label of
+one more frame has to come while the queue is taken, as by a present. The upload DMA's copies are not in it: that driver has no
+transfer queue. The program's 138 other GPU checks end as before there. No NVIDIA card has been tried.
+
 ## 2026-12-28 – Large shaders are translated in a fraction of the time (Kyty 0096)
 
 **What was slow.** Kyty translates every shader on the processor: all of them at the start after an update that changes the translator
