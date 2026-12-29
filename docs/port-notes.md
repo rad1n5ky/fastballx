@@ -2,6 +2,48 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-29 – AMD graphics cards: new pipelines are built ahead, side by side (Kyty 0100)
+
+**What was wrong.** A first launch with empty caches on a Radeon RX 9070 XT (Ryzen 5 9600X) stood still for a minute in all, 40 s of it at
+new pipelines: the command thread built the ones it came to one after another. It did so without optimization
+(`KYTY_PIPELINE_FAST_FIRST`), and two threads in the background built them again with it. That is made for a driver whose unoptimized
+builds are quick. AMD's are not: the 314 of that launch took 40.1 s, their optimized builds 49.5 s.
+
+**The change (`KYTY_PIPELINE_AHEAD`, on for AMD).** Each pipeline is built once, optimized, and as early as possible.
+
+- **One builder with half of the processor's threads** (3 to 8, `KYTY_PIPELINE_AHEAD_THREADS`), off the command thread's core. It takes the
+  place of fast-first, and `KYTY_PIPELINE_SKIP` builds with it.
+- **Draw preparation asks for what it sees coming** in its window of 32 commands (`KYTY_PIPELINE_PREFETCH`), now for the pipelines of
+  dispatches as well (`PipelineCache::PrefetchComputePipeline`).
+- **The command thread never waits in the builder's queue.** What no thread has begun it builds itself (`PipelineCompileQueue::Steal`). It
+  waits only for a build under way, also for one of the start step (`KYTY_SHADER_STEP`), which it used to begin a second time.
+
+| First launch, empty caches | before | with 0100 |
+|---|---:|---:|
+| Pipelines built (before: 314 at the command thread, 211 for skipped draws) | 525 | 533 |
+| Command thread standing at them | 40.1 s | 23.4 s |
+| of it graphics / compute | 27.6 / 12.6 s | 12.0 / 11.4 s |
+| Draws left out until their pipeline was there | 28,090 | 5,204 |
+| Frames over 100 ms, together | 60.3 s | 34.3 s |
+| at the title / the uniform selection / loading the game | 13.4 / 17.9 / 22.8 s | 5.8 / 9.7 / 14.3 s |
+
+The second run also had Kyty 0096. The title is its doing: about 8 s of the first run's 13.4 were the translator. In play both runs held
+60 fps (median 16.68 ms), and a normal start has nothing to build (2 ms of waiting in 20 minutes).
+
+**What is left.** The longest wait is the cloth program (cs `17052baf522a6f1b`), 4.4 s in AMD's compiler: it is wanted as soon as it is
+seen. Only a list made ahead helps there (`docs/shader-startup.md`). A window of 128 commands instead of 32 would see more coming, but it
+costs the command thread time in every frame (`docs/parallel-commit.md`).
+
+**Found on the way.** Without fast-first, `KYTY_PIPELINE_SKIP` and `KYTY_PIPELINE_PREFETCH` each built the pipeline of a skippable draw. And
+the prefetch at a draw asks for the pixel program with texture statistics, also when the draw takes the plain one. Neither happens with
+`KYTY_PIPELINE_AHEAD`. Without it everything is as before.
+
+**Tests.** New in `shader_recompiler_compute_tests`: `--pipelines-ahead-only` (300 programs that three threads ask for in any order while a
+fourth takes them, and 96 dispatches through the command processor: every pipeline is built once, every dispatch stores its own number).
+`PipelineCompileQueueTests` and `PipelineFastFirstTests` cover the taking back and the switch. The 138 other GPU checks end as before on
+Mesa's CPU driver, with the switch on and off. No NVIDIA card has been tried: `KYTY_PIPELINE_AHEAD=1` turns it on there, in place of
+fast-first.
+
 ## 2026-12-29 – AMD graphics cards: the uniforms take a fifth of the time (Kyty 0099)
 
 **What was wrong.** A cloth step (cs `17052baf522a6f1b`, 18 groups), which moves the uniforms, took 0.6 ms on a Radeon RX 9070 XT, against
