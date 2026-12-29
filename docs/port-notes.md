@@ -2,6 +2,25 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-29 – Speed profile retrained after Kyty 0089-0100; what 0099 and 0100 do on an NVIDIA card
+
+`tools/train_kyty_pgo.sh`: the six recordings in `work/recordings/`, then an unattended match (20 pitches). Three builds on the RTX 3060 Ti,
+three replays each in changing order (`work/scratch/pgo1229`), command thread a frame:
+
+| scene | 0098, old profile | 0100, old profile | 0100, new profile | spread of the runs |
+|---|---:|---:|---:|---|
+| `20261227-101947` | 9.81 ms | 9.92 ms | 9.80 ms | 0.05-0.19 ms |
+| pitcher close up (`20261226-112130`) | 7.35 ms | 7.30 ms | 7.26 ms | 0.02-0.10 ms |
+
+With the old profile 0099 and 0100 looked 0.11-0.14 ms slower in the first scene (seen in an earlier pair of runs too) and not in the
+second. With the new one neither scene is slower than before them. The differences are about as large as the spread: no more than that can
+be said, and a gain from the retraining itself is not proven.
+
+**0099 and 0100 on NVIDIA** (`work/scratch/prs`). The SPIR-V of the 290 shaders of two match scenes is the same byte for byte; in the program
+cache only the numbers of the opcodes behind the new one moved. `--pipelines-ahead-only`, `--movrel-only` and the pipeline tests pass. The
+whole test program ends as before, at `CpCommitDccGuest` after 98 checks. A replay with empty caches and `KYTY_PIPELINE_AHEAD=1` ran without
+errors. The arrays of 0099 cannot run here: they need a wave of 64 to be one subgroup, and NVIDIA's are 32.
+
 ## 2026-12-29 – AMD graphics cards: new pipelines are built ahead, side by side (Kyty 0100)
 
 **What was wrong.** A first launch with empty caches on a Radeon RX 9070 XT (Ryzen 5 9600X) stood still for a minute in all, 40 s of it at
