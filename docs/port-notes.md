@@ -23,6 +23,36 @@ only `libSceIme` and its backend contain `ImePublishInput`, `ImePublishPad` and 
 **Tests.** `tests/CharacterRule.cpp` (AnyPS5's tests), and a program that plays the game's part against the built library: confirm,
 cancel, abort, length, characters, paste, another program in front, minimized, focus back.
 
+## 2026-12-28 – AMD graphics cards: minutes of standing still at the first uniforms (Kyty 0095)
+
+**What was wrong.** On a Radeon RX 9070 XT (Ryzen 5 9600X, Windows 11, Adrenalin 26.12.1) the picture stood still for about three minutes the first time
+the uniforms were chosen: AMD's shader compiler was at work on the cloth program (cs `17052baf522a6f1b`), which takes about 7 s on NVIDIA. At the next
+start "Compiling shaders" waited its 60 s without progress and gave up on it.
+
+**Why.** On NVIDIA the registers this program indexes sit in workgroup memory (Kyty 0042). That takes 40 KB and AMD gives a workgroup 32, so there every
+relative move still has a case for each register it can reach (`KYTY_MOVREL_WRITE_SWITCH`, `KYTY_MOVREL_READ_CASES`): 29,415 blocks, most of them empty.
+
+**The change.** On AMD both switches are off unless their variable asks for them (`=1`): a relative move is a compare and a select for each register again,
+3,585 blocks. Every other card gets the same shaders as before. The log names the form AMD gets ("Kyty relative moves on AMD").
+
+| | Cases | Selects |
+|---|---:|---:|
+| RX 9070 XT: all compute pipelines of the start, nearly all of it this program | 177 s | 22 s |
+| RX 9070 XT: a cloth step on the GPU (18 groups, median of 11,000 each) | 603 µs | 488 µs |
+| RX 9070 XT: a dispatch of cs `f7c13e41bbf5bd08` (median of 24 and 48) | 171 µs | 158 µs |
+| AMD's offline compiler (RGA 2.14, gfx1201), `17052baf522a6f1b` | 314 s, 5.0 GB | 11.5 s, 0.5 GB |
+| the same compiler, `f7c13e41bbf5bd08` | 23.3 s | 2.1 s |
+| the same compiler, `b90542dcd1436f20` | 19.3 s | 3.0 s |
+
+The cloth steps were timed in one run: a Vulkan layer held the pipeline in both forms and changed between them every 250 ms.
+
+**Tests.** A match with the library that GitHub built from this patch: 59 to 60 fps. The uniforms looked right in play. The 622 shaders recorded on
+that PC, through the recompiler both ways: 611 are the same byte for byte, the other 11 (six programs) are valid SPIR-V. Twelve made-up programs that
+move registers by random indices, inside and beyond the registers, give the same results both ways on Mesa's CPU driver. New in
+`shader_recompiler_compute_tests`: `CheckMoveRelHostCases` (`--movrel-codegen-only`, needs no graphics card). No NVIDIA card has been tried.
+
+**Still open on AMD.** The step itself: 0.25 ms at the card's full clock, against 68 µs on the RTX 3060 Ti with the registers in workgroup memory.
+
 ## 2026-12-27 – The players' download: what its first real installs showed
 
 The release zip was unpacked to a folder with accents and spaces, installed (11.5 s, `mlb26.exe` identical to the development one),
