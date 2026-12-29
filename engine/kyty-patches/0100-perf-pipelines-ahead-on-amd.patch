@@ -1,0 +1,924 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a69c6fa..f93769b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1463,6 +1463,14 @@ if(BUILD_TESTING)
+ 	set_tests_properties(pipeline_prefetch_programs PROPERTIES
+ 		ENVIRONMENT "KYTY_PIPELINE_PREFETCH=1;KYTY_PIPELINE_PREFETCH_PROGRAMS=1;KYTY_DRAW_PREP_BINDINGS=1;KYTY_DRAW_PREP_VERIFY=exit;KYTY_PIPELINE_COLD_SALT=129"
+ 		TIMEOUT 180)
++	add_test(NAME pipelines_ahead_rendering COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-prep-engine-only)
++	set_tests_properties(pipelines_ahead_rendering PROPERTIES
++		ENVIRONMENT "KYTY_PIPELINE_AHEAD=1;KYTY_PIPELINE_PREFETCH=1;KYTY_PIPELINE_PREFETCH_PROGRAMS=1;KYTY_DRAW_PREP_BINDINGS=1;KYTY_DRAW_PREP_VERIFY=exit;KYTY_PIPELINE_COLD_SALT=134"
++		TIMEOUT 180)
++	add_test(NAME pipelines_ahead_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --pipelines-ahead-only)
++	set_tests_properties(pipelines_ahead_compute PROPERTIES
++		ENVIRONMENT "KYTY_PIPELINE_AHEAD=1;KYTY_PIPELINE_PREFETCH=1;KYTY_PIPELINE_PREFETCH_PROGRAMS=1;KYTY_DRAW_PREP=parallel;KYTY_DRAW_PREP_DISPATCH=1;KYTY_CP_SEQ=1"
++		TIMEOUT 180)
+ 	add_test(NAME pipeline_prefetch_draw_run COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-run-only)
+ 	set_tests_properties(pipeline_prefetch_draw_run PROPERTIES
+ 		ENVIRONMENT "KYTY_PIPELINE_PREFETCH=1;KYTY_DRAW_RUN=exit;KYTY_PIPELINE_COLD_SALT=128"
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index e9c40d8..2ba3d12 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -1434,6 +1434,9 @@ void HashForRepeatTrace(Engine::Slot& slot) {
+ // After Prepare, on the preparing thread (KYTY_DRAW_PREP_BINDINGS): the slot's binding plan.
+ void PlanBindings(Engine::Slot& slot, const BindingPlanContext& context) {
+ 	if (slot.kind == DrawKind::Dispatch) {
++		if (slot.prepared.ok) {
++			context.pipelines->PrefetchComputePipeline(slot.prepared.compute_info, slot.prepared.compute_program);
++		}
+ 		// KYTY_DRAW_PREP_DISPATCH_PLAN: the compute stage's plan (parallel commit 5a).
+ 		if (BindingParts() != 0 && DispatchPlanEnabled()) {
+ 			ComputeDispatchBindingPlan(context, slot.prepared, slot.plan);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index dc99be7..d80eec4 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -4838,13 +4838,19 @@ struct PipelineCache::PrefetchState {
+ 		// Set by the worker before it runs the build: a build DropPending removed never started,
+ 		// and its future only holds a broken promise (no exceptions on Linux, so check first).
+ 		std::shared_ptr<std::atomic<bool>> started;
++		std::shared_future<void> finished; // `future` is ready
++		bool asked = false; // by TryTake
+ 	};
+ 	// keyed: builds describe their content and note it in the known-pipeline list (the skip
+ 	// builder, KYTY_PIPELINE_SKIP: its pipelines are published like the CP's own builds).
++	// build_unstarted: Take builds on the calling thread what no worker has begun (KYTY_PIPELINE_AHEAD).
+ 	explicit PrefetchState(PipelineCache& owner, size_t threads, size_t limit = 128, bool keyed_builds = false,
+-	                       const char* name = "Pipeline prefetch")
+-	    : cache(owner), max_pending(limit), keyed(keyed_builds), log_name(name),
+-	      queue(threads, limit, Common::PlaceCurrentThreadCold) {}
++	                       const char* name = "Pipeline prefetch", bool build_unstarted = false)
++	    : cache(owner), max_pending(limit), keyed(keyed_builds), steal(build_unstarted), log_name(name),
++	      queue(threads, limit, [] {
++		      Profiler::SetThreadName("PipelineCompiler");
++		      Common::PlaceCurrentThreadCold();
++	      }) {}
+ 	~PrefetchState() {
+ 		Stop();
+ 		for (auto& [key, job]: pending) {
+@@ -4880,9 +4886,9 @@ struct PipelineCache::PrefetchState {
+ 		auto task = std::make_shared<std::packaged_task<Result()>>(
+ 		    [this, key, vertex, pixel_copy = pixel != nullptr ? std::optional(*pixel) : std::nullopt,
+ 		     programs] {
+-			    Profiler::SetThreadName("PipelineCompiler");
+ 			    Result result {std::make_unique<Pipeline>()};
+ 			    const auto begin = CompileClockNs();
++			    bool took_held = false;
+ 			    GraphicsPipelineCreateHook keyed_hook;
+ 			    // The prefetch builder (which the command processor waits for) takes held pipelines
+ 			    // too (KYTY_PIPELINE_HOLD).
+@@ -4892,6 +4898,7 @@ struct PipelineCache::PrefetchState {
+ 					    result.content    = DescribeGraphicsPipeline(info, layout_signature);
+ 					    if (const auto held = cache.TakeHeldPipeline(result.content.key); held != nullptr) {
+ 						    *pipeline = held;
++						    took_held = true;
+ 						    return vk::Result::eSuccess;
+ 					    }
+ 					    const auto made   = cache.m_graphics.device.createGraphicsPipelines(
+@@ -4914,17 +4921,20 @@ struct PipelineCache::PrefetchState {
+ 			        .id = programs.vertex[0].id, .id2 = pixel_copy ? programs.pixel.id : 0,
+ 			        .pipeline_ns = result.compile_ns, .total_ns = result.compile_ns,
+ 			        .detail = "prefetch-worker"});
+-			    cache.NotePipelineCreated(result.compile_ns);
++			    if (!took_held) cache.NotePipelineCreated(result.compile_ns); // the replay noted a held one
+ 			    return result;
+ 		    });
+ 		auto future = task->get_future();
+-		const auto ticket = ++next_ticket;
++		const auto ticket = NextTicket();
+ 		auto started = std::make_shared<std::atomic<bool>>(false);
+-		if (queue.Submit([task, started] {
++		auto finished = std::make_shared<std::promise<void>>();
++		auto done = finished->get_future().share();
++		if (queue.Submit([task, started, finished = std::move(finished)] {
+ 			    started->store(true, std::memory_order_release);
+ 			    (*task)();
++			    finished->set_value();
+ 		    }, ticket)) {
+-			pending.emplace(key, Pending {std::move(future), ticket, std::move(started)});
++			pending.emplace(key, Pending {std::move(future), ticket, std::move(started), std::move(done)});
+ 			pending_count.fetch_add(1, std::memory_order_relaxed);
+ 			submitted.fetch_add(1, std::memory_order_relaxed);
+ 			return true;
+@@ -4944,8 +4954,14 @@ struct PipelineCache::PrefetchState {
+ 			// Keep the key reserved while CP waits without the pipeline-map lock. A second
+ 			// speculative request cannot create a duplicate before CP publishes the result.
+ 		}
+-		queue.Promote(ticket);
+ 		const auto begin = CompileClockNs();
++		if (auto task = steal ? queue.Steal(ticket) : std::function<void()> {}; task) {
++			HangWatchdog::Scope compile("graphics-pipeline-ahead", key.vertex_shader_ids[0], key.ps_shader_id);
++			task();
++			stolen.fetch_add(1, std::memory_order_relaxed);
++		} else {
++			queue.Promote(ticket);
++		}
+ 		auto result = future.get(); // Always wait: writes, depth and color draws all execute.
+ 		const auto elapsed = CompileClockNs() - begin;
+ 		used.fetch_add(1, std::memory_order_relaxed);
+@@ -4963,32 +4979,47 @@ struct PipelineCache::PrefetchState {
+ 	// building after waiting up to wait_ns), or Ready (out holds the pipeline; the key stays
+ 	// reserved until Complete).
+ 	enum class Poll : uint8_t { Absent, Pending, Ready };
+-	Poll TryTake(const GraphicsPipelineKey& key, uint64_t wait_ns, Result& out) {
++	// Only the first call for a build waits (`first`).
++	Poll TryTake(const GraphicsPipelineKey& key, uint64_t wait_ns, Result& out, bool& first) {
++		first = false;
++		std::shared_future<void> finished;
++		{
++			std::lock_guard lock(mutex);
++			auto it = pending.find(key);
++			if (it == pending.end()) return Poll::Absent;
++			if (!it->second.future.valid()) return Poll::Pending;
++			first    = !std::exchange(it->second.asked, true);
++			finished = it->second.finished;
++		}
++		// Without the lock: draw-prep threads ask for builds meanwhile.
++		if (finished.wait_for(std::chrono::nanoseconds(first ? wait_ns : 0)) != std::future_status::ready) {
++			return Poll::Pending;
++		}
+ 		std::future<Result> future;
+ 		{
+ 			std::lock_guard lock(mutex);
+ 			auto it = pending.find(key);
+ 			if (it == pending.end()) return Poll::Absent;
+ 			if (!it->second.future.valid()) return Poll::Pending;
+-			if (it->second.future.wait_for(std::chrono::nanoseconds(wait_ns)) != std::future_status::ready) {
+-				return Poll::Pending;
+-			}
+ 			future = std::move(it->second.future);
+ 		}
+ 		out = future.get();
+ 		used.fetch_add(1, std::memory_order_relaxed);
+ 		return Poll::Ready;
+ 	}
++	uint64_t NextTicket() { return next_ticket.fetch_add(1, std::memory_order_relaxed) + 1; }
+ 
+ 	PipelineCache& cache;
+ 	const size_t max_pending;
+ 	const bool keyed;
++	const bool steal;
+ 	const char* const log_name;
+ 	std::mutex mutex;
+ 	bool stopped = false;
+-	uint64_t next_ticket = 0;
++	std::atomic<uint64_t> next_ticket {0};
+ 	std::unordered_map<GraphicsPipelineKey, Pending, GraphicsPipelineKeyHash> pending;
+ 	std::atomic<uint64_t> submitted {0}, used {0}, compile_ns {0}, wait_ns {0}, max_wait_ns {0};
++	std::atomic<uint64_t> early {0}, stolen {0}; // asked for by draw preparation; built by Take's thread
+ 	PipelineCompileQueue queue;
+ };
+ 
+@@ -5323,8 +5354,71 @@ struct PipelineCache::ComputePrewarm {
+ 	PipelineCompileQueue  queue; // last: joined before the rest goes
+ };
+ 
++// KYTY_PIPELINE_AHEAD (pipelineCache.h): the compute programs whose pipelines are asked for or being built, on
++// whatever thread. A dispatch waits for a build under way instead of beginning a second one, which for MLB's cloth
++// is seconds on AMD.
++struct PipelineCache::ComputeBuilds {
++	// A program's entry in `jobs`; its end wakes the threads that wait, also when the build never ran.
++	struct Entry {
++		ComputeBuilds&     builds;
++		const uint64_t     id;
++		std::promise<void> finished;
++
++		Entry(ComputeBuilds& owner, uint64_t program): builds(owner), id(program) {}
++		~Entry() {
++			{
++				std::scoped_lock lock(builds.mutex);
++				builds.jobs.erase(id);
++			}
++			finished.set_value();
++		}
++		Entry(const Entry&)            = delete;
++		Entry& operator=(const Entry&) = delete;
++	};
++	struct Job {
++		std::shared_future<void> finished;
++		uint64_t                 ticket = 0; // in the builder's queue; 0: the thread that entered it builds it
++	};
++
++	// Null when the program has an entry already.
++	std::shared_ptr<Entry> Enter(uint64_t id, uint64_t ticket) {
++		std::scoped_lock lock(mutex);
++		if (jobs.contains(id)) return nullptr;
++		auto entry = std::make_shared<Entry>(*this, id);
++		jobs.emplace(id, Job {entry->finished.get_future().share(), ticket});
++		return entry;
++	}
++	Job Find(uint64_t id) {
++		std::scoped_lock lock(mutex);
++		const auto       it = jobs.find(id);
++		return it != jobs.end() ? it->second : Job {};
++	}
++	// Programs that have a pipeline or an entry: the first look of the draw-prep threads, at every dispatch.
++	std::atomic<uint64_t>& Seen(uint64_t id) { return seen[(id * 0x9e3779b97f4a7c15ull) >> 52u]; }
++
++	std::mutex                                mutex;
++	std::unordered_map<uint64_t, Job>         jobs;
++	std::array<std::atomic<uint64_t>, 4096>   seen {};
++	std::atomic<uint64_t>                     requested {0}, stolen {0}, repeats {0}, wait_ns {0}, max_wait_ns {0};
++};
++
+ PipelineCache::AheadResult PipelineCache::BuildComputePipelineAhead(uint64_t id, const ShaderComputeInputInfo& info,
+                                                                     vk::ShaderModule module) {
++	std::shared_ptr<ComputeBuilds::Entry> entry;
++	if (m_compute_builds != nullptr) {
++		entry = m_compute_builds->Enter(id, 0);
++		if (entry == nullptr) return AheadResult::Present; // or about to be
++	}
++	uint64_t   ns     = 0;
++	const auto result = MakeComputePipeline(id, info, module, "compute-pipeline-prewarm", ns);
++	g_compile_totals.prewarm_ns.fetch_add(ns, std::memory_order_relaxed);
++	if (result == AheadResult::Built) g_compile_totals.prewarm_built.fetch_add(1, std::memory_order_relaxed);
++	return result;
++}
++
++PipelineCache::AheadResult PipelineCache::MakeComputePipeline(uint64_t id, const ShaderComputeInputInfo& info,
++                                                              vk::ShaderModule module, const char* watchdog,
++                                                              uint64_t& build_ns) {
+ 	{
+ 		Common::LockGuard lock(m_mutex);
+ 		if (m_compute_pipelines.contains(id)) return AheadResult::Present;
+@@ -5337,15 +5431,15 @@ PipelineCache::AheadResult PipelineCache::BuildComputePipelineAhead(uint64_t id,
+ 	};
+ 	vk::Result          result = vk::Result::eSuccess;
+ 	const auto          begin  = CompileClockNs();
+-	HangWatchdog::Scope compile("compute-pipeline-prewarm", info.stage.program->shader_hash, id);
++	HangWatchdog::Scope compile(watchdog, info.stage.program->shader_hash, id);
+ 	CreatePipelineInternal(m_graphics, *pipeline, info, module, m_driver_cache, &hook, &result);
+-	const auto ns = CompileClockNs() - begin;
++	build_ns = CompileClockNs() - begin;
+ 	if (result != vk::Result::eSuccess || pipeline->pipeline == nullptr) return AheadResult::Failed;
+ 	NoteKnownPipeline(key);
+-	NotePipelineCreated(ns);
+-	g_compile_totals.prewarm_ns.fetch_add(ns, std::memory_order_relaxed);
++	NotePipelineCreated(build_ns);
+ 	Common::LockGuard lock(m_mutex);
+ 	if (m_compute_pipelines.contains(id)) {
++		if (m_compute_builds != nullptr) m_compute_builds->repeats.fetch_add(1, std::memory_order_relaxed);
+ 		m_graphics.device.destroyPipeline(pipeline->pipeline, nullptr);
+ 		ReleasePipelineLayout(m_graphics, pipeline->pipeline_layout, pipeline->descriptor_set_layout);
+ 		return AheadResult::Present;
+@@ -5353,10 +5447,124 @@ PipelineCache::AheadResult PipelineCache::BuildComputePipelineAhead(uint64_t id,
+ 	pipeline->prewarmed = true;
+ 	GpuOpProfiler::RegisterComputePipeline(pipeline->pipeline, id);
+ 	m_compute_pipelines.emplace(id, std::move(pipeline));
+-	g_compile_totals.prewarm_built.fetch_add(1, std::memory_order_relaxed);
+ 	return AheadResult::Built;
+ }
+ 
++void PipelineCache::PrefetchComputePipeline(const ShaderComputeInputInfo& input_info,
++                                            const ShaderProgram&          compute_program) {
++	if (m_compute_builds == nullptr || !PipelinePrefetchEnabled() || !compute_program ||
++	    input_info.stage.program == nullptr) {
++		return;
++	}
++	const auto id   = compute_program.id;
++	auto&      seen = m_compute_builds->Seen(id);
++	if (seen.load(std::memory_order_relaxed) == id || input_info.stage.program->info.uses_bvh ||
++	    graphics_debug_dump_enabled() || !m_mutex.TryLock()) {
++		return;
++	}
++	const bool present = m_compute_pipelines.contains(id);
++	m_mutex.Unlock();
++	seen.store(id, std::memory_order_relaxed);
++	if (present) return;
++	const auto ticket = m_prefetch->NextTicket();
++	auto       entry  = m_compute_builds->Enter(id, ticket);
++	if (entry == nullptr) return;
++	auto info            = std::make_shared<ShaderComputeInputInfo>(input_info);
++	info->stage.resources = &NoPrewarmResources();
++	// A full queue drops the task, and its entry with it.
++	if (m_prefetch->queue.Submit([this, id, info, module = compute_program.module, entry = std::move(entry)] {
++		    uint64_t ns = 0;
++		    (void)MakeComputePipeline(id, *info, module, "compute-pipeline-ahead", ns);
++		    m_prefetch->compile_ns.fetch_add(ns, std::memory_order_relaxed);
++	    }, ticket)) {
++		m_compute_builds->requested.fetch_add(1, std::memory_order_relaxed);
++	}
++}
++
++PipelineCache::Pipeline& PipelineCache::BuildOrAwaitComputePipeline(const ShaderComputeInputInfo& input_info,
++                                                                    const ShaderProgram&          compute_program) {
++	const auto id     = compute_program.id;
++	const auto hash   = input_info.stage.program != nullptr ? input_info.stage.program->shader_hash : 0;
++	const auto begin  = CompileClockNs();
++	bool       here   = false; // built on this thread
++	Common::CrashContext::Scope note("compute pipeline build (CS)", hash);
++	for (;;) {
++		if (const auto job = m_compute_builds->Find(id); job.finished.valid()) {
++			if (auto task = job.ticket != 0 ? m_prefetch->queue.Steal(job.ticket) : std::function<void()> {}; task) {
++				task();
++				here = true;
++				m_compute_builds->stolen.fetch_add(1, std::memory_order_relaxed);
++			} else {
++				HangWatchdog::Scope wait("compute-pipeline-wait", hash, id);
++				job.finished.wait();
++			}
++		} else if (auto entry = m_compute_builds->Enter(id, 0); entry != nullptr) {
++			auto info            = input_info;
++			info.stage.resources = &NoPrewarmResources();
++			uint64_t   ns     = 0;
++			const auto result = MakeComputePipeline(id, info, compute_program.module, "compute-pipeline", ns);
++			EXIT_NOT_IMPLEMENTED(result == AheadResult::Failed);
++			here = here || result == AheadResult::Built;
++		}
++		Common::LockGuard lock(m_mutex);
++		const auto        found = m_compute_pipelines.find(id);
++		if (found == m_compute_pipelines.end()) continue; // failed or was dropped elsewhere: built here
++		found->second->prewarmed = false;
++		const auto ns            = CompileClockNs() - begin;
++		m_compute_builds->wait_ns.fetch_add(ns, std::memory_order_relaxed);
++		AtomicMax(m_compute_builds->max_wait_ns, ns);
++		if (here) {
++			g_compile_totals.cs_pipelines.fetch_add(1, std::memory_order_relaxed);
++			g_compile_totals.cs_pipeline_ns.fetch_add(ns, std::memory_order_relaxed);
++			g_compile_totals.cs_full.fetch_add(1, std::memory_order_relaxed);
++		} else {
++			g_compile_totals.cs_prewarmed.fetch_add(1, std::memory_order_relaxed);
++		}
++		g_compile_totals.cs_cp_ns.fetch_add(ns, std::memory_order_relaxed);
++		Profiler::CountFrameEvent(Profiler::FrameEvent::ComputePipelinesCreated);
++		Profiler::AddFrameWait(Profiler::FrameWait::ComputePipelineCreate, 1, ns);
++		if (HangTrace::Enabled()) {
++			HangTrace::RecordCompile({.kind        = HangTrace::CompileKind::ComputePipeline,
++			                          .stage       = "cs",
++			                          .guest_hash  = hash,
++			                          .id          = id,
++			                          .pipeline_ns = ns,
++			                          .total_ns    = ns});
++		}
++		RunStats::Note(RunStats::Event::PipelineCreate);
++		AddCompileStall(ns);
++		FlushCompileStall();
++		ReportPipelinesAhead();
++		return *found->second;
++	}
++}
++
++PipelineCache::AheadTotals PipelineCache::GetPipelinesAheadTotals() const {
++	if (m_compute_builds == nullptr) return {};
++	return {.graphics     = m_prefetch->early.load(std::memory_order_relaxed),
++	        .compute      = m_compute_builds->requested.load(std::memory_order_relaxed),
++	        .own_graphics = m_prefetch->stolen.load(std::memory_order_relaxed),
++	        .own_compute  = m_compute_builds->stolen.load(std::memory_order_relaxed),
++	        .repeats      = m_compute_builds->repeats.load(std::memory_order_relaxed)};
++}
++
++// Command thread, after it took a pipeline: the totals, at most every 5 s (the exit line may not come).
++void PipelineCache::ReportPipelinesAhead() {
++	static uint64_t last_ns = 0;
++	const auto      now     = CompileClockNs();
++	if (m_compute_builds == nullptr || now - last_ns < 5'000'000'000ull) return;
++	last_ns = now;
++	const auto& g = *m_prefetch;
++	const auto& c = *m_compute_builds;
++	const auto  n = [](const std::atomic<uint64_t>& value) { return value.load(std::memory_order_relaxed); };
++	PipelineCacheLog("Pipelines ahead: {} of {} graphics pipelines and {} compute pipelines asked for ahead; the "
++	                 "command thread built {} and {} itself and stood {} ms at graphics (longest {}) and {} ms at "
++	                 "compute pipelines (longest {}); {} ms of building in all",
++	                 n(g.early), n(g.submitted), n(c.requested), n(g.stolen), n(c.stolen), n(g.wait_ns) / 1000000,
++	                 n(g.max_wait_ns) / 1000000, n(c.wait_ns) / 1000000, n(c.max_wait_ns) / 1000000,
++	                 n(g.compile_ns) / 1000000);
++}
++
+ // KYTY_DISPATCH_GROUP_ASYNC=1 (default off: the asking thread builds): a batched variant asked for by
+ // a dispatch, and its pipeline, are built here, and the program's dispatches run one by one until both
+ // are there. Grouping only makes dispatches cheaper, so nothing has to wait for it; a large program
+@@ -6439,6 +6647,11 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 		m_saver = std::make_unique<DriverCacheSaver>(*this);
+ 	}
+ 	InitializeProgramDiskCache();
++	// KYTY_PIPELINE_AHEAD, before the first thread that builds compute pipelines.
++	const auto vendor = m_graphics.GetPhysicalDeviceProperties().vendorID;
++	const bool ahead  = PipelineAheadForVendor(std::getenv("KYTY_PIPELINE_AHEAD"), vendor) && g_pipeline_prefetch.On() &&
++	                   !GraphicsPipelineLibrary::Enabled(m_graphics);
++	if (ahead) m_compute_builds = std::make_unique<ComputeBuilds>();
+ 	if (EnvU64("KYTY_DISPATCH_GROUP_ASYNC", 0) != 0) m_batched_builder = std::make_unique<BatchedBuilder>(2);
+ 	InitializeShaderPrecompile();
+ 	InitializePipelineJournal();
+@@ -6455,7 +6668,15 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 	} else if (PipelineLibraryRequested()) {
+ 		PipelineCacheLog("Graphics pipeline libraries: requested but not supported by the device");
+ 	}
+-	if (PipelineFastFirstRequested(m_graphics.GetPhysicalDeviceProperties().vendorID)) {
++	if (ahead) {
++		const auto threads = std::clamp<uint64_t>(
++		    EnvU64("KYTY_PIPELINE_AHEAD_THREADS", std::clamp(std::thread::hardware_concurrency() / 2u, 3u, 8u)), 1, 16);
++		m_prefetch = std::make_shared<PrefetchState>(*this, threads, 1024, true, "Pipelines ahead", true);
++		PipelineCacheLog("Pipelines ahead: {} threads build what draws and dispatches are about to need; the command "
++		                 "thread builds what none of them has begun (KYTY_PIPELINE_AHEAD=0 for KYTY_PIPELINE_FAST_FIRST "
++		                 "instead)",
++		                 threads);
++	} else if (PipelineFastFirstRequested(vendor)) {
+ 		if (m_library != nullptr) {
+ 			PipelineCacheLog("Pipeline fast-first: KYTY_PIPELINE_LIBRARY already links pipelines "
+ 			                 "without optimization; fast-first is off");
+@@ -6471,19 +6692,21 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 		}
+ 	}
+ 	if ((g_pipeline_prefetch.On() || EnvU64("KYTY_PIPELINE_PREFETCH_POOL", 0) != 0) && m_library == nullptr &&
+-	    m_fast_first == nullptr) {
++	    m_fast_first == nullptr && !ahead) {
+ 		const auto threads = std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREFETCH_THREADS", 2), 1, 4);
+-		m_prefetch = std::make_unique<PrefetchState>(*this, threads);
++		m_prefetch = std::make_shared<PrefetchState>(*this, threads);
+ 		PipelineCacheLog("Pipeline prefetch: {} compile workers; draws always wait for their exact pipeline", threads);
+ 	}
+ 	if (EnvU64("KYTY_PIPELINE_SKIP", 0) != 0 && m_library == nullptr) {
+ 		const auto threads = std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_THREADS", 3), 1, 8);
+ 		m_skip_wait_ns     = std::min<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_WAIT_US", 2000), 1000000) * 1000ull;
+-		m_skip = std::make_unique<PrefetchState>(*this, threads, 1024, true, "Pipeline skip");
+-		PipelineCacheLog("Pipeline skip: {} background builders; draws that only change the picture wait "
++		// One builder with KYTY_PIPELINE_AHEAD: two would build what draw preparation asked for a second time.
++		m_skip = ahead ? m_prefetch : std::make_shared<PrefetchState>(*this, threads, 1024, true, "Pipeline skip");
++		PipelineCacheLog("Pipeline skip: {}; draws that only change the picture wait "
+ 		                 "{} us for a new pipeline, then are skipped until it is built "
+ 		                 "(KYTY_PIPELINE_SKIP_THREADS, KYTY_PIPELINE_SKIP_WAIT_US)",
+-		                 threads, m_skip_wait_ns / 1000);
++		                 ahead ? std::string("built with the pipelines ahead") : fmt::format("{} background builders", threads),
++		                 m_skip_wait_ns / 1000);
+ 	}
+ 	if (EnvU64("KYTY_PIPELINE_STATS", 0) != 0) m_stats_reporter = std::make_unique<StatsReporter>(*this);
+ 	if (EnvU64("KYTY_PIPELINE_LIST_PREPARE", 0) != 0 && !PipelineCacheFileTitleId().empty()) RunListPrepare();
+@@ -8258,7 +8481,9 @@ void PipelineCache::PrefetchGraphicsPipeline(const PipelineTargets& targets, con
+ 	if (!BuildGraphicsPipelineKey(targets, ctx, user_config, vertex_info, pixel_info, topology,
+ 	    primitive_restart_enable, programs, false, key) || !m_mutex.TryLock()) return;
+ 	// Recheck under the map lock: CP creation cannot race a speculative request into a second job.
+-	if (!m_graphics_pipelines.contains(key)) m_prefetch->Request(key, vertex_info, pixel_info, programs);
++	if (!m_graphics_pipelines.contains(key) && m_prefetch->Request(key, vertex_info, pixel_info, programs)) {
++		m_prefetch->early.fetch_add(1, std::memory_order_relaxed);
++	}
+ 	m_mutex.Unlock();
+ }
+ 
+@@ -8421,7 +8646,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 			}
+ 			(void)background->Request(key, vs_input_info, ps_input_info, programs);
+ 		}
+-		if (background->TryTake(key, 0, ready) != PrefetchState::Poll::Ready) return nullptr;
++		bool first = false;
++		if (background->TryTake(key, 0, ready, first) != PrefetchState::Poll::Ready) return nullptr;
+ 		ready_from = background;
+ 		wait_begin = CompileClockNs();
+ 	}
+@@ -8431,15 +8657,15 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	// (a driver-cache hit is usually done by then). A full queue falls back to building it here.
+ 	if (skippable && vertex_info.size() == 1 && topology != vk::PrimitiveTopology::ePatchList &&
+ 	    !graphics_debug_dump_enabled()) {
+-		bool queued = false;
++		bool first = false;
+ 		{
+ 			Common::LockGuard lock(m_mutex);
+ 			if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
+ 				return remember(*iter->second);
+ 			}
+-			queued = m_skip->Request(key, vs_input_info, ps_input_info, programs);
++			(void)m_skip->Request(key, vs_input_info, ps_input_info, programs);
+ 		}
+-		const auto poll = m_skip->TryTake(key, queued ? m_skip_wait_ns : 0, ready);
++		const auto poll = m_skip->TryTake(key, m_skip_wait_ns, ready, first);
+ 		// Totals at most every 2 s while skips or skip builds happen (the exit report may not run).
+ 		const auto report = [this] {
+ 			static uint64_t last_ns = 0;
+@@ -8465,7 +8691,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 		if (poll == PrefetchState::Poll::Ready) {
+ 			ready_from = m_skip.get();
+ 			wait_begin = CompileClockNs();
+-			if (queued) m_skip_ready_in_wait.fetch_add(1, std::memory_order_relaxed);
++			if (first) m_skip_ready_in_wait.fetch_add(1, std::memory_order_relaxed);
+ 			report();
+ 		} else {
+ 			m_skip_not_queued.fetch_add(1, std::memory_order_relaxed);
+@@ -8661,6 +8887,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 	// A fast build left the driver cache untouched; its optimized build notes the creation. A probe
+ 	// hit added nothing to it, nor did a held pipeline (the replay noted its build).
+ 	if (!prefetched && !built_fast && !fast_result.cache_hit && !took_held) NotePipelineCreated(create_ns);
++	ReportPipelinesAhead();
+ 	if (content.key != 0 && (m_journal != nullptr || m_journal_replay != nullptr)) {
+ 		NoteJournalPipeline(content.key, content.words, content.snapshot_words, content.identities, guest);
+ 	}
+@@ -8674,18 +8901,27 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
+ 
+ 	EXIT_IF(!compute_program);
+ 
+-	Common::LockGuard lock(m_mutex);
+-
+-	if (auto iter = m_compute_pipelines.find(compute_program.id);
+-	    iter != m_compute_pipelines.end()) {
++	const auto find = [&]() -> Pipeline* {
++		const auto iter = m_compute_pipelines.find(compute_program.id);
++		if (iter == m_compute_pipelines.end()) return nullptr;
+ 		if (iter->second->prewarmed) {
+ 			// Built by the start-up prewarm (KYTY_PIPELINE_PREWARM_COMPUTE) before any dispatch asked.
+ 			iter->second->prewarmed = false;
+ 			g_compile_totals.cs_prewarmed.fetch_add(1, std::memory_order_relaxed);
+ 		}
+ 		FlushCompileStall();
+-		return *iter->second;
++		return iter->second.get();
++	};
++	if (m_compute_builds != nullptr && !graphics_debug_dump_enabled()) {
++		{
++			Common::LockGuard lock(m_mutex);
++			if (auto* pipeline = find(); pipeline != nullptr) return *pipeline;
++		}
++		// Without the lock, so that draw preparation can ask for more meanwhile.
++		return BuildOrAwaitComputePipeline(input_info, compute_program);
+ 	}
++	Common::LockGuard lock(m_mutex);
++	if (auto* pipeline = find(); pipeline != nullptr) return *pipeline;
+ 	const auto create_begin = CompileClockNs();
+ 
+ 	if (graphics_debug_dump_enabled()) {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 162b608..69560b3 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -355,11 +355,18 @@ public:
+ 	// Early exact-key compilation. Speculation only warms a pipeline; the ordered draw still
+ 	// obtains its actual key and waits for completion. No draw is deferred or discarded.
+ 	[[nodiscard]] bool PipelinePrefetchEnabled() const noexcept;
++	[[nodiscard]] bool PipelinesAheadEnabled() const noexcept { return m_compute_builds != nullptr; }
+ 	struct PrefetchTotals {
+ 		uint64_t submitted = 0, used = 0, compile_ns = 0, wait_ns = 0, max_wait_ns = 0;
+ 		uint64_t programs = 0;
+ 	};
+ 	[[nodiscard]] PrefetchTotals GetPrefetchTotals() const;
++	// KYTY_PIPELINE_AHEAD (all zero when it is off): pipelines asked for, those of them that the command thread
++	// built itself, and compute pipelines that two threads built.
++	struct AheadTotals {
++		uint64_t graphics = 0, compute = 0, own_graphics = 0, own_compute = 0, repeats = 0;
++	};
++	[[nodiscard]] AheadTotals GetPipelinesAheadTotals() const;
+ 	// KYTY_PIPELINE_FAST_FIRST counters (all zero when it is off); tests and diagnostics.
+ 	[[nodiscard]] FastFirstSnapshot GetFastFirstTotals() const;
+ 	void NoteProgramPrefetchWait(uint64_t ns);
+@@ -406,6 +413,9 @@ public:
+ 	// session, logged once). KYTY_RT_PIPELINE_ASYNC=0 builds in the background but waits for it.
+ 	[[nodiscard]] Pipeline* TryGetComputePipeline(const ShaderComputeInputInfo& input_info,
+ 	                                              const ShaderProgram&          compute_program);
++	// On a draw-prep thread, with KYTY_PIPELINE_AHEAD: a dispatch with this program is coming. Its pipeline is
++	// built in the background when there is none yet. Never waits.
++	void PrefetchComputePipeline(const ShaderComputeInputInfo& input_info, const ShaderProgram& compute_program);
+ 	// Starts the background build of an RT kernel's pipeline without waiting (the shader precompile
+ 	// replay: the game's first dispatch then finds it built). Does nothing for other programs.
+ 	void PrewarmComputePipeline(const ShaderComputeInputInfo& input_info,
+@@ -561,6 +571,9 @@ private:
+ 	// `info.stage` names the program; nothing is read from its resources.
+ 	enum class AheadResult : uint8_t { Built, Present, Failed };
+ 	AheadResult BuildComputePipelineAhead(uint64_t id, const ShaderComputeInputInfo& info, vk::ShaderModule module);
++	// The build itself; `ns`: how long the driver took.
++	AheadResult MakeComputePipeline(uint64_t id, const ShaderComputeInputInfo& info, vk::ShaderModule module,
++	                                const char* watchdog, uint64_t& ns);
+ 	// KYTY_WORKGROUP_SPLIT: builds under way or done, waited for before the pipelines go (command thread).
+ 	std::vector<std::shared_future<AheadResult>> m_split_builds;
+ 	// Background builds of batched variants (KYTY_DISPATCH_GROUP_ASYNC); null when off.
+@@ -585,9 +598,21 @@ private:
+ 	// (KYTY_PIPELINE_FAST_FIRST, pipelineFastFirst.h); null when off.
+ 	std::unique_ptr<FastFirstState> m_fast_first;
+ 	struct PrefetchState;
+-	std::unique_ptr<PrefetchState> m_prefetch;
++	std::shared_ptr<PrefetchState> m_prefetch;
+ 	// KYTY_PIPELINE_SKIP: the background builder of skipped draws' pipelines (a keyed PrefetchState).
+-	std::unique_ptr<PrefetchState> m_skip;
++	std::shared_ptr<PrefetchState> m_skip;
++	// KYTY_PIPELINE_AHEAD (built-in default 1 on AMD, off elsewhere; =1 for every card, =0 off): m_prefetch and
++	// m_skip are one builder with a thread for every other processor thread. It builds what draw preparation sees
++	// coming (KYTY_PIPELINE_PREFETCH), compute pipelines too, and what skipped draws need. The command thread
++	// never waits in its queue: it builds what no thread has begun itself, and waits only for a build under way.
++	// KYTY_PIPELINE_FAST_FIRST is off with it: AMD's compiler takes as long without optimization, so a pipeline
++	// was built twice, one after the other. These are the compute pipelines under way; null when off.
++	struct ComputeBuilds;
++	std::unique_ptr<ComputeBuilds> m_compute_builds;
++	// GetComputePipeline with KYTY_PIPELINE_AHEAD, for a program without a pipeline.
++	Pipeline& BuildOrAwaitComputePipeline(const ShaderComputeInputInfo& input_info,
++	                                      const ShaderProgram&          compute_program);
++	void ReportPipelinesAhead();
+ 	uint64_t                       m_skip_wait_ns = 0;
+ 	std::atomic<uint64_t>          m_skip_draws {0}, m_skip_ready_in_wait {0}, m_skip_not_queued {0};
+ 	// KYTY_HIDDEN_VERTICES: the background builder of its variants' pipelines (made when first needed).
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h
+index 32f7c36..8b8e8e7 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h
+@@ -51,6 +51,19 @@ public:
+ 			return;
+ 		}
+ 	}
++	// Takes a task that has not started out of the queue, for a thread that would otherwise wait for it to run
++	// itself; empty when a worker has begun it.
++	[[nodiscard]] std::function<void()> Steal(uint64_t ticket) {
++		std::lock_guard lock(m_mutex);
++		for (auto it = m_tasks.begin(); it != m_tasks.end(); ++it) {
++			if (it->ticket != ticket) continue;
++			auto task = std::move(it->run);
++			m_tasks.erase(it);
++			--m_outstanding;
++			return task;
++		}
++		return {};
++	}
+ 	// Drops the tasks that have not started (running ones finish). Their owners must not wait for
+ 	// them any more: a std::packaged_task or promise left unfulfilled reports a broken promise.
+ 	size_t DropPending() {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+index 1f4fbe7..0905620 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+@@ -60,6 +60,14 @@ namespace Libs::Graphics {
+ [[nodiscard]] inline bool PipelineFastFirstRequested(uint32_t vendor_id) {
+ 	return FastFirstForVendor(std::getenv("KYTY_PIPELINE_FAST_FIRST"), vendor_id);
+ }
++
++// KYTY_PIPELINE_AHEAD (pipelineCache.h, m_compute_builds), used in place of fast-first: on for AMD devices
++// (vendor 0x1002) unless it is set.
++[[nodiscard]] inline bool PipelineAheadForVendor(const char* value, uint32_t vendor_id) {
++	if (value == nullptr || *value == '\0') return vendor_id == 0x1002u;
++	return std::strcmp(value, "0") != 0;
++}
++
+ [[nodiscard]] inline uint64_t FastFirstNowNs() {
+ 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+ 	                                 std::chrono::steady_clock::now().time_since_epoch())
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 68defe8..7432ffd 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -4351,7 +4351,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	if (CommitWorker::Active() && (m_binding_plan == nullptr || m_binding_plan->pipeline == nullptr)) {
+ 		CommitWorker::Stop(CommitWorker::Reason::PipelineCache); // a pipeline lookup without a plan
+ 	}
++	// Not with KYTY_PIPELINE_AHEAD, which builds the pipeline on this thread below unless a thread has begun it:
++	// the draw may take the plain pixel program there, and this one would be built for nothing.
+ 	if (m_context.GetPipelineCache().PipelinePrefetchEnabled() &&
++	    !m_context.GetPipelineCache().PipelinesAheadEnabled() &&
+ 	    (m_binding_plan == nullptr || m_binding_plan->pipeline == nullptr)) {
+ 		const CommitStats::SubScope prefetch_scope(CommitStats::Sub::Prefetch);
+ 		m_context.GetPipelineCache().PrefetchGraphicsPipeline(
+diff --git a/tests/PipelineCompileQueueTests.cpp b/tests/PipelineCompileQueueTests.cpp
+index 4972f96..dd5ea8e 100644
+--- a/tests/PipelineCompileQueueTests.cpp
++++ b/tests/PipelineCompileQueueTests.cpp
+@@ -38,6 +38,28 @@ int main() {
+ 	priority.Stop();
+ 	if (order != std::vector<int> {3, 1, 2}) return 8;
+ 
++	// A thread can take back what no worker has begun, and run it itself (KYTY_PIPELINE_AHEAD).
++	{
++		std::promise<void> begun, go;
++		auto               going = go.get_future().share();
++		std::atomic<int>   ran {0};
++		PipelineCompileQueue stealing(1, 3);
++		stealing.Submit([&] { begun.set_value(); going.wait(); }, 1);
++		begun.get_future().wait();
++		stealing.Submit([&] { ran += 2; }, 2);
++		stealing.Submit([&] { ran += 30; }, 3);
++		if (stealing.Submit([] {}, 4)) return 9; // full
++		if (stealing.Steal(1) || stealing.Steal(4)) return 10; // under way, never accepted
++		const auto task = stealing.Steal(2);
++		if (!task || ran != 0) return 11;
++		task();
++		if (ran != 2 || stealing.Steal(2)) return 12;
++		if (!stealing.Submit([&] { ran += 400; }, 5)) return 13; // its place is free again
++		go.set_value();
++		stealing.Stop();
++		if (ran != 432) return 14;
++	}
++
+ 	// Shutdown drains queued work, including an exception published through packaged_task.
+ 	std::atomic<int> drained {0};
+ 	auto failure = std::make_shared<std::packaged_task<void()>>([] { throw std::runtime_error("driver failure"); });
+@@ -49,6 +71,6 @@ int main() {
+ 	}
+ 	if (drained != 32) return 6;
+ 	try { result.get(); return 7; } catch (const std::runtime_error&) {}
+-	std::puts("Pipeline compiler: parallelism, bounded admission, drain, shutdown and error publication passed");
++	std::puts("Pipeline compiler: parallelism, bounded admission, taking back, drain, shutdown and error publication passed");
+ 	return 0;
+ }
+diff --git a/tests/PipelineFastFirstTests.cpp b/tests/PipelineFastFirstTests.cpp
+index 89bbfe3..995e173 100644
+--- a/tests/PipelineFastFirstTests.cpp
++++ b/tests/PipelineFastFirstTests.cpp
+@@ -33,6 +33,16 @@ int main() {
+ 		CHECK(!FastFirstForVendor("amd", 0x1002u));
+ 	}
+ 
++	// KYTY_PIPELINE_AHEAD, used in its place: on for AMD devices unless it is set.
++	{
++		CHECK(PipelineAheadForVendor(nullptr, 0x1002u));
++		CHECK(PipelineAheadForVendor("", 0x1002u));
++		CHECK(!PipelineAheadForVendor("0", 0x1002u));
++		CHECK(!PipelineAheadForVendor(nullptr, 0x10deu));
++		CHECK(!PipelineAheadForVendor(nullptr, 0x8086u));
++		CHECK(PipelineAheadForVendor("1", 0x10deu));
++	}
++
+ 	// Retire list: nothing expires early, expired entries leave in order, age 0 keeps all.
+ 	{
+ 		FastFirstRetireList<int> list;
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 2a15bfa..21863ef 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -21320,6 +21320,117 @@ public:
+     std::printf("[gpu]     %-32s ok\n", name);
+   }
+ 
++  // KYTY_PIPELINE_AHEAD: dispatches in a row, each with a program of its own that nobody has built yet. Draw
++  // preparation asks for their pipelines, its builder's threads and the command processor make them, none twice, and
++  // every dispatch stores its own number.
++  void CheckPipelinesAheadDispatches() {
++    constexpr const char *name = "PipelinesAheadDispatches";
++    constexpr uintptr_t base = 0x0000000206d00000ull;
++    constexpr uint64_t allocation_size = 0x40000;
++    constexpr uint64_t allocation_alignment = 0x10000;
++    constexpr uint64_t code_stride = 0x200;
++    constexpr uint64_t label_offset = 0x20000;
++    constexpr uint64_t output_offset = 0x30000;
++    constexpr uint32_t programs = 96;
++
++    EnsureRuntimeContext();
++    int64_t direct_offset = -1;
++    Require(name, "direct allocation",
++            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
++                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
++                allocation_alignment, 0, &direct_offset) == 0,
++            "allocation failed");
++    void *mapped = reinterpret_cast<void *>(base);
++    Require(name, "direct mapping",
++            Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
++                                                           direct_offset,
++                                                           allocation_alignment) == 0 &&
++                mapped == reinterpret_cast<void *>(base),
++            "mapping failed");
++    auto *memory = static_cast<uint8_t *>(mapped);
++    std::memset(memory, 0, allocation_size);
++    const auto value = [](u32 program) { return 0x52000000u + program * 0x101u; };
++    std::vector<u32> words;
++    for (u32 i = 0; i < programs; i++) {
++      std::vector<u32> code;
++      AppendVMovLiteral(&code, 1, value(i));
++      code.push_back(EncodeMubuf0(0x1cu, 0, false, false)); // buffer_store_dword v1, s[0:3]
++      code.push_back(EncodeMubuf1(1, 0, 0));
++      AppendEnd(&code);
++      const auto address = base + i * code_stride;
++      std::memcpy(memory + i * code_stride, code.data(), code.size() * sizeof(u32));
++      ShaderMapUserData(address, {.type = Prospero::ShaderBinaryType::kCs,
++                                  .code_size_bytes = static_cast<uint32_t>(code.size() * sizeof(u32))});
++      const auto shader_register = [&](u32 index, u32 data) {
++        words.insert(words.end(), {KYTY_PM4(3, Pm4::IT_SET_SH_REG, Pm4::R_ZERO), index, data});
++      };
++      shader_register(Pm4::COMPUTE_PGM_LO, static_cast<u32>(address >> 8u));
++      shader_register(Pm4::COMPUTE_PGM_HI, static_cast<u32>(address >> 40u));
++      shader_register(Pm4::COMPUTE_PGM_RSRC2, 4u << Pm4::COMPUTE_PGM_RSRC2_USER_SGPR_SHIFT);
++      shader_register(Pm4::COMPUTE_NUM_THREAD_X, 1);
++      shader_register(Pm4::COMPUTE_NUM_THREAD_Y, 1);
++      shader_register(Pm4::COMPUTE_NUM_THREAD_Z, 1);
++      ShaderBufferResource descriptor{};
++      descriptor.UpdateAddress48(base + output_offset + i * 4u);
++      descriptor.fields[2] = 4;
++      descriptor.fields[3] = DstSel(4, 5, 6, 7) |
++                             (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
++      words.insert(words.end(), {KYTY_PM4(6, Pm4::IT_SET_SH_REG, Pm4::R_ZERO), Pm4::COMPUTE_USER_DATA_0});
++      words.insert(words.end(), std::begin(descriptor.fields), std::end(descriptor.fields));
++      words.insert(words.end(), {KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, Pm4::R_ZERO), 1u, 1u, 1u, 0x41u});
++    }
++    const auto label_address = base + label_offset;
++    words.insert(words.end(), {KYTY_PM4(8, Pm4::IT_NOP, Pm4::R_RELEASE_MEM), 0x28u | (5u << 8u),
++                               2u << 29u, static_cast<u32>(label_address),
++                               static_cast<u32>(label_address >> 32u), 1u, 0u, 0u});
++
++    const auto context_owner = MakeRenderContext();
++    auto &context = *context_owner;
++    context.InitializeGpu(nullptr);
++    LibKernel::Memory::InstallGpuResources(&context);
++    auto &gpu = context.GetGpu();
++    gpu.SendCommandSync([&] {
++      GraphicsInitJmpTables();
++      context.MapMemory(base, allocation_size);
++    });
++    gpu.Submit(words, {});
++    const auto *label = reinterpret_cast<volatile uint64_t *>(memory + label_offset);
++    const auto start = std::chrono::steady_clock::now();
++    while (*label != 1u) {
++      Require(name, "label", std::chrono::steady_clock::now() - start < std::chrono::seconds(60),
++              "the dispatches did not end");
++      std::this_thread::yield();
++    }
++    std::vector<u32> stored(programs);
++    gpu.SendCommandSync([&] {
++      context.GetCommandScheduler().Finish();
++      context.GetBufferCache().ReadMemory(base + output_offset, programs * sizeof(u32));
++      Libs::LibKernel::Memory::TryReadBacking(base + output_offset, stored.data(), programs * sizeof(u32));
++    });
++    for (u32 i = 0; i < programs; i++) {
++      Require(name, "numbers", stored[i] == value(i),
++              "dispatch " + std::to_string(i) + " stored " + Hex(stored[i]) + ", expected " + Hex(value(i)));
++    }
++    const auto totals = context.GetPipelineCache().GetPipelinesAheadTotals();
++    Require(name, "asked for ahead", totals.compute > 0, "draw preparation asked for no pipeline");
++    Require(name, "no repeats", totals.repeats == 0,
++            std::to_string(totals.repeats) + " pipelines were built twice");
++    gpu.SendCommandSync([&] {
++      context.UnmapMemory(base, allocation_size);
++      context.GetCommandScheduler().Finish();
++    });
++    LibKernel::Memory::InstallGpuResources(nullptr);
++    context.ShutdownGpu();
++    Require(name, "unmap direct backing",
++            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0, "mapping release failed");
++    Require(name, "release direct backing",
++            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
++            "allocation release failed");
++    std::printf("[gpu]     %-32s ok (%llu of %u asked for ahead, %llu of them built by the command processor)\n",
++                name, static_cast<unsigned long long>(totals.compute), programs,
++                static_cast<unsigned long long>(totals.own_compute));
++  }
++
+   // KYTY_SRT_VARIANT_READS skips a program that calls a function through S_SWAPPC_B64, through
+   // the real pipeline cache. With the shader dump on, it also saves the callee next to the
+   // program's dump: the callee address comes from the dispatch's user data (s[4:5], copied into
+@@ -53828,6 +53939,63 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
+   };
+ }
+ 
++// KYTY_PIPELINE_AHEAD without a command processor: threads ask for the pipelines of many programs in any order while
++// this thread, as the command thread does, takes them one after the other. Each is built once.
++void CheckPipelinesAheadThreads(VulkanHarness &vulkan) {
++  constexpr const char *name = "PipelinesAheadThreads";
++  constexpr u32 programs = 300;
++  static std::vector<std::vector<u32>> codes; // stays mapped
++  codes.resize(programs);
++  GraphicContext graphics;
++  graphics.device = vulkan.Device();
++  graphics.physical_device_properties = vulkan.RuntimeContext().GetPhysicalDeviceProperties();
++  PipelineCache cache(graphics);
++  std::vector<ShaderProgram> program(programs);
++  std::vector<ShaderComputeInputInfo> input(programs);
++  std::vector<PipelineCache::StagePrep> prep(programs);
++  for (u32 i = 0; i < programs; i++) {
++    AppendVMovLiteral(&codes[i], 1, 0x53000000u + i * 0x101u);
++    AppendEnd(&codes[i]);
++    ShaderMapUserData(reinterpret_cast<uint64_t>(codes[i].data()),
++                      {.type = Prospero::ShaderBinaryType::kCs,
++                       .code_size_bytes = static_cast<uint32_t>(codes[i].size() * sizeof(u32))});
++    HW::ComputeShaderInfo regs{};
++    regs.cs_regs.data_addr = reinterpret_cast<uint64_t>(codes[i].data());
++    regs.cs_regs.num_thread_x = regs.cs_regs.num_thread_y = regs.cs_regs.num_thread_z = 1;
++    regs.cs_regs.wave_size = 32;
++    program[i] = cache.GetComputeProgram(regs, {}, input[i], prep[i]);
++    Require(name, "program", static_cast<bool>(program[i]), "a program was not translated");
++  }
++  std::set<const PipelineCache::Pipeline *> pipelines;
++  {
++    std::vector<std::jthread> threads;
++    for (u32 t = 0; t < 3; t++) {
++      threads.emplace_back([&, t] {
++        std::vector<u32> order(programs);
++        std::iota(order.begin(), order.end(), 0u);
++        std::shuffle(order.begin(), order.end(), std::mt19937(t));
++        for (const auto i : order) cache.PrefetchComputePipeline(input[i], program[i]);
++      });
++    }
++    for (u32 i = 0; i < programs; i++) {
++      const auto &pipeline = cache.GetComputePipeline(input[i], program[i]);
++      Require(name, "pipeline", pipeline.pipeline != nullptr, "a program has no pipeline");
++      pipelines.insert(&pipeline);
++    }
++  }
++  Require(name, "own pipelines", pipelines.size() == programs, "two programs got the same pipeline");
++  for (u32 i = 0; i < programs; i++) {
++    Require(name, "same pipeline", pipelines.contains(&cache.GetComputePipeline(input[i], program[i])),
++            "a pipeline was replaced");
++  }
++  const auto totals = cache.GetPipelinesAheadTotals();
++  Require(name, "asked for ahead", totals.compute > 0, "no pipeline was asked for ahead");
++  Require(name, "no repeats", totals.repeats == 0, std::to_string(totals.repeats) + " pipelines were built twice");
++  std::printf("[gpu]     %-32s ok (%llu of %u asked for ahead, %llu of them built by the thread that needed them)\n",
++              name, static_cast<unsigned long long>(totals.compute), programs,
++              static_cast<unsigned long long>(totals.own_compute));
++}
++
+ void CheckComputeLdsLimit(VulkanHarness &vulkan) {
+   constexpr const char *name = "ComputeLdsLimit";
+   std::vector<u32> code;
+@@ -60192,6 +60360,13 @@ int main(int argc, char **argv) {
+     vulkan.CheckEopAheadHostCopies();
+     return 0;
+   }
++  if (argc == 2 && std::strcmp(argv[1], "--pipelines-ahead-only") == 0) {
++    // Needs KYTY_PIPELINE_AHEAD=1 and the other switches of the test pipelines_ahead_compute.
++    VulkanHarness vulkan;
++    CheckPipelinesAheadThreads(vulkan);
++    vulkan.CheckPipelinesAheadDispatches();
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--gpu-op-profile-only") == 0) {
+     // Captures every 1 ms at a flip, two at most, per-op then pass stamps, into a fresh directory
+     // (kept when KYTY_GPU_OP_PROFILE_DIR names one).

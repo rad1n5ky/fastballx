@@ -52,3 +52,7 @@ The GTA 6 layer has 25,904 shaders and ~84,000 pipelines, so this is one of its 
 A new player has no records, so the step has nothing to do on their first start. `KYTY_PIPELINE_LIST` reads a list of
 hashes and states without game code, made from recorded runs. To check first: whether this game's shaders can be found by
 it (it looks in the executable; they may be in the asset files). The list has no grouped variants yet.
+
+On AMD cards, what no record holds is built side by side since Kyty 0100, as soon as draw preparation sees it coming
+(`KYTY_PIPELINE_AHEAD`, port notes 2026-12-29). A first launch on an RX 9070 XT still stands still for 34 s in all, 23 of
+them at pipelines, so a list helps there too.
