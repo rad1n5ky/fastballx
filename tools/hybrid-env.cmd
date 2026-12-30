@@ -43,6 +43,9 @@ if not defined KYTY_FPS_LIMIT_HOTKEY set "KYTY_FPS_LIMIT_HOTKEY=1"
 rem Above 60 frames a second the game must not sleep to 60 in its own code: Kyty sets this byte while the limit is
 rem above 60 or off, and the game patch frame_unlock_* reads it. The game measures its time step, so it keeps its speed.
 if not defined KYTY_GUEST_UNLOCK_FLAG set "KYTY_GUEST_UNLOCK_FLAG=0x40757fd"
+rem DLSS and FSR (settings menu, Graphics) let the game draw its scene smaller: the engine's own render scale and the byte
+rem that makes it build its targets again (docs/upscalers.md). Nothing is written while the upscaler is off or at Native.
+if not defined KYTY_GUEST_RENDER_SCALE set "KYTY_GUEST_RENDER_SCALE=0x35bf044,0x3ab01bc"
 rem F12 records a 20 s performance capture of the scene on screen (one beep at the start, two at the
 rem end, F12 again ends it early) into run-hybrid\captures\cap-<date>-<time>\: per-frame timings of the
 rem game, the command thread and the GPU, page faults, profiler counters and timestamped call stacks.

@@ -9,6 +9,10 @@ No part of MLB The Show 26 is in this repository or in a release.
 |---|---|---|
 | `engine/anyps5-patches/` | changes to [AnyPS5](https://github.com/boykopovar/AnyPS5) | GPL-2.0, as AnyPS5 |
 | `engine/kyty-patches/` | changes to [KytyPS5](https://github.com/Jetsku/KytyPS5) (int21) with the AstroHybrid series of [pcportastrobot](https://github.com/imnotsharingmyname/pcportastrobot) | GPL-2.0, as KytyPS5; the original Kyty by InoriRus is MIT |
+| DLSS and FSR in `engine/kyty-patches/` (`upscaler*.cpp`, `gpu_upscaler_inputs.comp`) | after [Fastball](https://github.com/sam110411/fastball)'s `vk_dlaa.c`, `vk_ffx.c` and `fsr_mask.comp`; the part that talks to NVIDIA NGX and the motion shader after [TotK Recomp](https://github.com/valentderah/totk-pc-recomp)'s `vk_dlaa.c` and `dlaa_mv.comp` | MIT, both below |
+| `3rdparty/ffx/` in `engine/kyty-patches/` | the API headers of AMD's [FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK), unmodified, Copyright (C) 2026 Advanced Micro Devices, Inc. | MIT, in each header; the SDK's licence beside them |
+| `gpu_upscaler_sharpen.comp` in `engine/kyty-patches/` | after RCAS in AMD's FidelityFX FSR 1 (`ffx_fsr1.h`), Copyright (c) 2021 Advanced Micro Devices, Inc. | MIT, the text below |
+| `3rdparty/streamline/` in `engine/kyty-patches/` | the API headers of NVIDIA's [Streamline](https://github.com/NVIDIA-RTX/Streamline) 2.14.16, unmodified, Copyright (c) NVIDIA CORPORATION | MIT, `3rdparty/streamline/LICENSE.txt` |
 | parts of `installer/` (finding files, updating, making a release) | after [Fastball](https://github.com/sam110411/fastball)'s setup | MIT, below |
 | `tools/button_icons/fastball_draw.py` and the look of the Xbox button icons | [Fastball](https://github.com/sam110411/fastball)'s `tools/make_prompts.py` | MIT, `tools/button_icons/LICENSE-fastball.txt` |
 | the look of `launcher/` | after the in-game menu of this project, inspired by VODKA | own code |
@@ -32,6 +36,10 @@ release's `licenses/` folder.
 The files `*.prx` in a release are AnyPS5's own libraries, written from scratch and named like the console's so that the
 game finds them. None is a file of the console or of the game.
 
+NVIDIA's `nvngx_dlss.dll` and `nvngx_dlssg.dll` (NVIDIA RTX SDKs licence), its Streamline (`sl.*.dll`, `NvLowLatencyVk.dll`) and
+AMD's `amd_fidelityfx_*_vk.dll` (the FSR SDK's licence) are in neither the repository nor a release. The setup downloads them from NVIDIA's and AMD's own
+repositories into the player's folder (`installer/upscalers.py`), and the game loads them only when the player turns DLSS or FSR on.
+
 The complete source of the GPL and LGPL programs in a release, as they were built, is `FastballX-<version>-source.zip` beside
 it on the same page.
 
@@ -40,9 +48,11 @@ it on the same page.
 The notice of the AstroHybrid project is kept in the release as `licenses/AstroHybrid-NOTICE.txt`. FastballX contains the
 AstroHybrid patch series by [imnotsharingmyname](https://github.com/imnotsharingmyname/pcportastrobot), with changes.
 
-## Fastball (MIT)
+## Fastball, TotK Recomp and FidelityFX FSR 1 (MIT)
 
-Copyright (c) 2026 samuel
+Fastball: Copyright (c) 2026 samuel\
+TotK Recomp: Copyright (c) 2026 Valiantsin Dzerakh\
+FidelityFX FSR 1: Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation
 files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy,

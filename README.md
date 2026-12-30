@@ -41,7 +41,7 @@ Then:
 
 | In the game | |
 |---|---|
-| **F1**, or **both sticks pressed** (L3 + R3) | Settings menu: frame-rate limit, performance overlay, fullscreen, volume, vibration, button icons |
+| **F1**, or **both sticks pressed** (L3 + R3) | Settings menu: frame-rate limit, performance overlay, fullscreen, NVIDIA DLSS or AMD FSR (upscaling, frame generation), volume, vibration, button icons |
 | F2 | Performance overlay |
 | F11 | Fullscreen |
 

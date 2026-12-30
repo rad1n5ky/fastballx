@@ -1240,19 +1240,33 @@ description = "hair light: the stubs for the steps"
 # to 464 feet, which is the whole stand behind the plate: 13.2 million triangles for spectators 150 pixels high.
 #
 # The factor becomes min(1.35, 1.35 * width / 3840): the PS5's own value at 4K, 0.675 at 1080p, and right for every size in
-# between. The levels then change at the same height in pixels as in the PS5's picture. Same length, only constants of the
-# game.
+# between. The levels then change at the same height in pixels as in the PS5's picture.
+#
+# The width is the scene's ([rbx+0x340]), and an upscaler makes the scene smaller: at 1280x720 the spectators lost detail at
+# every distance although the picture stayed 1920x1080. So it is divided by the engine's render scale (float 0x31bf044, 1
+# without an upscaler), which gives the width of the finished picture.
 #
 # Measured in a match that switched every second: crowd draws 2.02 -> 1.37 ms of GPU time where they take over 1.5 ms (24 of
 # 24 neighbouring pairs), the pitching view unchanged. Pictures of three shots look the same.
 #   vmovss xmm0, [rbx+0x340] ; vdivss xmm0, xmm0, [1920.0] ; vmovss xmm1, [1.35] ; vminss xmm0, xmm1, xmm0   ->
-#   vmovss xmm1, [1.35] ; vmulss xmm0, xmm1, [rbx+0x340] ; vdivss xmm0, xmm0, [3840.0] ; vminss xmm0, xmm1, xmm0
+#   call 0x2386ae0 ; nops
+# 0x2386ae0 (96 bytes with its int3 padding; nothing calls it or points to it):
+#   vmovss xmm0, [rbx+0x340] ; vdivss xmm0, xmm0, [0x31bf044] ; vmovss xmm1, [1.35] ; vmulss xmm0, xmm0, xmm1 ;
+#   vdivss xmm0, xmm0, [3840.0] ; vminss xmm0, xmm1, xmm0 ; ret
+[[patch]]
+name        = "crowd_detail_stub"
+target      = "eboot.elf"
+va          = 0x2386ae0
+expected    = "554889e5535089fb81ff040200007230e88baff6ff488b0d0417c800488d3df0668b00be69000000ba"
+value       = "c5fa108340030000c5fa5e055485e300c5fa100d68b19500c5fa59c1c5fa5e05f49c9500c5f25dc0c3"
+description = "crowd: stub, the detail distances' factor from the finished picture's width"
+
 [[patch]]
 name        = "crowd_detail_follows_picture"
 target      = "eboot.elf"
 va          = 0x214a2de
 expected    = "c5fa108340030000c5fa5e058e7cb900c5fa100d6a79b900c5f25dc0"
-value       = "c5fa100d7a79b900c5f2598340030000c5fa5e050265b900c5f25dc0"
+value       = "e8fdc723000f1f80000000000f1f80000000000f1f80000000006690"
 description = "crowd: detail distances follow the picture's width up to 4K"
 
 # ---- The average colour of the field's textures is measured until it is known ----
@@ -1695,3 +1709,75 @@ va          = 0x18a045b
 expected    = "3bb3b0010000"
 value       = "3bb3ac010000"
 description = "menu repeat: the interval is read from its own field (4 of 4)"
+
+# ---- Depth of field keeps its width when an upscaler draws the scene smaller ----
+#
+# 0x167c800 (width, height, ...) fills the constants of the depth-of-field passes. Their blur works on a half-size copy
+# of the scene: `radius` steps of 1 / half width, with fixed kernels for a height of 2160 (radius 6) and 1080 (radius 3),
+# and the 1440p one (radius 4) for every other height. With the engine's render scale below 1 (float 0x31bf044, what the
+# upscaling modes of DLSS and FSR use) the steps grow and the radius becomes 4: 2 times too wide on the screen at
+# 1280x720, 4 times at 640x360. The program that ends a frame with depth of field also softens the sharp picture in steps
+# of 1 / width, and that picture is the upscaled one: faces lost their detail.
+#
+# So with a scale below 1 everything after the true size was stored (0x3913fd4, 0x3913fd8: the depth pass finds its
+# samples with it) is computed for 1920x1080, the size of the finished picture (all levels of the size table above). The
+# passes sample with coordinates from 0 to 1, so the steps are what they are at 1080p. At scale 1 nothing changes.
+#
+#   0x167c876  vmovaps [rbp-0x30], xmm0   ->   call 0x2386c20
+#   0x2386c20 (64 bytes with its int3 padding; nothing calls it or points to it):
+#     cmp dword [0x31bf044], 1.0 ; jae keep ; mov ebx, 1080 ; mov r14d, 1920 ;
+#     vmovss xmm0, [0x2ce1f7c: 1920.0] ; vmovaps [rbp-0x40], xmm0 ; vmovss xmm0, [0x2ce1144: 1080.0] ;
+#     keep: vmovaps [rbp-0x30], xmm0 ; ret
+# ebx and r14d hold the height and the width, [rbp-0x30] and [rbp-0x40] the same as floats. xmm0 is loaded anew by the
+# next instruction and the flags are not used.
+[[patch]]
+name        = "dof_width_stub"
+target      = "eboot.elf"
+va          = 0x2386c20
+expected    = "488b07c70000000000488b07c7400400000000488b06c7400800000000488b06c70000000000488b06c7400400000000c3cc"
+value       = "813d1a84e3000000803f7320bb3804000041be80070000c5fa10053db39500c5f82945c0c5fa1005f8a49500c5f82945d0c3"
+description = "depth of field: stub, the size of the finished picture for a scaled scene"
+
+[[patch]]
+name        = "dof_width_call"
+target      = "eboot.elf"
+va          = 0x167c876
+expected    = "c5f82945d0"
+value       = "e8a5a3d000"
+description = "depth of field: the blur's steps go through the stub"
+
+# The images of the passes keep their size too. 0x167dfc0 makes them as large as the scene (the focus map) and half as large
+# (the copies that are blurred): at 640x360 the blur worked on 320x180 pixels and showed as blocks. With a scale below 1
+# they are now those of a 1920x1080 scene. The upscaler runs before the first pass and puts its picture and a focus map of
+# full size in the place of the small ones (Kyty 0102, upscaler.cpp), so the blur is the one of the full size.
+#
+#   0x167e1c1  mov [rbp-0xa0], rcx   ->   call 0x2436f40 ; nop
+#   0x2436f40 (64 bytes with its int3 padding; nothing calls it or points to it):
+#     cmp dword [0x31bf044], 1.0 ; jae keep ; mov ecx, 1920 ; mov edx, 1080 ; keep: mov [rbp-0xa0], rcx ; ret
+# ecx and edx hold the scene's size; [rbp-0xa0] and [rbp-0x80], stored by the next instruction, are what all of the images
+# are made with. 0x167c800 above needs the scene's true size: where the images are there already the code went on with ecx
+# and edx, now it goes to the two instructions before, which read the size from the scene again.
+#   0x167e1f9  jnp 0x167e2f7   ->   jnp 0x167e2e5
+[[patch]]
+name        = "dof_size_stub"
+target      = "eboot.elf"
+va          = 0x2436f40
+expected    = "3937763289f0488b74c71048c1ee248932488b54c71048c1ea140fb7d201"
+value       = "813dfa80d8000000803f730ab980070000ba3804000048898d60ffffffc3"
+description = "depth of field: stub, images of the finished picture's size for a scaled scene"
+
+[[patch]]
+name        = "dof_size_call"
+target      = "eboot.elf"
+va          = 0x167e1c1
+expected    = "48898d60ffffff"
+value       = "e87a8ddb006690"
+description = "depth of field: the images' size goes through the stub"
+
+[[patch]]
+name        = "dof_size_kept"
+target      = "eboot.elf"
+va          = 0x167e1f9
+expected    = "0f8bf8000000"
+value       = "0f8be6000000"
+description = "depth of field: the scene's true size is read again when the images are kept"

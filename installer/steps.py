@@ -5,7 +5,8 @@
     files    game/app0: small folders copied, the big data folders linked (junctions) to the player's copy, which is
              only ever read; game/libs (tools/make_run.py)
     build    game/mlb26.exe: AnyPS5's relinker, with the patches of patches-<version>.toml
-    finish   Kyty's GPU library, the record of the install
+    finish   Kyty's GPU library; NVIDIA's DLSS and AMD's FSR, downloaded (upscalers.py; the game runs without them);
+             the record of the install
 
 The record (fastballx-install.json) is removed first and written last: an install without one is not finished. Running
 the steps again repairs or updates an install; saves and settings are never touched.
@@ -22,7 +23,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import files, layout, system
+from . import files, layout, system, upscalers
 from .detect import identify
 from .events import Failure, log, progress
 
@@ -160,9 +161,11 @@ def install(app, dest):
         files.remove_tree(work)
 
     # ---- finish
-    progress('Finishing', 0.95)
+    progress('Finishing', 0.6)
     for name in RUNTIME_FILES:
         shutil.copy2(layout.RUNTIME / name, dest / name)
+    cards = system.graphics_cards()
+    upscalers.install(dest, [c['name'] for c in cards] if cards else None, 0.6, 0.99)
     (dest / 'logs').mkdir(exist_ok=True)
     data = {'release': layout.release(), 'version': layout.GAME_VERSION, 'game': str(app), 'eboot': hashes['eboot.bin'],
             'amd_code': amd_code, 'installed': int(time.time()), 'seconds': round(time.monotonic() - started, 1)}
@@ -175,7 +178,7 @@ def install(app, dest):
 
 # What an install makes and remove() takes away; saves (_sd, _trophy), settings.ini and logs stay
 MADE = ('app0', 'libs', 'temp0', 'download0', 'data', 'devlog', '_PipelineCache', '_shims', 'tools', 'build-temp', layout.RECORD,
-        'anyps5-recipe.json', 'anyps5-report.json', 'windows-diagnostics-imports.txt', *RUNTIME_FILES)
+        'anyps5-recipe.json', 'anyps5-report.json', 'windows-diagnostics-imports.txt', *RUNTIME_FILES, *upscalers.NAMES)
 
 
 def remove(dest):

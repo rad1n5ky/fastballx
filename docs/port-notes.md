@@ -2,6 +2,29 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-30 – DLSS, FSR and frame generation (Kyty 0102, game patches `dof_*`, `crowd_detail_*`)
+
+What it is and how it goes through a frame: [upscalers.md](upscalers.md). What went wrong on the way, each found in a match on the RTX
+3060 Ti (evidence in `work/scratch/up-*`, `fl*`, `bl*`, `dlssg1`):
+
+| Seen | Cause | Now |
+|---|---|---|
+| Stutter when the mode changed: 9 s at 23 fps | The upscalers' memory came on top of a full card | The old size goes first, the caches leave room; every switch stays above 70 fps |
+| 0.75 s hitch at the first DLSS | NVIDIA's library loads that long | It loads on a thread of its own; 51 ms |
+| Blur in blocks, stairs around players, soft faces | The game blurred the small scene before the upscale, with steps of the wrong width | The upscale comes first; focus map and blur at full size |
+| Stairs on the far chalk lines at Ultra performance | Not found. The field's layers did not move with the jitter and now do, which changed nothing here | Open; clean from Quality on |
+| Spectators with less detail | Our own crowd patch went by the scene's width | By the finished picture's: factor 0.675 at 1280x720 as at 1920x1080, read from the game's memory |
+| FSR noisy and shaking, at native size too | The mask took everything for moved (a ratio compared with a distance) | 1.71 -> 0.16 of 255 from frame to frame in a still view; DLSS 0.11-0.16 |
+| DLSS frame generation showed both shots at a camera cut | The reset in its constants was not enough | Off for that one frame |
+| Old pictures over and over at 3x | The MFG Unlocker refuses more than 2x on RTX 30 in Vulkan games, every generated frame failed | 2x is the most there; a generator that keeps failing is switched off |
+
+**What it gives.** One match, five rounds of 14 s in changing order, no frame limit (`up-cmp1`): off 94 fps, DLSS Quality 94, FSR 3.1 Quality
+104; GPU 9.7, 9.3 and 8.4 ms a frame. DLSS costs this card nearly what the smaller scene saves. With the limit at 60 (`up-cmp60`) all three hold
+59.8-59.9 with one or two frames of 37-66 ms a minute in each, off included; not traced. DLSS frame generation with the MFG Unlocker 1.8.2: 599
+frames of the game, 1,192 shown.
+
+**Not tried:** Radeon cards and with them FSR 4, RTX 40 and 50, more than 2x.
+
 ## 2026-12-29 – RTX 50 graphics cards: the game stopped at the title screen (Kyty 0101)
 
 **What was wrong.** On a player's RTX 5090 (Ryzen 7 9800X3D, Windows 11, FastballX 0.1.1) no start got past the title screen. With driver

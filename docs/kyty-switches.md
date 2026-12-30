@@ -203,6 +203,27 @@ any switch:
 | `KYTY_DEPTH_REUSE_DISCARD` (live, built-in default 1; `=0` off; needs `KYTY_DEPTH_CLEAR_DISCARD=1`) | Kyty 0064 (`cache/textureCache.cpp`, `BeginDepthClearLookup`): when memory the game used for another picture becomes a depth target, the older picture is copied (into the target or into a buffer) only if the draw does not clear the target whole. "DepthClearDiscard" ends with the older pictures not copied and the lookups whose copy was needed after all |
 | `KYTY_ALIAS_LOG=1` (on in `profile-run.cmd`) | "Kyty alias moves" every 10 s: which pictures' bytes were saved into buffers because their memory is used in another way, for which picture, how many MiB and how long; one line for each that took 2 ms or more |
 
+### DLSS and FSR (Kyty 0102, [upscalers.md](upscalers.md))
+
+The player chooses in the settings menu (`upscaler`, `upscaler_mode`, `upscaler_sharpness`, `fsr_version`, `frame_gen`,
+`frame_gen_frames`, `mfg_unlocker` in `settings.ini`). A variable wins over it. All but the last three are live.
+
+| Switch | What it does |
+|---|---|
+| `KYTY_UPSCALER=dlss`, `fsr` or `off` | Which one runs. "Upscaler 10s" in the log: sizes, frames, new histories and why, whether a camera was found |
+| `KYTY_UPSCALER_MODE=native`, `quality`, `balanced`, `performance` or `ultra` | How large the scene is drawn: 1, 2/3, 7/12, 1/2, 1/3 of the output. In a replay the scene keeps the recording's size |
+| `KYTY_UPSCALER_SHOW=scene`, `motion`, `mask` or `depth` | Shows that image in place of the result: the scene as it was drawn (so with the jitter), the motion (red right, green down), FSR's mask, the view depth |
+| `KYTY_UPSCALER_JITTER=0`, `KYTY_UPSCALER_MASK=0`, `KYTY_UPSCALER_DETAIL=0` | Without the movement inside the pixel, without FSR's mask, without the sharper textures. For comparisons |
+| `KYTY_UPSCALER_JITTER=x`, `y` or `xy` | The scene is moved as always, but the upscaler is told the opposite direction, to the side or up and down. A wrong sign shows as stairs on thin lines at the small sizes and hardly at the full one, so this is how the sign is checked |
+| `KYTY_FRAME_GEN=off`, `dlss` or `fsr` | Frame generation (setting `frame_gen`). FSR switches live. DLSS needs Streamline from the start: live only when it was the choice when the game started. "FSR FG 10s" and "DLSS-G 10s" in the log |
+| `KYTY_FRAME_GEN_FRAMES=1` to `5` | Generated frames for each one of the game, DLSS only (setting `frame_gen_frames`), at most what the card reports |
+| `KYTY_FRAME_GEN_CUTS=0` | Generates between the last frame of a shot and the first of the next too (with DLSS a mix of both). For comparisons |
+| `KYTY_SAMPLER_LOG=<shader hash>` | That program's texture samplers, once each: whether they take the upscalers' extra detail (anisotropic ones with mip levels do) |
+| `KYTY_UPSCALER_SHARPNESS=0` to `100` | The sharpening after the upscale, percent: AMD's own in FSR, `gpu_upscaler_sharpen.comp` after DLSS |
+| `KYTY_MFG_UNLOCKER=1` | Loads `mfg-unlocker\MFGUnlocker.dll` beside the game before Streamline (setting `mfg_unlocker`): the player's own file, never downloaded or shipped |
+| `KYTY_GUEST_RENDER_SCALE=0x35bf044,0x3ab01bc` (built-in default: none) | **On.** The engine's render scale (a float) and the byte that makes it build its targets again: addresses in the running game, 0x400000 above the unwrapped eboot's (`tools/render_size.py` reads both). Unset: the scene keeps its full size and the upscalers only smooth |
+| `KYTY_UPSCALER_DEBUG_FSR=1` | AMD's own checks of every frame, in the log |
+
 ## Built, off: no gain by themselves
 
 Stages of [parallel-commit.md](parallel-commit.md) and related memo work. Results are unchanged by any of them.

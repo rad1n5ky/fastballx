@@ -18,6 +18,7 @@ run folder `run/` was deleted on 2026-12-25).
 | [docs/port-notes.md](docs/port-notes.md) | What was found and changed, newest first, with the evidence |
 | [docs/frame-analysis.md](docs/frame-analysis.md) | Where a heavy frame's time goes and which reworks are worth building |
 | [docs/kyty-switches.md](docs/kyty-switches.md) | Every Kyty switch: measuring, checking, tuning |
+| [docs/upscalers.md](docs/upscalers.md) | DLSS, FSR and frame generation: where they work in the frame, what went wrong before |
 | [docs/frame-replay.md](docs/frame-replay.md) | Replaying recorded frames with the game closed |
 | [docs/fps-measurement-plan.md](docs/fps-measurement-plan.md) | How frame-rate costs are found |
 | [PLAN.md](PLAN.md) | Roadmap and design (memory: section 3b) |
