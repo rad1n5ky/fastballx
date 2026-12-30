@@ -2,6 +2,29 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-29 – RTX 50 graphics cards: the game stopped at the title screen (Kyty 0101)
+
+**What was wrong.** On a player's RTX 5090 (Ryzen 7 9800X3D, Windows 11, FastballX 0.1.1) no start got past the title screen. With driver
+591.86 a pipeline there never finished building. With 621.47 the device was lost, a write to address 0. With
+`KYTY_DEVICE_FAULT_DIAGNOSTICS=1` the same driver names the cause instead, and the pipeline fails (`shaders.cpp`, `createComputePipelines`):
+
+    error   : Entry function 'main_35' uses too much constant data (0x13d00 bytes, 0x10000 max)
+    NVVM compilation failed: 3
+
+**Why.** Where the registers do not go to workgroup memory (`KYTY_INDEXED_VGPRS`), a relative move has a case for each register it can reach
+(`KYTY_MOVREL_WRITE_SWITCH`, `KYTY_MOVREL_READ_CASES`). The driver most likely keeps the jump tables of the cases as constant data, and a
+program may have 64 KB of it. The log does not name the program. Three have read cases (`KYTY_MOVREL_READ_CASES_LOG=1`): cs
+`b90542dcd1436f20`, `f7c13e41bbf5bd08` and `a0fbcda2387f356d`. The size is the same with `KYTY_INDEXED_VGPR_WINDOW=0`. `b90542dcd1436f20`
+is the likely one: it has LDS operations, so it never gets the register file, and it runs first at the title.
+
+**The change.** On RTX 50 both switches are off unless their variable asks for them (`=1`), as on AMD since Kyty 0095: a compare and a select
+for each register. Every other card gets the same shaders as before. The log names the form ("Kyty relative moves on RTX 50").
+
+**Tests.** The same PC with 0.1.1 and both variables at 0, which gives the same shaders: past the title and through eight minutes with a game
+at Yankee Stadium, no driver error. The next start without them stopped at the title again. Six of its eight one-minute averages were
+above 55 fps; the lowest, 38 fps, fell in the first minutes, with an empty shader cache. The patch itself has only been compiled, and has not run on an RTX 50
+card. That the module without cases is the one that both switches off give is what `CheckMoveRelHostCases` checks (Kyty 0095).
+
 ## 2026-12-29 – AMD graphics cards: new pipelines are built ahead, side by side (Kyty 0100)
 
 **What was wrong.** A first launch with empty caches on a Radeon RX 9070 XT (Ryzen 5 9600X) stood still for a minute in all, 40 s of it at
