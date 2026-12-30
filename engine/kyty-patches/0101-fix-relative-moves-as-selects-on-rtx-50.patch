@@ -1,0 +1,59 @@
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 3a3eced..aca5223 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1264,8 +1264,13 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		                                            (fixed_32 || required_32));
+ 		ShaderRecompiler::SetHostComputeSharedMemoryLimit(
+ 		    graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
+-		const bool amd = graphics.GetPhysicalDeviceProperties().vendorID == DeviceCompat::AmdVendorId;
+-		ShaderRecompiler::SetHostMovrelCases(!amd);
++		const auto& host = graphics.GetPhysicalDeviceProperties();
++		const bool  amd  = host.vendorID == DeviceCompat::AmdVendorId;
++		// NVIDIA's compiler for RTX 50 puts at most 64 KB of constant data into a compute program. MLB has one whose
++		// cases take 79 KB: its pipeline fails, or the device is lost at the title screen.
++		const bool blackwell = DeviceCompat::GuessNvidiaArchitecture(host.vendorID, host.deviceID) ==
++		                       DeviceCompat::NvidiaArchitecture::Blackwell;
++		ShaderRecompiler::SetHostMovrelCases(!amd && !blackwell);
+ 		ShaderRecompiler::SetHostMovrelArrays(amd);
+ 		if (amd) {
+ 			std::printf("Kyty relative moves on AMD: register arrays %s (KYTY_MOVREL_ARRAYS); without them writes %s "
+@@ -1274,6 +1279,12 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 			            ShaderRecompiler::MovrelWriteSwitchOn() ? "as cases" : "as selects",
+ 			            ShaderRecompiler::MovrelReadCasesOn() ? "as cases" : "as selects");
+ 			std::fflush(stdout);
++		} else if (blackwell) {
++			std::printf("Kyty relative moves on RTX 50: writes %s (KYTY_MOVREL_WRITE_SWITCH), reads %s "
++			            "(KYTY_MOVREL_READ_CASES)\n",
++			            ShaderRecompiler::MovrelWriteSwitchOn() ? "as cases" : "as selects",
++			            ShaderRecompiler::MovrelReadCasesOn() ? "as cases" : "as selects");
++			std::fflush(stdout);
+ 		}
+ 	}
+ 	{
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.h b/src/graphics/shader/recompiler/CodegenOptions.h
+index 323ea3a..fe3fea8 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.h
++++ b/src/graphics/shader/recompiler/CodegenOptions.h
+@@ -99,7 +99,8 @@ struct CodegenOptions {
+ 	// bucket of a V_MOVRELS read chain is a second OpSwitch on M0 & 15 whose merge phi picks the
+ 	// register, instead of a compare and select per value: two uniform branches a read. Exact.
+ 	bool movrel_read_cases = true;
+-	// The variable asks for it (=1): on for every device. Unset, both are off on AMD (SetHostMovrelCases).
++	// The variable asks for it (=1): on for every device. Unset, both are off on AMD and RTX 50
++	// (SetHostMovrelCases).
+ 	bool movrel_write_switch_set = false;
+ 	bool movrel_read_cases_set   = false;
+ 	// KYTY_MOVREL_ARRAYS (FastballX, default on for AMD; =1 for every device, =0 off): the V_MOVRELS and V_MOVRELD of a
+@@ -504,8 +505,9 @@ void               SetHostComputeSharedMemoryLimit(uint32_t bytes);
+ [[nodiscard]] uint32_t GetHostComputeSharedMemoryLimit();
+ // movrel_write_switch and movrel_read_cases give every register a relative move can reach a case, a block of
+ // its own. AMD's shader compiler takes minutes and gigabytes over a program with thousands of them (MLB's cs
+-// 0x17052baf522a6f1b: 28,000 blocks), where a compare and a select for each register takes it seconds. The
+-// device layer sets once whether the host's compiler gets cases; it does until then.
++// 0x17052baf522a6f1b: 28,000 blocks), where a compare and a select for each register takes it seconds. NVIDIA's
++// for RTX 50 refuses a program whose cases need more than 64 KB of constant data. The device layer sets once
++// whether the host's compiler gets cases; it does until then.
+ void               SetHostMovrelCases(bool wanted);
+ [[nodiscard]] bool GetHostMovrelCases();
+ // The two options as they apply on this host.
