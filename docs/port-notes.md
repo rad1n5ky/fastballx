@@ -2,6 +2,58 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-30 – The players' own motion for DLSS, FSR and frame generation (Kyty 0103)
+
+**What was missing.** The upscalers and generators got the camera's motion only, so a moving player left ghosts, seen in frame generation close
+up. How it works now, what counts as moving and how a piece is found again: [upscalers.md](upscalers.md#the-players-own-motion).
+
+**Found on the way** (a census of the scene's draws over four frames, `work/scratch/mv-census-*`, `mv-eq-*`):
+
+- The draws whose vertices the GPU made are the players and nothing else but the roof's flags: 60-130 a frame. Each player has buffers of
+  their own, at another address each frame, and the order of the draws changes: pairing by order would swap players.
+- Every body binds 31,811 vertices, also far away with 5,000 indices. Sized by that, 14 players overflowed the buffer and the batters
+  close up were the ones dropped. The range comes from the list of indices, read once per list.
+- Object constants are 128 bytes: view-projection times world, then the world matrix. The first half changes with the camera, the second only
+  when the object moves.
+
+**Proof.** The upscaler's mask compares the depth the motion leads to with last frame's. Two batters (rec 20261222-121106): without the players'
+motion a walking leg, both arms and the bat are lit, with it only the ground their edges uncovered (`mv7-mask-20261222-121106.png`).
+FSR at the full size against the same frames without an upscaler: where the two differ (7-12 % of the batter's box) the error falls from
+8.4-11.4 to 7.0-7.9 of 255 (`mv5-fsr1`, `mv5-fsr0`, `mv5-ref`).
+
+**What it costs.** Heaviest recording, 322 moving pieces: command thread +0.14 ms of 11.7 (2 x 2 replays), GPU +0.08 ms in the upscaler's passes and
+nothing in the players' draws (op timers, 8 captures each). In a match with DLSS Quality and no frame limit, switched every 2 s in random order
+(`mv-live2`, 60 switches): +0.07 ms a frame of 11.3, GPU no difference. About 40 MiB of video memory. Nothing with DLSS, FSR and frame generation off.
+
+**With frame generation.** DLSS: 2.00 pictures for each frame of the game through a match, none failed (`mv-fg2`). FSR's froze the game, see the
+next entry; not from this change (`fz4-off`: the same with `KYTY_UPSCALER_PLAYERS=0` from the start).
+
+**Trap.** A replay with a DLL from `work/kyty-gpu` ran without any upscaler, and "cost" nothing, because `nvngx_dlss.dll` was not beside it. Look for
+"Upscaler: made for" in the log before believing such a number.
+
+## 2026-12-30 – FSR frame generation freezes the picture on NVIDIA: off there (Kyty 0103, open)
+
+**What happens** (RTX 3060 Ti, driver 610.88, Windows' GPU scheduling on). With FSR frame generation the picture stops for good, the sound goes
+on. Stacks of 11 frozen matches (`work/scratch/fz*`, `fp*`, `fq2`, by `cdb` from outside): AMD's presenter thread is inside the driver's
+present, in `NtDxgkSubmitPresentToHwQueue`, and holds a lock of the driver. The present thread waits for it in AMD's library without a time
+limit, and the command thread sooner or later needs that lock (an image, a view, its destruction).
+
+| Tried | Frozen |
+|---|---|
+| Frames as they become ready, immediate present mode: FSR or DLSS as the upscaler, limit 60 or none, `KYTY_UPSCALER_PLAYERS=0`, without GPU timing, `ASTROHYBRID_FSRFG_ASYNC=0`, AMD's three queues from the compute family | 8 of 8, most within a minute |
+| The same with AMD's swapchain in mailbox | 3 of 3 |
+| Frames on the vblanks' even beat, mailbox or FIFO | 1 of 5, after two minutes |
+
+So the even beat makes it rare and nothing tried removes it. It is built in (`videoOut.cpp`, `PresenterMode` in `fsr.cpp`), and FSR frame
+generation cannot be chosen on NVIDIA cards; the menu says why. `KYTY_FSRFG_NVIDIA=1` allows it, to go on looking. Not tried: Windows' GPU
+scheduling off (the call it hangs in belongs to it), Radeon and Intel cards, another driver.
+
+**Why the first test missed it.** `bl1` ran for three minutes, but `blend_live.py` was copying the window 80 times a second. That, most likely, keeps
+Windows from showing the game's pictures directly. Test a presentation path without anything that looks at the window.
+
+**Also.** With AMD's queues in another family than the game's (Intel), the interpolation runs on the game queue when it is switched on in the menu
+too; before, only with `ASTROHYBRID_FSRFG=1`. Not tried on such a card.
+
 ## 2026-12-30 – DLSS, FSR and frame generation (Kyty 0102, game patches `dof_*`, `crowd_detail_*`)
 
 What it is and how it goes through a frame: [upscalers.md](upscalers.md). What went wrong on the way, each found in a match on the RTX

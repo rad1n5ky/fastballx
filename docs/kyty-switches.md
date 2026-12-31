@@ -213,10 +213,13 @@ The player chooses in the settings menu (`upscaler`, `upscaler_mode`, `upscaler_
 | `KYTY_UPSCALER=dlss`, `fsr` or `off` | Which one runs. "Upscaler 10s" in the log: sizes, frames, new histories and why, whether a camera was found |
 | `KYTY_UPSCALER_MODE=native`, `quality`, `balanced`, `performance` or `ultra` | How large the scene is drawn: 1, 2/3, 7/12, 1/2, 1/3 of the output. In a replay the scene keeps the recording's size |
 | `KYTY_UPSCALER_SHOW=scene`, `motion`, `mask` or `depth` | Shows that image in place of the result: the scene as it was drawn (so with the jitter), the motion (red right, green down), FSR's mask, the view depth |
+| `KYTY_UPSCALER_PLAYERS=0` | Kyty 0103: players and what they hold get the camera's motion only, as before. Live. On, "Player motion 10s" in the log counts the pieces with their own |
 | `KYTY_UPSCALER_JITTER=0`, `KYTY_UPSCALER_MASK=0`, `KYTY_UPSCALER_DETAIL=0` | Without the movement inside the pixel, without FSR's mask, without the sharper textures. For comparisons |
 | `KYTY_UPSCALER_JITTER=x`, `y` or `xy` | The scene is moved as always, but the upscaler is told the opposite direction, to the side or up and down. A wrong sign shows as stairs on thin lines at the small sizes and hardly at the full one, so this is how the sign is checked |
 | `KYTY_FRAME_GEN=off`, `dlss` or `fsr` | Frame generation (setting `frame_gen`). FSR switches live. DLSS needs Streamline from the start: live only when it was the choice when the game started. "FSR FG 10s" and "DLSS-G 10s" in the log |
 | `KYTY_FRAME_GEN_FRAMES=1` to `5` | Generated frames for each one of the game, DLSS only (setting `frame_gen_frames`), at most what the card reports |
+| `KYTY_FSRFG_NVIDIA=1` | Kyty 0103: FSR frame generation on NVIDIA cards all the same, where it can freeze the picture for good (port-notes, 2026-12-30). Only to look for the cause |
+| `KYTY_FSRFG_IMMEDIATE=1` | Kyty 0103: its frames go out as they become ready, in the immediate present mode, with which it freezes most often. Only to see that again |
 | `KYTY_FRAME_GEN_CUTS=0` | Generates between the last frame of a shot and the first of the next too (with DLSS a mix of both). For comparisons |
 | `KYTY_SAMPLER_LOG=<shader hash>` | That program's texture samplers, once each: whether they take the upscalers' extra detail (anisotropic ones with mip levels do) |
 | `KYTY_UPSCALER_SHARPNESS=0` to `100` | The sharpening after the upscale, percent: AMD's own in FSR, `gpu_upscaler_sharpen.comp` after DLSS |

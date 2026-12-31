@@ -35,8 +35,8 @@ picture that reads what the frame's draws with a depth were resolved into.
   places, 16 to 72). When no composite follows for four frames (a screen without a scene), the movement stops.
 - **Camera.** The scene's draws bind one block of 1,040 bytes with the view-projection first. The one most draws used is
   the scene's. It is read at the draws, before the game can write the next frame's.
-- **Motion.** From the depth, where each pixel's surface was in last frame's picture, by the camera alone. What moves by
-  itself (players, the ball) has no motion of its own in it.
+- **Motion.** From the depth, where each pixel's surface was in last frame's picture, by the camera alone. Then what moves by
+  itself gets its own over it ([below](#the-players-own-motion)).
 - **Mask** (FSR only; DLSS's models find it themselves). Where the surface's depth fits nothing that was there last frame,
   something moved by itself, and FSR is told to trust the new frame there. This is what stopped the trails behind
   runners in Fastball. Until 2026-12-30 it compared last frame's w for each one of this frame's (about 1) with a distance
@@ -70,7 +70,7 @@ picture that reads what the frame's draws with a depth were resolved into.
 |---|---|
 | Switching needed a restart of the game | Live: the libraries start at the first frame that wants them, images are freed when the last frame using them is done |
 | FSR 4 leaves an alpha other than 1, which darkened pictures | The composite reads alpha as 1 |
-| FSR left trails behind players: motion from the camera alone | The mask, from the start |
+| FSR left trails behind players: motion from the camera alone | The mask from the start, and the players' own motion |
 | The picture shook on screens the upscaler does not run on | The jitter stops by itself |
 | A missing file or an old driver left a setting that did nothing | Such a choice cannot be made, and the menu says why; while one runs the menu shows what it does |
 
@@ -89,13 +89,15 @@ New here, and worth knowing before changing something:
 
 ## Frame generation
 
-Settings menu, tab Graphics, *Frame generation*: AMD FSR (any card) or NVIDIA DLSS. Code: `frameGenChoice.h` (the player's choice),
+Settings menu, tab Graphics, *Frame generation*: AMD FSR (not on NVIDIA cards, see below) or NVIDIA DLSS. Code: `frameGenChoice.h` (the player's choice),
 `fsr.cpp` (AMD's swapchain), `frameGen.cpp` (NVIDIA's Streamline), both from the AstroHybrid series. It works with the
 upscaler off too: the pass that makes depth and motion then runs for it alone.
 
 - **What it gets:** the depth and motion above, the camera, and the frame without the scoreboard. For that the composite is
   drawn once more with an empty HUD image (`UpscalerDrawWithoutHud`), so the scoreboard is never interpolated.
-- **FSR** goes on and off in the running game; the swapchain is made again.
+- **FSR** goes on and off in the running game; the swapchain is made again. **Off on NVIDIA cards:** the picture can
+  freeze for good there, inside the driver's present ([port-notes](port-notes.md), 2026-12-30). Elsewhere it gets its frames on an even beat of
+  60 a second, whatever the limit, and presents in mailbox.
 - **DLSS** needs Streamline before Vulkan starts, so choosing it counts from the next start; then it goes on and off live. A
   start with it that does not reach a picture switches it off for the next one.
 - **Off by itself** on screens without a 3D scene and for the first frame after a camera cut.
@@ -107,8 +109,36 @@ upscaler off too: the pass that makes depth and motion then runs for it alone.
   3060 Ti 2x works (600 frames of the game, 1,200 shown). It says 6x but refuses more than 2x on RTX 20 and 30 in Vulkan games:
   every frame failed and the window showed old ones over and over, so the menu stops at 2x there. A generator that
   refuses its work for half a second is switched off until the next start.
-- **What is missing:** players have no motion of their own in what the generators and upscalers get, only the camera's. The
-  generators make up for it from the pictures alone, which leaves some ghosting on moving players close up.
+
+## The players' own motion
+
+Kyty 0103, `playerMotion.h`, `KYTY_UPSCALER_PLAYERS`. NVIDIA's and AMD's guides ask for the motion of every moving object, and name
+objects without it as a cause of ghosts. Engines keep last frame's vertices for it (Unreal's skin cache) and compute both positions in
+the vertex program. This game keeps none, so the scene's draws do it:
+
+1. The vertex program of a moving piece also stores the clip position it just computed, 16 bytes a vertex. The variant is made from its
+   finished SPIR-V on another thread (`HiddenVertexProgram::StorePosition`); until it is there the draw is an ordinary one. The position is
+   declared invariant, so the picture does not change.
+2. Before the upscaler, one pass draws the same lists of indices from this frame's and last frame's positions into an RGBA16F image of the
+   scene's size with a depth of its own: motion in pixels without the jitter, and the view depth then and now.
+3. `gpu_upscaler_inputs.comp` takes that motion where the piece is what the scene's depth shows, or up to 0.8 feet behind it: hair is
+   drawn as strips by a program of its own and goes with the head this way.
+
+**What moves** is found by what the draw is, not by a list of programs (`RenderExecutor::MovesByItself`): vertices made by the GPU (the game
+skins bodies, faces and shirts in compute programs); a vertex program without constants of an object (bones place it: helmets, gloves,
+shoes); or 128 bytes of object constants whose second half, the place in the world, is not last frame's (bats, masks, balls). The stadium
+and the grass stay with the camera's.
+
+**The same piece last frame.** The order of the draws changes every frame, and players share meshes. Programs, list of indices and textures
+tell most apart; between equal ones the constants of the player they belong to do, which stay at one address.
+
+**Not covered:** the frame in which the game changes a player's level of detail (no partner, the camera's motion for that frame); the
+crowd; the flags on the roof (all alike); hair that sticks out past the head.
+
+**Check:** `KYTY_UPSCALER_SHOW=mask`, with `KYTY_UPSCALER_PLAYERS` on and off. The mask lights up where the depth the motion leads to is not
+the one that was there, so it proves the vectors: inside a moving player it is black with them, and only the ground an edge has just
+uncovered stays lit. "Player motion 10s" in the log counts the pieces. Recordings taken in the cross-fade between two cameras
+(20261226-112130) are no good for this: the game mixes the last shot over the picture.
 
 ## The libraries
 

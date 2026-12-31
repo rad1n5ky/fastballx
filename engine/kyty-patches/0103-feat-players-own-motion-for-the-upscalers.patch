@@ -1,0 +1,1494 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8e584b32..83a98a2b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -566,9 +566,14 @@ foreach(hidden_shader gpu_triangle_ids gpu_triangle_ids_ms gpu_marked_triangles)
+ endforeach()
+ 
+ # FastballX: what DLSS and FSR read besides the picture (renderer/upscaler.h).
+-foreach(upscaler_shader gpu_upscaler_inputs gpu_upscaler_inputs_ms gpu_upscaler_focus gpu_upscaler_focus_ms gpu_upscaler_sharpen)
++foreach(upscaler_shader gpu_upscaler_inputs gpu_upscaler_inputs_ms gpu_upscaler_focus gpu_upscaler_focus_ms gpu_upscaler_sharpen
++		gpu_player_motion_vert gpu_player_motion_frag)
+ 	string(REGEX REPLACE "_ms$" "" upscaler_source "${upscaler_shader}")
+-	set(upscaler_source "${gpu_tiler_shader_dir}/${upscaler_source}.comp")
++	if(upscaler_shader MATCHES "^(.*)_(vert|frag)$")
++		set(upscaler_source "${gpu_tiler_shader_dir}/${CMAKE_MATCH_1}.${CMAKE_MATCH_2}")
++	else()
++		set(upscaler_source "${gpu_tiler_shader_dir}/${upscaler_source}.comp")
++	endif()
+ 	set(upscaler_defines "")
+ 	if(upscaler_shader MATCHES "_ms$")
+ 		set(upscaler_defines "-DDEPTH_SAMPLES")
+diff --git a/src/graphics/host_gpu/renderer/fsr.cpp b/src/graphics/host_gpu/renderer/fsr.cpp
+index 483ec8f0..774a6dd1 100644
+--- a/src/graphics/host_gpu/renderer/fsr.cpp
++++ b/src/graphics/host_gpu/renderer/fsr.cpp
+@@ -76,6 +76,9 @@ void OnDeviceReady(const DeviceInfo&) {
+ bool FrameGenActive() {
+ 	return false;
+ }
++bool PresentsImmediately() {
++	return false;
++}
+ void RenderSubmitted(uint64_t) {}
+ uint64_t CurrentFrame() {
+ 	return 0;
+@@ -560,7 +563,10 @@ bool LoadFfx() {
+ 	if (const char* value = std::getenv("ASTROHYBRID_DLSS_JITTER_SIGN"); value != nullptr) {
+ 		s.jitter_sign = std::strtof(value, nullptr) < 0 ? -1.0f : 1.0f;
+ 	}
+-	s.async       = !EnvIs("ASTROHYBRID_FSRFG_ASYNC", "0");
++	// Queues of another family: the interpolation reads Kyty's images, which belong to the graphics family, so
++	// it runs on the game queue unless ASTROHYBRID_FSRFG_ASYNC=1. (The device is known before this is called.)
++	const bool other_family = s.device.extra_count == 3 && s.device.extra_families[0] != s.device.queue_family;
++	s.async = !EnvIs("ASTROHYBRID_FSRFG_ASYNC", "0") && (!other_family || EnvIs("ASTROHYBRID_FSRFG_ASYNC", "1"));
+ 	s.debug       = EnvIs("ASTROHYBRID_FSRFG_DEBUG", "1");
+ 	s.hud_enabled = !EnvIs("ASTROHYBRID_FSRFG_HUD", "0");
+ 	ffxConfigureDescGlobalDebug debug {};
+@@ -1253,9 +1259,20 @@ const char* FrameGenMissing() {
+ 	if (const auto* why = s.failure.load(std::memory_order_relaxed); why != nullptr) {
+ 		return why;
+ 	}
+-	return s.device_ready.load(std::memory_order_acquire) && s.device.extra_count != 3
+-	           ? "FSR frame generation needs more queues than this graphics card's driver has."
+-	           : nullptr;
++	if (!s.device_ready.load(std::memory_order_acquire)) {
++		return nullptr;
++	}
++	if (s.device.extra_count != 3) {
++		return "FSR frame generation needs more queues than this graphics card's driver has.";
++	}
++	// The picture can freeze for good there (PresenterMode). KYTY_FSRFG_NVIDIA=1: all the same, to look for the cause.
++	static const bool freezes = [&s] {
++		constexpr uint32_t         VENDOR_NVIDIA = 0x10de;
++		VkPhysicalDeviceProperties properties {};
++		VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceProperties(s.device.physical_device, &properties);
++		return properties.vendorID == VENDOR_NVIDIA && !EnvIs("KYTY_FSRFG_NVIDIA", "1");
++	}();
++	return freezes ? "Off on NVIDIA cards for now: it can freeze the picture. Use NVIDIA DLSS." : nullptr;
+ }
+ 
+ void SetFrameGenWanted(bool wanted) {
+@@ -1311,10 +1328,7 @@ void OnDeviceReady(const DeviceInfo& info) {
+ 			            reinterpret_cast<void*>(info.game_queue), info.queue_family,
+ 			            reinterpret_cast<void*>(info.extra_queues[0]), reinterpret_cast<void*>(info.extra_queues[1]),
+ 			            reinterpret_cast<void*>(info.extra_queues[2]), info.extra_families[0]);
+-			// Queues of another family: the interpolation reads Kyty's images, which belong to the
+-			// graphics family, so it runs on the game queue unless ASTROHYBRID_FSRFG_ASYNC=1.
+-			if (info.extra_families[0] != info.queue_family && !EnvIs("ASTROHYBRID_FSRFG_ASYNC", "1") && s.async) {
+-				s.async = false;
++			if (info.extra_families[0] != info.queue_family && !s.async) {
+ 				std::printf("FSR FG: interpolation on the game queue (FSR's queues are of another family; "
+ 				            "ASTROHYBRID_FSRFG_ASYNC=1 to try async compute)\n");
+ 			}
+@@ -1494,6 +1508,35 @@ double ShownPerGameFrame() {
+ 
+ // ---- Swapchain. ----
+ 
++bool PresentsImmediately() {
++	static const bool immediate = EnvIs("KYTY_FSRFG_IMMEDIATE", "1");
++	return immediate;
++}
++
++// How AMD's presenter hands its pictures over. FastballX, 2026-12-30, RTX 3060 Ti, driver 610.88, Windows' GPU scheduling
++// on: the picture stands still for good. AMD's presenter thread is inside the driver's present each time, waiting in
++// NtDxgkSubmitPresentToHwQueue, which does not come back; everything else waits for it. With frames handed over as they
++// become ready, in the immediate mode and in mailbox alike, it came in every match, mostly within a minute; with frames on
++// the vblanks' beat (videoOut.cpp) and mailbox or FIFO in one of five, after two. Why is not known, so it is off there
++// (FrameGenMissing). What was ruled out: docs/port-notes.md.
++VkPresentModeKHR PresenterMode(VkPresentModeKHR wanted, VkSurfaceKHR surface) {
++	if (wanted != VK_PRESENT_MODE_IMMEDIATE_KHR || PresentsImmediately()) {
++		return wanted;
++	}
++	uint32_t   count  = 0;
++	const auto device = Get().device.physical_device;
++	const auto query  = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceSurfacePresentModesKHR;
++	if (query == nullptr || query(device, surface, &count, nullptr) != VK_SUCCESS) {
++		return VK_PRESENT_MODE_FIFO_KHR;
++	}
++	std::vector<VkPresentModeKHR> modes(count);
++	if (query(device, surface, &count, modes.data()) != VK_SUCCESS) {
++		return VK_PRESENT_MODE_FIFO_KHR;
++	}
++	return std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end() ? VK_PRESENT_MODE_MAILBOX_KHR
++	                                                                                         : VK_PRESENT_MODE_FIFO_KHR;
++}
++
+ bool CreateSwapchain(const VkSwapchainCreateInfoKHR& info, VkSwapchainKHR* swapchain) {
+ 	auto& s = Get();
+ 	if (!FrameGenActive() || swapchain == nullptr) {
+@@ -1519,6 +1562,7 @@ bool CreateSwapchain(const VkSwapchainCreateInfoKHR& info, VkSwapchainKHR* swapc
+ 	s.swapchain_desc.swapchain         = &handle;
+ 	s.swapchain_desc.allocator         = nullptr;
+ 	s.swapchain_desc.createInfo        = info;
++	s.swapchain_desc.createInfo.presentMode = PresenterMode(info.presentMode, info.surface);
+ 	s.swapchain_desc.gameQueue         = queue(s.device.game_queue, s.device.queue_family, &SubmitGameQueue);
+ 	s.swapchain_desc.asyncComputeQueue = queue(s.device.extra_queues[0], s.device.extra_families[0], nullptr);
+ 	s.swapchain_desc.presentQueue      = queue(s.device.extra_queues[1], s.device.extra_families[1], nullptr);
+@@ -1568,7 +1612,7 @@ bool CreateSwapchain(const VkSwapchainCreateInfoKHR& info, VkSwapchainKHR* swapc
+ 	*swapchain         = handle;
+ 	std::printf("FSR FG: frame generation swapchain %ux%u, format %d, %u images, present mode %d\n", info.imageExtent.width,
+ 	            info.imageExtent.height, static_cast<int>(info.imageFormat), info.minImageCount,
+-	            static_cast<int>(info.presentMode));
++	            static_cast<int>(s.swapchain_desc.createInfo.presentMode));
+ 	std::fflush(stdout);
+ 	return true;
+ }
+diff --git a/src/graphics/host_gpu/renderer/fsr.h b/src/graphics/host_gpu/renderer/fsr.h
+index f11bcada..103c98db 100644
+--- a/src/graphics/host_gpu/renderer/fsr.h
++++ b/src/graphics/host_gpu/renderer/fsr.h
+@@ -78,6 +78,8 @@ void OnDeviceReady(const DeviceInfo& info);
+ 
+ // Frame generation (frameGen.h forwards these when FrameGenRequested()).
+ [[nodiscard]] bool FrameGenActive();
++// KYTY_FSRFG_IMMEDIATE=1: its pictures go out as without frame generation, which hung its presenter (fsr.cpp).
++[[nodiscard]] bool PresentsImmediately();
+ void RenderSubmitted(uint64_t frame);
+ [[nodiscard]] uint64_t CurrentFrame();
+ void PresentStart(uint64_t frame);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.cpp b/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.cpp
+index 6a11b5a8..ff130e52 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.cpp
+@@ -55,6 +55,12 @@ struct Module {
+ 	bool     has_primitive_id    = false;
+ 	uint32_t frag_coord          = 0; // the program's own variable, if it has one
+ 
++	// StorePosition: gl_VertexIndex, the block with gl_Position as its first member, and where the entry function ends.
++	uint32_t vertex_index = 0, vertex_index_type = 0;
++	uint32_t position_block = 0, position_variable = 0;
++	uint32_t returns   = 0;
++	size_t   return_at = 0;
++
+ 	std::vector<std::pair<uint32_t, uint32_t>> locations; // variable, location
+ 	std::vector<uint32_t>                      outputs;
+ 	[[nodiscard]] bool WritesLocation(uint32_t location) const {
+@@ -111,8 +117,12 @@ struct Module {
+ 				case spv::OpDecorate:
+ 					if (w[2] == spv::DecorationBuiltIn && w[3] == spv::BuiltInPrimitiveId) has_primitive_id = true;
+ 					if (w[2] == spv::DecorationBuiltIn && w[3] == spv::BuiltInFragCoord) frag_coord = w[1];
++					if (w[2] == spv::DecorationBuiltIn && w[3] == spv::BuiltInVertexIndex) vertex_index = w[1];
+ 					if (w[2] == spv::DecorationLocation) locations.emplace_back(w[1], w[3]);
+ 					break;
++				case spv::OpMemberDecorate:
++					if (w[3] == spv::DecorationBuiltIn && w[4] == spv::BuiltInPosition && w[2] == 0) position_block = w[1];
++					break;
+ 				case spv::OpTypeBool: t_bool = w[1]; break;
+ 				case spv::OpTypeInt:
+ 					if (w[2] == 32 && w[3] == 0) t_u32 = w[1];
+@@ -136,8 +146,18 @@ struct Module {
+ 						push_struct   = pointer->type;
+ 					}
+ 					if (w[3] == spv::StorageClassOutput) outputs.push_back(w[2]);
++					if (w[3] == spv::StorageClassOutput && position_block != 0 && pointer->type == position_block) {
++						position_variable = w[2];
++					}
++					if (w[2] == vertex_index) vertex_index_type = pointer->type;
+ 					break;
+ 				}
++				case spv::OpReturn:
++					if (function == entry_id) {
++						returns++;
++						return_at = i;
++					}
++					break;
+ 				case spv::OpFunction:
+ 					function = w[2];
+ 					if (functions_begin == 0) functions_begin = i;
+@@ -185,10 +205,20 @@ constexpr uint32_t PushWidth      = offsetof(HiddenVertexPush, width) / sizeof(u
+ class Rewriter {
+ public:
+ 	Rewriter(const Module& module, HiddenVertexProgram kind, uint32_t id_location)
+-	    : m_module(module), m_count(kind == HiddenVertexProgram::CountLost), m_id_location(id_location),
+-	      m_next(module.bound) {}
++	    : m_module(module), m_count(kind == HiddenVertexProgram::CountLost),
++	      m_position(kind == HiddenVertexProgram::StorePosition), m_id_location(id_location), m_next(module.bound) {}
+ 
+ 	[[nodiscard]] Words Run() {
++		if (m_position) {
++			if (m_module.model != spv::ExecutionModelVertex || m_module.t_u32 == 0 || m_module.t_f32 == 0 ||
++			    m_module.position_variable == 0 || m_module.returns != 1 ||
++			    (m_module.vertex_index != 0 && m_module.vertex_index_type == 0)) {
++				return {};
++			}
++			DefineTypes();
++			PositionBody();
++			return Assemble();
++		}
+ 		if (m_module.model != spv::ExecutionModelFragment || m_module.has_primitive_id || m_module.t_u32 == 0) {
+ 			return {};
+ 		}
+@@ -235,7 +265,22 @@ private:
+ 		};
+ 		m_u32          = m_module.t_u32;
+ 		m_push_pointer = Pointer(spv::StorageClassPushConstant, m_u32);
+-		if (m_count) {
++		if (m_position) {
++			m_bool           = define(m_module.t_bool, spv::OpTypeBool, {});
++			m_u64            = define(m_module.t_u64, spv::OpTypeInt, {64u, 0u});
++			m_f32            = m_module.t_f32;
++			m_vec2u          = define(m_module.t_vec2u, spv::OpTypeVector, {m_u32, 2u});
++			m_vec4f          = define(m_module.t_vec4f, spv::OpTypeVector, {m_f32, 4u});
++			m_memory_pointer = Pointer(spv::StorageClassPhysicalStorageBuffer, m_vec4f);
++			m_vertex_index   = m_module.vertex_index;
++			if (m_vertex_index == 0) {
++				m_vertex_index = Id();
++				Emit(m_globals, spv::OpVariable,
++				     {Pointer(spv::StorageClassInput, m_u32), m_vertex_index, spv::StorageClassInput});
++				Emit(m_annotations, spv::OpDecorate, {m_vertex_index, spv::DecorationBuiltIn, spv::BuiltInVertexIndex});
++				m_interface.push_back(m_vertex_index);
++			}
++		} else if (m_count) {
+ 			m_bool           = define(m_module.t_bool, spv::OpTypeBool, {});
+ 			m_u64            = define(m_module.t_u64, spv::OpTypeInt, {64u, 0u});
+ 			m_f32            = define(m_module.t_f32, spv::OpTypeFloat, {32u});
+@@ -272,6 +317,7 @@ private:
+ 			     {Pointer(spv::StorageClassPushConstant, block), m_push_variable, spv::StorageClassPushConstant});
+ 			if (m_module.version >= 0x00010400u) m_interface.push_back(m_push_variable);
+ 		}
++		if (m_position) return;
+ 		m_primitive_id = Id();
+ 		Emit(m_globals, spv::OpVariable,
+ 		     {Pointer(spv::StorageClassInput, m_u32), m_primitive_id, spv::StorageClassInput});
+@@ -305,18 +351,39 @@ private:
+ 		return address;
+ 	}
+ 
++	uint32_t Operation(spv::Op op, uint32_t type, std::initializer_list<uint32_t> operands) {
++		const auto            id = Id();
++		std::vector<uint32_t> all {type, id};
++		all.insert(all.end(), operands);
++		m_body.push_back((static_cast<uint32_t>(all.size() + 1u) << 16u) | static_cast<uint32_t>(op));
++		m_body.insert(m_body.end(), all.begin(), all.end());
++		return id;
++	}
++
++	// Straight-line code before the entry function's return: the position is final there.
++	void PositionBody() {
++		const auto type  = m_module.vertex_index != 0 ? m_module.vertex_index_type : m_u32;
++		auto       index = Operation(spv::OpLoad, type, {m_vertex_index});
++		if (type != m_u32) index = Operation(spv::OpBitcast, m_u32, {index});
++		const auto number = Operation(spv::OpISub, m_u32, {index, LoadPush(PushFirstId)});
++		const auto count  = LoadPush(PushPrimitives);
++		const auto place  = Operation(spv::OpSelect, m_u32, {Operation(spv::OpULessThan, m_bool, {number, count}), number, count});
++		const auto bytes  = Operation(spv::OpIMul, m_u64, {Operation(spv::OpUConvert, m_u64, {place}), Constant64(16)});
++		const auto to     = Operation(spv::OpConvertUToPtr, m_memory_pointer,
++		                              {Operation(spv::OpIAdd, m_u64, {LoadPushAddress(PushIds), bytes})});
++		const auto from   = Operation(spv::OpAccessChain, Pointer(spv::StorageClassOutput, m_vec4f),
++		                              {m_module.position_variable, Constant(m_u32, 0)});
++		const auto value  = Operation(spv::OpLoad, m_vec4f, {from});
++		Emit(m_body, spv::OpStore, {to, value, spv::MemoryAccessAlignedMask, 16u});
++	}
++
+ 	// Straight-line code at the start of the entry block, after its variables.
+ 	void Body() {
+ 		const auto primitive = Id();
+ 		Emit(m_body, spv::OpLoad, {m_u32, primitive, m_primitive_id});
+ 		const auto first_id  = LoadPush(PushFirstId);
+ 		const auto operation = [&](spv::Op op, uint32_t type, std::initializer_list<uint32_t> operands) {
+-			const auto            id = Id();
+-			std::vector<uint32_t> all {type, id};
+-			all.insert(all.end(), operands);
+-			m_body.push_back((static_cast<uint32_t>(all.size() + 1u) << 16u) | static_cast<uint32_t>(op));
+-			m_body.insert(m_body.end(), all.begin(), all.end());
+-			return id;
++			return Operation(op, type, operands);
+ 		};
+ 		if (!m_count) {
+ 			Emit(m_body, spv::OpStore, {m_id_output, operation(spv::OpIAdd, m_u32, {first_id, primitive})});
+@@ -373,8 +440,8 @@ private:
+ 				Emit(out, spv::OpCapability, {static_cast<uint32_t>(value)});
+ 			}
+ 		};
+-		capability(spv::CapabilityGeometry); // gl_PrimitiveID in a pixel shader
+-		if (m_count) {
++		if (!m_position) capability(spv::CapabilityGeometry); // gl_PrimitiveID in a pixel shader
++		if (m_count || m_position) {
+ 			capability(spv::CapabilityInt64);
+ 			capability(spv::CapabilityPhysicalStorageBufferAddresses);
+ 			// Naming an extension twice, or one the version includes, is allowed.
+@@ -413,15 +480,18 @@ private:
+ 		// The entry function: its first label and the variables behind it stay first.
+ 		size_t variables_end = m_module.entry_label + 2;
+ 		while ((words[variables_end] & 0xffffu) == spv::OpVariable) variables_end += words[variables_end] >> 16u;
+-		copy(out, m_module.functions_begin, variables_end);
++		const auto body_at = m_position ? m_module.return_at : variables_end;
++		copy(out, m_module.functions_begin, body_at);
+ 		out.insert(out.end(), m_body.begin(), m_body.end());
+-		copy(out, variables_end, words.size());
++		copy(out, body_at, words.size());
+ 		out[3] = m_next;
+ 		return out;
+ 	}
+ 
+ 	const Module& m_module;
+-	bool          m_count; // CountLost, else WritePrimitiveId
++	bool          m_count;    // CountLost
++	bool          m_position; // StorePosition; neither: WritePrimitiveId
++	uint32_t      m_vertex_index = 0;
+ 	uint32_t      m_id_location;
+ 	uint32_t      m_next;
+ 
+diff --git a/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h b/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h
+index 4d4357f4..7cbde659 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h
++++ b/src/graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h
+@@ -26,8 +26,13 @@ enum class HiddenVertexProgram : uint8_t {
+ 	// unchanged: `ids` holds a copy of the id target, and no sample of the pixel shows this
+ 	// primitive or a later one of the draw (which passes the same EQUAL test after it).
+ 	CountLost,
++	// A vertex program's (playerMotion.h): it also stores the clip position it ends with, 16 bytes a
++	// vertex, at `ids` for the vertex number `first_id` on. Numbers past `primitives` go to one place
++	// behind the last. The position itself is computed as before (it is declared invariant).
++	StorePosition,
+ 	Count,
+ };
++inline constexpr uint32_t HiddenPixelPrograms = 2; // the first ones are pixel programs'
+ inline constexpr uint32_t HiddenVertexSamples = 4; // of a pixel in the copy
+ 
+ // Push constants the variants read, after the native block (ShaderIR.h PushData).
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index d80eec4e..bec75937 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -7969,7 +7969,8 @@ ShaderProgram PipelineCache::GetHiddenVertexProgram(const StagePrep& prep, bool
+ 	                                 .extra_push_bytes = sizeof(HiddenVertexPush),
+ 	                                 .id_target        = variant.making_target};
+ 	variant.program.keeps_samples = made.keeps_samples;
+-	PipelineCacheLog("Hidden vertices: shader 0x{:016x} variant {} made ({} us in the background)",
++	PipelineCacheLog("{}: shader 0x{:016x} variant {} made ({} us in the background)",
++	                 kind == HiddenVertexProgram::StorePosition ? "Player motion" : "Hidden vertices",
+ 	                 permutation.program.shader_hash, static_cast<uint32_t>(kind), made.ns / 1000);
+ 	return variant.program.id_target == id_target ? variant.program : ShaderProgram {};
+ }
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 69560b3d..409ad591 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -222,7 +222,8 @@ public:
+ 	// KYTY_HIDDEN_VERTICES: a variant of the prepared program (or of its plain variant), made from
+ 	// its SPIR-V on another thread from the first request on and kept for the cache's lifetime;
+ 	// empty while it is being made (`pending`) and when it cannot have one. id_location: the triangle
+-	// ids' target (WritePrimitiveId; one per program). Render thread only.
++	// ids' target (WritePrimitiveId; one per program). Render thread only. Also StorePosition, a vertex
++	// program's (KYTY_UPSCALER_PLAYERS, playerMotion.h).
+ 	[[nodiscard]] ShaderProgram GetHiddenVertexProgram(const StagePrep& prep, bool plain,
+ 	                                                   HiddenVertexProgram kind, uint32_t id_location,
+ 	                                                   bool& pending);
+diff --git a/src/graphics/host_gpu/renderer/playerMotion.cpp b/src/graphics/host_gpu/renderer/playerMotion.cpp
+new file mode 100644
+index 00000000..4ce90918
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/playerMotion.cpp
+@@ -0,0 +1,399 @@
++#include "graphics/host_gpu/renderer/playerMotion.h"
++
++#include "common/liveSwitch.h"
++#include "gpu_mesh_shaders/gpu_player_motion_frag_spv.h"
++#include "gpu_mesh_shaders/gpu_player_motion_vert_spv.h"
++#include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
++#include "graphics/host_gpu/renderer/commandScheduler.h"
++#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <span>
++#include <tuple>
++#include <utility>
++
++#include <xxhash.h>
++
++namespace Libs::Graphics {
++
++namespace {
++
++Live::Switch g_players_switch("KYTY_UPSCALER_PLAYERS", Live::ParseDefaultOn);
++
++constexpr uint64_t PositionBytes = 16;
++constexpr uint32_t MaxVertices = 512u << 10u; // 8 MiB a frame
++constexpr size_t   MaxDraws    = 1024;
++
++constexpr auto MotionFormat = vk::Format::eR16G16B16A16Sfloat;
++constexpr auto DepthFormat  = vk::Format::eD32Sfloat;
++
++struct Push {
++	uint64_t now = 0, last = 0;
++	float    half_size[2] {};
++	uint32_t count = 0, unused = 0;
++};
++static_assert(sizeof(Push) == 32);
++
++vk::ImageMemoryBarrier2 Barrier(vk::Image image, vk::ImageAspectFlagBits aspect, vk::ImageLayout from, vk::ImageLayout to,
++                                vk::PipelineStageFlags2 source_stage, vk::AccessFlags2 source_access,
++                                vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
++	vk::ImageMemoryBarrier2 barrier {};
++	barrier.srcStageMask        = source_stage;
++	barrier.srcAccessMask       = source_access;
++	barrier.dstStageMask        = stage;
++	barrier.dstAccessMask       = access;
++	barrier.oldLayout           = from;
++	barrier.newLayout           = to;
++	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.image               = image;
++	barrier.subresourceRange    = {aspect, 0, 1, 0, 1};
++	return barrier;
++}
++
++} // namespace
++
++bool PlayerMotion::Enabled() {
++	return g_players_switch.On();
++}
++
++PlayerMotion::PlayerMotion(GraphicContext& graphics, CommandScheduler& scheduler)
++    : m_graphics(graphics), m_scheduler(scheduler) {
++	for (auto& positions: m_positions) {
++		positions = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
++		                                     vk::BufferUsageFlagBits::eStorageBuffer |
++		                                         vk::BufferUsageFlagBits::eShaderDeviceAddress,
++		                                     (uint64_t {MaxVertices} + 1u) * PositionBytes);
++	}
++}
++
++// Its owner calls this when no command buffer that used it can still run.
++PlayerMotion::~PlayerMotion() {
++	const auto device = m_graphics.device;
++	for (const auto view: {m_motion_view, m_depth_view}) {
++		if (view) device.destroyImageView(view);
++	}
++	for (const auto& image: {m_motion, m_depth}) {
++		if (image != nullptr && image->image) m_graphics.DeleteImage(*image);
++	}
++	if (m_pipeline) device.destroyPipeline(m_pipeline);
++	if (m_layout) device.destroyPipelineLayout(m_layout);
++}
++
++void PlayerMotion::Marks::Add(uint64_t value) {
++	if (m_slots.empty()) m_slots.resize(4096);
++	if (value == 0 || m_used > m_slots.size() / 2u) return; // a frame has a few hundred; past that nothing moved
++	auto at = value & (m_slots.size() - 1u);
++	while (m_slots[at] != 0 && m_slots[at] != value) at = (at + 1u) & (m_slots.size() - 1u);
++	m_used += m_slots[at] == 0 ? 1u : 0u;
++	m_slots[at] = value;
++}
++
++bool PlayerMotion::Marks::Has(uint64_t value) const {
++	if (m_slots.empty()) return false;
++	auto at = value & (m_slots.size() - 1u);
++	while (m_slots[at] != 0 && m_slots[at] != value) at = (at + 1u) & (m_slots.size() - 1u);
++	return m_slots[at] == value;
++}
++
++void PlayerMotion::Marks::Clear() {
++	if (m_used != 0) std::ranges::fill(m_slots, 0u);
++	m_used = 0;
++}
++
++bool PlayerMotion::Moved(uint64_t key, const float world[16]) {
++	const auto place = XXH3_64bits_withSeed(world, 16 * sizeof(float), key);
++	m_worlds_now.Add(key);
++	m_worlds_now.Add(place);
++	return m_worlds_last.Has(key) && !m_worlds_last.Has(place);
++}
++
++PlayerMotion::Range PlayerMotion::RangeOf(const Draw& draw) {
++	const std::array<uint64_t, 2> list {draw.index_address, draw.index_count | static_cast<uint64_t>(draw.index_type) << 32u};
++	const auto [at, fresh] = m_ranges.try_emplace(XXH3_64bits(list.data(), sizeof(list)));
++	if (fresh && draw.index_count != 0) {
++		const auto scan = [&](const auto* indices) {
++			const auto [low, high] = std::ranges::minmax(std::span {indices, draw.index_count});
++			at->second             = {low, static_cast<uint32_t>(high) - low + 1u};
++		};
++		if (draw.index_type == vk::IndexType::eUint32) {
++			scan(reinterpret_cast<const uint32_t*>(draw.index_address));
++		} else {
++			scan(reinterpret_cast<const uint16_t*>(draw.index_address));
++		}
++	}
++	return at->second;
++}
++
++const HiddenVertexPush& PlayerMotion::Place(const Draw& draw, const vk::Viewport& viewport) {
++	const auto address = m_positions[m_turn]->BufferDeviceAddress();
++	const auto range   = RangeOf(draw);
++	m_push             = {};
++	m_push.first_id    = static_cast<uint32_t>(draw.vertex_offset) + range.first;
++	totals.placed++;
++	// One place more than it has vertices, for numbers outside.
++	if (range.count == 0 || range.count >= MaxVertices - m_used || m_now.size() >= MaxDraws) {
++		totals.no_room++;
++		m_push.ids = address + uint64_t {MaxVertices} * PositionBytes;
++		return m_push;
++	}
++	if (m_now.empty()) m_viewport = viewport;
++	m_push.ids        = address + uint64_t {m_used} * PositionBytes;
++	m_push.primitives = range.count;
++	m_now.push_back({draw, range, m_used});
++	m_used += range.count + 1u;
++	return m_push;
++}
++
++const PlayerMotion::Placed* PlayerMotion::Partner(const Placed& placed) const {
++	const auto last = std::ranges::equal_range(m_last, placed.draw.key, {}, [](const Placed& other) { return other.draw.key; });
++	if (last.size() <= 1) return last.empty() ? nullptr : &last.front();
++	// Equal pieces: the one that shares more of its constants' places than any other.
++	const Placed* best  = nullptr;
++	uint32_t      most  = 0;
++	bool          alone = false;
++	for (const auto& other: last) {
++		uint32_t shared = 0;
++		for (size_t i = 0; i < placed.draw.constants.size(); i++) {
++			shared += placed.draw.constants[i] != 0 && placed.draw.constants[i] == other.draw.constants[i] ? 1u : 0u;
++		}
++		if (best == nullptr || shared > most) {
++			best  = &other;
++			most  = shared;
++			alone = true;
++		} else if (shared == most) {
++			alone = false;
++		}
++	}
++	return alone ? best : nullptr;
++}
++
++void PlayerMotion::Prepare(const Obtain& obtain) {
++	m_pieces.clear();
++	totals.frames++;
++	std::ranges::sort(m_now, {}, [](const Placed& placed) { return placed.draw.key; }); // m_last is sorted since it was m_now
++	for (const auto& placed: m_now) {
++		const auto* last = Partner(placed);
++		if (last == nullptr || last->range.count != placed.range.count) {
++			totals.unmatched++;
++			continue;
++		}
++		Piece piece;
++		piece.now   = placed.first;
++		piece.last  = last->first;
++		piece.range = placed.range;
++		piece.draw  = placed.draw;
++		std::tie(piece.buffer, piece.offset) = obtain(placed.draw.index_address, placed.draw.index_bytes);
++		if (piece.buffer) m_pieces.push_back(piece);
++	}
++}
++
++vk::ImageView PlayerMotion::Record(vk::CommandBuffer command, vk::Extent2D size) {
++	if (m_pieces.empty() || !MakePipeline() || !MakeTargets(size)) {
++		return nullptr;
++	}
++	constexpr auto NOTHING = vk::ImageLayout::eUndefined;
++	constexpr auto DRAWN   = vk::ImageLayout::eColorAttachmentOptimal;
++	constexpr auto TESTED  = vk::ImageLayout::eDepthAttachmentOptimal;
++	constexpr auto READ    = vk::ImageLayout::eShaderReadOnlyOptimal;
++	constexpr auto VERTEX  = vk::PipelineStageFlagBits2::eVertexShader;
++	constexpr auto COLOR   = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
++	constexpr auto TESTS   = vk::PipelineStageFlagBits2::eEarlyFragmentTests | vk::PipelineStageFlagBits2::eLateFragmentTests;
++	constexpr auto COMPUTE = vk::PipelineStageFlagBits2::eComputeShader;
++	// The memory barrier is the positions', the vertex programs' alone.
++	const auto record = [command](vk::AccessFlags2 before, vk::AccessFlags2 after, std::initializer_list<vk::ImageMemoryBarrier2> images) {
++		vk::MemoryBarrier2 memory {};
++		memory.srcStageMask  = VERTEX;
++		memory.srcAccessMask = before;
++		memory.dstStageMask  = VERTEX;
++		memory.dstAccessMask = after;
++		vk::DependencyInfo dependency {};
++		dependency.memoryBarrierCount      = 1;
++		dependency.pMemoryBarriers         = &memory;
++		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(images.size());
++		dependency.pImageMemoryBarriers    = images.begin();
++		command.pipelineBarrier2(&dependency);
++	};
++	record(vk::AccessFlagBits2::eShaderStorageWrite, vk::AccessFlagBits2::eShaderStorageRead,
++	       {Barrier(m_motion->image, vk::ImageAspectFlagBits::eColor, NOTHING, DRAWN, COMPUTE, {}, COLOR,
++	                vk::AccessFlagBits2::eColorAttachmentWrite),
++	        Barrier(m_depth->image, vk::ImageAspectFlagBits::eDepth, NOTHING, TESTED, TESTS,
++	                vk::AccessFlagBits2::eDepthStencilAttachmentWrite, TESTS,
++	                vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite)});
++	vk::RenderingAttachmentInfo motion {};
++	motion.imageView   = m_motion_view;
++	motion.imageLayout = DRAWN;
++	motion.loadOp      = vk::AttachmentLoadOp::eClear;
++	motion.storeOp     = vk::AttachmentStoreOp::eStore;
++	vk::RenderingAttachmentInfo depth {};
++	depth.imageView               = m_depth_view;
++	depth.imageLayout             = TESTED;
++	depth.loadOp                  = vk::AttachmentLoadOp::eClear;
++	depth.storeOp                 = vk::AttachmentStoreOp::eDontCare;
++	depth.clearValue.depthStencil = vk::ClearDepthStencilValue {1.0f, 0};
++	vk::RenderingInfo rendering {};
++	rendering.renderArea.extent    = size;
++	rendering.layerCount           = 1;
++	rendering.colorAttachmentCount = 1;
++	rendering.pColorAttachments    = &motion;
++	rendering.pDepthAttachment     = &depth;
++	command.beginRendering(&rendering);
++	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_pipeline);
++	const vk::Rect2D scissor {{0, 0}, size};
++	command.setViewport(0, 1, &m_viewport);
++	command.setScissor(0, 1, &scissor);
++	const auto now  = m_positions[m_turn]->BufferDeviceAddress();
++	const auto last = m_positions[m_turn ^ 1u]->BufferDeviceAddress();
++	Push       push;
++	push.half_size[0] = m_viewport.width * 0.5f;
++	push.half_size[1] = m_viewport.height * 0.5f;
++	for (const auto& piece: m_pieces) {
++		push.now  = now + uint64_t {piece.now} * PositionBytes;
++		push.last = last + uint64_t {piece.last} * PositionBytes;
++		push.count = piece.range.count;
++		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(push),
++		                      &push);
++		command.bindIndexBuffer(piece.buffer, piece.offset, piece.draw.index_type);
++		command.drawIndexed(piece.draw.index_count, 1, 0, -static_cast<int32_t>(piece.range.first), 0);
++	}
++	command.endRendering();
++	// Next frame's draws write over last frame's positions.
++	record(vk::AccessFlagBits2::eShaderStorageRead, vk::AccessFlagBits2::eShaderStorageWrite,
++	       {Barrier(m_motion->image, vk::ImageAspectFlagBits::eColor, DRAWN, READ, COLOR,
++	                vk::AccessFlagBits2::eColorAttachmentWrite, COMPUTE, vk::AccessFlagBits2::eShaderSampledRead)});
++	totals.drawn += m_pieces.size();
++	return m_motion_view;
++}
++
++void PlayerMotion::Finish(bool kept) {
++	std::swap(m_now, m_last);
++	m_now.clear();
++	m_pieces.clear();
++	if (!kept) m_last.clear();
++	std::swap(m_worlds_now, m_worlds_last);
++	m_worlds_now.Clear();
++	if (m_ranges.size() > 8192) m_ranges.clear();
++	m_turn ^= 1u;
++	m_used = 0;
++}
++
++bool PlayerMotion::MakePipeline() {
++	if (m_tried) return static_cast<bool>(m_pipeline);
++	m_tried           = true;
++	const auto device = m_graphics.device;
++
++	const vk::PushConstantRange  range {vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(Push)};
++	vk::PipelineLayoutCreateInfo layout {};
++	layout.pushConstantRangeCount = 1;
++	layout.pPushConstantRanges    = &range;
++	if (device.createPipelineLayout(&layout, nullptr, &m_layout) != vk::Result::eSuccess) return false;
++
++	std::array<vk::PipelineShaderStageCreateInfo, 2> stages {};
++	stages[0].stage  = vk::ShaderStageFlagBits::eVertex;
++	stages[0].module = CompileSPV(GPU_PLAYER_MOTION_VERT_SPV, device);
++	stages[0].pName  = "main";
++	stages[1].stage  = vk::ShaderStageFlagBits::eFragment;
++	stages[1].module = CompileSPV(GPU_PLAYER_MOTION_FRAG_SPV, device);
++	stages[1].pName  = "main";
++	const vk::PipelineVertexInputStateCreateInfo vertex_input {};
++	vk::PipelineInputAssemblyStateCreateInfo     assembly {};
++	assembly.topology = vk::PrimitiveTopology::eTriangleList;
++	vk::PipelineViewportStateCreateInfo viewport {};
++	viewport.viewportCount = 1;
++	viewport.scissorCount  = 1;
++	// Both sides of every triangle: the nearest one wins the depth test anyway.
++	vk::PipelineRasterizationStateCreateInfo raster {};
++	raster.lineWidth = 1.0f;
++	vk::PipelineMultisampleStateCreateInfo samples {};
++	samples.rasterizationSamples = vk::SampleCountFlagBits::e1;
++	vk::PipelineDepthStencilStateCreateInfo depth {};
++	depth.depthTestEnable  = VK_TRUE;
++	depth.depthWriteEnable = VK_TRUE;
++	depth.depthCompareOp   = vk::CompareOp::eLessOrEqual;
++	vk::PipelineColorBlendAttachmentState attachment {};
++	attachment.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB |
++	                            vk::ColorComponentFlagBits::eA;
++	vk::PipelineColorBlendStateCreateInfo blend {};
++	blend.attachmentCount = 1;
++	blend.pAttachments    = &attachment;
++	constexpr std::array<vk::DynamicState, 2> dynamic_states {vk::DynamicState::eViewport, vk::DynamicState::eScissor};
++	vk::PipelineDynamicStateCreateInfo        dynamic {};
++	dynamic.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
++	dynamic.pDynamicStates    = dynamic_states.data();
++	vk::PipelineRenderingCreateInfo rendering {};
++	const auto                      format = MotionFormat;
++	rendering.colorAttachmentCount         = 1;
++	rendering.pColorAttachmentFormats      = &format;
++	rendering.depthAttachmentFormat        = DepthFormat;
++
++	vk::GraphicsPipelineCreateInfo pipeline {};
++	pipeline.pNext               = &rendering;
++	pipeline.stageCount          = static_cast<uint32_t>(stages.size());
++	pipeline.pStages             = stages.data();
++	pipeline.pVertexInputState   = &vertex_input;
++	pipeline.pInputAssemblyState = &assembly;
++	pipeline.pViewportState      = &viewport;
++	pipeline.pRasterizationState = &raster;
++	pipeline.pMultisampleState   = &samples;
++	pipeline.pDepthStencilState  = &depth;
++	pipeline.pColorBlendState    = &blend;
++	pipeline.pDynamicState       = &dynamic;
++	pipeline.layout              = m_layout;
++	const auto result            = device.createGraphicsPipelines(nullptr, 1, &pipeline, nullptr, &m_pipeline);
++	for (const auto& stage: stages) device.destroyShaderModule(stage.module);
++	if (result != vk::Result::eSuccess) {
++		m_pipeline = nullptr;
++		std::printf("Player motion: its pipeline could not be made, the camera's motion stays\n");
++	}
++	return static_cast<bool>(m_pipeline);
++}
++
++void PlayerMotion::FreeTargets() {
++	m_scheduler.DeferOperation([&graphics = m_graphics, motion = std::move(m_motion), depth = std::move(m_depth),
++	                            motion_view = std::exchange(m_motion_view, nullptr),
++	                            depth_view  = std::exchange(m_depth_view, nullptr)]() {
++		for (const auto view: {motion_view, depth_view}) {
++			if (view) graphics.device.destroyImageView(view);
++		}
++		for (const auto& image: {motion, depth}) {
++			if (image != nullptr && image->image) graphics.DeleteImage(*image);
++		}
++	});
++	m_motion.reset();
++	m_depth.reset();
++}
++
++bool PlayerMotion::MakeTargets(vk::Extent2D size) {
++	if (m_size == size) return m_motion_view && m_depth_view;
++	FreeTargets();
++	m_size          = size;
++	const auto make = [&](std::shared_ptr<VulkanImage>& image, vk::ImageView& view, vk::Format format, vk::ImageUsageFlags usage,
++	                      vk::ImageAspectFlagBits aspect) {
++		image = std::make_shared<VulkanImage>();
++		vk::ImageCreateInfo info {};
++		info.imageType   = vk::ImageType::e2D;
++		info.format      = format;
++		info.extent      = vk::Extent3D {size.width, size.height, 1};
++		info.mipLevels   = 1;
++		info.arrayLayers = 1;
++		info.samples     = vk::SampleCountFlagBits::e1;
++		info.tiling      = vk::ImageTiling::eOptimal;
++		info.usage       = usage;
++		if (!m_graphics.CreateImage(info, *image)) return false;
++		image->format = format;
++		vk::ImageViewCreateInfo view_info {};
++		view_info.image            = image->image;
++		view_info.viewType         = vk::ImageViewType::e2D;
++		view_info.format           = format;
++		view_info.subresourceRange = {aspect, 0, 1, 0, 1};
++		return m_graphics.device.createImageView(&view_info, nullptr, &view) == vk::Result::eSuccess;
++	};
++	return make(m_motion, m_motion_view, MotionFormat,
++	            vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled, vk::ImageAspectFlagBits::eColor) &&
++	       make(m_depth, m_depth_view, DepthFormat, vk::ImageUsageFlagBits::eDepthStencilAttachment,
++	            vk::ImageAspectFlagBits::eDepth);
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/playerMotion.h b/src/graphics/host_gpu/renderer/playerMotion.h
+new file mode 100644
+index 00000000..13edf56c
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/playerMotion.h
+@@ -0,0 +1,137 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PLAYERMOTION_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PLAYERMOTION_H_
++
++#include "graphics/host_gpu/renderer/pipeline/hiddenVertexPrograms.h"
++#include "graphics/host_gpu/vulkanCommon.h"
++
++#include <array>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <unordered_map>
++#include <vector>
++
++namespace Libs::Graphics {
++
++struct GraphicContext;
++struct VulkanImage;
++class Buffer;
++class CommandScheduler;
++
++// FastballX: how the players moved on the picture since last frame, for DLSS, FSR and frame generation (upscaler.h).
++//
++// Without it they get the camera's motion, made from the depth: right for the stadium, wrong for everyone who moves, and
++// what is wrong shows as ghosts. NVIDIA's and AMD's guides ask for the motion of every moving object. Engines keep last
++// frame's vertices for that and compute both positions in the vertex program; this game keeps none.
++//
++// So the scene's own draws keep them: a player's vertex program also stores the clip position it just computed (a variant
++// made from its finished code, HiddenVertexProgram::StorePosition). Before the upscaler runs, one small pass draws the
++// same triangles from those positions, with last frame's beside them, into an image of the scene's size. No program of the
++// game runs twice, whatever it does to its vertices is in the stored positions, and nothing has to be known about it.
++//
++// What moves is found without a list of programs (RenderExecutor::MovesByItself):
++//  - bodies, faces and shirts: their vertices were made by the GPU, the game skins them in compute programs;
++//  - what they wear and hold: placed by bones, so the vertex program has no constants of an object;
++//  - bats, balls, masks: 128 bytes of constants, the object's place in clip space and in the world, and the second half is
++//    not last frame's.
++// The order of the draws changes from frame to frame, and several players share one mesh. Programs, indices and textures
++// tell most pieces apart, and between equal ones the constants of the player they belong to do. A piece that has no partner
++// last frame (it was not there, or came at another level of detail) keeps the camera's motion for one frame, as does
++// everything drawn without a list of indices (hair; gpu_upscaler_inputs.comp gives it the head's).
++class PlayerMotion final {
++public:
++	PlayerMotion(GraphicContext& graphics, CommandScheduler& scheduler);
++	~PlayerMotion();
++	KYTY_CLASS_NO_COPY(PlayerMotion);
++
++	// KYTY_UPSCALER_PLAYERS (docs/kyty-switches.md), live.
++	[[nodiscard]] static bool Enabled();
++
++	struct Draw {
++		uint64_t      key           = 0; // programs, indices and textures: the same next frame
++		uint64_t      index_address = 0; // guest
++		uint64_t      index_bytes   = 0;
++		vk::IndexType index_type    = vk::IndexType::eUint16;
++		uint32_t      index_count   = 0;
++		int32_t       vertex_offset = 0;
++		// Where the pixel program's constants lie (low halves): some are the player's own and stay where they are.
++		std::array<uint32_t, 16> constants {};
++	};
++	// Whether an object with this key is somewhere else in the world than last frame (`world`: its matrix). Asked once a
++	// frame for each draw. An object that was not there last frame did not move.
++	[[nodiscard]] bool Moved(uint64_t key, const float world[16]);
++	// A scene draw with the StorePosition variant is about to be recorded: what the variant reads. Always valid; without
++	// room for the draw its positions go nowhere.
++	[[nodiscard]] const HiddenVertexPush& Place(const Draw& draw, const vk::Viewport& viewport);
++
++	// At the end of the scene, outside rendering: draws the motion of everything placed that was there last frame too.
++	// `obtain` gives the host buffer of an index list. Null: there is nothing.
++	using Obtain = std::function<std::pair<vk::Buffer, uint64_t>(uint64_t address, uint64_t size)>;
++	void                        Prepare(const Obtain& obtain); // before the command buffer is taken for Record
++	[[nodiscard]] vk::ImageView Record(vk::CommandBuffer command, vk::Extent2D size);
++	// The frame is over: what was placed becomes last frame's (kept), or nothing is known.
++	void Finish(bool kept);
++
++	struct Totals {
++		uint64_t frames = 0, placed = 0, drawn = 0, unmatched = 0, no_room = 0;
++	};
++	Totals totals; // since the last summary line; the reader clears them
++
++private:
++	// The vertex numbers a list of indices uses. Meshes for players far away use a few hundred of the 31,811 vertices they
++	// share with the close one.
++	struct Range {
++		uint32_t first = 0, count = 0;
++	};
++	struct Placed {
++		Draw     draw;
++		Range    range;
++		uint32_t first = 0; // its positions' place in the frame's buffer
++	};
++	struct Piece {
++		vk::Buffer buffer;
++		uint64_t   offset = 0;
++		uint32_t   now = 0, last = 0; // places
++		Range      range;
++		Draw       draw;
++	};
++	// Numbers, for one frame.
++	class Marks {
++	public:
++		void               Add(uint64_t value);
++		[[nodiscard]] bool Has(uint64_t value) const;
++		void               Clear();
++
++	private:
++		std::vector<uint64_t> m_slots;
++		size_t                m_used = 0;
++	};
++	[[nodiscard]] Range         RangeOf(const Draw& draw);
++	[[nodiscard]] const Placed* Partner(const Placed& placed) const; // last frame's
++	[[nodiscard]] bool MakePipeline();
++	[[nodiscard]] bool MakeTargets(vk::Extent2D size);
++	void               FreeTargets();
++
++	GraphicContext&                        m_graphics;
++	CommandScheduler&                      m_scheduler;
++	std::array<std::unique_ptr<Buffer>, 2> m_positions; // this frame's and last frame's, taking turns
++	uint32_t                               m_turn = 0;
++	uint32_t                               m_used = 0; // vertices of this frame's
++	std::vector<Placed>                    m_now, m_last;
++	std::vector<Piece>                     m_pieces;
++	std::unordered_map<uint64_t, Range>    m_ranges; // of the lists seen, by address and length
++	Marks                                  m_worlds_now, m_worlds_last;
++	vk::Viewport                           m_viewport;
++	HiddenVertexPush                       m_push;
++
++	vk::PipelineLayout           m_layout;
++	vk::Pipeline                 m_pipeline;
++	bool                         m_tried = false;
++	vk::Extent2D                 m_size;
++	std::shared_ptr<VulkanImage> m_motion, m_depth;
++	vk::ImageView                m_motion_view, m_depth_view;
++};
++
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PLAYERMOTION_H_
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index dbebe24f..0f954809 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -36,6 +36,7 @@ class Shader;
+ struct GraphicContext;
+ class Buffer;
+ class HiddenVertexCull;
++class PlayerMotion;
+ struct ShaderBufferResource;
+ struct ShaderComputeInputInfo;
+ struct RenderDepthInfo;
+@@ -1754,6 +1755,10 @@ private:
+ 	// this many wait for the next pair.
+ 	static constexpr uint32_t         MaxHeldOthers = 32;
+ 	uint32_t                          m_held_others = 0;
++	// KYTY_UPSCALER_PLAYERS (playerMotion.h): made by the first player's draw while an upscaler or frame generation runs.
++	std::unique_ptr<PlayerMotion> m_player_motion;
++	[[nodiscard]] bool MovesByItself(const DrawRenderState& state, const DrawIndexBufferSource& index_source,
++	                                 const DrawCallInfo& draw);
+ 
+ 	// KYTY_DISPATCH_BATCH (dispatchBatch.h): the guest dispatches appended since the last flush.
+ 	// Per-job V# ranges (A, TBL, C, F: base and byte size), in the order of DispatchBatch's
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 6a8ef883..9cc2b82c 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -56,6 +56,7 @@
+ #include "libs/errno.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+ #include "graphics/host_gpu/renderer/hiddenVertices.h"
++#include "graphics/host_gpu/renderer/playerMotion.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -3834,6 +3835,50 @@ static bool IsAbsurdDraw(uint32_t count, uint32_t instance_count, const char* ki
+ 	return true;
+ }
+ 
++// What stays the same from frame to frame for a piece of a player and tells it from the same piece of another one: its
++// programs, its list of indices and its textures. Vertices and constants lie elsewhere each frame, and the order of the
++// draws changes too.
++static uint64_t PlayerPieceKey(const DrawRenderState& state, const DrawIndexBufferSource& index_source, const DrawCallInfo& draw) {
++	std::array<uint64_t, 40> words {};
++	size_t                   count = 0;
++	words[count++]                 = state.vertex_info[0].stage.program->shader_hash;
++	words[count++]                 = state.ps_input_info.stage.program->shader_hash;
++	words[count++]                 = index_source.address;
++	words[count++]                 = draw.index_count;
++	words[count++]                 = state.vertex_info[0].buffers[0].num_records;
++	for (const auto& image: state.ps_input_info.stage.resources->images) {
++		if (count == words.size()) break;
++		words[count++] = image.dwords[0] | uint64_t {image.dwords[1]} << 32u;
++	}
++	return XXH3_64bits(words.data(), count * sizeof(uint64_t));
++}
++
++// Whether a scene draw shows something that moves by itself (playerMotion.h).
++bool RenderExecutor::MovesByItself(const DrawRenderState& state, const DrawIndexBufferSource& index_source, const DrawCallInfo& draw) {
++	constexpr uint64_t OBJECT_CONSTANTS_BYTES = 128;
++	constexpr uint32_t FLAG_VERTICES          = 128; // the stadium's flags, all alike
++	constexpr uint32_t MAX_OBJECT_INDICES     = 100000;
++	const auto&        vertices               = state.vertex_info[0];
++	if (vertices.buffers_num == 0 || vertices.buffers[0].num_records <= FLAG_VERTICES) return false;
++	if (m_player_motion == nullptr) {
++		m_player_motion = std::make_unique<PlayerMotion>(m_context.GetGraphics(), m_context.GetCommandScheduler());
++	}
++	if (m_context.GetBufferCache().IsRegionGpuModifiedRelaxed(vertices.buffers[0].addr, std::max(vertices.buffers[0].stride, 4u))) {
++		return true;
++	}
++	// The field's grass has positions and nothing else.
++	if (vertices.buffers_num < 2 || draw.index_count > MAX_OBJECT_INDICES) return false;
++	for (const auto& value: vertices.stage.resources->buffers) {
++		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(value);
++		if (descriptor.GetSize() != OBJECT_CONSTANTS_BYTES || descriptor.Base48() == 0) continue;
++		std::array<float, 16> world {}; // bound for the draw, so it is there
++		std::memcpy(world.data(), reinterpret_cast<const void*>(descriptor.Base48() + sizeof(world)), sizeof(world));
++		return world[3] == 0.0f && world[7] == 0.0f && world[11] == 0.0f && world[15] == 1.0f &&
++		       m_player_motion->Moved(PlayerPieceKey(state, index_source, draw), world.data());
++	}
++	return true; // no object: bones place it
++}
++
+ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, const CommandSink& vk_buffer,
+                                const DrawCallInfo& draw, const DrawEmitInfo& emit) {
+ 	switch (ucfg.GetPrimType()) {
+@@ -4903,6 +4948,27 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 			}
+ 		}
+ 	}
++	// KYTY_UPSCALER_PLAYERS (playerMotion.h): a player's draw keeps its vertices' positions for the upscaler. Until its
++	// variant and pipeline are made in the background it is an ordinary draw.
++	bool keeps_positions = false;
++	if (upscaler && hidden_pipeline == nullptr && hidden_role == HiddenRole::None && draw.IsIndexed() && indirect == nullptr &&
++	    !mesh_active && !m_run_active && draw.instance_count == 1 && emit.first_instance == 0 && index_source.host_data == nullptr &&
++	    topology == vk::PrimitiveTopology::eTriangleList && !primitive_restart_enable && vertex_stages.size() == 1 && state.ps_active &&
++	    state.color_count != 0 && state.depth_info.image_id && state.depth_info.depth_write_enable && PlayerMotion::Enabled() &&
++	    Upscaler::SceneFrame(state.depth_info.desc.info.data.address) != 0 && !CommitWorker::Active()) {
++		if (MovesByItself(state, index_source, draw)) {
++			auto programs_kept      = *programs;
++			bool making             = false;
++			programs_kept.vertex[0] = pipeline_cache.GetHiddenVertexProgram(state.stage_preps.vertex[0], false,
++			                                                                HiddenVertexProgram::StorePosition, 0, making);
++			if (programs_kept.vertex[0]) {
++				hidden_pipeline = pipeline_cache.FindGraphicsPipelineVariant(colors_span, state.depth_info, vertex_stages, buffer,
++				                                                             ps_input, topology, primitive_restart_enable, programs_kept);
++				keeps_positions = hidden_pipeline != nullptr;
++			}
++			hidden_pair = true; // no run goes on behind it, so the next one can keep its positions too
++		}
++	}
+ 	const auto* planned_pipeline =
+ 	    hidden_pipeline == nullptr && plan_stages && plan->pipeline != nullptr
+ 	        ? DrawPrep::PlannedPipeline(pipeline_cache, *plan, colors_span, state.depth_info,
+@@ -5287,6 +5353,22 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		                                                       : vk::ShaderStageFlagBits::eVertex),
+ 		                        HiddenVertexPushOffset, sizeof(HiddenVertexPush), &m_hidden_vertices->Push());
+ 	}
++	if (keeps_positions) {
++		PlayerMotion::Draw player;
++		const auto&        constants = state.ps_input_info.stage.resources->buffers;
++		for (size_t i = 0; i < std::min(constants.size(), player.constants.size()); i++) {
++			player.constants[i] = constants[i].dwords[0];
++		}
++		player.key           = PlayerPieceKey(state, index_source, draw);
++		player.index_address = index_source.address;
++		player.index_bytes   = index_source.size;
++		player.index_type    = index_source.type;
++		player.index_count   = draw.index_count;
++		player.vertex_offset = emit.vertex_offset;
++		vk_buffer.pushConstants(pipeline.pipeline_layout, vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eVertex,
++		                        HiddenVertexPushOffset, sizeof(HiddenVertexPush),
++		                        &m_player_motion->Place(player, m_dynamic_state.viewports[0]));
++	}
+ 	if (strip_groups != 0) {
+ 		// The viewport the dynamic state above set, in sample coordinates (stripMeshProgram.h): along
+ 		// each axis a pixel's n samples lie at (k + 1/2) / n.
+diff --git a/src/graphics/host_gpu/renderer/upscaler.cpp b/src/graphics/host_gpu/renderer/upscaler.cpp
+index cc047df1..3c30971d 100644
+--- a/src/graphics/host_gpu/renderer/upscaler.cpp
++++ b/src/graphics/host_gpu/renderer/upscaler.cpp
+@@ -19,6 +19,7 @@
+ #include "graphics/host_gpu/renderer/fsr.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
++#include "graphics/host_gpu/renderer/playerMotion.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/host_gpu/renderer/upscalerBackend.h"
+@@ -320,9 +321,9 @@ Frame g_frame;
+ struct Push {
+ 	float m[16];
+ 	float size[2], jitter[2], last_jitter[2], view_depth[2];
+-	float has_last;
++	float has_last, has_players;
+ };
+-static_assert(sizeof(Push) == 100);
++static_assert(sizeof(Push) == 104);
+ 
+ struct FocusPush {
+ 	float size[2], display[2], jitter[2], linear[2], focus[3];
+@@ -588,9 +589,9 @@ bool MakePipelines() {
+ 	}
+ 	frame.pipelines_tried = true;
+ 	const auto                                    device = g_graphics->device;
+-	std::array<vk::DescriptorSetLayoutBinding, 6> bindings {};
++	std::array<vk::DescriptorSetLayoutBinding, 7> bindings {};
+ 	for (uint32_t i = 0; i < bindings.size(); i++) {
+-		bindings[i] = {i, i == 0 ? vk::DescriptorType::eSampledImage : vk::DescriptorType::eStorageImage, 1,
++		bindings[i] = {i, i == 0 || i == 6 ? vk::DescriptorType::eSampledImage : vk::DescriptorType::eStorageImage, 1,
+ 		               vk::ShaderStageFlagBits::eCompute};
+ 	}
+ 	vk::DescriptorSetLayoutCreateInfo descriptors {};
+@@ -707,7 +708,7 @@ Kind WantedKind() {
+ 	return static_cast<Kind>(g_wanted.load(std::memory_order_relaxed));
+ }
+ 
+-void Summary(const Slot& slot) {
++void Summary(const Slot& slot, PlayerMotion* players) {
+ 	auto&      frame = g_frame;
+ 	const auto now   = Clock::now();
+ 	if (frame.summary == Clock::time_point {}) {
+@@ -733,6 +734,13 @@ void Summary(const Slot& slot) {
+ 	            static_cast<unsigned long long>(frame.masked), static_cast<unsigned long long>(frame.stale_depth),
+ 	            static_cast<unsigned long long>(frame.focused), eye[0], eye[1], eye[2],
+ 	            static_cast<unsigned long long>(used >> 20u), static_cast<unsigned long long>(budget >> 20u));
++	if (players != nullptr && players->totals.frames != 0) {
++		const auto& totals = players->totals;
++		const auto  each   = [&totals](uint64_t count) { return static_cast<double>(count) / static_cast<double>(totals.frames); };
++		std::printf("Player motion 10s: %.1f draws a frame, %.1f with their motion, %.1f without a partner, %.1f without room\n",
++		            each(totals.placed), each(totals.drawn), each(totals.unmatched), each(totals.no_room));
++		players->totals = {};
++	}
+ 	std::fflush(stdout);
+ 	frame.summary  = now;
+ 	frame.focused  = 0;
+@@ -977,6 +985,11 @@ bool Jitter(uint64_t depth_address, float offset[2]) noexcept {
+ 	return true;
+ }
+ 
++uint64_t SceneFrame(uint64_t depth_address) noexcept {
++	const auto& frame = g_frame;
++	return depth_address != 0 && depth_address == frame.depth_address ? frame.frames + 1 : 0;
++}
++
+ bool LayerJitter(vk::Format format, vk::Extent2D layer, float offset[2]) noexcept {
+ 	auto& frame = g_frame;
+ 	if (frame.last_slot == nullptr) {
+@@ -1023,6 +1036,9 @@ void RenderExecutor::UpscalerNoteDraw(ImageId color, ImageId depth, uint64_t dep
+ 		for (auto& slot: frame.slots) {
+ 			Retire(scheduler, slot);
+ 		}
++		if (m_player_motion != nullptr) {
++			scheduler.DeferOperation([old = std::shared_ptr<PlayerMotion>(std::move(m_player_motion))]() {});
++		}
+ 		frame.jitter[0] = frame.jitter[1] = 0.0f;
+ 		frame.depth_address               = 0;
+ 		frame.has_last_camera             = false;
+@@ -1374,6 +1390,13 @@ bool RenderExecutor::UpscaleScene(CommandBuffer& buffer, ImageId scene_id, Image
+ 		frame.camera_addresses                                      = {};
+ 		frame.jittered                                              = false;
+ 	};
++	struct Players { // the same for the players' positions
++		PlayerMotion* motion;
++		bool          kept = false;
++		~Players() {
++			if (motion != nullptr) motion->Finish(kept);
++		}
++	} players {m_player_motion.get()};
+ 	if ((kind == Kind::Off && !generates) || scene == nullptr || depth == nullptr || !depth->info.IsDepth() ||
+ 	    depth->info.extent.width < render.width || depth->info.extent.height < render.height ||
+ 	    !(depth->backing.usage & vk::ImageUsageFlagBits::eSampled) || !(scene->backing.usage & vk::ImageUsageFlagBits::eSampled)) {
+@@ -1404,6 +1427,12 @@ bool RenderExecutor::UpscaleScene(CommandBuffer& buffer, ImageId scene_id, Image
+ 
+ 	// Outside rendering, natively: the libraries record into the command buffer themselves.
+ 	buffer.EndRendering();
++	if (players.motion != nullptr) {
++		players.motion->Prepare([this](uint64_t address, uint64_t size) -> std::pair<vk::Buffer, uint64_t> {
++			const auto [indices, offset] = ObtainDrawInput(address, size);
++			return {indices != nullptr ? indices->Handle() : vk::Buffer {}, offset};
++		});
++	}
+ 	const auto command = buffer.Handle();
+ 
+ 	// The slot of these sizes. One is kept for each of the last few; a fourth takes the oldest one's place.
+@@ -1564,19 +1593,25 @@ bool RenderExecutor::UpscaleScene(CommandBuffer& buffer, ImageId scene_id, Image
+ 	push.view_depth[1]  = static_cast<float>(depth_b);
+ 	const bool masks    = moves && same_history && slot->near_kept && g_mask_switch.On();
+ 	push.has_last       = masks ? 2.0f : moves ? 1.0f : 0.0f;
+-	const std::array<vk::DescriptorImageInfo, 6> images {{
++	players.kept        = true;
++	const auto player_view = moves && players.motion != nullptr ? players.motion->Record(command, render) : vk::ImageView {};
++	push.has_players       = player_view ? 1.0f : 0.0f;
++	const std::array<vk::DescriptorImageInfo, 7> images {{
+ 	    {nullptr, depth_view, depth->backing.state.layout},
+ 	    {nullptr, slot->near_view[near_last], GENERAL},
+ 	    {nullptr, slot->near_view[near_now], GENERAL},
+ 	    {nullptr, slot->depth_view, GENERAL},
+ 	    {nullptr, slot->motion_view, GENERAL},
+ 	    {nullptr, slot->mask_view, GENERAL},
++	    // Not read without players; it only has to be an image then.
++	    player_view ? vk::DescriptorImageInfo {nullptr, player_view, READ}
++	                : vk::DescriptorImageInfo {nullptr, slot->near_view[near_last], GENERAL},
+ 	}};
+-	std::array<vk::WriteDescriptorSet, 6> writes {};
++	std::array<vk::WriteDescriptorSet, 7> writes {};
+ 	for (uint32_t i = 0; i < writes.size(); i++) {
+ 		writes[i].dstBinding      = i;
+ 		writes[i].descriptorCount = 1;
+-		writes[i].descriptorType  = i == 0 ? vk::DescriptorType::eSampledImage : vk::DescriptorType::eStorageImage;
++		writes[i].descriptorType  = i == 0 || i == 6 ? vk::DescriptorType::eSampledImage : vk::DescriptorType::eStorageImage;
+ 		writes[i].pImageInfo      = &images[i];
+ 	}
+ 	command.bindPipeline(vk::PipelineBindPoint::eCompute, frame.pipelines[depth->backing.samples > 1 ? 1 : 0]);
+@@ -1768,7 +1803,7 @@ bool RenderExecutor::UpscaleScene(CommandBuffer& buffer, ImageId scene_id, Image
+ 	g_last_flip.store(g_flips.load(std::memory_order_relaxed), std::memory_order_relaxed);
+ 	g_runs.store(static_cast<int>(kind), std::memory_order_relaxed);
+ 	g_passed_by.store(false, std::memory_order_relaxed);
+-	Summary(*slot);
++	Summary(*slot, players.motion);
+ 	return true;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/upscaler.h b/src/graphics/host_gpu/renderer/upscaler.h
+index 9392876f..f9d40890 100644
+--- a/src/graphics/host_gpu/renderer/upscaler.h
++++ b/src/graphics/host_gpu/renderer/upscaler.h
+@@ -82,6 +82,8 @@ inline std::atomic<bool> g_active {false};
+ // The same for a draw into a target without a depth. The game draws its field (grass, dirt, lines) into a layer of its own,
+ // a little larger than the scene, and the scene's ground reads it by its place on the screen: it moves along.
+ [[nodiscard]] bool LayerJitter(vk::Format format, vk::Extent2D layer, float offset[2]) noexcept;
++// The number of the frame being drawn when this depth target is the scene's, else 0. Command thread.
++[[nodiscard]] uint64_t SceneFrame(uint64_t depth_address) noexcept;
+ 
+ } // namespace Libs::Graphics::Upscaler
+ 
+diff --git a/src/graphics/host_gpu/shaders/gpu_player_motion.frag b/src/graphics/host_gpu/shaders/gpu_player_motion.frag
+new file mode 100644
+index 00000000..fb80e8f6
+--- /dev/null
++++ b/src/graphics/host_gpu/shaders/gpu_player_motion.frag
+@@ -0,0 +1,23 @@
++// FastballX: the players' own motion (renderer/playerMotion.h): where the surface was on last frame's picture minus where
++// it is, in pixels and without the jitter; its view depth (clip w) last frame, and now. The last is 0 where there is none.
++#version 460
++
++layout(push_constant) uniform Push {
++	uvec4 addresses;
++	vec2  half_size;
++} push;
++
++layout(location = 0) in vec3 now;
++layout(location = 1) in vec3 last;
++layout(location = 0) out vec4 motion;
++
++void main() {
++	if (last.z <= 1e-3 || now.z <= 1e-3) {
++		motion = vec4(0.0);
++		return;
++	}
++	const vec2 moved = (last.xy / last.z - now.xy / now.z) * push.half_size;
++	// Nothing crosses a quarter of the picture in a frame: two players were taken for each other.
++	const bool sane = all(lessThan(abs(moved), abs(push.half_size) * 0.5));
++	motion          = sane ? vec4(moved, last.z, now.z) : vec4(0.0);
++}
+diff --git a/src/graphics/host_gpu/shaders/gpu_player_motion.vert b/src/graphics/host_gpu/shaders/gpu_player_motion.vert
+new file mode 100644
+index 00000000..0b84b712
+--- /dev/null
++++ b/src/graphics/host_gpu/shaders/gpu_player_motion.vert
+@@ -0,0 +1,26 @@
++// FastballX: the players' own motion (renderer/playerMotion.h). A player's triangles once more, from the clip positions
++// the scene's draws left this frame and those they left last frame.
++#version 460
++#extension GL_EXT_buffer_reference : require
++
++layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Positions {
++	vec4 at[];
++};
++
++layout(push_constant) uniform Push {
++	Positions now;       // indexed by the vertex number the scene's draw had
++	Positions last;
++	vec2      half_size; // of the viewport in pixels, signed as it is
++	uint      count;     // of the positions
++} push;
++
++layout(location = 0) out vec3 now;
++layout(location = 1) out vec3 last;
++
++void main() {
++	const uint number   = min(uint(gl_VertexIndex), push.count);
++	const vec4 position = push.now.at[number];
++	gl_Position         = position;
++	now                 = position.xyw;
++	last                = push.last.at[number].xyw;
++}
+diff --git a/src/graphics/host_gpu/shaders/gpu_upscaler_inputs.comp b/src/graphics/host_gpu/shaders/gpu_upscaler_inputs.comp
+index a8c950b6..7bd98f9a 100644
+--- a/src/graphics/host_gpu/shaders/gpu_upscaler_inputs.comp
++++ b/src/graphics/host_gpu/shaders/gpu_upscaler_inputs.comp
+@@ -4,7 +4,8 @@
+ //  - depth_out: the depth nearest to the camera among the pixel's samples, the surface the resolved colour mostly shows
+ //    at an edge;
+ //  - motion_out: where that surface was on last frame's picture minus where it is, in pixels and without the jitter,
+-//    from the camera alone (`m`, made in double precision by the CPU);
++//    from the camera alone (`m`, made in double precision by the CPU), or from the players' own motion where one is seen
++//    (playerMotion.h);
+ //  - near_out: its clip w (linear view depth), kept for the next frame;
+ //  - mask_out: 0..0.9, how sure it is that the surface moved on its own: its expected depth last frame lies outside every
+ //    depth last frame had around that spot. A runner over the grass is nearer than what was there, the grass a runner
+@@ -27,6 +28,7 @@ layout(binding = 2, r32f) uniform writeonly image2D near_out;
+ layout(binding = 3, r32f) uniform writeonly image2D depth_out;
+ layout(binding = 4, rg16f) uniform writeonly image2D motion_out;
+ layout(binding = 5, r32f) uniform writeonly image2D mask_out;
++layout(binding = 6) uniform texture2D players; // motion, clip w last frame, clip w now (0: no player)
+ 
+ layout(push_constant) uniform Push {
+ 	mat4  m;           // this frame's clip space (after the division) to last frame's
+@@ -35,9 +37,12 @@ layout(push_constant) uniform Push {
+ 	vec2  last_jitter; // last frame's
+ 	vec2  view_depth;  // clip w = y / (depth - x)
+ 	float has_last;    // 1: `m` leads to last frame; 2: near_prev holds its depths too; 0: neither
++	float has_players;
+ } push;
+ 
+ const float FARTHEST = 1e9;
++// What is this much nearer than a player's skin or shirt goes with it: hair, a helmet, a glove (feet, the game's unit).
++const float WORN     = 0.8;
+ 
+ float Depth(ivec2 p) {
+ #ifdef DEPTH_SAMPLES
+@@ -69,9 +74,20 @@ void main() {
+ 		const vec2 at = vec2(p) + 0.5 - push.jitter; // the surface's place without the jitter
+ 		const vec4 q  = push.m * vec4(at.x / push.size.x * 2.0 - 1.0, 1.0 - at.y / push.size.y * 2.0, depth, 1.0);
+ 		if (q.w > 1e-6) {
+-			const vec2 last = vec2(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5) * push.size;
+-			motion          = last - at;
+-			const ivec2 c   = ivec2(floor(last + push.last_jitter));
++			vec2 last = vec2(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5) * push.size;
++			// `m` starts from this frame's clip space after the division by w, so q.w is last frame's w for each one of
++			// this frame's: about 1, and compared as it is it made everything look moved (FSR without its history).
++			float expected = q.w * w;
++			if (push.has_players > 0.5) {
++				const vec4  player = texelFetch(players, p, 0);
++				const float ahead  = player.w - w;
++				if (player.w > 0.0 && ahead > -(0.05 + 0.005 * w) && ahead < WORN) {
++					last     = at + player.xy;
++					expected = player.z - ahead;
++				}
++			}
++			motion        = last - at;
++			const ivec2 c = ivec2(floor(last + push.last_jitter));
+ 			if (push.has_last > 1.5 && c.x >= 0 && c.y >= 0 && c.x < size.x && c.y < size.y) {
+ 				float lo = FARTHEST;
+ 				float hi = 0.0;
+@@ -82,9 +98,6 @@ void main() {
+ 						hi            = max(hi, v);
+ 					}
+ 				}
+-				// `m` starts from this frame's clip space after the division by w, so q.w is last frame's w for each one of
+-				// this frame's: about 1, and compared as it is it made everything look moved (FSR without its history).
+-				const float expected = q.w * w;
+ 				mask = 0.9 * smoothstep(0.01, 0.03, max(lo - expected, expected - hi) / expected);
+ 			}
+ 		}
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 74542f90..2c194c7c 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -26,6 +26,7 @@
+ #include "graphics/guest_gpu/graphicsRun.h"
+ #include "graphics/guest_gpu/tile.h"
+ #include "graphics/host_gpu/renderer/eopTimestamps.h"
++#include "graphics/host_gpu/renderer/fsr.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+ #include "graphics/host_gpu/renderer/gpuTiming.h"
+ #include "graphics/host_gpu/renderer/image/imageInfo.h"
+@@ -1158,9 +1159,12 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 			}
+ 		}
+ 		const bool limit_enabled = chosen_limit != FRAME_LIMIT_DISABLED;
++		// FastballX: AMD's frame generation gets its frames on the vblanks' even beat only. Given them as they
++		// become ready, its presenter hangs inside the driver's present far more often (fsr.cpp, PresenterMode).
++		const bool immediate = Config::GetPresentMode() == Config::PresentMode::Immediate &&
++		                       (!Graphics::Fsr::FrameGenActive() || Graphics::Fsr::PresentsImmediately());
+ 		// KYTY_PRESENT_WHEN_READY: no limit chosen, so the output's own refresh is the shortest interval.
+-		const bool when_ready = !limit_enabled && g_present_when_ready.On() &&
+-		                        Config::GetPresentMode() == Config::PresentMode::Immediate;
++		const bool when_ready = !limit_enabled && g_present_when_ready.On() && immediate;
+ 		if (when_ready != previous_when_ready) {
+ 			previous_when_ready = when_ready;
+ 			next_flip           = 0;
+@@ -1169,7 +1173,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 		                   : when_ready  ? std::max(Config::GetVblankFrequency(), 1u)
+ 		                                 : 0u;
+ 		const bool absolute = g_present_abs_vblank.On() || when_ready ||
+-		                      (limit_enabled && Config::GetPresentMode() == Config::PresentMode::Immediate);
++		                      (limit_enabled && immediate);
+ 		bool       behind      = false; // a vblank deadline was missed: may present a blank frame
+ 		uint64_t   frame_begin = 0;
+ 		uint64_t   period      = 1;
+@@ -1196,8 +1200,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 					deadline = deadline_for(++abs_index);
+ 				}
+ 			}
+-			if (Config::GetPresentMode() == Config::PresentMode::Immediate &&
+-			    !m_presenter.IsGuestPaused()) {
++			if (immediate && !m_presenter.IsGuestPaused()) {
+ 				// Present each ready flip as it arrives; the guest's vblank events keep their clock.
+ 				while (!token.stop_requested() &&
+ 				       Common::Timer::QueryPerformanceCounter() < deadline) {
+diff --git a/tests/HiddenVertexProgramTests.cpp b/tests/HiddenVertexProgramTests.cpp
+index fc2d15f4..c18e680b 100644
+--- a/tests/HiddenVertexProgramTests.cpp
++++ b/tests/HiddenVertexProgramTests.cpp
+@@ -139,7 +139,8 @@ std::string PixelProgram(const Pixel& has) {
+ // Which kinds give a program, as a mask; every one given must be valid.
+ uint32_t Kinds(const std::vector<uint32_t>& words, const std::string& name, const std::string& out) {
+ 	uint32_t made = 0;
+-	for (uint32_t kind = 0; kind < static_cast<uint32_t>(HiddenVertexProgram::Count); kind++) {
++	Check(MakeHiddenVertexProgram(words, HiddenVertexProgram::StorePosition, 0).empty(), name + ": a pixel program keeps no positions");
++	for (uint32_t kind = 0; kind < Libs::Graphics::HiddenPixelPrograms; kind++) {
+ 		const auto variant = MakeHiddenVertexProgram(words, static_cast<HiddenVertexProgram>(kind), 1);
+ 		if (variant.empty()) continue;
+ 		made |= 1u << kind;
+@@ -153,6 +154,55 @@ uint32_t Kinds(const std::vector<uint32_t>& words, const std::string& name, cons
+ 	return made;
+ }
+ 
++// A vertex program in the translator's form: gl_Position is the first member of an output block.
++std::string VertexProgram(bool index, bool push, bool position, bool two_returns, bool spirv16) {
++	std::string text = "OpCapability Shader\nOpMemoryModel Logical GLSL450\nOpEntryPoint Vertex %main \"main\" %out";
++	text += push && spirv16 ? " %push" : "";
++	text += index ? " %index\n" : "\n";
++	text += position ? "OpMemberDecorate %block 0 BuiltIn Position\nOpMemberDecorate %block 0 Invariant\n"
++	                 : "OpMemberDecorate %block 0 Location 0\n";
++	text += "OpDecorate %block Block\n";
++	text += index ? "OpDecorate %index BuiltIn VertexIndex\n" : "";
++	text += push ? "OpMemberDecorate %push_block 0 Offset 0\nOpDecorate %push_block Block\n" : "";
++	text += R"(
++%void = OpTypeVoid
++%fn = OpTypeFunction %void
++%uint = OpTypeInt 32 0
++%int = OpTypeInt 32 1
++%float = OpTypeFloat 32
++%bool = OpTypeBool
++%v4 = OpTypeVector %float 4
++%block = OpTypeStruct %v4
++%pblock = OpTypePointer Output %block
++%pout = OpTypePointer Output %v4
++%out = OpVariable %pblock Output
++%i0 = OpConstant %uint 0
++%f1 = OpConstant %float 1
++%true = OpConstantTrue %bool
++%white = OpConstantComposite %v4 %f1 %f1 %f1 %f1
++)";
++	text += index ? "%pint = OpTypePointer Input %int\n%index = OpVariable %pint Input\n" : "";
++	text += push ? "%push_block = OpTypeStruct %uint\n%ppush = OpTypePointer PushConstant %push_block\n%push = OpVariable %ppush PushConstant\n"
++	             : "";
++	text += "%main = OpFunction %void None %fn\n%entry = OpLabel\n%to = OpAccessChain %pout %out %i0\nOpStore %to %white\n";
++	text += two_returns ? "OpSelectionMerge %rest None\nOpBranchConditional %true %early %rest\n%early = OpLabel\nOpReturn\n%rest = OpLabel\n"
++	                    : "";
++	text += "OpReturn\nOpFunctionEnd\n";
++	return text;
++}
++
++// StorePosition: valid, or refused.
++void CheckVertex(const std::string& name, const std::vector<uint32_t>& words, bool wanted, const std::string& out) {
++	const auto variant = MakeHiddenVertexProgram(words, HiddenVertexProgram::StorePosition, 0);
++	Check(variant.empty() != wanted, name + ": whether it can keep its positions");
++	Check(variant.empty() || Valid(variant), name + ": the program that keeps them is valid");
++	Check(MakeHiddenVertexProgram(words, HiddenVertexProgram::WritePrimitiveId, 1).empty(), name + ": a vertex program writes no ids");
++	if (!out.empty() && !variant.empty()) {
++		std::ofstream file(out + "/" + name + ".position.spv", std::ios::binary);
++		file.write(reinterpret_cast<const char*>(variant.data()), static_cast<std::streamsize>(variant.size() * sizeof(uint32_t)));
++	}
++}
++
+ // How often the id-writing variant declares early tests.
+ int EarlyTests(const std::vector<uint32_t>& words) {
+ 	constexpr uint32_t ExecutionMode = 16, EarlyFragmentTests = 9;
+@@ -200,12 +250,25 @@ int main(int argc, char** argv) {
+ 	Check(MakeHiddenVertexProgram(taken, HiddenVertexProgram::WritePrimitiveId, 0).empty(),
+ 	      "an id target the program already writes is refused");
+ 	Check(MakeHiddenVertexProgram({}, HiddenVertexProgram::WritePrimitiveId, 1).empty(), "no words, no program");
++	for (const bool spirv16: {false, true}) {
++		const std::string version = spirv16 ? "-16" : "";
++		CheckVertex("vertex" + version, Assembled(VertexProgram(true, false, true, false, spirv16), spirv16), true, out);
++		CheckVertex("vertex-push" + version, Assembled(VertexProgram(true, true, true, false, spirv16), spirv16), true, out);
++		CheckVertex("vertex-no-index" + version, Assembled(VertexProgram(false, true, true, false, spirv16), spirv16), true, out);
++		CheckVertex("vertex-no-position" + version, Assembled(VertexProgram(true, false, false, false, spirv16), spirv16), false, out);
++		CheckVertex("vertex-two-returns" + version, Assembled(VertexProgram(true, false, true, true, spirv16), spirv16), false, out);
++	}
+ 	for (const auto& path: files) {
+ 		std::ifstream     file(path, std::ios::binary);
+ 		const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+ 		std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
+ 		std::memcpy(words.data(), bytes.data(), words.size() * sizeof(uint32_t));
+ 		const auto name = path.substr(path.find_last_of("/\\") + 1);
++		if (!MakeHiddenVertexProgram(words, HiddenVertexProgram::StorePosition, 0).empty()) {
++			CheckVertex(name, words, true, out);
++			std::printf("%s: a vertex program that can keep its positions\n", name.c_str());
++			continue;
++		}
+ 		std::printf("%s: kinds %x, early tests %d, keeps samples %d\n", name.c_str(), Kinds(words, name, out),
+ 		            EarlyTests(words), PixelProgramKeepsSamples(words));
+ 	}
