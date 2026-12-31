@@ -236,6 +236,51 @@ class Update(Base):
         self.assertTrue(update.newer('0.10.0', '0.9.1+abc'))
         self.assertFalse(update.newer('0.9.1', '0.9.1+abc'))
         self.assertFalse(update.newer(None, '1'))
+        order = ['0.1.1', '0.1.2', '0.1.3-nightly.20261231', '0.1.3-nightly.20261231.2', '0.1.3-nightly.20270101', '0.1.3', '0.1.4']
+        for older, later in zip(order, order[1:]):
+            self.assertTrue(update.newer(later, older + '+abc1234'), (older, later))
+            self.assertFalse(update.newer(older, later), (older, later))
+
+    def test_who_is_offered_what(self):
+        night, before = '0.1.3-nightly.20261231', '0.1.3-nightly.20261230'
+        self.assertTrue(update.offered(night, '0.1.2', True))
+        self.assertTrue(update.offered(night, before, True))
+        self.assertFalse(update.offered('0.1.2', night, True))   # nothing newer: stays
+        self.assertTrue(update.offered('0.1.3', night, True))    # the finished version follows its nightlies
+        self.assertTrue(update.offered('0.1.3', night, False))
+        self.assertFalse(update.back('0.1.3', night, False))
+        self.assertTrue(update.back('0.1.2', night + '+abc', False))   # turned off: back to the newest release
+        self.assertTrue(update.offered('0.1.2', night, False))
+        self.assertFalse(update.offered('0.1.2', '0.1.2', False))
+        self.assertFalse(update.offered('0.1.1', '0.1.2', False))      # never back between releases
+        self.assertFalse(update.offered('', night, False))
+
+    def test_the_channels(self):
+        def release(version, **more):
+            return {'html_url': 'page/' + version, 'assets': [
+                {'name': f'FastballX-{version}-source.zip', 'digest': 'sha256:00', 'browser_download_url': 'no'},
+                {'name': f'FastballX-{version}-windows.zip', 'digest': 'sha256:AB', 'browser_download_url': 'zip/' + version, 'size': 7}], **more}
+        night = release('0.1.3-nightly.20261231', prerelease=True)
+        listed = [release('0.1.4-nightly.20270102', draft=True), {'assets': []}, release('0.1.3-nightly.20261230', prerelease=True), night,
+                  release('0.1.2'), release('0.1.1')]
+        asked = []
+
+        def answer(request, **_):
+            asked.append(request.full_url)
+            return io.BytesIO(json.dumps(release('0.1.2') if request.full_url.endswith('/latest') else listed).encode())
+        with mock.patch.object(update.urllib.request, 'urlopen', answer):
+            self.assertEqual(update.latest()['version'], '0.1.2')
+            info = update.latest(nightly=True)
+            self.assertEqual((info['version'], info['url'], info['sha256']), ('0.1.3-nightly.20261231', 'zip/0.1.3-nightly.20261231', 'ab'))
+            listed.insert(0, release('0.1.3'))
+            self.assertEqual(update.latest(nightly=True)['version'], '0.1.3')
+        self.assertTrue(asked[0].endswith('/releases/latest') and '/releases?' in asked[1])
+
+    def test_a_nightly_folder_is_recognised(self):
+        folder = self.release('night', '0.1.3-nightly.20261231+abc1234')
+        self.assertTrue(update.ready(folder, '0.1.3-nightly.20261231'))
+        self.assertFalse(update.ready(folder, '0.1.3-nightly.20261230'))
+        self.assertFalse(update.ready(folder, '0.1.3'))
 
     def test_apply_keeps_the_players_files(self):
         old = self.release('old', '1.0', extra=('engine/gone/x', 'game/_sd/save', 'launcher.ini'))

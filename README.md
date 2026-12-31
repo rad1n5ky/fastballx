@@ -52,6 +52,12 @@ FastballX finds the saves of MLB The Show 26 in Ryujinx, yuzu and its successors
 exists here is only replaced when you say so, and is copied to `backups` first. **Saves > Back up the PS5 saves** makes a zip
 of all of them at any time.
 
+### Updates
+
+The launcher looks for a new version once a day and offers it; **Settings > Look for updates** turns that off. **Settings > Nightly
+builds** offers the builds made between two versions as well: the newest changes first, tested less. Switched off again, it
+offers the way back to the newest finished version.
+
 ### When something goes wrong
 
 **Tools > Repair the game** builds it again and keeps saves and settings. **Tools > Make a report** writes a zip with the

@@ -11,7 +11,8 @@
     report                     logs and facts for a bug report, in one zip         -> done {path}
     shortcut                   a desktop shortcut to FastballX.exe                 -> done
     clear-cache, remove        the shader cache; the built game (saves stay)       -> done
-    check-update, update --wait PID   GitHub's newest release                      -> done {version, ...}
+    check-update, update --wait PID   GitHub's newest release                      -> done {version, newer, back, ...}
+        --nightly              with both: or the newest nightly build, if that is newer
 """
 import argparse
 import os
@@ -108,14 +109,15 @@ def cmd_remove(a):
 
 
 def cmd_check_update(a):
-    info = update.latest() or {}
-    emit('done', version=info.get('version', ''), size=info.get('size', 0), page=info.get('page', ''),
-         newer=update.newer(info.get('version'), layout.release()))
+    info = update.latest(a.nightly) or {}
+    version = info.get('version', '')
+    emit('done', version=version, size=info.get('size', 0), page=info.get('page', ''),
+         newer=update.offered(version, layout.release(), a.nightly), back=update.back(version, layout.release(), a.nightly))
 
 
 def cmd_update(a):
-    info = update.latest()
-    if not info or not update.newer(info['version'], layout.release()):
+    info = update.latest(a.nightly)
+    if not info or not update.offered(info['version'], layout.release(), a.nightly):
         raise Failure('This is already the newest version.')
     if files.running(layout.EXE):
         raise Failure('The game is running. Close it first.')
@@ -148,8 +150,10 @@ def main(argv=None):
     command('shortcut', cmd_shortcut)
     command('clear-cache', cmd_clear_cache)
     command('remove', cmd_remove)
-    command('check-update', cmd_check_update)
-    command('update', cmd_update).add_argument('--wait', type=int, default=0)
+    command('check-update', cmd_check_update).add_argument('--nightly', action='store_true')
+    p = command('update', cmd_update)
+    p.add_argument('--nightly', action='store_true')
+    p.add_argument('--wait', type=int, default=0)
     a = ap.parse_args(argv)
     if a.command not in ('state', 'saves', 'look'):
         events.open_log(layout.LOGS, a.command)

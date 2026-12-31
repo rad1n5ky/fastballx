@@ -29,6 +29,11 @@ The updater (`installer/update.py`) asks GitHub for the newest release once a da
 (Settings > Look for updates). It installs nothing by itself. It checks the download against the SHA-256 GitHub lists, and puts the old files back if anything fails. It expects the
 repository `sam110411/fastballx` and the asset name above.
 
+**Nightly builds.** Settings > Nightly builds (`nightly=1` in `launcher.ini`, off by default) makes the updater look at GitHub's
+pre-releases too and offer the newest of both. A nightly is named after the version it leads to, `0.1.3-nightly.20261231`, and counts as
+older than `0.1.3`, so its players get the finished version like everyone else. Switched off with a nightly installed, the launcher offers
+the way back to the newest release. Launchers up to 0.1.1 and everyone with the switch off never see pre-releases.
+
 ## Making one
 
 1. Raise `VERSION`. Write `docs/release-notes-<version>.md`.
@@ -46,6 +51,17 @@ repository `sam110411/fastballx` and the asset name above.
 4. Unpack the zip somewhere else and play it: `engine\python\python.exe -I -X utf8 -m installer install --game <folder>` in
    `engine\` or the launcher, then `py -3 -I tools/test_release_run.py <release folder>`, which starts the game, presses
    through to the main menu and closes it.
+
+### A nightly build
+
+The same steps without raising `VERSION`: build what changed, commit, `py -3 -I tools/make_release.py --source --nightly`, play it once, then
+publish both zips with a tag of the same name as a **pre-release**, with a line on what changed:
+
+```
+gh release create v0.1.3-nightly.20261231 --prerelease --target main --title "Nightly 0.1.3-nightly.20261231" --notes "..." <zips>
+```
+
+`--prerelease` matters: without it GitHub calls it the latest release and offers it to everyone.
 
 ## Before publishing
 

@@ -71,6 +71,9 @@ void App::Run(Task task, std::vector<std::string> arguments) {
 	m_fraction = -1.0f;
 	m_shown    = 0.0f;
 	m_failed   = false;
+	if (task == Task::CheckUpdate) {
+		m_asked_nightly = Nightly();
+	}
 	if (m_worker.Start(m_window, arguments)) {
 		m_task = task;
 	} else {
@@ -224,15 +227,42 @@ void App::OnEvent(const Json& event) {
 				Install();
 				return;
 			}
-			if (m_ini.GetInt("updates", 1) != 0 && m_new_version.empty() && std::time(nullptr) - m_ini.GetInt("update_asked", 0) > 20 * 3600) {
-				m_ini.Set("update_asked", std::to_string(std::time(nullptr)));
-				Run(Task::CheckUpdate, {"check-update"});
-				m_quiet = true;
-			}
+			LookForUpdate();
 		} else if (task == Task::Install || task == Task::Transfer || task == Task::Remove) {
 			Run(Task::State, {"state"});
+		} else if (task == Task::CheckUpdate && m_asked_nightly != Nightly()) { // switched meanwhile
+			LookForUpdate();
 		}
 	}
+}
+
+std::vector<std::string> App::UpdateCommand(const char* command) const {
+	std::vector<std::string> arguments {command};
+	if (Nightly()) {
+		arguments.emplace_back("--nightly");
+	}
+	return arguments;
+}
+
+std::string App::Offer() const {
+	return m_way_back ? "Back to version " + m_new_version : "Version " + m_new_version + " is out";
+}
+
+// Once a day, when nothing else runs and the player did not turn it off.
+void App::LookForUpdate() {
+	if (m_task != Task::None || m_ini.GetInt("updates", 1) == 0 || !m_new_version.empty() ||
+	    std::time(nullptr) - m_ini.GetInt("update_asked", 0) <= 20 * 3600) {
+		return;
+	}
+	m_ini.Set("update_asked", std::to_string(std::time(nullptr)));
+	Run(Task::CheckUpdate, UpdateCommand("check-update"));
+	m_quiet = true;
+}
+
+void App::Update() {
+	auto arguments = UpdateCommand("update");
+	arguments.insert(arguments.end(), {"--wait", std::to_string(GetCurrentProcessId())});
+	Run(Task::Update, arguments);
 }
 
 void App::OnDone(const Json& event) {
@@ -305,10 +335,14 @@ void App::OnDone(const Json& event) {
 		case Task::ClearCache: Say("Cleared. The next start takes longer: it builds the shaders again."); break;
 		case Task::Remove: Say("The built game is gone. Your saves and settings are still here."); break;
 		case Task::CheckUpdate:
+			if (m_asked_nightly != Nightly()) {
+				break;
+			}
 			m_new_version = Flag(event, "newer") ? Text(event, "version") : "";
 			m_page        = Text(event, "page");
+			m_way_back    = Flag(event, "back");
 			if (!m_new_version.empty()) {
-				Say("Version " + m_new_version + " is out.");
+				Say(Offer() + ".");
 			} else if (m_tab == 3) {
 				Say("This is the newest version.");
 			}
@@ -534,9 +568,9 @@ void App::DrawPlay(const Painter& p, Ui& ui) {
 	}
 	const auto worst = std::find_if(m_checks.begin(), m_checks.end(), [](const Check& c) { return c.state != "ok"; });
 	if (!m_new_version.empty()) {
-		const auto r = card(2, "Update", "Version " + m_new_version + " is out", "");
+		const auto r = card(2, "Update", Offer(), "");
 		if (ui.Button(p, "update", {r.x + 18.0f, r.y + 72.0f, r.w - 36.0f, 34.0f}, "Download and restart", m_task == Task::None)) {
-			Run(Task::Update, {"update", "--wait", std::to_string(GetCurrentProcessId())});
+			Update();
 		}
 	} else if (worst != m_checks.end()) {
 		card(2, "This PC", worst->label, worst->text);
@@ -802,6 +836,10 @@ const std::vector<Setting>& Settings() {
 	     {"Off", "On"}, 0},
 	    {nullptr, "Look for updates", "Asks GitHub once a day whether there is a new version. Nothing about you or this PC is sent.", Kind::Switch, true,
 	     "updates", {"0", ""}, {"Off", "On"}, 1},
+	    {nullptr, "Nightly builds",
+	     "Offers the builds made between two versions as well: the newest changes first, tested less, and now and then broken. Saves and settings stay. "
+	     "Switched off, the launcher offers the way back to the newest finished version.",
+	     Kind::Switch, true, "nightly", {"", "1"}, {"Off", "On"}, 0},
 	};
 	return SETTINGS;
 }
@@ -829,6 +867,11 @@ void App::DrawSettings(const Painter& p, Ui& ui) {
 		}
 		const auto text = s.kind == Kind::Slider ? (value == static_cast<int>(s.fallback) ? "" : std::to_string(value)) : s.values[static_cast<size_t>(value)];
 		Say(file(s).Set(s.key, text) ? std::string(s.label) + ": " + name(s, value) : "The settings file could not be written.");
+		if (std::string_view(s.key) == "nightly") { // what was offered before belongs to the other choice
+			m_new_version.clear();
+			m_ini.Set("update_asked", "");
+			LookForUpdate();
+		}
 	};
 	if (!ui.down) {
 		m_dragging = -1;
@@ -841,8 +884,8 @@ void App::DrawSettings(const Painter& p, Ui& ui) {
 			p.Text(g_fonts.strong, 14.0f, EDGE, y + (i == 0 ? 15.0f : 21.0f), MUTED, s.heading);
 			y += i == 0 ? 30.0f : 36.0f;
 		}
-		const Rect line {EDGE - 12.0f, y, LIST_W + 12.0f, 43.0f};
-		y += 43.0f;
+		const Rect line {EDGE - 12.0f, y, LIST_W + 12.0f, 40.0f}; // ten of them and three headings end at BOTTOM
+		y += line.h;
 		const auto id  = std::string("set") + s.key;
 		const auto hit = ui.Control(id.c_str(), line, true, enabled);
 		if (hit.focus || (hit.hover && ui.clicked)) {
@@ -958,11 +1001,11 @@ void App::DrawTools(const Painter& p, Ui& ui) {
 		}
 	};
 	if (m_new_version.empty()) {
-		row("check", "Updates", "This is version " + m_release.substr(0, m_release.find('+')) + ".", "Look now", idle, [&] { Run(Task::CheckUpdate, {"check-update"}); });
+		row("check", "Updates", "This is version " + m_release.substr(0, m_release.find('+')) + ".", "Look now", idle, [&] { Run(Task::CheckUpdate, UpdateCommand("check-update")); });
 	} else {
-		row("check", "Updates", "Version " + m_new_version + " is out. Saves and settings stay.", "Update", idle, [&] {
+		row("check", "Updates", Offer() + ". Saves and settings stay.", m_way_back ? "Go back" : "Update", idle, [&] {
 			m_tab = 0;
-			Run(Task::Update, {"update", "--wait", std::to_string(GetCurrentProcessId())});
+			Update();
 		});
 	}
 	row("repair", "Repair the game", "Builds it again from your copy, in about a minute.", "Repair", idle && m_installed && !Blocked(), [&] { Install(); });

@@ -1,6 +1,9 @@
 """Assembles the players' download from this checkout's builds: docs/release.md.
 
-    py -3 -I tools/make_release.py [--out work/release] [--no-zip] [--source]
+    py -3 -I tools/make_release.py [--out work/release] [--no-zip] [--source] [--nightly]
+
+--nightly names it as a build on the way to the next version, 0.1.3-nightly.20261231: VERSION's number, or the one after
+it when that is released (has a tag). The updater puts it before 0.1.3 and offers it to who turned nightly builds on.
 
 Writes work/release/FastballX/ and FastballX-<version>-windows.zip beside it; --source also writes
 FastballX-<version>-source.zip, the sources of the GPL parts as they were built (publish both). Needs, built beforehand:
@@ -24,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -304,13 +308,28 @@ def pack_source(path, version):
     print(f"{path}: {path.stat().st_size / 1e6:.0f} MB, SHA-256 {sha256(path)}")
 
 
+def nightly(number, tags, today):
+    """'0.1.2', released -> '0.1.3-nightly.20261231'; the second one of a day ends in .2."""
+    if f"v{number}" in tags:
+        *front, last = number.split(".")
+        number = ".".join([*front, str(int(last) + 1)])
+    name, n = f"{number}-nightly.{today}", 1
+    while f"v{name}" + (f".{n}" if n > 1 else "") in tags:
+        n += 1
+    return name + (f".{n}" if n > 1 else "")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, default=ROOT / "work" / "release")
     ap.add_argument("--no-zip", action="store_true", help="only the folder")
     ap.add_argument("--source", action="store_true", help="the source zip too")
+    ap.add_argument("--nightly", action="store_true", help="a pre-release on the way to the next version")
     a = ap.parse_args()
     number = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    if a.nightly:
+        git(ROOT, "fetch", "--tags", "--quiet", "origin")
+        number = nightly(number, set(git(ROOT, "tag").split()), time.strftime("%Y%m%d"))
     dirty = git(ROOT, "status", "--porcelain").strip()
     version = f"{number}+{git(ROOT, 'rev-parse', '--short', 'HEAD').strip()}" + ("-dirty" if dirty else "")
     if dirty:

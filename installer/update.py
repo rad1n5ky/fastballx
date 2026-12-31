@@ -1,6 +1,8 @@
 """Updating FastballX in its own folder, from its GitHub releases. After Fastball's installer/update.py.
 
-latest() asks GitHub for the newest release (one small request, nothing about the player in it). download() fetches
+latest() asks GitHub for the newest release (one small request, nothing about the player in it). A player who turned on
+nightly builds gets the newest of the releases and the pre-releases: a nightly is a pre-release on GitHub, which its
+"latest release" leaves out, named 0.1.3-nightly.20261231 on the way to 0.1.3 and older than it. download() fetches
 FastballX-<version>-windows.zip, checks it against the SHA-256 GitHub lists for it and unpacks it into .update/.
 start_apply() starts that release's own Python on apply(), and the launcher quits: apply() waits for its end, moves the
 new release's files over the old ones (which go to .update/old-<time>/ and come back if anything fails) and starts the new
@@ -30,16 +32,21 @@ from . import files, layout
 from .events import Failure, progress
 
 REPO = 'sam110411/fastballx'
-API = f'https://api.github.com/repos/{REPO}/releases/latest'
-ASSET = re.compile(r'^FastballX-(\d+(?:\.\d+)*)-windows\.zip$')
+API = f'https://api.github.com/repos/{REPO}/releases'
+VERSION = r'\d+(?:\.\d+)*(?:-nightly(?:\.\d+)+)?'
+ASSET = re.compile(rf'^FastballX-({VERSION})-windows\.zip$')
 HEADERS = {'User-Agent': 'FastballX', 'Accept': 'application/vnd.github+json'}
 DETACHED = 0x00000008
 
 
 def version_key(v):
-    """'0.1.10+abc' -> (0, 1, 10); None when there is no number."""
-    m = re.match(r'v?(\d+(?:\.\d+)*)', (v or '').strip())
-    return tuple(int(x) for x in m.group(1).split('.')) if m else None
+    """Something to compare: '0.1.10+abc' -> ((0, 1, 10), (1,)), '0.1.10-nightly.20261231' -> ((0, 1, 10), (0, 20261231));
+    None when there is no number."""
+    m = re.match(rf'v?({VERSION})', (v or '').strip())
+    if not m:
+        return None
+    number, _, build = m.group(1).partition('-nightly.')
+    return tuple(int(x) for x in number.split('.')), (0, *(int(x) for x in build.split('.'))) if build else (1,)
 
 
 def newer(a, b):
@@ -47,24 +54,47 @@ def newer(a, b):
     return ka is not None and kb is not None and ka > kb
 
 
-def latest(timeout=10):
-    """{version, url, size, sha256, page} of the newest release, or None."""
-    try:
-        with urllib.request.urlopen(urllib.request.Request(API, headers=HEADERS), timeout=timeout,
-                                    context=ssl.create_default_context()) as r:
-            release = json.load(r)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:   # no release yet
-            return None
-        raise Failure(f'GitHub answered with an error ({e.code}). Try again later.') from e
-    except (OSError, ValueError) as e:
-        raise Failure('GitHub could not be reached. Check the internet connection.') from e
+def is_nightly(v):
+    key = version_key(v)
+    return key is not None and key[1][0] == 0
+
+
+def back(version, current, nightly):
+    """Whether version is the way back from a nightly to the releases: the player turned nightly builds off."""
+    return not nightly and is_nightly(current) and not is_nightly(version) and version_key(version) is not None and \
+        not newer(version, current)
+
+
+def offered(version, current, nightly):
+    return newer(version, current) or back(version, current, nightly)
+
+
+def described(release):
+    """What latest() returns for one of GitHub's releases, or None when it holds no build of this program."""
     for asset in release.get('assets') or []:
         m, digest = ASSET.match(asset.get('name') or ''), asset.get('digest') or ''
         if m and asset.get('browser_download_url') and digest.startswith('sha256:'):
             return {'version': m.group(1), 'url': asset['browser_download_url'], 'size': int(asset.get('size') or 0),
                     'sha256': digest[7:].lower(), 'page': release.get('html_url') or f'https://github.com/{REPO}/releases'}
     return None
+
+
+def latest(nightly=False, timeout=10):
+    """{version, url, size, sha256, page} of the newest release, with nightly of the pre-releases too, or None."""
+    url = f'{API}?per_page=30' if nightly else f'{API}/latest'
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS), timeout=timeout,
+                                    context=ssl.create_default_context()) as r:
+            answer = json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:   # no release yet
+            return None
+        raise Failure(f'GitHub answered with an error ({e.code}). Try again later.') from e
+    except (OSError, ValueError) as e:
+        raise Failure('GitHub could not be reached. Check the internet connection.') from e
+    found = [described(release) for release in (answer if nightly else [answer]) if not release.get('draft')]
+    found = [info for info in found if info and (nightly or not is_nightly(info['version']))]
+    return max(found, key=lambda info: version_key(info['version']), default=None)
 
 
 def ready(folder, version):

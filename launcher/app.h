@@ -58,6 +58,11 @@ private:
 	void Play();
 	void Install();
 	void Transfer(bool replace);
+	void LookForUpdate();
+	void Update();
+	[[nodiscard]] bool                     Nightly() const { return m_ini.GetInt("nightly", 0) != 0; }
+	[[nodiscard]] std::vector<std::string> UpdateCommand(const char* command) const;
+	[[nodiscard]] std::string              Offer() const; // "Version 0.1.3 is out"
 	void Say(std::string text);
 	void Tell(std::string title, std::string text, std::string link = {});
 	void Open(const std::filesystem::path& path) const;
@@ -106,6 +111,8 @@ private:
 	std::string m_status;
 	float       m_status_at = -10.0f, m_opened_at = 0.0f;
 	std::string m_new_version, m_page;
+	bool        m_way_back      = false; // m_new_version is a release older than the installed nightly build
+	bool        m_asked_nightly = false; // what the running or last check was about
 
 	std::array<float, 16> m_knobs {};
 	int                   m_dragging = -1;
