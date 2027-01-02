@@ -1,0 +1,453 @@
+name: FastballX
+
+# Builds the whole download on GitHub's Windows machines, as docs/building.md and docs/release.md do it on a PC: AnyPS5's
+# libraries, kyty_gpu.dll, the launcher and Diamond Dynasty's server, put together and checked by tools/make_release.py.
+# For trying changes before they are offered. Nothing of the game is needed for it, and nothing of it is in the result.
+# The two engines take an hour or more each. They are kept: while their patches stay the same, a later run is done in
+# minutes. That is also why a new push waits for the run before it instead of ending it.
+
+on:
+  push:
+    branches: ['dd-build**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fastballx-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FBX_LLVM: C:\LLVM-22.1.3
+  # The server while engine/SERVER_BASE names no commit: the newest one of this branch (.github/build/server.sh)
+  SERVER_REPO: https://github.com/rad1n5ky/fastball.git
+  SERVER_BRANCH: dd-server
+
+jobs:
+  engine:
+    name: AnyPS5's libraries
+    runs-on: windows-2022
+    timeout-minutes: 240
+    steps:
+      - name: Git settings
+        shell: bash
+        run: |
+          # git apply compares the patches byte for byte
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.longpaths true
+          git config --global --add safe.directory '*'
+
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Put the checkout where the scripts look for it
+        shell: cmd
+        run: |
+          mklink /J C:\fbx "%GITHUB_WORKSPACE%" || exit /b 1
+          mkdir C:\fbx\work\tmp
+
+      - name: The libraries of an earlier run
+        id: kept
+        uses: actions/cache@v4
+        with:
+          path: work/engine
+          key: engine-1-${{ hashFiles('engine/ANYPS5_COMMIT', 'engine/anyps5-patches/*.patch', 'tools/build_engine.sh') }}
+
+      - name: Python
+        if: steps.kept.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Tools
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          bash .github/build/tools.sh winlibs ninja 2>&1 | tee work/tools.log
+          # tools/build_engine.sh asks the py launcher where Python is
+          if ! py -3 -I -c pass 2> /dev/null; then
+            mkdir -p "$RUNNER_TEMP/py"
+            printf '#!/bin/sh\n[ "$1" = -3 ] && shift\nexec python "$@"\n' > "$RUNNER_TEMP/py/py"
+            cygpath -w "$RUNNER_TEMP/py" >> "$GITHUB_PATH"
+          fi
+
+      - name: Fetch AnyPS5 and apply the patches
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash .github/build/anyps5.sh --recursive 2>&1 | tee work/anyps5.log
+
+      - name: Configure
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: bash
+        env:   # a compiler's own files name the temp folder, and the release may not name a user's
+          TEMP: C:\fbx\work\tmp
+          TMP: C:\fbx\work\tmp
+        run: bash tools/build_engine.sh configure 2>&1 | tee work/configure.log
+
+      - name: Build the relinker
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          TEMP: C:\fbx\work\tmp
+          TMP: C:\fbx\work\tmp
+        run: bash tools/build_engine.sh build 2>&1 | tee work/build.log
+
+      - name: Build the libraries (about an hour)
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          TEMP: C:\fbx\work\tmp
+          TMP: C:\fbx\work\tmp
+        run: |
+          bash tools/build_engine.sh libs 2>&1 | tee work/libs.log
+          mkdir -p work/engine
+          cp -r build/core/libs/libs work/engine/libs
+          cp build/core/relinker/relinker.exe work/engine/
+
+      - name: Hand them on
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: work/engine
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+
+      - name: Show the first errors
+        if: failure()
+        shell: pwsh
+        run: .github\build\errors.ps1 tools anyps5 configure build libs
+
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-logs
+          path: work/*.log
+
+  graphics:
+    name: kyty_gpu.dll
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - name: Git settings
+        shell: bash
+        run: |
+          # git am and git apply compare the patches byte for byte
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.longpaths true
+          git config --global --add safe.directory '*'
+
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Put the checkout where the scripts look for it
+        shell: cmd
+        run: |
+          mklink /J C:\fbx "%GITHUB_WORKSPACE%" || exit /b 1
+          mkdir C:\fbx\work\tmp
+
+      - name: The library of an earlier run
+        id: kept
+        uses: actions/cache@v4
+        with:
+          path: work/kyty-gpu
+          key: graphics-1-${{ hashFiles('engine/KYTY_BASE', 'engine/kyty-patches/*.patch', '.github/build/kyty.cmd') }}
+
+      # glslang as in Kyty's own release workflow
+      - name: Locate vcpkg
+        if: steps.kept.outputs.cache-hit != 'true'
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Split-Path (Get-Command vcpkg).Source
+          $portHash = (Get-FileHash "$vcpkgRoot\ports\glslang\vcpkg.json" -Algorithm SHA256).Hash
+          "root=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "port_hash=$($portHash.ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Cache glslang
+        if: steps.kept.outputs.cache-hit != 'true'
+        id: glslang_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.vcpkg.outputs.root }}\installed\x64-windows
+          key: glslang-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.port_hash }}-tools-opt
+
+      - name: Install glslang
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $vcpkgRoot = "${{ steps.vcpkg.outputs.root }}"
+          if ("${{ steps.glslang_cache.outputs.cache-hit }}" -ne "true") {
+            vcpkg install glslang[tools,opt]:x64-windows
+            if ($LASTEXITCODE -ne 0) { throw "vcpkg could not build glslang" }
+          }
+          "$vcpkgRoot\installed\x64-windows\tools\glslang" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install LLVM 22.1.3
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: .github\build\llvm.ps1
+
+      - name: Fetch Kyty and apply the patches
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash .github/build/kyty.sh --recursive 2>&1 | tee work/kyty.log
+
+      - name: Configure
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          cmd /d /c "C:\fbx\.github\build\kyty.cmd configure" 2>&1 | Tee-Object -FilePath work\configure.log
+          exit $LASTEXITCODE
+
+      - name: Build (about an hour)
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          cmd /d /c "C:\fbx\.github\build\kyty.cmd build" 2>&1 | Tee-Object -FilePath work\build.log
+          exit $LASTEXITCODE
+
+      - name: Link
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          cmd /d /c "C:\fbx\.github\build\kyty.cmd link" 2>&1 | Tee-Object -FilePath work\link.log
+          exit $LASTEXITCODE
+
+      - name: Hand it on
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphics
+          path: work/kyty-gpu/kyty_gpu.dll
+          if-no-files-found: error
+          retention-days: 7
+
+      # Needed to read a crash report of this build
+      - name: Upload the debug symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: kyty_gpu-symbols
+          path: work/kyty-gpu/kyty_gpu.pdb
+          retention-days: 30
+
+      - name: Show the first errors
+        if: failure()
+        shell: pwsh
+        run: .github\build\errors.ps1 kyty configure build link
+
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphics-logs
+          path: work/*.log
+
+  # On its own: it shows within minutes whether the launcher and the setup are right, long before the engines are done
+  launcher:
+    name: The launcher and the setup
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Git settings
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.longpaths true
+          git config --global --add safe.directory '*'
+
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Put the checkout where the scripts look for it
+        shell: cmd
+        run: |
+          mklink /J C:\fbx "%GITHUB_WORKSPACE%" || exit /b 1
+          mkdir C:\fbx\work\tmp
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      # Only warnings: what they find is worth knowing, but doesn't keep the download back
+      - name: Tests of the setup
+        timeout-minutes: 10
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          foreach ($test in 'test_installer.py', 'test_diamond.py', 'test_online.py') {
+            python -I "tools\$test" 2>&1 | Tee-Object -FilePath work\tests.log -Append
+            if ($LASTEXITCODE -ne 0) { Write-Host "::warning::$test failed, the log of this step says where" } else { Write-Host "::notice::$test passed" }
+          }
+          exit 0
+
+      - name: Install LLVM 22.1.3
+        shell: pwsh
+        run: .github\build\llvm.ps1
+
+      # The launcher takes two libraries from Kyty's tree
+      - name: Fetch Kyty
+        shell: bash
+        run: bash .github/build/kyty.sh 3rdparty/imgui 3rdparty/nlohmann_json 2>&1 | tee work/kyty.log
+
+      - name: Build the launcher
+        shell: pwsh
+        env:
+          TEMP: C:\fbx\work\tmp
+          TMP: C:\fbx\work\tmp
+        run: |
+          cmd /d /c "C:\fbx\tools\build_launcher.cmd" 2>&1 | Tee-Object -FilePath work\launcher.log
+          exit $LASTEXITCODE
+
+      - name: Draw every screen
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path C:\fbx\work\screens | Out-Null
+          $run = Start-Process -FilePath C:\fbx\work\launcher\FastballX.exe -ArgumentList '--tour', 'C:\fbx\work\screens' -Wait -PassThru
+          $drawn = @(Get-ChildItem C:\fbx\work\screens -Filter *.bmp).Count
+          "ended with $($run.ExitCode), $drawn screens" | Tee-Object -FilePath work\screens.log
+          if ($run.ExitCode -ne 0 -or $drawn -eq 0) { "error: FastballX.exe --tour" | Tee-Object -FilePath work\screens.log -Append; exit 1 }
+
+      - name: Hand it on
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher
+          path: work/launcher/FastballX.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Show the first errors
+        if: failure()
+        shell: pwsh
+        run: .github\build\errors.ps1 kyty launcher screens
+
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-logs
+          path: work/*.log
+
+  release:
+    name: The download
+    needs: [engine, graphics, launcher]
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Git settings
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.longpaths true
+          git config --global --add safe.directory '*'
+
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Put the checkout where the scripts look for it
+        shell: cmd
+        run: |
+          mklink /J C:\fbx "%GITHUB_WORKSPACE%" || exit /b 1
+          mkdir C:\fbx\work\tmp
+
+      - name: Fetch the server
+        shell: bash
+        run: bash .github/build/server.sh 2>&1 | tee work/server.log
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Tools
+        shell: bash
+        run: bash .github/build/tools.sh winlibs 2>&1 | tee work/tools.log
+
+      - name: Install LLVM 22.1.3
+        shell: pwsh
+        run: .github\build\llvm.ps1
+
+      # For the licences of all that is in them
+      - name: Fetch AnyPS5 and Kyty
+        shell: bash
+        run: |
+          bash .github/build/anyps5.sh 2>&1 | tee work/anyps5.log
+          bash .github/build/kyty.sh 2>&1 | tee work/kyty.log
+
+      - name: Take AnyPS5's libraries
+        uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: work/engine
+
+      - name: Take kyty_gpu.dll
+        uses: actions/download-artifact@v4
+        with:
+          name: graphics
+          path: work/kyty-gpu
+
+      - name: Take the launcher
+        uses: actions/download-artifact@v4
+        with:
+          name: launcher
+          path: work/launcher
+
+      - name: Put the download together and check it
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path build\core\libs, build\core\relinker | Out-Null
+          Copy-Item -Recurse -Path work\engine\libs -Destination build\core\libs\libs
+          Copy-Item -Path work\engine\relinker.exe -Destination build\core\relinker\relinker.exe
+          cmd /d /c "C:\fbx\.github\build\release.cmd" 2>&1 | Tee-Object -FilePath work\release.log
+          exit $LASTEXITCODE
+
+      - name: Say what it is made of
+        shell: bash
+        run: |
+          . <(grep -E '^[a-z_]+=' engine/SERVER_BASE)
+          {
+            echo "FastballX with Diamond Dynasty: a build for testing, not a release."
+            echo
+            echo "FastballX:  https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA"
+            echo "The server: ${server_repo%.git}/tree/$server_commit"
+            echo "Built by:   https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "Version:    $(cat work/release/FastballX/VERSION)"
+            echo
+            (cd work/release/FastballX && sha256sum FastballX.exe engine/runtime/kyty_gpu.dll engine/server/packages/dd.py)
+          } | tee work/release/SOURCE.txt
+
+      - name: Upload the download
+        uses: actions/upload-artifact@v4
+        with:
+          name: FastballX-dd-test
+          path: work/release
+          if-no-files-found: error
+
+      # After the upload: what they find is worth knowing, but doesn't keep the download back
+      - name: Tests of the server, with the download's own Python
+        timeout-minutes: 10
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          work\release\FastballX\engine\python\python.exe -I -X utf8 -m unittest discover -s refs\fastball-server\tools\packages\tests -p test_packages.py 2>&1 | Tee-Object -FilePath work\tests.log
+          if ($LASTEXITCODE -ne 0) { Write-Host '::warning::test_packages.py failed, the log of this step says where' } else { Write-Host '::notice::test_packages.py passed' }
+          exit 0
+
+      - name: Show the first errors
+        if: failure()
+        shell: pwsh
+        run: .github\build\errors.ps1 server tools anyps5 kyty release
+
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-logs
+          path: work/*.log

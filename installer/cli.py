@@ -10,6 +10,7 @@
     backup                     the PS5 game's saves in one zip                     -> done {path}
     report                     logs and facts for a bug report, in one zip         -> done {path}
     shortcut                   a desktop shortcut to FastballX.exe                 -> done
+    diamond-dynasty [--from FOLDER]    fetches the cards and turns it on       -> progress*, done {cards, pictures, failed}
     clear-cache, remove        the shader cache; the built game (saves stay)       -> done
     check-update, update --wait PID   GitHub's newest release                      -> done {version, newer, back, ...}
         --nightly              with both: or the newest nightly build, if that is newer
@@ -21,7 +22,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from . import detect, events, files, layout, play, report, saves, steps, system, update
+from . import detect, diamond, events, files, layout, play, report, saves, steps, system, update
 from .events import Failure, emit
 
 
@@ -31,6 +32,7 @@ def cmd_state(a):
     emit('done', release=layout.release(), installed=bool(data), record=data or {}, game=game or {},
          outdated=bool(data) and data.get('release') != layout.release(),
          saves=len(saves.installed(a.dest)), checks=system.checks(a.dest), missing=layout.missing(),
+         diamond=diamond.state(a.dest),
          running=files.running(layout.EXE))
 
 
@@ -98,6 +100,10 @@ def cmd_shortcut(a):
     emit('done')
 
 
+def cmd_diamond_dynasty(a):
+    emit('done', **diamond.setup(a.dest, a.source))
+
+
 def cmd_clear_cache(a):
     steps.clear_cache(a.dest)
     emit('done')
@@ -148,6 +154,7 @@ def main(argv=None):
     command('backup', cmd_backup)
     command('report', cmd_report)
     command('shortcut', cmd_shortcut)
+    command('diamond-dynasty', cmd_diamond_dynasty).add_argument('--from', dest='source', type=Path)
     command('clear-cache', cmd_clear_cache)
     command('remove', cmd_remove)
     command('check-update', cmd_check_update).add_argument('--nightly', action='store_true')

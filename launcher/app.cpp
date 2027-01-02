@@ -10,7 +10,9 @@ namespace {
 
 constexpr float WIDTH = 1060.0f, HEIGHT = 630.0f, EDGE = 26.0f, FOOT = 52.0f, TOP = 66.0f, BOTTOM = HEIGHT - FOOT - 16.0f;
 constexpr float SIDE_W = 300.0f, SIDE_X = WIDTH - EDGE - SIDE_W, LIST_W = SIDE_X - 18.0f - EDGE;
-constexpr std::array<const char*, 4> TABS {"Play", "Saves", "Settings", "Tools"};
+constexpr std::array<const char*, 5> TABS {"Play", "Saves", "Diamond Dynasty", "Settings", "Tools"};
+enum Tab : size_t { PLAY, SAVES, DIAMOND, SETTINGS, TOOLS };
+constexpr const char* DIAMOND_ON = "MLB_DIAMOND_DYNASTY"; // in settings.ini, as in installer/online.py
 
 std::string Text(const Json& event, const char* key) {
 	const auto found = event.find(key);
@@ -23,6 +25,14 @@ bool Flag(const Json& event, const char* key) {
 long long Number(const Json& event, const char* key) {
 	const auto found = event.find(key);
 	return found != event.end() && found->is_number() ? found->get<long long>() : 0;
+}
+
+std::string Grouped(long long number) { // 4,423
+	auto text = std::to_string(number);
+	for (auto at = static_cast<ptrdiff_t>(text.size()) - 3; at > 0; at -= 3) {
+		text.insert(static_cast<size_t>(at), ",");
+	}
+	return text;
 }
 
 std::string Day(long long time) {
@@ -100,7 +110,7 @@ void App::Install() {
 		return;
 	}
 	m_ini.Set("game_folder", m_game.path);
-	m_tab = 0;
+	m_tab = PLAY;
 	Run(Task::Install, {"install", "--game", m_game.path});
 }
 
@@ -191,12 +201,13 @@ void App::OnEvent(const Json& event) {
 		static constexpr std::array NAMES {"", "", "That folder does not work", "The game was not installed", "The game did not start", "No saves found",
 		                                   "Nothing was transferred", "No backup was made", "No report was made", "No shortcut was made",
 		                                   "The shader cache is still there", "The game is still there", "No answer about updates",
-		                                   "FastballX was not updated"};
+		                                   "FastballX was not updated", "Diamond Dynasty is not ready"};
 		Tell(NAMES[static_cast<size_t>(m_task)], Text(event, "text"));
 	} else if (type == "started") {
 		m_worker.Release(); // the game goes on without the launcher
 		minimize = true;
 	} else if (type == "ended") {
+		m_settings.Load(); // the game's menu may have written it
 		restore = true;
 		if (!Flag(event, "ok")) {
 			show            = true;
@@ -228,7 +239,7 @@ void App::OnEvent(const Json& event) {
 				return;
 			}
 			LookForUpdate();
-		} else if (task == Task::Install || task == Task::Transfer || task == Task::Remove) {
+		} else if (task == Task::Install || task == Task::Transfer || task == Task::Remove || task == Task::Diamond) {
 			Run(Task::State, {"state"});
 		} else if (task == Task::CheckUpdate && m_asked_nightly != Nightly()) { // switched meanwhile
 			LookForUpdate();
@@ -276,6 +287,10 @@ void App::OnDone(const Json& event) {
 			const auto record = event.value("record", Json::object());
 			const auto game   = event.value("game", Json::object());
 			m_built           = Number(record, "installed");
+			const auto cards  = event.value("diamond", Json::object());
+			m_offered         = Flag(cards, "offered");
+			m_cards           = Number(cards, "cards");
+			m_pictures        = Number(cards, "pictures");
 			if (m_installed) {
 				m_game      = ReadGame(game);
 				m_gone      = !m_game.ok;
@@ -309,7 +324,7 @@ void App::OnDone(const Json& event) {
 			break;
 		case Task::Saves:
 			ReadSlots(event.value("slots", Json::array()));
-			m_tab = 1;
+			m_tab = SAVES;
 			Say(std::to_string(m_slots.size()) + (m_slots.size() == 1 ? " save found." : " saves found."));
 			break;
 		case Task::Transfer: {
@@ -343,8 +358,16 @@ void App::OnDone(const Json& event) {
 			m_way_back    = Flag(event, "back");
 			if (!m_new_version.empty()) {
 				Say(Offer() + ".");
-			} else if (m_tab == 3) {
+			} else if (m_tab == TOOLS) {
 				Say("This is the newest version.");
+			}
+			break;
+		case Task::Diamond:
+			m_settings.Load(); // the setup turned it on there
+			m_cards    = Number(event, "cards");
+			m_pictures = Number(event, "pictures");
+			if (event.value("failed", Json::array()).empty()) { // else the warning stays to be read
+				Say("Diamond Dynasty is ready, with " + Grouped(m_cards) + " cards of theshow.com.");
 			}
 			break;
 		case Task::Update: // the new version's own Python waits for this program to end
@@ -396,7 +419,8 @@ bool App::Blocked() const {
 
 void App::Draw(const Painter& p, Ui& ui) {
 	ui.Begin(p);
-	if (m_dialog == Dialog::None) {
+	m_typing = m_typing && m_tab == DIAMOND && m_dialog == Dialog::None && m_task == Task::None;
+	if (m_dialog == Dialog::None && !m_typing) {
 		if (ui.Pressed({ImGuiKey_Q, ImGuiKey_GamepadL1})) {
 			m_tab = (m_tab + TABS.size() - 1) % TABS.size();
 		}
@@ -406,7 +430,7 @@ void App::Draw(const Painter& p, Ui& ui) {
 	}
 	DrawHeader(p, ui);
 	switch (m_tab) {
-		case 0:
+		case PLAY:
 			if (m_task == Task::Install || m_task == Task::Update) {
 				DrawProgress(p, ui);
 			} else if (m_known && (!m_installed || m_gone)) {
@@ -415,8 +439,9 @@ void App::Draw(const Painter& p, Ui& ui) {
 				DrawPlay(p, ui);
 			}
 			break;
-		case 1: DrawSaves(p, ui); break;
-		case 2: DrawSettings(p, ui); break;
+		case SAVES: DrawSaves(p, ui); break;
+		case DIAMOND: DrawDiamond(p, ui); break;
+		case SETTINGS: DrawSettings(p, ui); break;
 		default: DrawTools(p, ui); break;
 	}
 	DrawFooter(p, ui);
@@ -436,10 +461,10 @@ void App::DrawHeader(const Painter& p, Ui& ui) {
 			Slab(p, tab);
 		}
 		p.Centered(g_fonts.italic, 17.0f, tab.Center(), i == m_tab ? WHITE : hover ? FG : MUTED, TABS[i]);
-		if (i == 1 && m_installed && Count("new") != 0 && m_tab != 1) {
+		if (i == SAVES && m_installed && Count("new") != 0 && m_tab != SAVES) {
 			p.Circle({tab.Right() - 9.0f, tab.y + 8.0f}, 3.5f, ACCENT_TOP);
 		}
-		if (i == 3 && !m_new_version.empty() && m_tab != 3) {
+		if (i == TOOLS && !m_new_version.empty() && m_tab != TOOLS) {
 			p.Circle({tab.Right() - 9.0f, tab.y + 8.0f}, 3.5f, GOOD);
 		}
 		if (hover && ui.clicked) {
@@ -535,7 +560,9 @@ void App::DrawPlay(const Painter& p, Ui& ui) {
 	p.Paragraph(g_fonts.regular, 15.5f, {left, hero.y + 130.0f, 480.0f, 80.0f}, MUTED,
 	            playing      ? "The game is running. This window can stay open or be closed."
 	            : !m_known   ? "One moment"
-	                         : "Exhibition, Road to the Show and Franchise, offline. In the game, F1 or both sticks pressed (L3 + R3) opens the settings.",
+	            : m_settings.Get(DIAMOND_ON) == "1"
+	                ? "Exhibition, Road to the Show, Franchise and Diamond Dynasty, offline. In the game, F1 or both sticks pressed (L3 + R3) opens the settings."
+	                : "Exhibition, Road to the Show and Franchise, offline. In the game, F1 or both sticks pressed (L3 + R3) opens the settings.",
 	            22.0f);
 	const Rect button {left + 8.0f, hero.Bottom() - 104.0f, 220.0f, 60.0f};
 	if (playing) {
@@ -564,7 +591,7 @@ void App::DrawPlay(const Painter& p, Ui& ui) {
 	                        fresh == 0 ? "Road to the Show and Franchise" : "");
 	if (fresh != 0 && ui.Button(p, "bring", {saves.x + 18.0f, saves.y + 72.0f, saves.w - 36.0f, 34.0f},
 	                            "Transfer " + std::to_string(fresh) + (fresh == 1 ? " Switch save" : " Switch saves"))) {
-		m_tab = 1;
+		m_tab = SAVES;
 	}
 	const auto worst = std::find_if(m_checks.begin(), m_checks.end(), [](const Check& c) { return c.state != "ok"; });
 	if (!m_new_version.empty()) {
@@ -659,9 +686,13 @@ void App::DrawProgress(const Painter& p, Ui& ui) {
 	const Rect hero {EDGE, TOP, WIDTH - EDGE * 2.0f, BOTTOM - TOP};
 	Hero(p, hero, ui.time);
 	const float left = hero.x + 36.0f, width = 540.0f;
-	p.Text(g_fonts.italic, 36.0f, left, hero.y + 130.0f, FG, m_task == Task::Update ? "Updating FastballX" : "Building the game");
+	p.Text(g_fonts.italic, 36.0f, left, hero.y + 130.0f, FG,
+	       m_task == Task::Update ? "Updating FastballX" : m_task == Task::Diamond ? "Diamond Dynasty" : "Building the game");
 	p.Paragraph(g_fonts.regular, 15.5f, {left, hero.y + 164.0f, width, 70.0f}, MUTED,
 	            m_task == Task::Update ? "FastballX restarts by itself when the new version is here. Saves and settings stay."
+	            : m_task == Task::Diamond
+	                ? "The cards and their pictures come from theshow.com, slowly, so as not to burden the site. You can stop at any time: what is here "
+	                  "stays, and the next time goes on from there."
 	                                   : "From your own files, on this PC. The first start of the game then builds its shaders, which takes a few minutes "
 	                                     "once; the first matches may stutter while the rest follow.",
 	            22.0f);
@@ -797,9 +828,7 @@ void App::DrawSaves(const Painter& p, Ui& ui) {
 
 // ---- Settings: the in-game menu's rows, in its file, and the launcher's own
 
-namespace {
-
-enum class Kind : uint8_t { Stepper, Switch, Slider };
+enum class Kind : uint8_t { Stepper, Switch, Slider, Name };
 
 struct Setting {
 	const char*              heading;
@@ -812,6 +841,14 @@ struct Setting {
 	std::vector<std::string> names;
 	size_t                   fallback;
 };
+
+namespace {
+
+constexpr size_t NAME_LEAST = 3, NAME_MOST = 16; // what the engine and the server take (AnyPS5 0013, login.py)
+
+bool Letter(unsigned c) {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
 
 const std::vector<Setting>& Settings() {
 	static const std::vector<Setting> SETTINGS {
@@ -846,38 +883,43 @@ const std::vector<Setting>& Settings() {
 
 } // namespace
 
-void App::DrawSettings(const Painter& p, Ui& ui) {
-	const auto& all  = Settings();
-	const auto  file = [&](const Setting& s) -> Ini& { return s.launcher ? m_ini : m_settings; };
-	const auto  get  = [&](const Setting& s) -> int {
-		if (s.kind == Kind::Slider) {
-			return std::clamp(file(s).GetInt(s.key, static_cast<int>(s.fallback)), 0, 100);
-		}
-		const auto value = std::find(s.values.begin(), s.values.end(), file(s).Get(s.key));
-		return static_cast<int>(value != s.values.end() ? static_cast<size_t>(value - s.values.begin()) : s.fallback);
-	};
-	const auto name = [&](const Setting& s, int value) {
-		return s.kind == Kind::Slider ? std::to_string(value) + " %" : s.names[static_cast<size_t>(value)];
-	};
-	const auto set = [&](const Setting& s, int value) {
-		const int most = s.kind == Kind::Slider ? 100 : static_cast<int>(s.values.size()) - 1;
-		value          = std::clamp(value, 0, most);
-		if (value == get(s)) {
-			return;
-		}
-		const auto text = s.kind == Kind::Slider ? (value == static_cast<int>(s.fallback) ? "" : std::to_string(value)) : s.values[static_cast<size_t>(value)];
-		Say(file(s).Set(s.key, text) ? std::string(s.label) + ": " + name(s, value) : "The settings file could not be written.");
-		if (std::string_view(s.key) == "nightly") { // what was offered before belongs to the other choice
-			m_new_version.clear();
-			m_ini.Set("update_asked", "");
-			LookForUpdate();
-		}
-	};
+int App::Value(const Setting& s) {
+	auto& file = s.launcher ? m_ini : m_settings;
+	if (s.kind == Kind::Slider) {
+		return std::clamp(file.GetInt(s.key, static_cast<int>(s.fallback)), 0, 100);
+	}
+	const auto value = std::find(s.values.begin(), s.values.end(), file.Get(s.key));
+	return static_cast<int>(value != s.values.end() ? static_cast<size_t>(value - s.values.begin()) : s.fallback);
+}
+
+std::string App::ValueName(const Setting& s, int value) {
+	return s.kind == Kind::Slider ? std::to_string(value) + " %" : s.names[static_cast<size_t>(value)];
+}
+
+void App::SetValue(const Setting& s, int value) {
+	const int most = s.kind == Kind::Slider ? 100 : static_cast<int>(s.values.size()) - 1;
+	value          = std::clamp(value, 0, most);
+	if (value == Value(s)) {
+		return;
+	}
+	auto&      file = s.launcher ? m_ini : m_settings;
+	const auto text = s.kind == Kind::Slider ? (value == static_cast<int>(s.fallback) ? "" : std::to_string(value)) : s.values[static_cast<size_t>(value)];
+	Say(file.Set(s.key, text) ? std::string(s.label) + ": " + ValueName(s, value) : "The settings file could not be written.");
+	if (std::string_view(s.key) == "nightly") { // what was offered before belongs to the other choice
+		m_new_version.clear();
+		m_ini.Set("update_asked", "");
+		LookForUpdate();
+	}
+}
+
+// The rows of a page from y on, and beside them what the chosen one does. `knobs`: where in m_knobs its switches are.
+float App::DrawRows(const Painter& p, Ui& ui, const std::vector<Setting>& all, size_t& selected, size_t knobs, float y, bool enabled) {
+	const auto get  = [&](const Setting& s) { return Value(s); };
+	const auto name = [&](const Setting& s, int value) { return ValueName(s, value); };
+	const auto set  = [&](const Setting& s, int value) { SetValue(s, value); };
 	if (!ui.down) {
 		m_dragging = -1;
 	}
-	const bool enabled = m_task != Task::Play; // the game writes its file when its menu closes
-	float      y       = TOP - 6.0f;
 	for (size_t i = 0; i < all.size(); ++i) {
 		const auto& s = all[i];
 		if (s.heading != nullptr) {
@@ -889,14 +931,19 @@ void App::DrawSettings(const Painter& p, Ui& ui) {
 		const auto id  = std::string("set") + s.key;
 		const auto hit = ui.Control(id.c_str(), line, true, enabled);
 		if (hit.focus || (hit.hover && ui.clicked)) {
-			m_setting = i;
+			selected = i;
 		}
-		const bool chosen = m_setting == i;
+		const bool chosen = selected == i;
 		if (chosen) {
 			p.Fill(line, 9.0f, SURFACE);
 			p.Fill({line.x, line.y + 11.0f, 3.0f, line.h - 22.0f}, 1.5f, ACCENT_TOP);
 		} else if (hit.hover) {
 			p.Fill(line, 9.0f, Hex(0x14233f, 120));
+		}
+		if (s.kind == Kind::Name) {
+			p.Text(g_fonts.regular, 15.5f, EDGE + 2.0f, line.Center().y, enabled ? FG : DISABLED, s.label);
+			DrawName(p, ui, s, {line.Right() - 248.0f, line.Center().y - 17.0f, 236.0f, 34.0f}, hit.pressed, enabled);
+			continue;
 		}
 		const int   value = get(s);
 		const float label = p.Text(g_fonts.regular, 15.5f, EDGE + 2.0f, line.Center().y, enabled ? FG : DISABLED, s.label);
@@ -906,7 +953,7 @@ void App::DrawSettings(const Painter& p, Ui& ui) {
 		const float right = line.Right() - 12.0f, middle = line.Center().y;
 		if (s.kind == Kind::Switch) {
 			const Rect r {right - 48.0f, middle - 13.0f, 48.0f, 26.0f};
-			auto&      knob = m_knobs[i];
+			auto&      knob = m_knobs[knobs + i];
 			const auto goal = static_cast<float>(value);
 			knob += (goal - knob) * std::min(1.0f, ui.dt * 18.0f);
 			ui.animating |= std::abs(goal - knob) > 0.01f;
@@ -958,12 +1005,35 @@ void App::DrawSettings(const Painter& p, Ui& ui) {
 		}
 	}
 
-	const auto& s = all[m_setting];
-	const Rect  card {SIDE_X, TOP, SIDE_W, 250.0f};
+	return y;
+}
+
+void App::DrawSettings(const Painter& p, Ui& ui) {
+	const auto& all     = Settings();
+	const bool  enabled = m_task != Task::Play; // the game writes its file when its menu closes
+	DrawRows(p, ui, all, m_setting, 0, TOP - 6.0f, enabled);
+	const float bottom = DrawAbout(p, ui, all[m_setting], 250.0f, enabled);
+	const Rect  note {SIDE_X, bottom + 12.0f, SIDE_W, 128.0f};
+	const float left = note.x + 18.0f;
+	Card(p, note);
+	p.Text(g_fonts.strong, 14.0f, left, note.y + 24.0f, FG, "While you play");
+	p.Paragraph(g_fonts.regular, 14.0f, {left, note.y + 38.0f, note.w - 36.0f, 80.0f}, MUTED,
+	            enabled ? "F1, or both sticks pressed (L3 + R3), opens the same settings in the game, and its volume."
+	                    : "The game is running: change its settings there, with F1 or both sticks pressed (L3 + R3).");
+}
+
+float App::DrawAbout(const Painter& p, Ui& ui, const Setting& s, float height, bool enabled) {
+	const auto get  = [&](const Setting& of) { return Value(of); };
+	const auto name = [&](const Setting& of, int value) { return ValueName(of, value); };
+	const auto set  = [&](const Setting& of, int value) { SetValue(of, value); };
+	const Rect  card {SIDE_X, TOP, SIDE_W, height};
 	Card(p, card);
 	const float left = card.x + 18.0f;
 	p.Text(g_fonts.strong, 17.0f, left, card.y + 28.0f, FG, s.label);
 	p.Paragraph(g_fonts.regular, 14.0f, {left, card.y + 46.0f, card.w - 36.0f, card.h - 100.0f}, MUTED, s.about);
+	if (s.kind == Kind::Name) {
+		return card.Bottom();
+	}
 	if (get(s) == static_cast<int>(s.fallback)) {
 		p.Text(g_fonts.regular, 14.0f, left, card.Bottom() - 28.0f, MUTED, "Default");
 		p.Right(g_fonts.strong, 14.0f, card.Right() - 18.0f, card.Bottom() - 28.0f, FG, name(s, get(s)));
@@ -973,12 +1043,141 @@ void App::DrawSettings(const Painter& p, Ui& ui) {
 			set(s, static_cast<int>(s.fallback));
 		}
 	}
-	const Rect note {SIDE_X, card.Bottom() + 12.0f, SIDE_W, 128.0f};
-	Card(p, note);
-	p.Text(g_fonts.strong, 14.0f, left, note.y + 24.0f, FG, "While you play");
-	p.Paragraph(g_fonts.regular, 14.0f, {left, note.y + 38.0f, note.w - 36.0f, 80.0f}, MUTED,
-	            enabled ? "F1, or both sticks pressed (L3 + R3), opens the same settings in the game, and its volume."
-	                    : "The game is running: change its settings there, with F1 or both sticks pressed (L3 + R3).");
+	return card.Bottom();
+}
+
+// ---- Diamond Dynasty
+
+namespace {
+
+const std::vector<Setting>& DiamondSettings() {
+	static const std::vector<Setting> SETTINGS {
+	    {nullptr, "Diamond Dynasty", "Starts the local server with the game, and the game signs in to it. Nothing leaves this PC. Off, the game is signed out as before; your club stays.",
+	     Kind::Switch, false, DIAMOND_ON, {"", "1"}, {"Off", "On"}, 0},
+	    {nullptr, "Your name", "The name of your account in the game: 3 to 16 letters, digits, - or _, and a letter first. Without one it is OfflinePlayer.", Kind::Name, false,
+	     "MLB_NICKNAME", {}, {}, 0},
+	    {"Unlocked from the start", "Unlock all cards", "Any card can go into a squad without owning it. What you own is not changed by it.", Kind::Switch, false,
+	     "MLB_DD_UNLOCK_ALL_CARDS", {"", "1"}, {"Off", "On"}, 0},
+	    {nullptr, "Unlock all stadiums", "Every stadium can be picked for Diamond Dynasty games. Off, those that packs and rewards gave you.", Kind::Switch, false, "MLB_DD_UNLOCK_ALL_STADIUMS", {"0", ""},
+	     {"Off", "On"}, 1},
+	    {nullptr, "Unlock all equipment and unlockables", "Every bat skin, pair of socks, icon, banner, uniform, stadium sound and home run call in the game files is yours.", Kind::Switch, false, "MLB_DD_UNLOCK_ALL_COSMETICS",
+	     {"0", ""}, {"Off", "On"}, 1},
+	    {nullptr, "Max Stubs", "The wallet always shows 9,999,999 Stubs, and buying never lowers it.", Kind::Switch, false, "MLB_DD_MAX_STUBS", {"", "1"},
+	     {"Off", "On"}, 0},
+	};
+	return SETTINGS;
+}
+
+} // namespace
+
+// A field to type into. A click or Enter opens it, Enter or a click elsewhere keeps what is in it, Esc doesn't.
+void App::DrawName(const Painter& p, Ui& ui, const Setting& s, const Rect& r, bool pressed, bool enabled) {
+	auto&      io    = ImGui::GetIO();
+	const auto saved = m_settings.Get(s.key);
+	if (m_typing) {
+		for (const auto c: io.InputQueueCharacters) {
+			const bool digit = c >= '0' && c <= '9';
+			if (m_name.size() < NAME_MOST && (Letter(c) || (!m_name.empty() && (digit || c == '-' || c == '_')))) {
+				m_name.push_back(static_cast<char>(c));
+			}
+		}
+		if (ImGui::IsKeyPressed(ImGuiKey_Backspace, true) && !m_name.empty()) {
+			m_name.pop_back();
+		}
+		const bool enter = ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
+		if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+			m_typing = false;
+		} else if (enter || (ui.clicked && !r.Contains(ui.mouse))) {
+			if (m_name.empty() || m_name.size() >= NAME_LEAST) {
+				m_typing = false;
+				if (m_name != saved) {
+					Say(!m_settings.Set(s.key, m_name) ? "The settings file could not be written." : m_name.empty() ? "No name of your own." : "Your name: " + m_name);
+				}
+			} else if (enter) {
+				Say("A name has at least " + std::to_string(NAME_LEAST) + " letters.");
+			} else {
+				m_typing = false;
+			}
+		}
+	} else if (pressed && enabled) {
+		m_typing = true;
+		m_name   = saved;
+	}
+	p.Fill(r, 7.0f, Hex(0x0a1528));
+	p.Outline(r, 7.0f, m_typing ? ACCENT_TOP : LINE_STRONG);
+	const auto& text  = m_typing ? m_name : saved;
+	const float width = p.Text(g_fonts.strong, 15.0f, r.x + 14.0f, r.Center().y, !text.empty() ? FG : MUTED, text.empty() && !m_typing ? "OfflinePlayer" : text);
+	if (m_typing) {
+		ui.animating = true;
+		if (std::fmod(ui.time, 1.0f) < 0.55f) {
+			p.Fill({r.x + 15.0f + (text.empty() ? 0.0f : width), r.Center().y - 9.0f, 1.6f, 18.0f}, 0.0f, FG);
+		}
+	}
+}
+
+void App::DrawDiamond(const Painter& p, Ui& ui) {
+	if (m_task == Task::Diamond) {
+		DrawProgress(p, ui);
+		return;
+	}
+	const bool idle  = m_task == Task::None && m_known && m_installed && !m_gone && m_offered;
+	const auto fetch = [&](bool fastball) {
+		std::vector<std::string> arguments {"diamond-dynasty"};
+		if (fastball) {
+			const auto folder = PickFolder(L"The folder of a Fastball that has Diamond Dynasty (with mlb.exe in it)");
+			if (folder.empty()) {
+				return;
+			}
+			arguments.insert(arguments.end(), {"--from", folder});
+		}
+		Run(Task::Diamond, arguments);
+	};
+	if (m_cards == 0) {
+		const Rect card {EDGE, TOP, LIST_W, BOTTOM - TOP};
+		Card(p, card);
+		const float left = card.x + 30.0f, width = card.w - 60.0f;
+		p.Text(g_fonts.italic, 30.0f, left, card.y + 48.0f, FG, "Diamond Dynasty, offline");
+		p.Paragraph(g_fonts.regular, 15.0f, {left, card.y + 78.0f, width, 160.0f}, MUTED,
+		            "Your club, packs, programs, Moments, Conquest and Mini Seasons against the CPU, from a small server that runs on this PC while you play. "
+		            "It has nothing to do with the game's real servers: nothing you have there appears here, and nothing you do here appears there.",
+		            22.0f);
+		p.Text(g_fonts.strong, 14.0f, left, card.y + 206.0f, MUTED, "What the setup does");
+		p.Paragraph(g_fonts.regular, 15.0f, {left, card.y + 222.0f, width, 120.0f}, MUTED,
+		            "It fetches the list of all cards and their pictures from theshow.com, once. That takes about forty minutes and less than 1 GB, and you can stop and go "
+		            "on later. If you have Diamond Dynasty in Fastball, the Switch port, it can copy them from there in a few minutes.",
+		            22.0f);
+		const Rect button {left + 8.0f, card.Bottom() - 86.0f, 230.0f, 54.0f};
+		if (ui.Main(p, "ddsetup", button, "SET UP", 21.0f, idle)) {
+			fetch(false);
+		}
+		if (ui.Button(p, "ddfrom", {button.Right() + 28.0f, button.y + 8.0f, 250.0f, 38.0f}, "Copy from Fastball", idle)) {
+			fetch(true);
+		}
+		const Rect side {SIDE_X, TOP, SIDE_W, 168.0f};
+		Card(p, side);
+		p.Text(g_fonts.strong, 17.0f, side.x + 18.0f, side.y + 28.0f, FG, idle || m_task != Task::None ? "Before you start" : "Not yet");
+		p.Paragraph(g_fonts.regular, 14.0f, {side.x + 18.0f, side.y + 46.0f, side.w - 36.0f, 110.0f}, MUTED,
+		            m_known && !m_offered      ? "This build of FastballX has no local server in it."
+		            : m_known && !m_installed ? "Install the game first, on the Play page."
+		                                      : "The setup turns Diamond Dynasty on. This page then has a switch for it, your name, and what is unlocked from the start.");
+		return;
+	}
+	const auto& all     = DiamondSettings();
+	const bool  enabled = m_task != Task::Play && m_task != Task::State; // the server reads them when the game starts
+	DrawRows(p, ui, all, m_row, 16, TOP - 6.0f, enabled);
+	const float bottom = DrawAbout(p, ui, all[m_row], 214.0f, enabled);
+	const Rect  more {SIDE_X, bottom + 12.0f, SIDE_W, 212.0f};
+	const float left = more.x + 18.0f, width = more.w - 36.0f;
+	Card(p, more);
+	p.Text(g_fonts.strong, 17.0f, left, more.y + 28.0f, FG, Grouped(m_cards) + " cards of theshow.com");
+	p.Paragraph(g_fonts.regular, 14.0f, {left, more.y + 44.0f, width, 60.0f}, MUTED,
+	            m_pictures == 0 ? "Their pictures are not here yet." : Grouped(m_pictures) + " have their picture. The cards on the game's own rosters come on top.");
+	if (ui.Button(p, "ddsetup", {left, more.Bottom() - 98.0f, width, 38.0f}, "Look for new cards", idle)) {
+		fetch(false);
+	}
+	if (ui.Button(p, "ddfrom", {left, more.Bottom() - 52.0f, width, 38.0f}, "Copy from Fastball", idle)) {
+		fetch(true);
+	}
 }
 
 // ---- Tools
@@ -1004,7 +1203,7 @@ void App::DrawTools(const Painter& p, Ui& ui) {
 		row("check", "Updates", "This is version " + m_release.substr(0, m_release.find('+')) + ".", "Look now", idle, [&] { Run(Task::CheckUpdate, UpdateCommand("check-update")); });
 	} else {
 		row("check", "Updates", Offer() + ". Saves and settings stay.", m_way_back ? "Go back" : "Update", idle, [&] {
-			m_tab = 0;
+			m_tab = PLAY;
 			Update();
 		});
 	}
@@ -1012,7 +1211,7 @@ void App::DrawTools(const Painter& p, Ui& ui) {
 	row("move", "Game folder", m_game.path.empty() ? "Not chosen yet" : m_game.path, "Change", idle, [&] {
 		if (const auto folder = PickFolder(L"The folder with eboot.bin of MLB The Show 26 for PS5"); !folder.empty()) {
 			m_gone = m_installed; // the setup screen shows the folder and links it
-			m_tab  = 0;
+			m_tab  = PLAY;
 			Run(Task::Look, {"look", folder});
 		}
 	});
@@ -1116,6 +1315,9 @@ bool App::Sample(int n) {
 	m_known     = true;
 	m_installed = n != 0 && n != 1;
 	m_release   = "0.1.0";
+	m_offered   = true;
+	m_cards     = 3642;
+	m_pictures  = 3382;
 	m_game      = {"D:\\Games\\PPSA30630-app", "01.018.000", "", true};
 	m_saves_here = 2;
 	m_checks     = {{"Windows", "ok", "Windows 11, build 26200", ""}, {"Processor", "ok", "AVX2, 12 threads", ""},
@@ -1129,23 +1331,30 @@ bool App::Sample(int n) {
 	m_opened_at  = -10.0f;
 	m_status.clear();
 	switch (n) {
-		case 0: m_tab = 0; return true;
+		case 0: m_tab = PLAY; return true;
 		case 1:
-			m_tab      = 0;
+			m_tab      = PLAY;
 			m_task     = Task::Install;
 			m_progress = "Building the game for Windows";
 			m_fraction = m_shown = 0.62f;
 			return true;
-		case 2: m_tab = 0; return true;
-		case 3: m_tab = 1; return true;
-		case 4: m_tab = 2; return true;
-		case 5: m_tab = 3; return true;
+		case 2: m_tab = PLAY; return true;
+		case 3: m_tab = SAVES; return true;
+		case 4: m_tab = SETTINGS; return true;
+		case 5: m_tab = TOOLS; return true;
 		case 6:
-			m_tab    = 0;
-			m_dialog = Dialog::Offer;
+			m_tab   = DIAMOND;
+			m_cards = 0;
 			return true;
 		case 7:
-			m_tab = 0;
+			m_tab = DIAMOND;
+			return true;
+		case 8:
+			m_tab    = PLAY;
+			m_dialog = Dialog::Offer;
+			return true;
+		case 9:
+			m_tab = PLAY;
 			Tell("The game stopped", "The graphics driver stopped answering. Update it, and take any overclock of the graphics card away.");
 			m_opened_at = -10.0f;
 			return true;

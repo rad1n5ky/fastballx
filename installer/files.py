@@ -90,3 +90,15 @@ def ini_read(path):
     except OSError:
         pass
     return out
+
+
+def ini_write(path, values):
+    """Sets keys of such a file, None takes one out; every other line stays as it is."""
+    path = Path(path)
+    data = path.read_bytes().decode('utf-8-sig', 'replace') if path.exists() else ''
+    lines = [line for line in data.splitlines() if line.partition('=')[0].strip() not in values]
+    lines += [f'{key}={value}' for key, value in values.items() if value is not None]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name + '.part')
+    part.write_bytes(''.join(line + '\r\n' for line in lines).encode('utf-8'))
+    part.replace(path)

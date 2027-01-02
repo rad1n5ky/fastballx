@@ -6,9 +6,11 @@
     engine/tools/           relinker.exe, unwrap_self.py (AnyPS5), make_run.py
     engine/runtime/         kyty_gpu.dll, kyty_gpu_host.dll, xbox-buttons.pack
     engine/runtime/libs/    AnyPS5's system libraries and the three forwarders to kyty_gpu.dll
+    engine/server/          the local server of Diamond Dynasty: packages/ and equipment/ of Fastball (tools/setup_server.sh)
     engine/data/            expected-<version>.json, patches-<version>.toml, environment.json
     VERSION                 the release, one line
     game/                   the install (created): mlb26.exe, app0/, libs/, _sd/ (saves), settings.ini, logs/
+    content/                Diamond Dynasty's cards and pictures, when the player set it up (diamond.py)
     logs/                   the setup's logs (created)
     backups/, reports/      save backups and problem reports (created when asked for)
     launcher.ini            the launcher's own memory (created)
@@ -23,12 +25,14 @@ ROOT = ENGINE.parent
 TOOLS = ENGINE / 'tools'
 RUNTIME = ENGINE / 'runtime'
 LIBS = RUNTIME / 'libs'
+SERVER = ENGINE / 'server' / 'packages'
 DATA = ENGINE / 'data'
 EXPECTED = DATA / f'expected-{GAME_VERSION}.json'
 PATCHES = DATA / f'patches-{GAME_VERSION}.toml'
 ENVIRONMENT = DATA / 'environment.json'
 
 GAME = ROOT / 'game'
+CONTENT = ROOT / 'content'
 LOGS = ROOT / 'logs'
 BACKUPS = ROOT / 'backups'
 REPORTS = ROOT / 'reports'

@@ -145,7 +145,8 @@ any switch:
 | `KYTY_CFG_FALLBACK_LOG=1` | With `KYTY_PROGRAM_CACHE=0`: each program whose control flow did not structure (dispatcher fallback), and why |
 | `ASTROHYBRID_SHADER_DUMP=<hash,...>`, `ASTROHYBRID_SHADER_DUMP_DIR=<dir>` | With `KYTY_PROGRAM_CACHE=0`: dumps those programs' guest code |
 | `KYTY_READBACK_SIZES` | **On** (`256x512` is the skin tone palette). Images of the listed sizes are written back to guest memory after each GPU write, for tables the game's CPU copies from GPU-made images (they read zeros otherwise) |
-| `KYTY_AUTO_IMAGE_READBACK=1` (`play-rtts-diagnostic.cmd`) | Experimental (Kyty 0027): watches GPU-written colour images and copies one back when the game's CPU first reads it; "Image CPU read:" lines |
+| `KYTY_AUTO_IMAGE_READBACK=1` | **On** (Kyty 0027, 0105): watches GPU-written colour images and copies one back when the game's CPU first reads it, for the logos and uniforms the game draws and saves itself (port notes, 2026-12-30). "Image CPU read:" lines, at most 72 a run |
+| `KYTY_CMASK_MSAA=1` | **On.** Kyty's own switch (built-in default off): clears that a multisampled picture gets through its CMASK metadata alone are carried out. The game's 3D scene is cleared that way; without it, a page that draws no scene shows what was there before (port notes, 2026-12-30). `KYTY_CLEAR_TRACE=1` lists each picture's clears once, in stderr |
 
 ## On in normal play
 

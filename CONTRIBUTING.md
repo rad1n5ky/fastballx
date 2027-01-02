@@ -3,8 +3,8 @@
 Contributions are welcome. The open problem is speed in busy match scenes; [FINDINGS.md](FINDINGS.md) lists what is known,
 with evidence, and what was tried and dropped. Reports from other graphics cards and processors help as much as code.
 
-**Scope.** The PS5 version 01.018.000, offline: Exhibition, Road to the Show, Franchise, menus, local saves. Online play and
-Diamond Dynasty are out of scope, and the port never contacts the game's servers.
+**Scope.** The PS5 version 01.018.000, offline: Exhibition, Road to the Show, Franchise, Diamond Dynasty against the CPU with
+a server on the same PC, menus, local saves. Online play is out of scope, and the port never contacts the game's servers.
 
 **Never in a commit, an issue or a release:** the game's files or anything made from them (executables, modules, relinked
 or unpacked programs, shaders, assets, frame recordings, saves), keys, tokens. `tools/check_content.py` runs before every

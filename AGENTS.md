@@ -4,8 +4,8 @@ A native Windows port of **MLB The Show 26 for PS5** (`PPSA30630`, version **01.
 code runs directly on the PC: AnyPS5's relinker turns the decrypted executable into a Windows program, its imports bind
 to reimplemented PS5 system libraries, and the GPU's command buffers and shaders are translated to Vulkan at run time.
 It is not an emulator and not a recompilation to C.
-Goal: offline play (Exhibition, Road to the Show, Franchise, menus, local saves) at a stable 60 fps. Online and Diamond
-Dynasty are out of scope.
+Goal: offline play (Exhibition, Road to the Show, Franchise, Diamond Dynasty with a server on the same PC, menus, local
+saves) at a stable 60 fps. Online play is out of scope ([docs/diamond-dynasty.md](docs/diamond-dynasty.md)).
 
 **Current path: the Kyty hybrid** (section below). AnyPS5 runs the game's code and system libraries; KytyPS5 int21's GPU
 stack, built as `kyty_gpu.dll`, answers libSceAgc, libSceAgcDriver and libSceVideoOut. The menu runs at 60 fps; heavy

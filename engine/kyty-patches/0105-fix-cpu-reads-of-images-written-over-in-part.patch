@@ -1,0 +1,212 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 83a98a2..9edc72b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2448,6 +2448,11 @@ if(BUILD_TESTING)
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --alias-bytes-only)
+ 	set_tests_properties(texture_cache_alias_bytes_off PROPERTIES
+ 		ENVIRONMENT "KYTY_ALIAS_BYTES=0")
++	# KYTY_AUTO_IMAGE_READBACK: an image that another one was written over in part.
++	add_test(NAME texture_cache_auto_readback_of_the_rest
++		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --auto-readback-only)
++	set_tests_properties(texture_cache_auto_readback_of_the_rest PROPERTIES
++		ENVIRONMENT "KYTY_AUTO_IMAGE_READBACK=1")
+ 	add_test(NAME texture_cache_texel_sync_gpu_dirty
+ 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --texel-sync-gpu-dirty-only)
+ 	add_test(NAME texture_cache_texel_sync_gpu_dirty_whole_images
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index db7adf6..e603e0e 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -756,6 +756,23 @@ bool TextureCache::SafeToDownload(const Image& image) {
+ 	return !m_buffer_cache.HasGpuDirtyBytes(range.address, range.size);
+ }
+ 
++// The bytes a CPU read of the image may take from it: all of them, or, once another image was written over a part
++// (Image::OwnedSet), the rest. Empty when none may.
++KeptRanges::List TextureCache::ReadableBytes(const Image& image) {
++	KeptRanges::List ranges;
++	if (SafeToDownload(image)) {
++		ranges.emplace_back(image.info.data.address, image.info.data.End());
++	} else if (const auto* owned = image.OwnedSet();
++	           owned != nullptr && !image.IsBufferModified() && !image.IsCpuDirty() && image.FullyResident()) {
++		owned->ForEach([&](uint64_t begin, uint64_t end) {
++			if (!m_buffer_cache.HasGpuDirtyBytes(begin, end - begin)) {
++				ranges.emplace_back(begin, end);
++			}
++		});
++	}
++	return ranges;
++}
++
+ // KYTY_IMAGE_SUPERSEDES_GPU_DIRTY=0 keeps refusing texel-read syncs of a GPU-modified image whose
+ // range holds any GPU-dirty buffer bytes (the previous behaviour).
+ static bool ImageSupersedesGpuDirtyEnabled() {
+@@ -2071,7 +2088,7 @@ bool TextureCache::WantsReadWatch(const ImageInfo& info) const {
+ }
+ 
+ void TextureCache::ArmReadWatch(ImageId id, Image& image) {
+-	if (!SafeToDownload(image) || image.exact_range_stale || image.depth_id) {
++	if (image.exact_range_stale || image.depth_id || ReadableBytes(image).empty()) {
+ 		return;
+ 	}
+ 	const auto range = image.info.data;
+@@ -2132,13 +2149,14 @@ void TextureCache::ReadWatchedImages(uint64_t address) {
+ 			    !m_scheduler.Active() || m_scheduler.Current().IsInvalid()) {
+ 				continue;
+ 			}
+-			const bool ok = DownloadImageMemory(id);
++			const bool part = !SafeToDownload(*image);
++			const bool ok   = DownloadImageMemory(id, true);
+ 			copied |= ok;
+ 			const auto& info = image->info;
+ 			std::printf("Image CPU read: %ux%u format %u at 0x%" PRIx64 " (%" PRIu64
+ 			            " bytes) fault 0x%" PRIx64 " %s\n", info.extent.width, info.extent.height,
+ 			            static_cast<uint32_t>(info.pixel_format), info.data.address, info.data.size,
+-			            address, ok ? "recorded" : "refused");
++			            address, !ok ? "refused" : part ? "recorded in part" : "recorded");
+ 		}
+ 	}
+ 	if (copied) {
+@@ -7077,17 +7095,29 @@ void BufferCache::PreserveImagesForGpuWrite(BufferId id, uint64_t vaddr, uint64_
+ 	}
+ }
+ 
+-bool TextureCache::DownloadImageMemory(ImageId id) {
++bool TextureCache::DownloadImageMemory(ImageId id, bool owned_part) {
+ 	KYTY_GPU_OP_SITE("texcache.download");
+ 	auto& image = m_slot_images[id];
+ 	if (image.depth_id) {
+ 		return false;
+ 	}
+ 	auto transfer = BuildDownload(image);
+-	if (!transfer.valid || !SafeToDownload(image)) {
++	if (!transfer.valid || (!owned_part && !SafeToDownload(image))) {
+ 		return false;
+ 	}
+ 	const auto range    = image.info.data;
++	// What is written back: the whole image, or for a CPU read what it still owns.
++	std::vector<GuestRange> parts;
++	if (owned_part) {
++		for (const auto& [begin, end]: ReadableBytes(image)) {
++			parts.push_back({begin, end - begin});
++		}
++		if (parts.empty()) {
++			return false;
++		}
++	} else {
++		parts.push_back(range);
++	}
+ 	auto&      download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download);
+ 	auto [mapped, offset] =
+ 	    download.Map(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
+@@ -7132,23 +7162,31 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
+ 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
+ 	                                               1, &barrier, 0, nullptr);
+ 	const auto publication = m_buffer_cache.BeginBackingPublication(
+-	    std::span<const GuestRange>(&range, 1), m_scheduler.CurrentTick());
++	    std::span<const GuestRange>(parts), m_scheduler.CurrentTick());
+ 	// KYTY_IMAGE_WRITEBACK_GUARD: the range's pages stay watched until the write-back (see
+ 	// PendingWriteback).
+-	const auto pending = m_writeback_guard ? BeginPendingWriteback(range) : nullptr;
++	std::vector<std::shared_ptr<PendingWriteback>> pending;
++	for (const auto& part: parts) {
++		pending.push_back(m_writeback_guard ? BeginPendingWriteback(part) : nullptr);
++	}
++	const auto write_back = [this, range, mapped, parts = std::move(parts), pending = std::move(pending)] {
++		for (size_t i = 0; i < parts.size(); i++) {
++			WriteBackImageBytes(parts[i], mapped + (parts[i].address - range.address), pending[i]);
++		}
++	};
+ 	if (oversized != nullptr) {
+ 		m_scheduler.DeferPriorityOperation(
+-		    [this, owner = std::move(oversized), range, mapped, publication, pending]() mutable {
++		    [this, owner = std::move(oversized), range, write_back, publication]() mutable {
+ 			    owner->Invalidate(0, range.size);
+-			    WriteBackImageBytes(range, mapped, pending);
++			    write_back();
+ 			    m_buffer_cache.EndBackingPublication(publication);
+ 			    owner.reset();
+ 		    });
+ 		return true;
+ 	}
+-	m_scheduler.DeferPriorityOperation([this, &download, range, mapped, offset, publication, pending] {
++	m_scheduler.DeferPriorityOperation([this, &download, range, offset, write_back, publication] {
+ 		download.Invalidate(offset, range.size);
+-		WriteBackImageBytes(range, mapped, pending);
++		write_back();
+ 		m_buffer_cache.EndBackingPublication(publication);
+ 	});
+ 	return true;
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index f54c69d..cdae188 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -606,7 +606,9 @@ private:
+ 	void ValidateImageDesc(const ImageDesc& desc) const;
+ 
+ 	void               InvalidateCpuAliases(uint64_t address, uint64_t size);
+-	[[nodiscard]] bool DownloadImageMemory(ImageId id);
++	// owned_part: for a CPU read, also an image that another one was written over in part; the rest is written back.
++	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool owned_part = false);
++	[[nodiscard]] KeptRanges::List ReadableBytes(const Image& image);
+ 	// KYTY_IMAGE_WRITEBACK_GUARD: a recorded image download not yet written into guest memory. It
+ 	// watches the pages it has not given up (`watched`); a CPU write to them before the write-back
+ 	// releases them and marks them CPU-written, and the write-back leaves those to the CPU.
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 21863ef..6700f84 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -12585,6 +12585,40 @@ public:
+     std::printf("[gpu]     %-32s ok\n", name);
+   }
+ 
++  // KYTY_AUTO_IMAGE_READBACK: the CPU reads an image after another one was written over its first block. Both have to
++  // reach guest memory: the second whole, of the first what it still owns.
++  void CheckAutoReadbackOfTheRest() {
++    constexpr const char *name = "AutoReadbackOfTheRest";
++    EnsureRuntimeContext();
++    constexpr uint64_t base = 0x0000000270000000ull;
++    auto heap = OpenAliasHeap(base, 0x800000, 0x7f7f7f7fu);
++    const auto p = MakeAliasSurface("P", base, 608, 342);
++    const auto r = MakeAliasSurface("R", base, 128, 64);
++    AliasDraw(*heap, p, MakeAliasColour(1), {{0, 0}, {p.width, p.height}});
++    AliasDraw(*heap, r, MakeAliasColour(2), {{0, 0}, {r.width, r.height}});
++    auto &context = *heap->owner;
++    OnGpuThread(context, [&] { context.GetTextureCache().ProcessDownloadImages(); });
++    OnGpuThread(context, [&] { context.GetTextureCache().ReadWatchedImages(base); });
++    std::vector<uint8_t> bytes(p.size);
++    Require(name, "guest memory", LibKernel::Memory::TryReadBacking(base, bytes.data(), bytes.size()),
++            "the heap's memory cannot be read");
++    AliasTally tally;
++    for (const auto *surface : {&r, &p}) {
++      AliasCompare(
++          *heap, *surface,
++          [&](uint32_t x, uint32_t y) {
++            uint64_t value = 0;
++            std::memcpy(&value, &bytes[AliasTexelAddress(*surface, x, y) - base], sizeof(value));
++            return value;
++          },
++          0, "guest memory", tally);
++    }
++    CloseAliasHeap(*heap);
++    Require(name, "what the CPU reads", tally.wrong == 0,
++            std::to_string(tally.wrong) + " of " + std::to_string(tally.total) + " texels wrong:" + tally.detail);
++    std::printf("[gpu]     %-32s ok\n", name);
++  }
++
+   void CheckImagePressureRetirement() {
+     constexpr const char *name = "ImagePressureRetirement";
+     EnsureRuntimeContext();
+@@ -60768,6 +60802,11 @@ int main(int argc, char **argv) {
+     vulkan.CheckAliasBytesAcrossPartialWrites();
+     return 0;
+   }
++  if (argc == 2 && std::strcmp(argv[1], "--auto-readback-only") == 0) {
++    VulkanHarness vulkan;
++    vulkan.CheckAutoReadbackOfTheRest();
++    return 0;
++  }
+   if (argc == 2 && std::strcmp(argv[1], "--image-pressure-retirement-only") == 0) {
+     VulkanHarness vulkan;
+     vulkan.CheckImagePressureRetirement();

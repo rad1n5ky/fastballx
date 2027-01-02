@@ -25,6 +25,16 @@ rem the same as before (hybrid-run703; a 2 GB RenderDoc replay left open on the 
 rem Hair physics samples a 512x512 scalp map on the CPU to anchor the guides. Limit this readback to
 rem VK_FORMAT_R16G16B16A16_UINT (95, Kyty patch 0026) to skip unrelated render targets of this size.
 if not defined KYTY_READBACK_SIZES set "KYTY_READBACK_SIZES=256x512,512x512@95"
+rem A created club's logo and uniform (Kyty patch 0027): the game draws them on the GPU, packs them with its own compute
+rem programs and saves them from the CPU (download0/ARENAUNIFORMS). The files came out empty, so the logo was missing in
+rem play. A list of sizes is not enough here: its copies reach the game's memory after the game has heard that the GPU is
+rem done (KYTY_EOP_AHEAD). This watches the memory, and the first read there waits for its picture. Files are written from
+rem such memory, too: AnyPS5 patch 0012. Set KYTY_AUTO_IMAGE_READBACK=0 to turn it off.
+if not defined KYTY_AUTO_IMAGE_READBACK set "KYTY_AUTO_IMAGE_READBACK=1"
+rem The start's legal text behind a menu page: the game clears its 3D scene (2560x1440, 4 samples) through the metadata
+rem alone (CMASK), and Kyty leaves that clear out for multisampled pictures unless this is 1. Set KYTY_CMASK_MSAA=0 to
+rem turn it off.
+if not defined KYTY_CMASK_MSAA set "KYTY_CMASK_MSAA=1"
 rem Controllers (Kyty patch 0068). The game gets one pad, and Kyty gave it the first one Windows lists for good:
 rem an idle virtual pad (remote desktop, Steam) kept a real Xbox pad from doing anything. "auto": the pad last
 rem connected or used plays (also ps, xbox, switch, generic; 0 would be auto too, unset is the old behaviour).

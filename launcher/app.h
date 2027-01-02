@@ -25,7 +25,8 @@ struct Slot {
 	bool        chosen = false;
 };
 
-enum class Task : uint8_t { None, State, Look, Install, Play, Saves, Transfer, Backup, Report, Shortcut, ClearCache, Remove, CheckUpdate, Update };
+enum class Task : uint8_t { None, State, Look, Install, Play, Saves, Transfer, Backup, Report, Shortcut, ClearCache, Remove, CheckUpdate, Update, Diamond };
+struct Setting; // a row of the settings (app.cpp)
 enum class Dialog : uint8_t { None, Message, Offer, Replace, Remove };
 
 class App {
@@ -75,7 +76,14 @@ private:
 	void DrawProgress(const Painter& p, Ui& ui);
 	void DrawSaves(const Painter& p, Ui& ui);
 	void DrawSettings(const Painter& p, Ui& ui);
+	void DrawDiamond(const Painter& p, Ui& ui);
 	void DrawTools(const Painter& p, Ui& ui);
+	float DrawRows(const Painter& p, Ui& ui, const std::vector<Setting>& all, size_t& selected, size_t knobs, float y, bool enabled);
+	float DrawAbout(const Painter& p, Ui& ui, const Setting& s, float height, bool enabled);
+	void DrawName(const Painter& p, Ui& ui, const Setting& s, const Rect& r, bool pressed, bool enabled);
+	int  Value(const Setting& s);
+	static std::string ValueName(const Setting& s, int value);
+	void SetValue(const Setting& s, int value);
 	void DrawDialog(const Painter& p, Ui& ui);
 	void DrawChecks(const Painter& p, Ui& ui, const Rect& card);
 	bool DrawSlot(const Painter& p, Ui& ui, size_t index, const Rect& line);
@@ -114,7 +122,11 @@ private:
 	bool        m_way_back      = false; // m_new_version is a release older than the installed nightly build
 	bool        m_asked_nightly = false; // what the running or last check was about
 
-	std::array<float, 16> m_knobs {};
+	std::array<float, 32> m_knobs {}; // the settings page's, then Diamond Dynasty's
 	int                   m_dragging = -1;
-	size_t                m_setting  = 0;
+	size_t                m_setting  = 0, m_row = 0;
+
+	bool        m_offered = false, m_typing = false; // Diamond Dynasty: this build has its server; the name is being typed
+	long long   m_cards = 0, m_pictures = 0;
+	std::string m_name;
 };

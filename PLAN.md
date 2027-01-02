@@ -143,8 +143,8 @@ after.
   (mlb_pc). AnyPS5's own Vulkan path may be enough; if a match scene is far below 60 fps because of the GPU path,
   evaluate the Kyty hybrid seam that pcportastrobot proved.
 - **Never touch the dump.** Read it in place through a junction; build products go to `build/` and `run/`.
-- **Offline only**, like Fastball: Exhibition, Road to the Show, Franchise, menus, local saves. Diamond Dynasty and
-  online modes are out of scope.
+- **Offline only**, like Fastball: Exhibition, Road to the Show, Franchise, menus, local saves, and Diamond Dynasty with a
+  server on the same PC (docs/diamond-dynasty.md). Online modes are out of scope.
 
 ## 5. Phases
 

@@ -45,10 +45,15 @@ GAME_VERSION = "01.018.000"
 PYTHON_VERSION = "3.14.9"
 PYTHON = (f"https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHON_VERSION}-embed-amd64.zip",
           "3c01d7cfc666f746a6f064f60fb2156ab0ec464d3d738ab796371a46a9bb24a2")
+# Makes the pictures of Diamond Dynasty's cards into what the game loads. PyPI's wheel for the Python above
+PILLOW = ("https://files.pythonhosted.org/packages/50/e2/7ad17747517e4c813dca78257d6bb593466f8231baf1384bc98d92745edb/"
+          "pillow-13.0.0-cp314-cp314-win_amd64.whl",
+          "f7cbb7a64e7ec664775195e4f81923bc8a93d9451b963f844e59118f63147a7a")
 DOWNLOADS = ROOT / "work" / "release-dl"
 WORK = ROOT / "work" / "release-work"
 BUILT = ROOT / "build" / "core" / "libs" / "libs"
 ANYPS5, KYTY = ROOT / "engine" / "anyps5", ROOT / "refs" / "kyty-int21"
+SERVER = ROOT / "refs" / "fastball-server"   # tools/setup_server.sh
 STRIP = ROOT / "toolchain" / "mingw64" / "bin" / "strip.exe"
 NO_WINDOW = files.NO_WINDOW
 KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -58,7 +63,7 @@ KERNEL32.FreeLibrary.argtypes = [ctypes.c_void_p]
 # Not for players: F12 would record a 20 s performance capture for tools that are not in the release
 DEVELOPERS_ONLY = ("KYTY_CAPTURE_KEY", "KYTY_CAPTURE_GPU_OPS")
 # The programs a release may hold; everything else must be a text file
-PROGRAMS = re.compile(r"FastballX\.exe|engine/python/[^/]+\.(exe|dll|pyd|cat|zip)|engine/tools/relinker\.exe|"
+PROGRAMS = re.compile(r"FastballX\.exe|engine/python/(PIL/)?[^/]+\.(exe|dll|pyd|cat|zip)|engine/tools/relinker\.exe|"
                       r"engine/runtime/kyty_gpu(_host)?\.dll|engine/runtime/libs/[^/]+\.(prx|dll)")
 README = """FastballX {version}: MLB The Show 26 for PS5, native on Windows
 
@@ -73,6 +78,8 @@ You need:
 
 Saves of the Switch version (Ryujinx, yuzu and its successors, Fastball) can be converted: FastballX offers it after
 the install, and later under Saves. The Switch saves themselves are not changed.
+
+Diamond Dynasty can be played offline: the launcher's page of that name fetches the cards from theshow.com, once.
 
 In the game: F1, or both sticks pressed (L3 + R3), opens the settings menu. F2: performance overlay. F11: fullscreen.
 
@@ -98,8 +105,8 @@ def git(folder, *args):
                           creationflags=NO_WINDOW).stdout
 
 
-def python_package():
-    url, want = PYTHON
+def download(package):
+    url, want = package
     path = DOWNLOADS / url.rsplit("/", 1)[1]
     if not path.is_file() or sha256(path) != want:
         DOWNLOADS.mkdir(parents=True, exist_ok=True)
@@ -153,13 +160,19 @@ def environment():
 
 def build(out, version):
     engine = out / "engine"
-    with zipfile.ZipFile(python_package()) as z:
+    with zipfile.ZipFile(download(PYTHON)) as z:
         z.extractall(engine / "python")
+    with zipfile.ZipFile(download(PILLOW)) as z:
+        z.extractall(engine / "python", [n for n in z.namelist() if n.startswith("PIL/") and not n.endswith(".pyi")])
+        copyright_notice = next(n for n in z.namelist() if n.endswith("licenses/LICENSE"))
+        (out / "licenses").mkdir(parents=True)
+        (out / "licenses" / "Pillow.txt").write_bytes(z.read(copyright_notice))
     # The embeddable Python sees only what this file lists: itself and engine/, where the installer package is
     pth = next((engine / "python").glob("python3*._pth"))
     pth.write_text(f"{pth.stem}.zip\n.\n..\n", encoding="utf-8")
     for p in (ROOT / "installer").glob("*.py"):
         copy(p, engine / "installer" / p.name)
+    server(engine / "server", out / "licenses")
     copy(ROOT / "tools" / "make_run.py", engine / "tools" / "make_run.py")
     copy(ANYPS5 / "tools" / "unwrap_self.py", engine / "tools" / "unwrap_self.py")
     copy(ROOT / "tools" / "data" / f"expected-{GAME_VERSION}.json", engine / "data" / f"expected-{GAME_VERSION}.json")
@@ -187,6 +200,21 @@ def build(out, version):
         copy(ROOT / name, out / name)
     (out / "README.txt").write_text(README.format(version=version.split("+")[0]), encoding="utf-8")
     (out / "VERSION").write_text(version + "\n", encoding="utf-8")
+
+
+def server(target, notices):
+    """Diamond Dynasty's local server, from the pinned Fastball (engine/SERVER_BASE): its programs, and the list of Road to
+    the Show's equipment. Not its tests, nor what is only for the Switch version."""
+    pin = re.search(r"^server_commit=(\S+)", (ROOT / "engine" / "SERVER_BASE").read_text(encoding="utf-8"), re.M).group(1)
+    if git(SERVER, "rev-parse", "HEAD").strip() != pin or git(SERVER, "status", "--porcelain").strip():
+        sys.exit("refs/fastball-server is not the commit of engine/SERVER_BASE: tools/setup_server.sh")
+    for p in sorted((SERVER / "tools" / "packages").iterdir()):
+        if p.suffix == ".py" and p.name != "get_pillow.py":
+            copy(p, target / "packages" / p.name)
+        elif p.name.startswith("LICENSE-"):
+            copy(p, notices / f"Server-{p.name.removeprefix('LICENSE-')}")
+    for name in ("items.py", "rarities.json", "sds_items.json"):
+        copy(SERVER / "tools" / "equipment" / name, target / "equipment" / name)
 
 
 def licences(out):
@@ -244,7 +272,8 @@ def check(out):
 
 
 def smoke(out):
-    """The folder's own Python answers, its setup refuses a folder without a game, the launcher draws every screen."""
+    """The folder's own Python answers, its setup refuses a folder without a game, the launcher draws every screen, and
+    Diamond Dynasty's server loads."""
     python = out / "engine" / "python" / "python.exe"
     system = os.environ["SYSTEMROOT"]
     env = {**{k: v for k, v in os.environ.items() if not k.upper().startswith(("PYTHON", "KYTY", "APS5"))},
@@ -264,17 +293,23 @@ def smoke(out):
         if ask("look", tmp)["type"] != "error" or ask("install", "--game", tmp)["type"] != "error":
             sys.exit("the setup accepted an empty folder")
         r = subprocess.run([str(out / "FastballX.exe"), "--tour", tmp], env=env, timeout=60)
-        if r.returncode != 0 or len(list(Path(tmp).glob("*.bmp"))) != 8:
+        if r.returncode != 0 or len(list(Path(tmp).glob("*.bmp"))) != 10:
             sys.exit(f"FastballX.exe --tour: {r.returncode}")
     r = subprocess.run([str(python), "-I", "-m", "installer.update", "--help"], cwd=out / "engine", env=env, capture_output=True,
                        timeout=60, creationflags=NO_WINDOW)
     if r.returncode != 0:
         sys.exit(f"the updater does not start: {r.stderr}")
+    r = subprocess.run([str(python), "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                        "import server, services, dd, ddbridge, card_art_runtime, pack_card_art",
+                        str(out / "engine" / "server" / "packages")], env=env, capture_output=True, text=True, timeout=60,
+                       creationflags=NO_WINDOW)
+    if r.returncode != 0:
+        sys.exit(f"Diamond Dynasty's server does not load: {r.stderr}")
     for made in (out / "logs", out / "game"):
         files.remove_tree(made)
     for cache in out.rglob("__pycache__"):
         files.remove_tree(cache)
-    print("smoke test: setup, updater and launcher run")
+    print("smoke test: setup, updater and launcher run, the server loads")
 
 
 def pack(folder, path, top):

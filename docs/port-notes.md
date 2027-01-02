@@ -2,6 +2,67 @@
 
 Newest first. Evidence lives in `work/scratch/runN/` (not tracked); each entry says which run.
 
+## 2026-12-31 – With DLSS or FSR the last ballpark stood behind a menu page, and a created club's cap had marks (Kyty 0104, 0105)
+
+Same PC as in the entry below (Radeon RX 9070 XT, 2560x1440), 0.1.2 with FSR 4.1.2 at its native size.
+
+**The ballpark: what was wrong.** A page of the menus that draws no 3D scene was right before a game. After one it showed the last ballpark
+behind its menu, and was right again as soon as the upscaler was off.
+
+**Why.** `UpscalerComposite` puts the last upscaled scene in place of the scene image whenever a draw reads that image. Such a page clears the
+same image and reads it, so it got the last frame of the game instead of what it had just cleared. By the code this goes for DLSS as well.
+
+**The change (Kyty 0104).** The upscaled picture stands in only as long as nothing has been written into the scene image since (`ContentSerial`).
+
+**The cap: what was wrong.** Close-ups showed dark marks on the brim. In the uniform that the game had drawn and saved
+(`download0/ARENAUNIFORMS/HOME/GENERATEDUNIFORM.BIN`) the last 699,136 of the 1,399,040 bytes of the cap's normal map were zero, the brim among
+them. That the marks come from there is inferred; they are gone since those bytes arrive.
+
+**Why.** With `KYTY_AUTO_IMAGE_READBACK=1` the CPU got nothing at all of an image that another one had been written over in part.
+
+**The change (Kyty 0105).** It gets what the image still owns. The log says "recorded in part" for it.
+
+**Tests.** `texture_cache_auto_readback_of_the_rest` is new: it fails on the old code and passes on the new one. 15 other image and buffer
+tests end the same with both. In the game, with a library that GitHub built from 0.1.2 and these two patches: the page has its own
+background right after a game, the brims are clean in close-ups of two clubs, no crash in the seven logged sessions since, 55 to 60 fps. Not run with DLSS.
+
+## 2026-12-30 – A created club's logo was missing in play, and old text stood behind a menu page (AnyPS5 0012)
+
+Both were found on a Radeon RX 9070 XT (Ryzen 5 9600X, Windows 11, FastballX 0.1.0 with a newer Kyty library) and a local server on that PC, because the club
+and the page belong to a mode this build does not offer. The causes are not special to it: the game saves every uniform it draws itself
+this way, and every page shares the one 3D scene.
+
+**The logo: what was wrong.** The club's logo was right in the menus and missing on the scoreboard, in the lineups, the score bug and the
+pause menu. Before a game the program draws the logo in six sizes, packs them with its own compute programs and saves them from the CPU
+as `download0/ARENAUNIFORMS/<HOME, AWAY>/LOGO*.TEX`. All twelve files held no picture.
+
+**Why, in two steps.**
+
+- Kyty keeps pictures that the GPU has written on the GPU, so the memory the game saved was empty. Listing the sizes in
+  `KYTY_READBACK_SIZES` filled three of the twelve: that copy reaches the game's memory once the GPU is done, and `KYTY_EOP_AHEAD` tells the
+  game before that. `KYTY_AUTO_IMAGE_READBACK=1` (Kyty 0027) watches the memory instead, and the first read waits for the picture. With it
+  the generated uniform was complete (140 of 141 pieces of 256 KB not empty), the logos still not.
+- The logos are written to their file straight from the watched memory. Windows does not raise a fault for a `WriteFile` from protected
+  memory, it refuses it, so only the 448 bytes of the header arrived. AnyPS5 prepares such a read (`GuestArenaPrepareHostRead`), but only
+  its own graphics driver listens there, not Kyty.
+
+**The change.** `KYTY_AUTO_IMAGE_READBACK=1` in `tools/hybrid-env.cmd`, and AnyPS5 0012: before guest memory is written to a file, a byte of
+each page that is still protected is read, which raises the fault the watch waits for.
+
+**The text: what was wrong.** The legal text of the game's start stood behind a page of the menus that draws no 3D scene.
+
+**Why.** It was still in the 3D scene (2560x1440, RGBA16F, 4 samples), which the page puts under its menu. The game does clear the scene,
+through its CMASK metadata alone, and Kyty carries that out for a multisampled picture only with `KYTY_CMASK_MSAA=1`. Found with a Vulkan
+layer that wrote down every draw of a frame with its pictures. `KYTY_CLEAR_TRACE=1` then named the clear:
+`CMASK cleared meta=0x148e380000+0x9000 data=0x1487300000+0x7080000 2560x1440`.
+
+**The change.** `KYTY_CMASK_MSAA=1` in `tools/hybrid-env.cmd`.
+
+**Tests.** A file written from memory that is protected until it is read has 448 bytes with the old library and 65,984 with the new one
+(a test program under Wine). In the game: all twelve logo files have their picture, and the logo shows in all four places; the text is gone.
+Averages of the logged minutes with a match on the same PC, not the same scenes: 58.3, 56.2 and 57.1 fps with the readback alone, 58.2, 55.1,
+59.6, 60.0 and 60.0 with both. Not run on NVIDIA or Intel, and not measured in alternating rounds.
+
 ## 2026-12-30 – The players' own motion for DLSS, FSR and frame generation (Kyty 0103)
 
 **What was missing.** The upscalers and generators got the camera's motion only, so a moving player left ghosts, seen in frame generation close

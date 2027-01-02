@@ -1,0 +1,1150 @@
+feat(libs): a local account and a network that ends at this PC (off unless switched on)
+
+For a title whose online service is answered by a server on the same PC. Without the variables every library answers as
+before: signed out, no network.
+
+- LoopbackNetwork.hpp reads the switches. APS5_NET_LOOPBACK_ONLY=1: listed names (APS5_NET_LOOPBACK_HOSTS) resolve to
+  127.0.0.1, every other name and address is refused, for sockets as for HTTP. Ports can be mapped
+  (APS5_NET_LOOPBACK_TCP_PORT_MAP, APS5_NET_LOOPBACK_HTTPS_PORT). HTTPS trusts the one certificate of
+  APS5_NET_LOOPBACK_CA and is checked as ever.
+- APS5_LOCAL_NP=1, only together with the first: one signed-in account with a made-up number and the name of
+  APS5_LOCAL_NP_NAME (NpManager, NpAuth, NpWebApi2, UserService). Its sign-in code is a fixed word, of use only to a local
+  server. PSN is never asked.
+- An HTTP request that fails in a way without a console code gives the title an error; it was thrown into the title.
+- After the loopback network of show26-pc's engine (GPL-2.0, github.com/ChronoRixun/show26-pc).
+
+diff --git a/core/libs/LoopbackNetwork.hpp b/core/libs/LoopbackNetwork.hpp
+new file mode 100644
+index 0000000000..cbd7ed6f29
+--- /dev/null
++++ b/core/libs/LoopbackNetwork.hpp
+@@ -0,0 +1,113 @@
++#pragma once
++
++// A network that ends at this PC, and a local account: for a title whose online service is answered by a server on the
++// same PC. Off unless APS5_NET_LOOPBACK_ONLY=1; the account needs APS5_LOCAL_NP=1 as well.
++//   APS5_LOCAL_NP_NAME             the account's online ID, 3 to 16 letters, digits, - or _, a letter first
++//   APS5_NET_LOOPBACK_HOSTS        names that resolve to 127.0.0.1, separated by commas; any other name is refused
++//   APS5_NET_LOOPBACK_TCP_PORT_MAP from:to, for TCP connections to 127.0.0.1
++//   APS5_NET_LOOPBACK_HTTPS_PORT   the port that takes HTTPS requests for those names in place of 443
++//   APS5_NET_LOOPBACK_CA           PEM file with the certificate that HTTPS trusts in place of the system's
++// After the loopback network of show26-pc's engine (AnyKyty for The Show 26, GPL-2.0, github.com/ChronoRixun/show26-pc).
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string_view>
++
++namespace LoopbackNetwork {
++
++inline constexpr char AuthorizationCode[24] = "local-account";
++inline constexpr std::string_view DefaultOnlineId = "LocalPlayer";
++inline constexpr std::uint64_t AccountId = 0x0123456789abcdef;
++
++inline bool Enabled() {
++    const char* value = std::getenv("APS5_NET_LOOPBACK_ONLY");
++    return value && std::string_view(value) == "1";
++}
++
++inline bool LocalIdentity() {
++    const char* value = std::getenv("APS5_LOCAL_NP");
++    return Enabled() && value && std::string_view(value) == "1" && std::getenv("APS5_NET_DISCONNECTED") == nullptr;
++}
++
++inline std::string_view NameOverride() {
++    if (!Enabled()) return {};
++    const char* value = std::getenv("APS5_LOCAL_NP_NAME");
++    if (!value) return {};
++    const std::string_view name(value);
++    const auto letter = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
++    if (name.size() < 3 || name.size() > 16 || !letter(name.front())) return {};
++    if (!std::ranges::all_of(name.substr(1), [&](char c) { return letter(c) || (c >= '0' && c <= '9') || c == '-' || c == '_'; })) return {};
++    return name;
++}
++
++inline std::string_view OnlineId() {
++    const auto name = NameOverride();
++    return name.empty() ? DefaultOnlineId : name;
++}
++
++inline bool SameHost(std::string_view left, std::string_view right) {
++    if (left.ends_with('.')) left.remove_suffix(1);
++    if (right.ends_with('.')) right.remove_suffix(1);
++    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c; };
++    return std::ranges::equal(left, right, [&](char a, char b) { return lower(a) == lower(b); });
++}
++
++inline bool Listed(std::string_view host) {
++    const char* value = std::getenv("APS5_NET_LOOPBACK_HOSTS");
++    if (!value) return false;
++    std::string_view list(value);
++    while (!list.empty()) {
++        const auto separator = list.find(',');
++        const auto entry = list.substr(0, separator);
++        if (!entry.empty() && SameHost(host, entry)) return true;
++        if (separator == list.npos) break;
++        list.remove_prefix(separator + 1);
++    }
++    return false;
++}
++
++// The numeric address of a name, or nullptr for one that isn't on this PC.
++inline const char* Resolve(std::string_view host, const char* service = "DNS") {
++    if (host == "::1") return "::1";
++    if (host == "127.0.0.1" || SameHost(host, "localhost") || Listed(host)) return "127.0.0.1";
++    std::fprintf(stderr, "[loopback] blocked %s destination %.*s\n", service, static_cast<int>(std::min(host.size(), std::size_t{255})), host.data());
++    return nullptr;
++}
++
++// A guest socket address (length, family, port, address): may the title send to it?
++inline bool AllowsAddress(const unsigned char* address, std::size_t size, const char* operation = "socket") {
++    constexpr unsigned char inet = 2;
++    constexpr unsigned char inet6 = 28;
++    if (!Enabled() || size < 2) return true;
++    if (address[1] == inet) {
++        if (size >= 16 && address[4] == 127) return true;
++        if (size >= 16) std::fprintf(stderr, "[loopback] blocked %s destination %u.%u.%u.%u:%u\n", operation, address[4], address[5], address[6], address[7], unsigned(address[2]) * 256 + address[3]);
++        return false;
++    }
++    if (address[1] != inet6) return true;
++    if (size < 28) return false;
++    const auto* ip = address + 8;
++    const auto zero = [](unsigned char byte) { return byte == 0; };
++    const bool allowed = (std::all_of(ip, ip + 15, zero) && ip[15] == 1) ||
++        (std::all_of(ip, ip + 10, zero) && ip[10] == 255 && ip[11] == 255 && ip[12] == 127);
++    if (!allowed) std::fprintf(stderr, "[loopback] blocked %s destination, IPv6 port %u\n", operation, unsigned(address[2]) * 256 + address[3]);
++    return allowed;
++}
++
++// The same for bind; an address left open becomes the loopback address.
++inline bool RestrictBind(unsigned char* address, std::size_t size) {
++    if (!Enabled() || size < 2) return true;
++    const auto zero = [](unsigned char byte) { return byte == 0; };
++    if (address[1] == 2 && size >= 16 && std::all_of(address + 4, address + 8, zero)) {
++        address[4] = 127;
++        address[7] = 1;
++    } else if (address[1] == 28 && size >= 28 && std::all_of(address + 8, address + 24, zero)) {
++        address[23] = 1;
++    }
++    return AllowsAddress(address, size, "bind");
++}
++
++}
+diff --git a/core/libs/prx/libSceHttp/src/Client.cpp b/core/libs/prx/libSceHttp/src/Client.cpp
+index 749fc65eba..bd7373b393 100644
+--- a/core/libs/prx/libSceHttp/src/Client.cpp
++++ b/core/libs/prx/libSceHttp/src/Client.cpp
+@@ -11,6 +11,7 @@
+ #endif
+ 
+ #include "prx/libSceHttp/include/Client.hpp"
++#include "LoopbackNetwork.hpp"
+ #include "prx/libSceHttp/src/ClientParsing.hpp"
+ #include "prx/libc/include/General.hpp"
+ #include <algorithm>
+@@ -237,7 +238,12 @@ public:
+         addrinfo hint{};
+         hint.ai_socktype = SOCK_STREAM;
+         addrinfo* raw = nullptr;
+-        if (getaddrinfo(url.host.c_str(), url.port.c_str(), &hint, &raw) != 0) throw HttpFailure("HTTP name resolution failed");
++        const char* host = url.host.c_str();
++        if (LoopbackNetwork::Enabled()) {
++            host = LoopbackNetwork::Resolve(url.host, "HTTP");
++            hint.ai_flags |= AI_NUMERICHOST;
++        }
++        if (!host || getaddrinfo(host, url.port.c_str(), &hint, &raw) != 0) throw HttpFailure("HTTP name resolution failed");
+         const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
+         for (auto* address = raw; address != nullptr; address = address->ai_next) {
+             socket = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+diff --git a/core/libs/prx/libSceHttp2/Export.cpp b/core/libs/prx/libSceHttp2/Export.cpp
+index 73b76ca61d..e5fd02dee1 100644
+--- a/core/libs/prx/libSceHttp2/Export.cpp
++++ b/core/libs/prx/libSceHttp2/Export.cpp
+@@ -8,17 +8,25 @@
+ #include "prx/libkernel/include/Api.hpp"
+ #include "prx/libc/include/General.hpp"
+ #include "GuestAccess.hpp"
++#include "LoopbackNetwork.hpp"
+ #include "prx/libc/include/Api.hpp"
+ #include "prx/libSceHttp/include/Http.hpp"
++#include <algorithm>
+ #include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
+ #include <mutex>
+ #include <memory>
+ #include <limits>
+ #include <stdexcept>
+ #include <string>
+ #include <deque>
++#include <string_view>
+ #include <type_traits>
+ #include <unordered_map>
++#include <unordered_set>
++#include <vector>
+ 
+ static constexpr int ERROR_INVALID_ID = static_cast<int>(0x817B1100);
+ static constexpr int ERROR_NULL_POINTER = static_cast<int>(0x817B1225);
+@@ -30,9 +38,13 @@ static constexpr int ERROR_NOT_CONNECTED = static_cast<int>(0x817B1065);
+ static constexpr int ERROR_UNSUPPORTED_SCHEME = static_cast<int>(0x817B1061);
+ static constexpr std::uint32_t WEBSOCKET_MIN_PERIOD = 1000000;
+ static constexpr int ERROR_HTTP2_ASYNC_NOT_SUPPORTED = static_cast<int>(0x80436063);
++static constexpr int ERROR_ASYNC_NO_EVENT = static_cast<int>(0x817B1079);
++static constexpr int ERROR_ASYNC_NETWORK = static_cast<int>(0x80431063);
+ 
+ static std::mutex g_completionsMutex;
+ static std::unordered_map<int, std::deque<Http2AsyncResult>> g_completions;
++static std::condition_variable g_asyncChanged;
++static std::unordered_set<int> g_asyncActive;   // requests with a loopback operation on its way
+ 
+ enum class Http2Kind : std::uint8_t { Context, Template, Request, CookieBox };
+ 
+@@ -64,6 +76,15 @@ static Http2Handle* FindAnyHandle(int id) {
+     return entry != g_handles.end() ? &entry->second : nullptr;
+ }
+ 
++static void ClearAsync(int id) {
++    {
++        std::lock_guard lock(g_completionsMutex);
++        g_completions.erase(id);
++        g_asyncActive.erase(id);
++    }
++    g_asyncChanged.notify_all();
++}
++
+ static void ReleaseOwnedHandles(int owner, bool terminated) {
+     for (;;) {
+         auto child = g_handles.end();
+@@ -75,10 +96,7 @@ static void ReleaseOwnedHandles(int owner, bool terminated) {
+         ReleaseOwnedHandles(id, terminated);
+         auto& handle = g_handles.at(id);
+         if (handle.transport) handle.transport->Stop(terminated);
+-        {
+-            std::lock_guard lock(g_completionsMutex);
+-            g_completions.erase(id);
+-        }
++        ClearAsync(id);
+         g_handles.erase(id);
+     }
+ }
+@@ -89,6 +107,116 @@ static void PrepareTransport(int id, Http2Handle& handle) {
+     }
+ }
+ 
++// Asynchronous sends and reads on the loopback network: the transport's own calls on a thread of the guest.
++struct AsyncWork {
++    int id;
++    std::shared_ptr<Http2::Request> request;
++    Http2AsyncOption wake{};
++    std::vector<std::uint8_t> buffer;
++    void* destination = nullptr;
++    bool read = false;
++    bool hasWake = false;
++};
++
++static bool LoopbackAsync() {
++    return LoopbackNetwork::Enabled() && std::getenv("APS5_NET_DISCONNECTED") == nullptr;
++}
++
++static int ReadLoopbackAsync(AsyncWork& work) {
++    if (work.buffer.empty()) return work.request->Read(nullptr, 0);
++    std::size_t offset = 0;
++    while (offset < work.buffer.size()) {
++        const int count = work.request->Read(work.buffer.data() + offset, work.buffer.size() - offset);
++        if (count <= 0) return offset ? static_cast<int>(offset) : count;
++        offset += static_cast<std::size_t>(count);
++    }
++    return static_cast<int>(offset);
++}
++
++static void* APS5_VABI RunLoopbackAsync(void* argument) {
++    std::unique_ptr<AsyncWork> work(static_cast<AsyncWork*>(argument));
++    int result = ERROR_ASYNC_NETWORK;
++    try {
++        result = work->read ? ReadLoopbackAsync(*work) : work->request->Send(work->buffer.data(), work->buffer.size());
++    } catch (const std::exception& error) {
++        std::fprintf(stderr, "[loopback] HTTP operation failed: %s\n", error.what());
++        work->request->Refuse(ERROR_ASYNC_NETWORK);
++    }
++    {
++        std::lock_guard lock(g_completionsMutex);
++        if (!g_asyncActive.erase(work->id)) return nullptr;   // the request is gone
++        if (work->read && result > 0 && !Http2Guest::CopyOut(work->destination, work->buffer.data(), static_cast<std::size_t>(result)))
++            result = ERROR_NULL_POINTER;
++        Http2AsyncResult completion{};
++        completion.event_type = work->read ? 1 : 0;
++        completion.req_id = work->id;
++        completion.result = result;
++        g_completions[work->id].push_back(completion);
++        if (work->hasWake) sceKernelTriggerUserEvent(work->wake.equeue, work->wake.user_event_id, work->wake.user_data);
++    }
++    g_asyncChanged.notify_all();
++    return nullptr;
++}
++
++static int SubmitLoopbackAsync(int id, const void* source, void* destination, std::size_t size, const Http2AsyncOption* wake, const void* option, bool read) {
++    if (option || size > static_cast<std::size_t>(std::numeric_limits<int>::max())) return ERROR_INVALID_VALUE;
++    if (size && !(read ? destination : source)) return ERROR_NULL_POINTER;
++    auto work = std::make_unique<AsyncWork>();
++    work->id = id;
++    work->read = read;
++    work->destination = destination;
++    work->hasWake = wake != nullptr;
++    if (wake && !Http2Guest::CopyIn(&work->wake, wake, sizeof(work->wake))) return ERROR_NULL_POINTER;
++    if (work->wake.reserved) return ERROR_INVALID_VALUE;
++    std::lock_guard handlesLock(g_handlesMutex);
++    auto* handle = FindHandle(id, Http2Kind::Request);
++    if (!handle) return ERROR_INVALID_ID;
++    if (handle->webSocket) return ERROR_HTTP2_ASYNC_NOT_SUPPORTED;
++    PrepareTransport(id, *handle);
++    work->request = handle->transport;
++    work->buffer.resize(size);
++    if (!read && size && !Http2Guest::CopyIn(work->buffer.data(), source, size)) return ERROR_NULL_POINTER;
++    {
++        std::lock_guard lock(g_completionsMutex);
++        if (!g_asyncActive.insert(id).second) return ERROR_INVALID_VALUE;
++    }
++    Pthread thread = nullptr;
++    auto* argument = work.release();
++    if (scePthreadCreate(&thread, nullptr, RunLoopbackAsync, argument, "http2-loopback") != 0) {
++        delete argument;
++        {
++            std::lock_guard lock(g_completionsMutex);
++            g_asyncActive.erase(id);
++        }
++        g_asyncChanged.notify_all();
++        return ERROR_ASYNC_NETWORK;
++    }
++    scePthreadDetach(thread);
++    return 0;
++}
++
++static int WaitLoopbackAsync(int id, Http2AsyncResult* result, const std::uint32_t* timeout) {
++    std::uint32_t usec = 0;
++    if (timeout && !Http2Guest::CopyIn(&usec, timeout, sizeof(usec))) return ERROR_NULL_POINTER;
++    std::unique_lock lock(g_completionsMutex);
++    const auto ready = [&] {
++        const auto entry = g_completions.find(id);
++        return (entry != g_completions.end() && !entry->second.empty()) || !g_asyncActive.contains(id);
++    };
++    if (timeout) g_asyncChanged.wait_for(lock, std::chrono::microseconds(usec), ready);
++    else g_asyncChanged.wait(lock, ready);
++    const auto entry = g_completions.find(id);
++    if (entry == g_completions.end() || entry->second.empty()) return ERROR_ASYNC_NO_EVENT;
++    if (!Http2Guest::Store(result, entry->second.front())) return ERROR_NULL_POINTER;
++    entry->second.pop_front();
++    return 0;
++}
++
++// The loopback network has no other protocol than HTTP; a title may ask for one in its place (a local file, say).
++static bool LoopbackScheme(std::string_view url) {
++    return LoopbackNetwork::SameHost(url.substr(0, 8), "https://") || LoopbackNetwork::SameHost(url.substr(0, 7), "http://");
++}
++
+ static int CompleteAsync(const char* function, int req_id, const void* postData, std::size_t size, const Http2AsyncOption* kqueue_option, const void* option) {
+     if (std::getenv("APS5_NET_DISCONNECTED") == nullptr) {
+         NotImplemented_nid_no_patch(function);
+@@ -195,6 +323,7 @@ int APS5_VABI sceHttp2CreateRequestWithURL(int tmpl_id, const char* method, cons
+     const auto* parent = FindHandle(tmpl_id, Http2Kind::Template);
+     if (!parent) return ERROR_INVALID_ID;
+     if (!method || !url) NotImplemented_nid_no_patch(__func__);
++    if (LoopbackNetwork::Enabled() && !LoopbackScheme(url)) return ERROR_UNSUPPORTED_SCHEME;
+     Http2Handle handle{Http2Kind::Request, tmpl_id, 0};
+     handle.sslContext = parent->sslContext;
+     handle.capacity = parent->capacity;
+@@ -230,10 +359,7 @@ int APS5_VABI sceHttp2DeleteRequest(int req_id) {
+     auto* handle = FindHandle(req_id, Http2Kind::Request);
+     if (!handle) return ERROR_INVALID_ID;
+     if (handle->transport) handle->transport->Stop(false);
+-    {
+-        std::lock_guard completionsLock(g_completionsMutex);
+-        g_completions.erase(req_id);
+-    }
++    ClearAsync(req_id);
+     g_handles.erase(req_id);
+     return 0;
+ }
+@@ -302,6 +428,7 @@ int APS5_VABI sceHttp2ReadData(int req_id, void* data, size_t size) {
+ }
+ 
+ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* kqueue_option, void* option) {
++    if (LoopbackAsync()) return SubmitLoopbackAsync(req_id, nullptr, data, size, static_cast<const Http2AsyncOption*>(kqueue_option), option, true);
+     return ERROR_HTTP2_ASYNC_NOT_SUPPORTED;
+ }
+ 
+@@ -311,6 +438,7 @@ int APS5_VABI sceHttp2SendRequest(int req_id, const void* post_data, size_t size
+ }
+ 
+ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t size, Http2AsyncOption* kqueue_option, void* option) {
++    if (LoopbackAsync()) return SubmitLoopbackAsync(req_id, post_data, nullptr, size, kqueue_option, option, false);
+     return CompleteAsync(__func__, req_id, post_data, size, kqueue_option, option);
+ }
+ 
+@@ -429,13 +557,13 @@ int APS5_VABI sceHttp2Term(int lib_http2_ctx_id) {
+ }
+ 
+ int APS5_VABI sceHttp2WaitAsync(int req_id, Http2AsyncResult* result, uint32_t* timeout, void* option) {
+-    (void)timeout;
+     if (result == nullptr) return ERROR_NULL_POINTER;
+     if (option != nullptr) return ERROR_INVALID_VALUE;
+     {
+         std::lock_guard lock(g_handlesMutex);
+         if (FindHandle(req_id, Http2Kind::Request) == nullptr) return ERROR_INVALID_ID;
+     }
++    if (LoopbackAsync()) return WaitLoopbackAsync(req_id, result, timeout);
+     if (std::getenv("APS5_NET_DISCONNECTED") != nullptr) {
+         std::lock_guard lock(g_completionsMutex);
+         const auto pending = g_completions.find(req_id);
+diff --git a/core/libs/prx/libSceHttp2/Transport.cpp b/core/libs/prx/libSceHttp2/Transport.cpp
+index 520f29216e..91f70ad057 100644
+--- a/core/libs/prx/libSceHttp2/Transport.cpp
++++ b/core/libs/prx/libSceHttp2/Transport.cpp
+@@ -8,6 +8,7 @@
+ #endif
+ 
+ #include "Transport.hpp"
++#include "LoopbackNetwork.hpp"
+ #include "Cookies.hpp"
+ #include "GuestAccess.hpp"
+ #include "prx/libSceHttp/include/Http.hpp"
+@@ -262,6 +263,14 @@ public:
+         auto job = std::make_shared<Lookup>();
+         job->host = url.host;
+         job->port = url.port;
++        if (LoopbackNetwork::Enabled() && url.secure && url.port == 443 && LoopbackNetwork::Listed(url.host)) {
++            if (const char* setting = std::getenv("APS5_NET_LOOPBACK_HTTPS_PORT")) {
++                char* end = nullptr;
++                const auto port = std::strtoul(setting, &end, 10);
++                Require(end != setting && *end == '\0' && port > 0 && port <= 65535, "APS5_NET_LOOPBACK_HTTPS_PORT is no port");
++                job->port = static_cast<std::uint16_t>(port);
++            }
++        }
+         {
+             std::lock_guard lock(mutex);
+             Require(queue.size() < 8, "sceHttp2: host DNS worker queue exhausted");
+@@ -297,7 +306,12 @@ private:
+                 const auto service = std::to_string(job->port);
+                 const auto hook = LookupHookSlot().load(std::memory_order_acquire);
+                 const int hooked = hook != nullptr ? hook(job->host.c_str()) : 0;
+-                const int result = hooked != 0 ? hooked : getaddrinfo(job->host.c_str(), service.c_str(), &hints, &raw);
++                const char* host = job->host.c_str();
++                if (LoopbackNetwork::Enabled()) {
++                    host = LoopbackNetwork::Resolve(job->host);
++                    hints.ai_flags |= AI_NUMERICHOST;
++                }
++                const int result = !host ? EAI_NONAME : hooked != 0 ? hooked : getaddrinfo(host, service.c_str(), &hints, &raw);
+                 std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
+                 if (result != 0) job->error = result == EAI_AGAIN ? static_cast<int>(0x804101e2) : static_cast<int>(0x804101e6);
+                 for (auto* entry = raw; entry; entry = entry->ai_next) {
+@@ -1305,6 +1319,14 @@ int Request::Read(void* data, std::size_t size) {
+     } catch (...) { state->Fail(); throw; }
+ }
+ 
++// After a failure without a known console code, which would be thrown again at every later call: they answer `code`.
++void Request::Refuse(int code) {
++    std::lock_guard lock(state->mutex);
++    if (!state->failure) return;
++    state->failure = nullptr;
++    state->networkResult = code;
++}
++
+ int Request::Status(int* status) {
+     auto lock = state->Lock();
+     if (state->networkResult) {
+diff --git a/core/libs/prx/libSceHttp2/Transport.hpp b/core/libs/prx/libSceHttp2/Transport.hpp
+index 184e45df5e..b5cb8f715f 100644
+--- a/core/libs/prx/libSceHttp2/Transport.hpp
++++ b/core/libs/prx/libSceHttp2/Transport.hpp
+@@ -92,6 +92,7 @@ public:
+     int TrailingHeaders(char** header, std::size_t* size);
+     void Cancel();
+     void Stop(bool terminated);
++    void Refuse(int code);
+ private:
+     struct State;
+     std::unique_ptr<State> state;
+diff --git a/core/libs/prx/libSceNet/Export.cpp b/core/libs/prx/libSceNet/Export.cpp
+index c820455d08..a5e3dff5ed 100644
+--- a/core/libs/prx/libSceNet/Export.cpp
++++ b/core/libs/prx/libSceNet/Export.cpp
+@@ -1,6 +1,7 @@
+ #include "prx/libkernel/include/Api.hpp"
+ #include "prx/libc/include/Api.hpp"
+ #include "prx/libSceNet/include/Net.hpp"
++#include "LoopbackNetwork.hpp"
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
+ #include <winsock2.h>
+@@ -297,6 +298,21 @@ int ReadGuestAddress(const void* address, std::uint32_t length,
+     return 0;
+ }
+ 
++// APS5_NET_LOOPBACK_TCP_PORT_MAP=from:to, in a guest address that leads to this PC.
++void MapLoopbackPort(std::array<std::uint8_t, sizeof(sockaddr_storage)>& address) {
++    if (!LoopbackNetwork::Enabled() || address[1] != NET_AF_INET || address[4] != 127) return;
++    const char* mapping = std::getenv("APS5_NET_LOOPBACK_TCP_PORT_MAP");
++    if (!mapping) return;
++    unsigned from = 0;
++    unsigned to = 0;
++    char rest = 0;
++    if (std::sscanf(mapping, "%5u:%5u%c", &from, &to, &rest) != 2 || from == 0 || from > 65535 || to == 0 || to > 65535)
++        throw std::runtime_error("APS5_NET_LOOPBACK_TCP_PORT_MAP must be two ports, from:to");
++    if ((static_cast<unsigned>(address[2]) << 8 | address[3]) != from) return;
++    address[2] = static_cast<std::uint8_t>(to >> 8);
++    address[3] = static_cast<std::uint8_t>(to);
++}
++
+ bool guest_to_native_address(const void* address, std::uint32_t length,
+                              sockaddr_storage& native, NativeLength& native_length) {
+     if (!address || length < 2) return false;
+@@ -1492,6 +1508,7 @@ int APS5_VABI sceNetBind_nid_postfix(int s, const void* addr, uint32_t addrlen)
+     if (socket.guestType == NET_SOCK_STREAM_P2P) NotImplemented_nid_no_patch(__func__);
+     std::array<std::uint8_t, sizeof(sockaddr_storage)> address{};
+     if (const int error = ReadGuestAddress(addr, addrlen, address)) return fail(error);
++    if (!LoopbackNetwork::RestrictBind(address.data(), addrlen)) return fail(NET_ENETUNREACH);
+     std::uint16_t vport = 0;
+     if (socket.guestType == NET_SOCK_DGRAM_P2P) std::memcpy(&vport, address.data() + 8, sizeof(vport));
+     sockaddr_storage native{};
+@@ -1520,6 +1537,7 @@ int APS5_VABI sceNetListen(int s, int backlog) {
+     }
+     if (IsPeerSocket(socket)) NotImplemented_nid_no_patch(__func__);
+     if (socket.type != NET_SOCK_STREAM) return fail(NET_EOPNOTSUPP);
++    if (LoopbackNetwork::Enabled() && !socket.bound) return fail(NET_EINVAL);   // it would listen on every address
+     if (::listen(socket.native->value, backlog) != 0) {
+         int error = native_error();
+ #ifdef _WIN32
+@@ -1716,6 +1734,8 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
+     if (IsPeerSocket(socket)) NotImplemented_nid_no_patch(__func__);
+     std::array<std::uint8_t, sizeof(sockaddr_storage)> address{};
+     if (const int error = ReadGuestAddress(addr, addrlen, address)) return fail(error);
++    if (!LoopbackNetwork::AllowsAddress(address.data(), addrlen, "connect")) return fail(NET_ENETUNREACH);
++    if (socket.type == NET_SOCK_STREAM) MapLoopbackPort(address);
+     if (socket.type == NET_SOCK_DGRAM && address[1] == 0) {
+         if (const int error = disconnect_datagram(socket)) return error;
+         return fail(NET_EAFNOSUPPORT);
+@@ -1995,6 +2015,7 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
+         std::array<std::uint8_t, sizeof(sockaddr_storage)> address{};
+         const auto address_length = std::min<std::uint32_t>(tolen, address.size());
+         if (address_length && !GuestSocketReadGuest_nid_no_patch(address.data(), to, address_length)) return fail(NET_EFAULT);
++        if (!LoopbackNetwork::AllowsAddress(address.data(), address_length, "sendto")) return fail(NET_ENETUNREACH);
+         sockaddr_storage destination{};
+         NativeLength destination_length = 0;
+         if (!guest_to_native_address(address.data(), address_length, destination, destination_length)) return fail(NET_EINVAL);
+@@ -3293,6 +3314,16 @@ int lookup_host(int rid, const char* hostname, const char* func, int family, std
+     std::string guestHostname;
+     if (const int error = CopyGuestString_nid_no_patch(hostname, NI_MAXHOST, guestHostname))
+         return end_lookup(rid, generation, fail(error));
++    if (LoopbackNetwork::Enabled()) {
++        const char* local = LoopbackNetwork::Resolve(guestHostname);
++        std::array<std::uint8_t, 16> address{};
++        if (local && inet_pton(family, local, address.data()) == 1) {
++            addresses.push_back(address);
++            return end_lookup(rid, generation, 0);
++        }
++        set_errno(NET_ENOENT);
++        return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
++    }
+     if (const auto lookup = g_resolverLookupForTests.load()) {
+         if (!lookup(guestHostname.c_str(), family, addresses) || addresses.empty()) {
+             set_errno(NET_ENOENT);
+@@ -3396,6 +3427,10 @@ int reverse_lookup(int rid, const sockaddr* address, NativeLength addressLength,
+     if (!initialize_sockets()) return fail(5);
+     std::uint64_t generation = 0;
+     if (const int error = begin_lookup(rid, &Resolver::abort_aton, generation)) return error;
++    if (LoopbackNetwork::Enabled()) {
++        set_errno(NET_ENOENT);
++        return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
++    }
+     std::array<char, NI_MAXHOST> name{};
+     const auto capacity = std::min<std::size_t>(static_cast<std::size_t>(len), name.size());
+     const auto reverseLookup = g_resolverReverseLookupForTests.load();
+diff --git a/core/libs/prx/libSceNetCtl/Export.cpp b/core/libs/prx/libSceNetCtl/Export.cpp
+index b5419379e7..5a4bf2ec37 100644
+--- a/core/libs/prx/libSceNetCtl/Export.cpp
++++ b/core/libs/prx/libSceNetCtl/Export.cpp
+@@ -1,4 +1,5 @@
+ #include "prx/libc/include/general/ExportMacros.hpp"
++#include "LoopbackNetwork.hpp"
+ #include "prx/libSceNetCtl/include/InventoryExports.hpp"
+ #include "prx/libSceNetCtl/include/NetCtl.hpp"
+ #ifdef _WIN32
+@@ -268,6 +269,7 @@ void WatchHostAddresses(HostAddressCache& cache) {
+ 
+ static bool HostHasAddress(int family) {
+     if (std::getenv("APS5_NET_DISCONNECTED") != nullptr) return false;
++    if (LoopbackNetwork::Enabled()) return family != AF_INET6;
+ #ifdef _WIN32
+     auto& cache = AddressCache();
+     const int slot = family == AF_INET ? 0 : family == AF_INET6 ? 1 : 2;
+@@ -469,6 +471,13 @@ static bool QueryHostIpv4Interface(HostIpv4Interface& found) {
+ 
+ static bool FindHostIpv4Interface(HostIpv4Interface& found) {
+     if (std::getenv("APS5_NET_DISCONNECTED") != nullptr) return false;
++    if (LoopbackNetwork::Enabled()) {
++        found = {};
++        found.address.s_addr = htonl(0x7f000001u);
++        found.netmask.s_addr = htonl(0xff000000u);
++        found.mtu = 1500;
++        return true;
++    }
+ #ifdef _WIN32
+     auto& cache = AddressCache();
+     std::lock_guard guard(cache.lock);
+@@ -1120,6 +1129,14 @@ int APS5_VABI sceNetCtlGetNatInfo(NetCtlNatInfo* info) {
+     if (size != sizeof(NetCtlNatInfo)) return SCE_NET_CTL_ERROR_INVALID_SIZE;
+     HostIpv4Interface host;
+     if (!FindHostIpv4Interface(host)) return SCE_NET_CTL_ERROR_NOT_CONNECTED;
++    if (LoopbackNetwork::Enabled()) {   // no STUN server is asked
++        NetCtlNatInfo result{};
++        result.size = sizeof(result);
++        result.stun_status = NET_CTL_STUN_STATUS_OK;
++        result.nat_type = NET_CTL_NAT_TYPE_1;
++        result.mapped_addr = host.address.s_addr;
++        return GuestCopyOut_nid_no_patch(info, &result, sizeof(result)) ? 0 : SCE_NET_CTL_ERROR_INVALID_ADDR;
++    }
+     auto& config = GetStunConfig();
+     std::uint64_t generation = 0;
+     const auto now = std::chrono::steady_clock::now();
+diff --git a/core/libs/prx/libSceNpAuth/Export.cpp b/core/libs/prx/libSceNpAuth/Export.cpp
+index 6f3cb54755..188d4758a9 100644
+--- a/core/libs/prx/libSceNpAuth/Export.cpp
++++ b/core/libs/prx/libSceNpAuth/Export.cpp
+@@ -10,6 +10,8 @@
+ #include <string>
+ #include <unordered_map>
+ #include "SceTypes.hpp"
++#include "LoopbackNetwork.hpp"
++#include "prx/libSceUserService/UserService.hpp"
+ #include "prx/libc/include/General.hpp"
+ 
+ static constexpr int ORBIS_NP_AUTH_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80550301);
+@@ -107,8 +109,21 @@ int APS5_VABI sceNpAuthGetAuthorizedAppCode(std::int32_t requestId, const NpAuth
+  throw std::logic_error("sceNpAuthGetAuthorizedAppCode: authorization backend is not implemented");
+ }
+ 
++// The code of LoopbackNetwork's local account. The parameter starts with its size (32) and the user.
++static int LocalAuthorizationCode(const void* param, void* authCode, int* issuerId) {
++ std::array<std::uint64_t, 2> prefix{};
++ const int savedErrno = errno;
++ const bool copied = GuestCopyIn_nid_no_patch(prefix.data(), param, sizeof(prefix));
++ errno = savedErrno;
++ if (!copied || prefix[0] != 32 || static_cast<int>(prefix[1]) != USER_SERVICE_INITIAL_USER_ID) return ORBIS_NP_AUTH_ERROR_INVALID_ARGUMENT;
++ const int issuer = 256;   // the live network; 1 and 8 are the developers' and the testers'
++ const bool written = GuestCopyOut_nid_no_patch(authCode, LoopbackNetwork::AuthorizationCode, sizeof(LoopbackNetwork::AuthorizationCode)) &&
++     (issuerId == nullptr || GuestCopyOut_nid_no_patch(issuerId, &issuer, sizeof(issuer)));
++ errno = savedErrno;
++ return written ? 0 : ORBIS_NP_AUTH_ERROR_INVALID_ARGUMENT;
++}
++
+ int APS5_VABI sceNpAuthGetAuthorizationCodeV3(int req_id, const void* param, void* auth_code, int* issuer_id) {
+- (void)issuer_id;
+  if (!param || !auth_code) return ORBIS_NP_AUTH_ERROR_INVALID_ARGUMENT;
+  std::lock_guard lock(g_requestMutex);
+  auto it = g_requests.find(req_id);
+@@ -117,13 +132,18 @@ int APS5_VABI sceNpAuthGetAuthorizationCodeV3(int req_id, const void* param, voi
+  if (it->second.aborted) {
+   return ORBIS_NP_AUTH_ERROR_ABORTED;
+  }
++ int result = SCE_NP_ERROR_SIGNED_OUT;
++ if (LoopbackNetwork::LocalIdentity()) {
++  result = LocalAuthorizationCode(param, auth_code, issuer_id);
++  if (result != 0) return result;
++ }
+  it->second.processed = true;
+  if (it->second.isAsync) {
+-  it->second.result = SCE_NP_ERROR_SIGNED_OUT;
++  it->second.result = result;
+   return 0;
+  }
+  it->second.completed = true;
+- return SCE_NP_ERROR_SIGNED_OUT;
++ return result;
+ }
+ 
+ int APS5_VABI sceNpAuthGetIdTokenV3(int req_id, const void* param, void* id_token) {
+diff --git a/core/libs/prx/libSceNpManager/Export.cpp b/core/libs/prx/libSceNpManager/Export.cpp
+index 0663b0679f..5522c437e6 100644
+--- a/core/libs/prx/libSceNpManager/Export.cpp
++++ b/core/libs/prx/libSceNpManager/Export.cpp
+@@ -7,6 +7,7 @@
+ #include <cstddef>
+ #include <string>
+ #include "SceTypes.hpp"
++#include "LoopbackNetwork.hpp"
+ #include "prx/libc/include/General.hpp"
+ #include "prx/libSceUserService/UserService.hpp"
+ #include <algorithm>
+@@ -16,9 +17,11 @@
+ #include <mutex>
+ #include <map>
+ #include <set>
++#include <unordered_map>
+ #include <unordered_set>
+ 
+-// PSN is not emulated: the user is reported as signed out and online queries fail.
++// PSN is not emulated: the user is reported as signed out and online queries fail. With LoopbackNetwork's local
++// account the first user is signed in, and everything about him is answered here.
+ static constexpr int SCE_NP_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80550003);
+ static constexpr int SCE_NP_ERROR_INVALID_PLATFORM_TYPE = static_cast<int>(0x80550004);
+ static constexpr int SCE_NP_ERROR_OUT_OF_MEMORY = static_cast<int>(0x80550005);
+@@ -37,8 +40,10 @@ static constexpr int NP_MANAGER_INT_REQUEST_DUPLICATE = static_cast<int>(0x80559
+ static constexpr int NP_MANAGER_INT_REQUEST_TABLE_FULL = static_cast<int>(0x80559D05);
+ static constexpr int NP_MANAGER_INT_REQUEST_NOT_IN_TABLE = static_cast<int>(0x80559D0A);
+ static constexpr uint32_t NP_STATE_SIGNED_OUT = 1;
++static constexpr uint32_t NP_STATE_SIGNED_IN = 2;
+ static constexpr int NP_POLL_ASYNC_FINISHED = 0;
+ static constexpr uint32_t NP_REACHABILITY_STATE_UNAVAILABLE = 0;
++static constexpr uint32_t NP_REACHABILITY_STATE_AVAILABLE = 1;
+ static constexpr uint32_t NP_GAME_PRESENCE_STATUS_OFFLINE = 0;
+ 
+ static constexpr int NP_FIRST_REQUEST_ID = 0x20000001;
+@@ -113,13 +118,13 @@ NpReachabilityStateCallback reachabilityCallback = nullptr;
+ void* reachabilityUserdata = nullptr;
+ bool reachabilityPending = false;
+ std::mutex requestMutex;
+-std::unordered_set<int> liveRequests;
++std::unordered_map<int, int> liveRequests;   // the result of each
+ 
+ int AddRequest() {
+     std::lock_guard lock(requestMutex);
+     if (liveRequests.size() >= NP_MAX_LIVE_REQUESTS) return SCE_NP_ERROR_REQUEST_MAX;
+     for (int reqId = NP_FIRST_REQUEST_ID; reqId <= NP_LAST_REQUEST_ID; ++reqId) {
+-        if (liveRequests.insert(reqId).second) return reqId;
++        if (liveRequests.emplace(reqId, SCE_NP_ERROR_SIGNED_OUT).second) return reqId;
+     }
+     return SCE_NP_ERROR_REQUEST_MAX;
+ }
+@@ -138,6 +143,24 @@ int SignedOutRequest(int reqId) {
+     return liveRequests.count(reqId) ? SCE_NP_ERROR_SIGNED_OUT : SCE_NP_ERROR_REQUEST_NOT_FOUND;
+ }
+ 
++bool LocalUser(int userId) {
++    return userId == USER_SERVICE_INITIAL_USER_ID && LoopbackNetwork::LocalIdentity();
++}
++
++NpId LocalNpId() {
++    NpId id{};
++    std::ranges::copy(LoopbackNetwork::OnlineId(), id.handle.data);
++    return id;
++}
++
++int FinishLocalRequest(int reqId) {
++    std::lock_guard lock(requestMutex);
++    const auto request = liveRequests.find(reqId);
++    if (request == liveRequests.end()) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
++    request->second = 0;
++    return 0;
++}
++
+ constexpr int NP_STATE_CALLBACK_MAX = 8;
+ 
+ struct StateCallbackA {
+@@ -952,11 +975,14 @@ int APS5_VABI sceNpCheckCallback(void) {
+         stateCallback.pending = false;
+         toolkitStateCallback.pending = false;
+     }
+-    if (legacy.pending) legacy.callback(USER_SERVICE_INITIAL_USER_ID, NP_STATE_SIGNED_OUT, nullptr, legacy.userdata);
++    const bool local = LoopbackNetwork::LocalIdentity();
++    const auto state = local ? NP_STATE_SIGNED_IN : NP_STATE_SIGNED_OUT;
++    auto identity = LocalNpId();
++    if (legacy.pending) legacy.callback(USER_SERVICE_INITIAL_USER_ID, state, local ? &identity : nullptr, legacy.userdata);
+     for (const auto& entry : callbacksA) {
+-        if (entry.pending) entry.callback(USER_SERVICE_INITIAL_USER_ID, NP_STATE_SIGNED_OUT, entry.userdata);
++        if (entry.pending) entry.callback(USER_SERVICE_INITIAL_USER_ID, state, entry.userdata);
+     }
+-    if (toolkit.pending && toolkit.callback) toolkit.callback(USER_SERVICE_INITIAL_USER_ID, NP_STATE_SIGNED_OUT, toolkit.userdata);
++    if (toolkit.pending && toolkit.callback) toolkit.callback(USER_SERVICE_INITIAL_USER_ID, state, toolkit.userdata);
+     NpReachabilityStateCallback reachability = nullptr;
+     void* reachabilityArgument = nullptr;
+     {
+@@ -967,7 +993,7 @@ int APS5_VABI sceNpCheckCallback(void) {
+             reachabilityPending = false;
+         }
+     }
+-    if (reachability) reachability(USER_SERVICE_INITIAL_USER_ID, NP_REACHABILITY_STATE_UNAVAILABLE, reachabilityArgument);
++    if (reachability) reachability(USER_SERVICE_INITIAL_USER_ID, local ? NP_REACHABILITY_STATE_AVAILABLE : NP_REACHABILITY_STATE_UNAVAILABLE, reachabilityArgument);
+     return 0;
+ }
+ 
+@@ -979,16 +1005,24 @@ int APS5_VABI sceNpCheckNpAvailability(std::int32_t requestId, const NpOnlineId*
+ }
+ 
+ int APS5_VABI sceNpCheckNpReachability(int req_id, int user_id) {
+- (void)req_id;
+- (void)user_id;
+- return SCE_NP_ERROR_SIGNED_OUT;
++ if (!LoopbackNetwork::LocalIdentity()) return SCE_NP_ERROR_SIGNED_OUT;
++ if (!LocalUser(user_id)) return SCE_NP_ERROR_USER_NOT_FOUND;
++ return FinishLocalRequest(req_id);
+ }
+ 
+ int APS5_VABI sceNpCheckPremium(int req_id, const NpCheckPremiumParameter* param, NpCheckPremiumResult* result) {
+-    (void)req_id;
+-    (void)param;
+-    (void)result;
+-    return SCE_NP_ERROR_SIGNED_OUT;
++    if (!LoopbackNetwork::LocalIdentity()) return SCE_NP_ERROR_SIGNED_OUT;
++    if (!param || !result) return SCE_NP_ERROR_INVALID_ARGUMENT;
++    std::array<std::uint64_t, 2> prefix{};   // size, user
++    const int savedErrno = errno;
++    const bool copied = GuestCopyIn_nid_no_patch(prefix.data(), param, sizeof(prefix));
++    errno = savedErrno;
++    if (!copied) return SCE_NP_ERROR_INVALID_ARGUMENT;
++    if (prefix[0] != 56) return SCE_NP_ERROR_INVALID_SIZE;
++    if (!LocalUser(static_cast<int>(prefix[1]))) return SCE_NP_ERROR_USER_NOT_FOUND;
++    const std::uint8_t authorized = 1;
++    if (!CopyGuestOut(result, &authorized, sizeof(authorized))) return SCE_NP_ERROR_INVALID_ARGUMENT;
++    return FinishLocalRequest(req_id);
+ }
+ 
+ int APS5_VABI sceNpCreateAsyncRequest(const NpCreateAsyncRequestParameter* param) {
+@@ -1066,7 +1100,9 @@ int APS5_VABI sceNpGetAccountId(const NpOnlineId* online_id, uint64_t* account_i
+     const bool copied = GuestCopyIn_nid_no_patch(&localId, online_id, sizeof(localId));
+     errno = preserved;
+     if (!copied) return SCE_NP_ERROR_INVALID_ARGUMENT;
+-    return SCE_NP_ERROR_SIGNED_OUT;
++    if (!LoopbackNetwork::LocalIdentity()) return SCE_NP_ERROR_SIGNED_OUT;
++    if (std::memcmp(localId.data, LocalNpId().handle.data, sizeof(localId.data) - 1) != 0) return SCE_NP_ERROR_USER_NOT_FOUND;
++    return CopyGuestOut(account_id, &LoopbackNetwork::AccountId, sizeof(LoopbackNetwork::AccountId)) ? 0 : SCE_NP_ERROR_INVALID_ARGUMENT;
+ }
+ 
+ int APS5_VABI sceNpSetGamePresenceOnline(int req_id, const NpOnlineId* online_id, uint32_t presence) {
+@@ -1096,39 +1132,46 @@ int APS5_VABI sceNpGetAccountCountryA(int user_id, void* country_code) {
+ 
+ int APS5_VABI sceNpGetAccountIdA(int user_id, uint64_t* account_id) {
+     if (user_id == USER_SERVICE_USER_ID_INVALID || !account_id) return SCE_NP_ERROR_INVALID_ARGUMENT;
++    if (LocalUser(user_id))
++        return CopyGuestOut(account_id, &LoopbackNetwork::AccountId, sizeof(LoopbackNetwork::AccountId)) ? 0 : SCE_NP_ERROR_INVALID_ARGUMENT;
+     return SCE_NP_ERROR_SIGNED_OUT;
+ }
+ 
+ int APS5_VABI sceNpGetNpId(int user_id, NpId* np_id) {
+     if (user_id == USER_SERVICE_USER_ID_INVALID || !np_id) return SCE_NP_ERROR_INVALID_ARGUMENT;
++    if (LocalUser(user_id)) {
++        const auto id = LocalNpId();
++        return CopyGuestOut(np_id, &id, sizeof(id)) ? 0 : SCE_NP_ERROR_INVALID_ARGUMENT;
++    }
+     return SCE_NP_ERROR_SIGNED_OUT;
+ }
+ 
+ int APS5_VABI sceNpGetNpReachabilityState(int user_id, uint32_t* state) {
+-    (void)user_id;
+     if (!state) return SCE_NP_ERROR_INVALID_ARGUMENT;
+-    constexpr uint32_t val = NP_REACHABILITY_STATE_UNAVAILABLE;
++    const uint32_t val = LocalUser(user_id) ? NP_REACHABILITY_STATE_AVAILABLE : NP_REACHABILITY_STATE_UNAVAILABLE;
+     if (!CopyGuestOut(state, &val, sizeof(val))) return SCE_NP_ERROR_INVALID_ARGUMENT;
+     return 0;
+ }
+ 
+ int APS5_VABI sceNpGetOnlineId(int user_id, NpOnlineId* online_id) {
+     if (user_id == USER_SERVICE_USER_ID_INVALID || !online_id) return SCE_NP_ERROR_INVALID_ARGUMENT;
++    if (LocalUser(user_id)) {
++        const auto id = LocalNpId();
++        return CopyGuestOut(online_id, &id.handle, sizeof(id.handle)) ? 0 : SCE_NP_ERROR_INVALID_ARGUMENT;
++    }
+     return SCE_NP_ERROR_SIGNED_OUT;
+ }
+ 
+ int APS5_VABI sceNpGetState(int user_id, uint32_t* state) {
+-    (void)user_id;
+     if (!state) return SCE_NP_ERROR_INVALID_ARGUMENT;
+-    constexpr uint32_t localState = NP_STATE_SIGNED_OUT;
++    const uint32_t localState = LocalUser(user_id) ? NP_STATE_SIGNED_IN : NP_STATE_SIGNED_OUT;
+     if (!CopyGuestOut(state, &localState, sizeof(localState))) return SCE_NP_ERROR_INVALID_ARGUMENT;
+     return 0;
+ }
+ 
+ int APS5_VABI sceNpHasSignedUp(int user_id, bool* has_signed_up) {
+-    (void)user_id;
+     if (!has_signed_up) return SCE_NP_ERROR_INVALID_ARGUMENT;
+-    constexpr bool localSignedUp = false;
++    const bool localSignedUp = LocalUser(user_id);
+     if (!CopyGuestOut(has_signed_up, &localSignedUp, sizeof(localSignedUp))) return SCE_NP_ERROR_INVALID_ARGUMENT;
+     return 0;
+ }
+@@ -1136,18 +1179,18 @@ int APS5_VABI sceNpHasSignedUp(int user_id, bool* has_signed_up) {
+ int APS5_VABI sceNpPollAsync(int req_id, int* result) {
+     if (!result || req_id <= 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
+     std::lock_guard lock(requestMutex);
+-    if (!liveRequests.count(req_id)) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
+-    constexpr int val = SCE_NP_ERROR_SIGNED_OUT;
+-    if (!CopyGuestOut(result, &val, sizeof(val))) return SCE_NP_ERROR_INVALID_ARGUMENT;
++    const auto request = liveRequests.find(req_id);
++    if (request == liveRequests.end()) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
++    if (!CopyGuestOut(result, &request->second, sizeof(request->second))) return SCE_NP_ERROR_INVALID_ARGUMENT;
+     return NP_POLL_ASYNC_FINISHED;
+ }
+ 
+ int APS5_VABI sceNpWaitAsync(int req_id, int* result) {
+     if (!result || req_id <= 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
+     std::lock_guard lock(requestMutex);
+-    if (!liveRequests.count(req_id)) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
+-    constexpr int val = SCE_NP_ERROR_SIGNED_OUT;
+-    if (!CopyGuestOut(result, &val, sizeof(val))) return SCE_NP_ERROR_INVALID_ARGUMENT;
++    const auto request = liveRequests.find(req_id);
++    if (request == liveRequests.end()) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
++    if (!CopyGuestOut(result, &request->second, sizeof(request->second))) return SCE_NP_ERROR_INVALID_ARGUMENT;
+     return 0;
+ }
+ 
+diff --git a/core/libs/prx/libSceNpWebApi2/Export.cpp b/core/libs/prx/libSceNpWebApi2/Export.cpp
+index a6420743ea..f414818f3b 100644
+--- a/core/libs/prx/libSceNpWebApi2/Export.cpp
++++ b/core/libs/prx/libSceNpWebApi2/Export.cpp
+@@ -4,12 +4,16 @@
+ #include <cstdint>
+ #include <cstddef>
+ #include "SceTypes.hpp"
++#include "LoopbackNetwork.hpp"
+ #include "prx/libc/include/General.hpp"
++#include <algorithm>
+ #include <atomic>
++#include <cstdio>
+ #include <cstring>
+ #include <mutex>
+ #include <stdexcept>
+ #include <string>
++#include <string_view>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -47,6 +51,9 @@ struct RequestState {
+     std::vector<std::size_t> parts;
+     std::string contentType;
+     std::string boundary;
++    std::string_view localReply;   // of LoopbackNetwork's local account
++    std::size_t localOffset = 0;
++    bool localSent = false;
+ };
+ 
+ struct UserContext {
+@@ -148,7 +155,7 @@ static bool CopyOutRequestId(int64_t* requestId, int64_t created) {
+     return copied;
+ }
+ 
+-static int RegisterRequestForUser(int userContextId, bool isMultipart, int64_t* requestId) {
++static int RegisterRequestForUser(int userContextId, bool isMultipart, int64_t* requestId, std::string_view localReply = {}) {
+     std::lock_guard lock(g_stateMutex);
+     UserContext* userCtx = nullptr;
+     const int lookupError = FindUserContextLocked(userContextId, userCtx);
+@@ -156,7 +163,7 @@ static int RegisterRequestForUser(int userContextId, bool isMultipart, int64_t*
+     const std::int64_t created = AllocateRequestIdLocked(userContextId, *userCtx);
+     if (created == 0) return SCE_NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+     if (requestId != nullptr && !CopyOutRequestId(requestId, created)) return SCE_NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+-    userCtx->requests.emplace(created, RequestState{isMultipart});
++    userCtx->requests.emplace(created, RequestState{.isMultipart = isMultipart, .localReply = localReply});
+     return 0;
+ }
+ 
+@@ -167,6 +174,23 @@ static int CopyGuestStringPreservingErrno(const char* source, std::size_t maximu
+     return status;
+ }
+ 
++// What the local account answers about itself: no restriction, nobody blocked, no friends online.
++static std::string_view LocalProfileReply(const char* apiGroup, const char* path, const char* method) {
++    if (!LoopbackNetwork::LocalIdentity()) return {};
++    std::string group;
++    std::string route;
++    std::string verb;
++    if (CopyGuestStringPreservingErrno(apiGroup, 128, group) != 0 || CopyGuestStringPreservingErrno(path, 1024, route) != 0 ||
++        CopyGuestStringPreservingErrno(method, 32, verb) != 0) return {};
++    route.resize(std::min(route.find('?'), route.size()));
++    std::fprintf(stderr, "[loopback] NP Web API %s %s %s\n", group.c_str(), verb.c_str(), route.c_str());
++    if (verb != "GET") return {};
++    if (group == "communicationRestrictionStatus" && route == "/v3/users/me/communication/restriction/status") return R"({"restricted":false})";
++    if (group == "userProfile" && route == "/v1/users/me/blocks") return R"({"blockingUsers":[],"totalItemCount":0})";
++    if (group == "userProfile" && route == "/v1/users/basicPresences") return R"({"basicPresences":[]})";
++    return {};
++}
++
+ static int AppendCopiedRequestHeader(std::int64_t requestId, std::string fieldName, std::string value) {
+     std::lock_guard lock(g_stateMutex);
+     RequestState* request = nullptr;
+@@ -229,7 +253,7 @@ int APS5_VABI sceNpWebApi2CreateRequest(int user_context_id, const char* api_gro
+         if (first != 0 && second == 0) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTENT_PARAMETER;
+     }
+     if (!request_id) return SCE_NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+-    return RegisterRequestForUser(user_context_id, false, request_id);
++    return RegisterRequestForUser(user_context_id, false, request_id, LocalProfileReply(api_group, path, method));
+ }
+ 
+ int APS5_VABI sceNpWebApi2CreateUserContext(int lib_ctx_id, int user_id) {
+@@ -351,18 +375,29 @@ int APS5_VABI sceNpWebApi2PushEventRegisterCallback(int user_context_id, int fil
+ }
+ 
+ int APS5_VABI sceNpWebApi2ReadData(int64_t request_id, void* data, size_t size) {
+-    (void)request_id;
+-    (void)data;
+-    (void)size;
+-    return SCE_NP_WEBAPI2_ERROR_UNAVAILABLE;
++    std::lock_guard lock(g_stateMutex);
++    RequestState* request = nullptr;
++    if (FindRequestLocked(request_id, request) != 0 || !request->localSent) return SCE_NP_WEBAPI2_ERROR_UNAVAILABLE;
++    const auto rest = request->localReply.substr(request->localOffset);
++    const auto count = std::min(size, rest.size());
++    if (count != 0 && (!data || !GuestCopyOut_nid_no_patch(data, rest.data(), count))) return SCE_NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
++    request->localOffset += count;
++    return static_cast<int>(count);
+ }
+ 
+ int APS5_VABI sceNpWebApi2SendRequest(int64_t request_id, const void* data, size_t data_size, NpWebApi2ResponseInformationOption* response_info_option) {
+-    (void)request_id;
+     (void)data;
+-    (void)data_size;
+-    (void)response_info_option;
+-    return SCE_NP_WEBAPI2_ERROR_UNAVAILABLE;
++    std::lock_guard lock(g_stateMutex);
++    RequestState* request = nullptr;
++    if (FindRequestLocked(request_id, request) != 0 || request->localReply.empty()) return SCE_NP_WEBAPI2_ERROR_UNAVAILABLE;
++    if (data_size != 0 || !response_info_option) return SCE_NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
++    const int status = 200;
++    const auto length = request->localReply.size();
++    if (!GuestCopyOut_nid_no_patch(&response_info_option->http_status, &status, sizeof(status)) ||
++        !GuestCopyOut_nid_no_patch(&response_info_option->response_data_size, &length, sizeof(length))) return SCE_NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
++    request->localOffset = 0;
++    request->localSent = true;
++    return 0;
+ }
+ 
+ int APS5_VABI sceNpWebApi2Terminate(int lib_ctx_id) {
+diff --git a/core/libs/prx/libSceSsl/Export.cpp b/core/libs/prx/libSceSsl/Export.cpp
+index 5f8e563aa3..cc78999579 100644
+--- a/core/libs/prx/libSceSsl/Export.cpp
++++ b/core/libs/prx/libSceSsl/Export.cpp
+@@ -7,6 +7,7 @@
+ #include <cerrno>
+ 
+ #include "SslTypes.hpp"
++#include "LoopbackNetwork.hpp"
+ #include "prx/libc/include/ApplicationHeap.hpp"
+ #include "prx/libc/include/General.hpp"
+ #include "prx/libkernel/File/include/File.hpp"
+@@ -33,6 +34,8 @@
+ #include <climits>
+ #include <cstdlib>
+ #include <cstring>
++#include <fstream>
++#include <iterator>
+ #include <limits>
+ #include <memory>
+ #include <mutex>
+@@ -262,6 +265,25 @@ const mbedtls_x509_crt* SystemRoots() {
+     return &roots->root;
+ }
+ 
++// What HTTPS trusts: the system's certificates, or on the loopback network the local server's alone.
++const mbedtls_x509_crt* HttpTrustRoots() {
++    if (!LoopbackNetwork::Enabled()) return SystemRoots();
++    static const std::unique_ptr<CertificateChain> roots = [] {
++        const char* path = std::getenv("APS5_NET_LOOPBACK_CA");
++        if (!path || !*path) throw std::runtime_error("SSL: APS5_NET_LOOPBACK_CA is missing");
++        std::ifstream file(path, std::ios::binary);
++        if (!file) throw std::runtime_error("SSL: cannot open the file of APS5_NET_LOOPBACK_CA");
++        const std::string pem{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++        auto chain = std::make_unique<CertificateChain>();
++        PoolScope scope(systemRootPool);
++        const int result = mbedtls_x509_crt_parse(&chain->root, reinterpret_cast<const unsigned char*>(pem.c_str()), pem.size() + 1);
++        if (result != 0 || !chain->root.raw.p || !mbedtls_x509_crt_get_ca_istrue(&chain->root))
++            throw std::runtime_error("SSL: the file of APS5_NET_LOOPBACK_CA holds no CA certificate");
++        return chain;
++    }();
++    return &roots->root;
++}
++
+ struct PrivateKey {
+     mbedtls_pk_context key;
+     PrivateKey() { mbedtls_pk_init(&key); }
+@@ -955,7 +977,7 @@ int APS5_VABI sceSslCreateConnection(int sslCtxId, int sockId, const char* host)
+ }
+ 
+ int SslTrustSystemRoots_nid_no_patch(int sslConnectionId) {
+-    SystemRoots();
++    HttpTrustRoots();
+     std::lock_guard lock(State().mutex);
+     auto* connection = FindConnection(sslConnectionId);
+     if (!connection) return ErrorInvalidId;
+@@ -1012,7 +1034,7 @@ int Establish(const char* function, int sslConnectionId, std::shared_ptr<Session
+             if (!KernelLookupSocketNative_nid_no_patch(connection->socket, &owner, &native)) return ErrorNetBadDescriptor;
+             PoolScope scope(context->pool);
+             session = std::make_shared<Session>(connection->context, std::move(context), std::move(owner), native);
+-            session->Configure(connection->host, connection->alpn, connection->verifyOptions, connection->systemRoots ? SystemRoots() : nullptr);
++            session->Configure(connection->host, connection->alpn, connection->verifyOptions, connection->systemRoots ? HttpTrustRoots() : nullptr);
+             connection->session = session;
+         } else {
+             session = connection->session;
+diff --git a/core/libs/prx/libSceUserService/Export.cpp b/core/libs/prx/libSceUserService/Export.cpp
+index a3b8ee1af4..d7afd30c33 100644
+--- a/core/libs/prx/libSceUserService/Export.cpp
++++ b/core/libs/prx/libSceUserService/Export.cpp
+@@ -1,6 +1,7 @@
+ #include <cstdio>
+ #include <cerrno>
+ #include "prx/libkernel/KernelErrors.hpp"
++#include "LoopbackNetwork.hpp"
+ #include "prx/libkernel/File/include/File.hpp"
+ #include "prx/libkernel/include/Api.hpp"
+ #include "prx/libSceSystemService/include/SystemService.hpp"
+@@ -477,7 +478,9 @@ int APS5_VABI sceUserServiceGetUserName(int user_id, char* name, size_t size) {
+   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+  }
+  std::array<char, 256> chunk{};
+- std::strncpy(chunk.data(), USER_SERVICE_USER_NAMES[index], std::min(size, chunk.size()));
++ const auto accountName = index == 0 ? LoopbackNetwork::NameOverride() : std::string_view{};
++ if (accountName.empty()) std::strncpy(chunk.data(), USER_SERVICE_USER_NAMES[index], std::min(size, chunk.size()));
++ else std::ranges::copy(accountName, chunk.data());
+  const int savedErrno = errno;
+  std::size_t offset = 0;
+  while (offset < size) {
+diff --git a/core/libs/prx/libkernel/Socket/src/Udp.cpp b/core/libs/prx/libkernel/Socket/src/Udp.cpp
+index 35395a421f..f5e4d7ce25 100644
+--- a/core/libs/prx/libkernel/Socket/src/Udp.cpp
++++ b/core/libs/prx/libkernel/Socket/src/Udp.cpp
+@@ -52,6 +52,7 @@
+ #include "prx/libkernel/Socket/include/SocketPoll.hpp"
+ #include "prx/libkernel/Socket/include/SocketBorrow.hpp"
+ #include "prx/libkernel/Socket/include/SocketConnect.hpp"
++#include "LoopbackNetwork.hpp"
+ #include "prx/libkernel/Socket/include/SubmittedRecords.hpp"
+ #include <algorithm>
+ #include <array>
+@@ -2263,6 +2264,7 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
+     if (const int error = AddressLengthError(address, length)) return Fail(error);
+     std::array<unsigned char, 255> addressCopy;
+     if (!GuestCopyIn_nid_no_patch(addressCopy.data(), address, length)) return Fail(14);
++    if (!LoopbackNetwork::AllowsAddress(addressCopy.data(), length, "connect")) return Fail(51);
+     address = addressCopy.data();
+     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
+         if (const int error = forwards->connect(descriptor, address, length)) return Fail(error);
+@@ -2359,6 +2361,13 @@ int APS5_VABI listen_nid_postfix(int descriptor, int backlog) {
+     const auto socket = Lookup(descriptor);
+     if (!socket) return -1;
+     if (socket->type != 1) return Fail(45);
++    if (LoopbackNetwork::Enabled() && socket->family != GuestUnix) {   // unbound, it would listen on every address
++        sockaddr_storage native{};
++        socklen_t length = sizeof(native);
++        if (::getsockname(socket->value, reinterpret_cast<sockaddr*>(&native), &length)) return Fail(22);
++        if ((native.ss_family == AF_INET && reinterpret_cast<sockaddr_in&>(native).sin_port == 0) ||
++            (native.ss_family == AF_INET6 && reinterpret_cast<sockaddr_in6&>(native).sin6_port == 0)) return Fail(22);
++    }
+     if (::listen(socket->value, backlog) == 0) return 0;
+     int error = NativeError();
+ #ifdef _WIN32
+@@ -2512,6 +2521,7 @@ int APS5_VABI bind_nid_postfix(int descriptor, const void* address, std::uint32_
+     if (const int error = AddressLengthError(address, length)) return Fail(error);
+     std::array<unsigned char, 255> addressCopy;
+     if (!GuestCopyIn_nid_no_patch(addressCopy.data(), address, length)) return Fail(14);
++    if (!LoopbackNetwork::RestrictBind(addressCopy.data(), length)) return Fail(51);
+     address = addressCopy.data();
+     if (const auto [forwards, family] = ForwardsFor(descriptor); forwards != nullptr) {
+         sockaddr_storage checked{};
+@@ -2709,6 +2719,7 @@ std::int64_t APS5_VABI sendto_nid_postfix(int descriptor, const void* buffer, st
+     if (address) {
+         if (const int error = AddressLengthError(address, addressLength)) return Fail(error);
+         if (!GuestCopyIn_nid_no_patch(destinationCopy.data(), address, addressLength)) return Fail(14);
++        if (!LoopbackNetwork::AllowsAddress(destinationCopy.data(), addressLength, "sendto")) return Fail(51);
+         address = destinationCopy.data();
+     }
+     if (const auto [forwards, family] = ForwardsFor(descriptor); forwards != nullptr) {

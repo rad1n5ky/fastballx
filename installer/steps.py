@@ -54,12 +54,13 @@ def record(dest):
         return None
 
 
-def run(command, cwd, what):
-    """A tool of the release; its output goes to the log. Raises Failure with the tool's last words."""
+def run(command, cwd, what, env=None, on_line=None):
+    """A tool of the release; its output goes to the log, and line by line to on_line. Raises Failure with the tool's last
+    words."""
     log('+ ' + ' '.join(str(c) for c in command))
     try:
         with subprocess.Popen([str(c) for c in command], cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              stdin=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace',
+                              stdin=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace', env=env,
                               creationflags=NO_WINDOW) as p:
             lines = []
             for line in p.stdout:
@@ -67,6 +68,8 @@ def run(command, cwd, what):
                 if line:
                     lines.append(line)
                     log('  ' + line)
+                    if on_line:
+                        on_line(line)
         code = p.returncode
     except OSError as e:
         raise Failure(f'{what} could not start: {e}. A virus scanner may have removed a file of FastballX; unpack the '

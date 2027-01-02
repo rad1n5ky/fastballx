@@ -1,0 +1,5 @@
+# Diamond Dynasty's local server (refs/fastball-server). tools/setup_server.sh fetches it.
+# It is Fastball's, tools/packages and tools/equipment, and serves both versions of the game: what it needs changed is
+# changed there, never here. The commit is one of https://github.com/sam110411/fastball.
+server_repo=https://github.com/sam110411/fastball.git
+server_commit=pending

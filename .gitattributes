@@ -4,6 +4,7 @@
 .githooks/* text eol=lf
 engine/ANYPS5_COMMIT text eol=lf
 engine/KYTY_BASE text eol=lf
+engine/SERVER_BASE text eol=lf
 *.cmd text eol=crlf
 # Patches exactly as they are: some of their lines end in CR LF, and git apply compares them
 *.patch -text

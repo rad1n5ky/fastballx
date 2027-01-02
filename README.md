@@ -15,7 +15,8 @@ It is the sister of [Fastball](https://github.com/sam110411/fastball), the same 
 
 Early, and playable offline: Exhibition, Road to the Show, Franchise, the menus and local saves. On the development PC
 (Ryzen 5 5600X, RTX 3060 Ti 8 GB) most scenes run at 60 fps; **specific busy match scenes do not hold 60 fps yet**, and that is what is
-being worked on. Online play and Diamond Dynasty are out of scope: the port never contacts the game's servers.
+being worked on. Diamond Dynasty can be played against the CPU, from a small server on your own PC
+([docs/diamond-dynasty.md](docs/diamond-dynasty.md)). Online play is out of scope: the port never contacts the game's servers.
 
 It has been tested on that one PC. AMD and Intel graphics cards, and Intel processors, are expected to work and need
 testers ([reporting a problem](#when-something-goes-wrong)).

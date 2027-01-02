@@ -31,6 +31,8 @@ release's `licenses/` folder.
 | `engine/runtime/libs/libgcc_s_seh-1.dll`, `libstdc++-6.dll`, `libwinpthread-1.dll` | the GCC runtime (GPL-3.0 with the GCC Runtime Library Exception) and winpthreads (MIT and BSD), from [WinLibs](https://winlibs.com) |
 | `engine/runtime/kyty_gpu.dll` | KytyPS5 with the AstroHybrid series and our patches, and of its dependencies: cpuinfo, Dear ImGui, FFmpeg, fmt, LibAtrac9, magic_enum, nlohmann/json, SDL 3, spdlog, SPIRV-Headers, SPIRV-Tools, stb, Tracy, Vulkan-Headers, Vulkan Memory Allocator, winpthreads, xxHash |
 | `FastballX.exe` | Dear ImGui (MIT), nlohmann/json (MIT) |
+| `engine/server/` | [Fastball](https://github.com/sam110411/fastball)'s Diamond Dynasty server (MIT), which builds on the server of [show26-pc](https://github.com/ChronoRixun/show26-pc) (MIT): `licenses/Server-*.txt` |
+| `engine/python/PIL/` | [Pillow](https://python-pillow.github.io) (MIT-CMU): `licenses/Pillow.txt` |
 | `engine/python/` | the embeddable package of [Python](https://www.python.org), unchanged (Python Software Foundation License) |
 
 The files `*.prx` in a release are AnyPS5's own libraries, written from scratch and named like the console's so that the

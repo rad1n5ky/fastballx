@@ -11,7 +11,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import files, layout, system
+from . import files, layout, online, system
 from .events import Failure, emit, log
 from .steps import record
 
@@ -123,15 +123,22 @@ def play(dest, resolution=DEFAULT_RESOLUTION):
             os.replace(logs / f'{name}.log', logs / f'{name}.previous.log')
         except OSError:
             pass
+    server = online.start(dest, layout.EXE)
+    if server:
+        env = {**env, **server.environment()}
     begun = time.monotonic()
-    with open(logs / 'stdout.log', 'wb') as out, open(logs / 'stderr.log', 'wb') as err:
-        try:
-            game = subprocess.Popen([str(dest / layout.EXE)], cwd=str(dest), env=env, stdout=out, stderr=err,
-                                    stdin=subprocess.DEVNULL, creationflags=files.NO_WINDOW | priority)
-        except OSError as e:
-            raise Failure(f'The game could not start: {e}') from e
-        emit('started', pid=game.pid)
-        code = game.wait() & 0xffffffff
+    try:
+        with open(logs / 'stdout.log', 'wb') as out, open(logs / 'stderr.log', 'wb') as err:
+            try:
+                game = subprocess.Popen([str(dest / layout.EXE)], cwd=str(dest), env=env, stdout=out, stderr=err,
+                                        stdin=subprocess.DEVNULL, creationflags=files.NO_WINDOW | priority)
+            except OSError as e:
+                raise Failure(f'The game could not start: {e}') from e
+            emit('started', pid=game.pid)
+            code = game.wait() & 0xffffffff
+    finally:
+        if server:
+            server.close()
     seconds = round(time.monotonic() - begun)
     ok = code == 0
     emit('ended', code=f'{code:#x}', seconds=seconds, ok=ok, text='' if ok else reason(dest, code))

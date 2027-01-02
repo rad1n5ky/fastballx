@@ -1,0 +1,44 @@
+diff --git a/src/graphics/host_gpu/renderer/upscaler.cpp b/src/graphics/host_gpu/renderer/upscaler.cpp
+index 3c30971..0ec7ff2 100644
+--- a/src/graphics/host_gpu/renderer/upscaler.cpp
++++ b/src/graphics/host_gpu/renderer/upscaler.cpp
+@@ -279,8 +279,9 @@ struct Frame {
+ 	std::array<float, 5> focus_numbers {};
+ 	ImageId              focus_made; // this frame's map is in the slot too
+ 
+-	// The last upscaled scene, for another draw that reads it.
++	// The last upscaled scene, for another draw that reads it, as long as nothing was written into it since.
+ 	ImageId      output_of;
++	uint64_t     output_serial = 0; // its ContentSerial then
+ 	vk::Extent2D display; // the finished picture
+ 	Slot*        output_slot = nullptr;
+ 
+@@ -1207,7 +1208,11 @@ void RenderExecutor::UpscalerComposite(CommandBuffer& buffer, PreparedBindings&
+ 			}
+ 		}
+ 		if (index == UINT32_MAX && id == frame.output_of && (frame.output_slot != nullptr || frame.generates)) {
+-			index = i; // the scene this frame's upscale was made of, read once more
++			// The scene the last upscale was made of, read once more. A menu without a scene of its own clears the
++			// same image and reads it: then its new contents count, not the last frame of the game before it.
++			if (const auto* kept = cache.TryGetImage(id); kept != nullptr && kept->ContentSerial() == frame.output_serial) {
++				index = i;
++			}
+ 		}
+ 	}
+ 	if (index == UINT32_MAX) {
+@@ -1670,6 +1675,7 @@ bool RenderExecutor::UpscaleScene(CommandBuffer& buffer, ImageId scene_id, Image
+ 		frame.depth_serial    = 0;
+ 		frame.unread_since    = 0;
+ 		frame.output_of       = scene_id;
++		frame.output_serial   = scene->ContentSerial();
+ 		slot->used            = ++frame.frames;
+ 		slot->fresh           = false;
+ 		g_last_flip.store(g_flips.load(std::memory_order_relaxed), std::memory_order_relaxed);
+@@ -1769,6 +1775,7 @@ bool RenderExecutor::UpscaleScene(CommandBuffer& buffer, ImageId scene_id, Image
+ 	frame.depth_serial    = 0;
+ 	frame.unread_since    = 0;
+ 	frame.output_of       = scene_id;
++	frame.output_serial   = scene->ContentSerial();
+ 	frame.output_slot     = slot;
+ 	frame.masked += masks ? 1 : 0;
+ 	frame.upscaled++;

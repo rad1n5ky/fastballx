@@ -12,9 +12,11 @@ the game on the player's PC from the player's copy. Nothing of the game is in it
 | `engine/python/` | python.org's embeddable Python, pinned by hash |
 | `engine/tools/` | AnyPS5's relinker and unpacker, `make_run.py` |
 | `engine/runtime/` | `kyty_gpu.dll`, its host library, AnyPS5's libraries |
+| `engine/server/` | Diamond Dynasty's local server, from Fastball ([diamond-dynasty.md](diamond-dynasty.md)) |
 | `engine/data/` | known hashes, the game patches, the switches the game starts with |
 | `licenses/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.txt`, `VERSION` | |
 | *made on the player's PC:* `game/` | the built game, links to the player's copy, saves (`_sd`), `settings.ini`, shader cache |
+| *with Diamond Dynasty:* `content/` | the cards and pictures from theshow.com |
 | *also:* `logs/`, `backups/`, `reports/`, `launcher.ini`, `.update/` | |
 
 An install (`installer/steps.py`): checks the PC and the game folder, unpacks five program files, links the data folders
@@ -37,7 +39,7 @@ the way back to the newest release. Launchers up to 0.1.1 and everyone with the 
 ## Making one
 
 1. Raise `VERSION`. Write `docs/release-notes-<version>.md`.
-2. Build what changed: `tools/build_engine.sh`, `tools/build_kyty.cmd`, `tools\build_launcher.cmd`. The patch queues in
+2. Fetch the server when `engine/SERVER_BASE` changed: `tools/setup_server.sh`. Build what changed: `tools/build_engine.sh`, `tools/build_kyty.cmd`, `tools\build_launcher.cmd`. The patch queues in
    `engine/` must match the two checkouts.
 3. Commit, so the tree is clean, then:
 
